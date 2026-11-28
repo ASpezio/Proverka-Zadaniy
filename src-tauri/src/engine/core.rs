@@ -1620,10 +1620,67 @@ impl Core {
         best
     }
 
+    /// Автор файла (или кто его менял) — другой студент той же группы, а не владелец работы.
+    fn foreign_author(&self, ws: &Workspace, w: &Work, metas: &[super::meta::FileMeta]) -> Option<detect::Evidence> {
+        let norm = |s: &str| s.to_lowercase().replace('ё', "е");
+        let words = |s: &str| norm(s).split(|c: char| !c.is_alphabetic()).filter(|x| x.chars().count() >= 3).map(|x| x.to_string()).collect::<Vec<_>>();
+        let me = self.quick_student(w);
+        let mine: Vec<String> = words(&me);
+        let my_surname = mine.first().cloned().unwrap_or_default();
+        for m in metas {
+            for person in [&m.creator, &m.last_by] {
+                let pw = words(person);
+                if pw.is_empty() || (!my_surname.is_empty() && pw.contains(&my_surname)) {
+                    continue;
+                }
+                for o in ws.works.iter().filter(|o| o.id != w.id && o.group == w.group) {
+                    let other = self.quick_student(o);
+                    let ow = words(&other);
+                    let Some(sur) = ow.first() else { continue };
+                    if sur == &my_surname || sur.chars().count() < 4 {
+                        continue;
+                    }
+                    // «Пряничков Семён», «Семён Пряничков», «Пряничков С.» или одна фамилия
+                    let first_ok = ow.get(1).map(|f| pw.contains(f) || pw.len() == 1 || norm(person).contains(&format!(" {}.", f.chars().next().unwrap_or(' ')))).unwrap_or(true);
+                    if pw.contains(sur) && first_ok {
+                        return Some(detect::Evidence {
+                            kind: "author".into(),
+                            weight: "medium".into(),
+                            what: format!("В свойствах файла «{}» {} — «{}», а это другой студент группы ({}). Проверьте, не чужая ли работа", m.file, if person == &m.creator { "автор" } else { "последним изменял" }, person.trim(), other),
+                            snippet: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Студент работы без полного разбора (scan сам зовёт это — нельзя звать student_of).
+    fn quick_student(&self, w: &Work) -> String {
+        if !w.student.is_empty() {
+            return w.student.clone();
+        }
+        let v = text::find_variant_in_name(&w.name);
+        self.journal.lock().unwrap_or_else(|e| e.into_inner()).student_for(&w.group, &w.name, v.as_deref()).0
+    }
+
     pub fn scan(&self, ws: &Workspace, w: &Work) -> Scan {
         let set = self.set_for_work(ws, w);
         let markers = self.settings().get("custom_markers").str_list();
         let mut sc = detect::scan_work(&w.visible, &w.hidden, &w.name, set, &markers);
+        // свойства файлов: автор, программа, примечания; следы генераторов и нейросетей
+        let metas: Vec<super::meta::FileMeta> = std::iter::once(&w.path).chain(w.sources.iter()).filter_map(|p| super::meta::read(p)).collect();
+        let task_all: String = set.map(|s| s.variants.values().map(|v| v.task_visible.to_lowercase().replace('ё', "е")).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        let template_gens: Vec<&str> = match set {
+            Some(st) => ws.tasks.iter().filter(|t| st.files.contains(&t.name)).filter_map(|t| super::meta::read(&t.path)).filter_map(|m| m.generator().map(|g| g.label)).collect(),
+            None => Vec::new(),
+        };
+        detect::meta_evidence(&metas, sc.word_count, &task_all, &template_gens, &mut sc);
+        // автор файла — другой студент той же группы: возможно, чужая работа
+        if let Some(e) = self.foreign_author(ws, w, &metas) {
+            sc.evidence.push(e);
+        }
         // вариант, назначенный студенту в списке группы
         if let Some((student, rv)) = self.roster_variant(w) {
             let declared = sc.variant_in_name.clone().or(sc.variant_in_text.clone());
@@ -2098,7 +2155,10 @@ impl Core {
         };
         let thr = pen.get("ai_confidence").f64_or(0.7);
         let (model_ok, model_bad) = Core::verify_model_evidence(w, llm);
-        let scan_signs: Vec<&super::detect::Evidence> = scan.evidence.iter().filter(|e| (e.weight == "strong" || e.weight == "medium") && e.kind != "injection").collect();
+        let scan_signs: Vec<&super::detect::Evidence> = scan.evidence.iter().filter(|e| (e.weight == "strong" || e.weight == "medium") && e.kind != "injection" && e.kind != "author").collect();
+        for e in scan.evidence.iter().filter(|e| e.kind == "author") {
+            review.push(e.what.clone());
+        }
         // вывод модели засчитывается, только если её доводы есть в тексте
         // или их подтверждает автоматическая проверка: маленькие модели любят
         // «находить» в работе слова-ловушки, которых там нет
@@ -2130,7 +2190,8 @@ impl Core {
         if pen.get("enabled").bool_or(true) {
             let strong: Vec<String> = scan_signs.iter().filter(|e| e.weight == "strong").map(|e| e.what.clone()).collect();
             if pen.get("ai_markers").bool_or(true) && !strong.is_empty() {
-                ai_reasons.push(format!("сработали ловушки: {}", strong.join("; ")));
+                let only_traps = scan_signs.iter().filter(|e| e.weight == "strong").all(|e| e.kind == "marker" || e.kind == "leak");
+                ai_reasons.push(format!("{}: {}", if only_traps { "сработали ловушки" } else { "сильные признаки" }, strong.join("; ")));
             }
             if pen.get("ai_model").bool_or(true) && model_trusted && conf >= thr {
                 let ev: Vec<String> = model_ok.iter().map(|(w, _)| w.clone()).collect();
@@ -2610,6 +2671,7 @@ impl Core {
             .with("required_files", scan.required_files.clone())
             .with("excel_findings", scan.excel_findings.clone())
             .with("excel_ok", scan.excel_ok.clone())
+            .with("file_meta", scan.file_meta.clone())
             .with("pdf_sources", Json::Arr(w.pending_pdf.iter().enumerate().map(|(i, x)| Json::obj().with("i", i).with("name", file_name(x).as_str())).collect()))
             .with("strong", scan.strong_count())
             .with("evidence_count", scan.evidence.len())

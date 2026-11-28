@@ -138,6 +138,13 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.5.3
+* `meta.rs` (новый): `FileMeta` из `docProps/core.xml`, `app.xml`, `custom.xml`, примечаний (`word/comments.xml`, `xl/comments*.xml`, `ppt/comments/*`); `read(path)` с кэшем по mtime+размеру; `generator()` — `GENERATORS` (библиотеки и нейросети) + отпечаток шаблона python-docx (`created` 2013-12-23T23:15); `edited_after` — потом сохранён человеком в офисной программе; `summary()` — строка для отчёта и запроса.
+* `detect::placeholders(visible, task_all)` — заготовки «[Вставьте скриншот]» и т. п. (`PH_START`, `PH_LINE`; круглые скобки и «» — только явные призывы; «[Скриншот 1]» без призыва — подпись, пропуск; есть в условии любого варианта — пропуск). Evidence `kind: placeholder`.
+* `detect::meta_evidence(metas, words, task_all, template_gens, sc)` → `Scan.file_meta` и evidence `kind: meta`. `Core::foreign_author` → evidence `kind: author` (в признаки ИИ не идёт, а в `review`). `Core::quick_student` — имя без `scan` (`main_student` зовёт `scan`: не звать `student_of` из `scan` — переполнение стека).
+* Запрос: «СВОЙСТВА ФАЙЛА (прочитаны из файла)» + пояснение. UI: раздел «Свойства файла» в карточке работы (`w.file_meta`).
+* CSS: `.chip.solid-bad` с `!important` (стили swiss/news/terminal/soft обнуляли фон чипов); `.q-filters`/`.q-f-row` — `min-width: 0`.
+
 ### Версия 1.5.2
 * Шаг «Проверка»: `S.checkGroup` + `S.checkSet` (id набора или `"__none"`, см. `setKey(w)`, `setShort`) — общие для кнопок запуска (`#runGroup`, `#runSet`), фильтров очереди (`#qfSet`, `#qfGroup`; `qfMatch` → `inCheckScope`), счётчиков (`renderCheckProgress`). Смена — через `syncCheckScope()` (заодно ставит `S.filters.rSet` для ведомости).
 * Ведомость: `report::rows/docx/xlsx/csv(core, group, set)`, `report::set_matches`; API `report_preview` и `export` принимают `set`. UI `#rSet`; отзывы (`export_feedback`) — по `ids` выбранных работ.

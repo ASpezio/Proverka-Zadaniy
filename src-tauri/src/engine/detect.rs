@@ -52,6 +52,8 @@ pub struct Scan {
     pub excel_findings: Vec<String>,
     /// по Excel всё, что требует условие, на месте (для промпта)
     pub excel_ok: Vec<String>,
+    /// свойства файлов работы: автор, кто изменил, программа, время правки, примечания
+    pub file_meta: Vec<String>,
 }
 
 impl Scan {
@@ -83,6 +85,7 @@ impl Scan {
             .with("missing_files", self.missing_files.clone())
             .with("excel_findings", self.excel_findings.clone())
             .with("excel_ok", self.excel_ok.clone())
+            .with("file_meta", self.file_meta.clone())
             .with("strong", self.strong_count())
     }
 }
@@ -358,6 +361,26 @@ pub fn scan_work(visible: &str, hidden_in_work: &[String], name: &str, set: Opti
             snippet: String::new(),
         });
     }
+    // заготовки, которые нейросеть оставляет вместо скриншотов и данных студента:
+    // «[Место для скриншота]», «[Вставьте скриншот]», «<ваше ФИО>»
+    // заготовка из шаблона преподавателя (есть в условии любого варианта) — не признак
+    let task_all: String = set.map(|s| s.variants.values().map(|v| v.task_visible.to_lowercase().replace('ё', "е")).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let ph = placeholders(visible, &task_all);
+    if !ph.is_empty() {
+        let bracketed = ph.iter().any(|(_, b)| *b);
+        let list: Vec<String> = ph.iter().take(3).map(|(x, _)| format!("«{}»", x)).collect();
+        sc.evidence.push(Evidence {
+            kind: "placeholder".into(),
+            weight: if bracketed { "strong" } else { "medium" }.into(),
+            what: format!(
+                "{} {} — так оставляет текст нейросеть: место под скриншот или данные студента, которое не заполнили{}",
+                if ph.len() > 1 { format!("Незаполненные заготовки ({})", ph.len()) } else { "Незаполненная заготовка".into() },
+                list.join(", "),
+                if bracketed { "" } else { " (без скобок — может быть и пометкой студента)" }
+            ),
+            snippet: text::snippet_around(visible, &ph[0].0, 60).unwrap_or_else(|| ph[0].0.clone()),
+        });
+    }
     // строки-запросы к нейросети, которых нет в условии
     let task_norm = variant.map(|v| text::norm(&v.task_visible)).unwrap_or_default();
     for line in visible.lines() {
@@ -373,6 +396,107 @@ pub fn scan_work(visible: &str, hidden_in_work: &[String], name: &str, set: Opti
         }
     }
     sc
+}
+
+/// Начала заготовок (в нижнем регистре, «ё» → «е»).
+const PH_START: &[&str] = &[
+    "вставьте", "вставить", "вставь ", "добавьте", "добавить скрин", "приложите", "поместите", "укажите", "впишите", "введите", "заполните",
+    "место для", "место под", "здесь будет", "здесь должен", "здесь должна", "здесь должно", "здесь вставьте", "здесь разместите", "тут будет", "сюда вставьте",
+    "ваше фио", "ваша фамилия", "ваше имя", "ваши данные", "ваш вариант", "ваша группа", "ваш ответ", "фио студента", "фамилия имя", "номер группы", "номер варианта",
+    "скриншот", "скрин ", "снимок экрана", "изображение экрана", "рисунок с", "screenshot", "insert", "your name", "placeholder", "image here", "todo",
+];
+/// Строки без скобок, которые почти всегда — заготовка нейросети.
+const PH_LINE: &[&str] = &["вставьте скриншот", "вставьте снимок", "вставить скриншот", "место для скриншота", "место для снимка", "место под скриншот", "здесь будет скриншот", "здесь должен быть скриншот", "скриншот вставить", "скриншот будет здесь", "insert screenshot"];
+
+/// Незаполненные заготовки в тексте работы: (текст, в скобках ли). Заготовки,
+/// которые есть в самом условии (шаблон преподавателя), не считаются.
+pub fn placeholders(visible: &str, task_lower: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let in_task = |x: &str| !task_lower.is_empty() && task_lower.contains(x);
+    let chars: Vec<char> = visible.chars().collect();
+    let pairs = [('[', ']'), ('<', '>'), ('{', '}'), ('(', ')'), ('«', '»')];
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(&(_, close)) = pairs.iter().find(|(o, _)| *o == chars[i]) {
+            let end = chars[i + 1..].iter().take(140).position(|c| *c == close || *c == '\n');
+            if let Some(e) = end {
+                if chars[i + 1 + e] == close {
+                    let inner: String = chars[i + 1..i + 1 + e].iter().collect();
+                    let l = inner.trim().to_lowercase().replace('ё', "е");
+                    let l = l.trim_start_matches(|c: char| !c.is_alphanumeric());
+                    // круглые скобки и кавычки — только явные призывы «вставьте…»/«место для…»
+                    let strict = matches!(chars[i], '(' | '«');
+                    let ok = if strict { PH_LINE.iter().any(|p| l.starts_with(p)) || ["вставьте", "место для", "место под", "здесь будет"].iter().any(|p| l.starts_with(p)) } else { PH_START.iter().any(|p| l.starts_with(p)) };
+                    // «[скриншот 1]» может быть подписью к настоящему рисунку — только с призывом
+                    let caption = (l.starts_with("скриншот") || l.starts_with("снимок экрана") || l.starts_with("рисунок с")) && !["встав", "место", "здесь", "будет", "должен", "добав"].iter().any(|k| l.contains(k));
+                    if ok && !caption && l.chars().count() >= 3 && !in_task(l) {
+                        let shown = format!("{}{}{}", chars[i], inner.trim(), close);
+                        if !out.iter().any(|(x, _)| x.to_lowercase() == shown.to_lowercase()) {
+                            out.push((shown, true));
+                        }
+                    }
+                    i += e + 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    for line in visible.lines() {
+        let t = line.trim().trim_end_matches(['.', ':', '!']);
+        let l = t.to_lowercase().replace('ё', "е");
+        if l.chars().count() <= 90 && PH_LINE.iter().any(|p| l.starts_with(p)) && !in_task(&l) && !out.iter().any(|(x, _)| x.to_lowercase().replace('ё', "е").contains(&l)) {
+            out.push((t.to_string(), false));
+        }
+    }
+    out
+}
+
+/// Признаки по свойствам файлов: документ собран программой или нейросетью,
+/// правился считаные минуты, в примечаниях — фразы чат-бота или заготовки.
+/// `template_gens` — генераторы, которыми собраны файлы самого задания (шаблон
+/// преподавателя): такой же след в работе — не признак.
+pub fn meta_evidence(metas: &[super::meta::FileMeta], word_count: usize, task_lower: &str, template_gens: &[&str], sc: &mut Scan) {
+    for m in metas {
+        sc.file_meta.push(m.summary());
+        if let Some(g) = m.generator() {
+            let (weight, what) = if !g.is_ai && template_gens.contains(&g.label) {
+                ("weak", format!("Файл «{}» создан программой {} — как и файл задания: вероятно, студент заполнял ваш шаблон", m.file, g.label))
+            } else if g.is_ai {
+                ("strong", format!("В свойствах файла «{}» указана нейросеть: {} ({})", m.file, g.label, g.field))
+            } else if !g.edited_after {
+                ("strong", format!("Файл «{}» создан не в Word/Excel, а программой: {} ({}) — так получаются документы, которые сгенерировала нейросеть или скрипт, а студент только сдал", m.file, g.label, g.field))
+            } else {
+                ("medium", format!("Файл «{}» создан программой {} ({}), потом его открыли и сохранили — «{}». Возможно, документ сгенерирован, а затем поправлен; если это ваш шаблон, признак не важен", m.file, g.label, g.field, m.last_by))
+            };
+            sc.evidence.push(Evidence { kind: "meta".into(), weight: weight.into(), what, snippet: String::new() });
+        }
+        if let Some(t) = m.total_time {
+            if t <= 2 && word_count >= 300 && m.file.to_lowercase().contains(".doc") {
+                sc.evidence.push(Evidence {
+                    kind: "meta".into(),
+                    weight: "weak".into(),
+                    what: format!("Документ «{}» правился всего {} мин при {} словах — текст, вероятно, вставлен целиком из другого места", m.file, t, word_count),
+                    snippet: String::new(),
+                });
+            }
+        }
+        // примечания: фразы чат-бота, заготовки, инъекции
+        let ctext: String = m.comments.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        if !ctext.trim().is_empty() {
+            let low = ctext.to_lowercase().replace('ё', "е");
+            if let Some(p) = AI_STYLE.iter().find(|p| low.contains(*p)) {
+                sc.evidence.push(Evidence { kind: "style".into(), weight: "weak".into(), what: format!("В примечаниях к «{}» фраза в стиле чат-бота: «{}»", m.file, p), snippet: text::snippet_around(&ctext, p, 60).unwrap_or_default() });
+            }
+            let ph = placeholders(&ctext, task_lower);
+            if let Some((x, _)) = ph.first() {
+                sc.evidence.push(Evidence { kind: "placeholder".into(), weight: "medium".into(), what: format!("В примечаниях к «{}» заготовка {}", m.file, x), snippet: String::new() });
+            }
+            if let Some((p, strong)) = injection_hits(&ctext).into_iter().next() {
+                sc.evidence.push(Evidence { kind: "injection".into(), weight: if strong { "strong" } else { "medium" }.into(), what: format!("Попытка повлиять на проверяющую нейросеть в примечаниях к «{}»: «{}»", m.file, p), snippet: text::snippet_around(&ctext, p, 70).unwrap_or_default() });
+            }
+        }
+    }
 }
 
 fn first_words(s: &str, n: usize) -> String {
@@ -890,5 +1014,28 @@ mod style_tests {
         let (d_jump, what) = style_jump(&c, &[a, b]).unwrap();
         assert!(d_same < 2.0, "{}", d_same);
         assert!(d_jump > 3.0 && !what.is_empty(), "{} {:?}", d_jump, what);
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn placeholders_found_and_template_skipped() {
+        let w = "Задание 1. Открыл программу.\n[Место для скриншота окна программы]\nЗадание 2.\nВставьте скриншот\nАвтор: <ваше ФИО>\n\
+                 [Вставленная в документ таблица]\n[Рисунок 1 из 2 в документе]\nD: [формула, скопированная из ячейки выше/левее]\n[На листе: Лист1]\n[Скриншот 1]\n(см. рисунок 2)";
+        let ph = placeholders(w, "");
+        let got: Vec<&str> = ph.iter().map(|(x, _)| x.as_str()).collect();
+        assert_eq!(got, vec!["[Место для скриншота окна программы]", "<ваше ФИО>", "Вставьте скриншот"], "{:?}", got);
+        assert!(ph[0].1 && !ph[2].1);
+        // шаблон преподавателя: такие же заготовки в условии — не признак
+        let task = "задание 1. [место для скриншота окна программы]\nвставьте скриншот\nавтор: <ваше фио>";
+        assert!(placeholders(w, task).is_empty());
+        // в скан — сильный признак
+        let sc = scan_work(w, &[], "ПР1_Лесовиков.docx", None, &[]);
+        assert!(sc.evidence.iter().any(|e| e.kind == "placeholder" && e.weight == "strong"), "{:?}", sc.evidence);
+        let sc2 = scan_work("Задание 1. Всё сделал, вот скриншот ниже.", &[], "a.docx", None, &[]);
+        assert!(!sc2.evidence.iter().any(|e| e.kind == "placeholder"));
     }
 }

@@ -295,7 +295,8 @@ textarea.input { resize: vertical; min-height: 120px; line-height: 1.5; }
 .chip.ok { background: rgba(31,157,91,.1); color: var(--g5); }
 .chip.warn { background: rgba(201,138,7,.12); color: var(--g3); }
 .chip.bad { background: rgba(214,47,47,.1); color: var(--pen); }
-.chip.solid-bad { background: var(--pen); color: #fff; }
+/* «ИИ» / «списано» в очереди: заливка обязательна — стили с прозрачными чипами (swiss, news, terminal, soft, свои) иначе дают пустой квадрат */
+.chip.solid-bad { background: var(--pen) !important; color: #fff !important; border-color: var(--pen) !important; text-shadow: none !important; }
 
 /* наборы заданий */
 .sets { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
@@ -781,10 +782,12 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 .seg button:focus-visible { outline: 2px solid var(--uv); outline-offset: 2px; }
 
 /* очередь: фильтры и разделы по работам */
-.q-filters { display: grid; gap: 8px; margin-bottom: 10px; }
+.q-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 10px; min-width: 0; }
 .q-filters .group-tabs { flex-wrap: wrap; }
-.q-f-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.q-f-row .select, .q-f-row .input { width: auto; flex: 1 1 140px; padding: 6px 10px; font-size: 13px; }
+.q-f-row { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
+/* min-width: 0 — иначе выпадающий список растягивается по самому длинному названию задания и вылезает за окно */
+.q-f-row .select, .q-f-row .input { width: auto; flex: 1 1 140px; min-width: 0; max-width: 100%; padding: 6px 10px; font-size: 13px; text-overflow: ellipsis; }
+.q-f-row #qfSet { flex-basis: 100%; }
 .q-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-bottom: 10px; }
 .q-sec { display: flex; align-items: baseline; gap: 10px; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 8px 2px 6px; cursor: pointer; color: var(--ink); font: inherit; position: sticky; top: 0; z-index: 3; background: var(--paper); }
 .q-sec-t { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
