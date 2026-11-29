@@ -138,6 +138,9 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.5.6
+* `UNDO_LABEL` (автоподсказка «Отменить» в `api()`) — только для `remove`, `clear`, `merge_works`. Вызовы, которые сами показывают сообщение с `undoLast` (`group_delete`, `journal_clear`, `journal_student`), в нём быть не должны — иначе два сообщения.
+
 ### Версия 1.5.5
 * `Core::journal_add_scoped(group, set)` (`journal_add_current` = все); API `journal_add {only_group, only_set}` («Без группы» — работы без группы). UI: `#toJournal` берёт `S.filters.rGroup/rSet`; `#jAdd` — `askChoice` при нескольких группах.
 * `Core::deadlines_to_journal(ws, ids, overwrite)` — `w.deadline` → `Topic.deadline` («YYYY-MM-DDTHH:MM», местное время по `TZ_MIN`), самый частый срок в «группа + задание». Вызов: `set_deadline` и `moodle_import` с `deadline` (overwrite), `journal_add_scoped` (только пустой).

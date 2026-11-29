@@ -12,7 +12,9 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // удаления, которые можно отменить: после них — подсказка «Отменить»
-const UNDO_LABEL = { remove: "Удалено", clear: "Список очищен", merge_works: "Работы объединены", group_delete: "Группа удалена", journal_clear: "Оценки группы удалены", journal_student: "Готово" };
+// подсказка «Отменить» после действия; group_delete, journal_clear и journal_student
+// показывают её сами, подробнее — здесь их нет, иначе сообщений два
+const UNDO_LABEL = { remove: "Удалено", clear: "Список очищен", merge_works: "Работы объединены" };
 
 async function api(method, payload = {}) {
   // часовой пояс компьютера: даты в ведомости и время сдачи из архивов Moodle
@@ -5270,11 +5272,11 @@ function editStudent(group, student) {
   $("#esSave").onclick = async () => {
     const to = $("#esTo").value.trim();
     if (!to || to === student) { closeDrawer(); return; }
-    try { await loadJournal("journal_student", { group, student, action: "rename", to }); closeDrawer(); renderJournal(); toast(g.roster.includes(to) ? `Оценки перенесены к «${to}»` : "Студент переименован"); } catch (e) { toast(String(e), "err"); }
+    try { await loadJournal("journal_student", { group, student, action: "rename", to }); closeDrawer(); renderJournal(); toast(g.roster.includes(to) ? `Оценки перенесены к «${to}»` : "Студент переименован", "ok", { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
   };
   $("#esDel").onclick = async () => {
     if (!(await askConfirm(`Удалить «${student}» из группы «${group}»? Он пропадёт из списка группы, а его оценки (${n}) — из журнала. Работы и ведомость не меняются.`))) return;
-    try { await loadJournal("journal_student", { group, student, action: "delete" }); closeDrawer(); renderJournal(); SND.play("delete"); toast("Студент удалён"); } catch (e) { toast(String(e), "err"); }
+    try { await loadJournal("journal_student", { group, student, action: "delete" }); closeDrawer(); renderJournal(); SND.play("delete"); toast("Студент удалён", "ok", { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
   };
 }
 
