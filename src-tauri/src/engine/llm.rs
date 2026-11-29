@@ -97,6 +97,26 @@ impl Provider {
     fn extended_params(&self) -> bool {
         self.is_local() || !(self.base_url.contains("api.openai.com") || self.base_url.contains("anthropic.com"))
     }
+    /// Данные не покидают компьютер или локальную сеть: локальный сервер (Ollama,
+    /// llama.cpp, LM Studio) по адресу этого компьютера или локальной сети. Всё
+    /// остальное — облако или сервер в интернете: туда только обезличенные данные.
+    pub fn is_private(&self) -> bool {
+        if !self.is_local() {
+            return false;
+        }
+        let u = self.base_url.trim().to_lowercase();
+        let host = u.split("://").nth(1).unwrap_or(&u).split(['/', '?']).next().unwrap_or("");
+        let host = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host) };
+        if host.is_empty() || host == "localhost" || host == "::1" || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".localhost") {
+            return true;
+        }
+        let o: Vec<u8> = host.split('.').filter_map(|x| x.parse().ok()).collect();
+        if o.len() == 4 {
+            return o[0] == 127 || o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 169 && o[1] == 254);
+        }
+        // имя без точки — компьютер локальной сети
+        !host.contains('.')
+    }
     pub fn is_local(&self) -> bool {
         matches!(self.kind.as_str(), "ollama" | "llamacpp" | "lmstudio")
     }

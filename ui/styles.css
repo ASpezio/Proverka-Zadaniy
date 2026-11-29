@@ -1471,3 +1471,7 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 /* условие / ответы варианта в карточке работы */
 .wt-text { white-space: pre-wrap; max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--line, #ddd); border-radius: var(--r-s, 8px); background: var(--paper-2, transparent); font-size: 14px; line-height: 1.5; }
 .wd-task { flex-wrap: wrap; gap: 6px; }
+
+/* экспорт: пункты внутри раздела */
+.exp-items { display: grid; gap: 4px; margin: -2px 0 6px 34px; padding: 8px 10px; border-left: 2px solid var(--line, #ddd); }
+.exp-items .exp-head { margin-bottom: 2px; }

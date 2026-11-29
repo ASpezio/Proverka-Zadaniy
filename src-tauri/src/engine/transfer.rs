@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub const KIND: &str = "proverka-export";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Parts {
     pub settings: bool,
     pub keys: bool,
@@ -19,13 +19,102 @@ pub struct Parts {
     pub results: bool,
     pub looks: bool,
     pub files: bool,
+    /// только эти работы (пути файлов); None — все
+    pub works: Option<Vec<String>>,
+    /// журнал только этих групп; None — все
+    pub groups: Option<Vec<String>>,
+    /// импорт: добавить к текущему (работы — по файлу, журнал — по группам), а не заменить всё
+    pub merge: bool,
 }
 
 impl Parts {
     pub fn from_json(j: &Json) -> Parts {
         let b = |k: &str, d: bool| j.get(k).bool_or(d);
-        Parts { settings: b("settings", true), keys: b("keys", false), session: b("session", true), journal: b("journal", true), results: b("results", true), looks: b("looks", true), files: b("files", false) }
+        let list = |k: &str| if j.get(k).is_null() { None } else { Some(j.get(k).str_list()) };
+        Parts {
+            settings: b("settings", true),
+            keys: b("keys", false),
+            session: b("session", true),
+            journal: b("journal", true),
+            results: b("results", true),
+            looks: b("looks", true),
+            files: b("files", false),
+            works: list("works"),
+            groups: list("groups"),
+            merge: b("merge", false),
+        }
     }
+}
+
+/// Журнал только выбранных групп.
+fn journal_only(doc: &Json, groups: &[String]) -> Json {
+    let keep = |g: &str| groups.iter().any(|x| x == g);
+    let mut out = doc.clone();
+    for k in ["topics", "averages", "assigned", "teams", "emails", "rosters"] {
+        let mut o = Json::obj();
+        for (g, v) in doc.get(k).as_obj() {
+            if keep(g) {
+                o.set(g, v.clone());
+            }
+        }
+        out.set(k, o);
+    }
+    out.set("groups", Json::Arr(doc.get("groups").as_arr().iter().filter(|g| keep(&g.get("name").str_or(""))).cloned().collect()));
+    out.set("entries", Json::Arr(doc.get("entries").as_arr().iter().filter(|e| keep(&e.get("group").str_or(""))).cloned().collect()));
+    out
+}
+
+/// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
+fn journal_merge(cur: &Json, inc: &Json) -> Json {
+    let inc_groups: Vec<String> = {
+        let mut g: Vec<String> = inc.get("groups").as_arr().iter().map(|x| x.get("name").str_or("")).collect();
+        g.extend(inc.get("rosters").as_obj().iter().map(|(k, _)| k.clone()));
+        g.extend(inc.get("entries").as_arr().iter().map(|e| e.get("group").str_or("")));
+        g.sort();
+        g.dedup();
+        g
+    };
+    let ours = |g: &str| inc_groups.iter().any(|x| x == g);
+    let mut out = if cur.is_null() { Json::obj() } else { cur.clone() };
+    for k in ["topics", "averages", "assigned", "teams", "emails", "rosters"] {
+        let mut o = Json::obj();
+        for (g, v) in cur.get(k).as_obj() {
+            if !ours(g) {
+                o.set(g, v.clone());
+            }
+        }
+        for (g, v) in inc.get(k).as_obj() {
+            o.set(g, v.clone());
+        }
+        out.set(k, o);
+    }
+    let mut groups: Vec<Json> = cur.get("groups").as_arr().iter().filter(|g| !ours(&g.get("name").str_or(""))).cloned().collect();
+    groups.extend(inc.get("groups").as_arr().iter().cloned());
+    out.set("groups", Json::Arr(groups));
+    let mut entries: Vec<Json> = cur.get("entries").as_arr().iter().filter(|e| !ours(&e.get("group").str_or(""))).cloned().collect();
+    entries.extend(inc.get("entries").as_arr().iter().cloned());
+    out.set("entries", Json::Arr(entries));
+    if out.get("version").is_null() {
+        out.set("version", inc.get("version").clone());
+    }
+    out
+}
+
+/// Работы из пакета — к текущим: та же работа (файл) заменяется, новые добавляются.
+fn session_merge(cur: &Json, inc: &Json) -> Json {
+    let mut out = if cur.is_null() { Json::obj().with("version", 1) } else { cur.clone() };
+    let inc_paths: Vec<String> = inc.get("works").as_arr().iter().map(|w| w.get("path").str_or("")).collect();
+    let mut works: Vec<Json> = cur.get("works").as_arr().iter().filter(|w| !inc_paths.contains(&w.get("path").str_or(""))).cloned().collect();
+    works.extend(inc.get("works").as_arr().iter().cloned());
+    out.set("works", Json::Arr(works));
+    let mut tasks: Vec<Json> = cur.get("tasks").as_arr().to_vec();
+    for t in inc.get("tasks").as_arr() {
+        if !tasks.iter().any(|x| x.get("path").str_or("") == t.get("path").str_or("")) {
+            tasks.push(t.clone());
+        }
+    }
+    out.set("tasks", Json::Arr(tasks));
+    out
 }
 
 /// Все строки JSON, похожие на путь к существующему файлу.
@@ -51,7 +140,7 @@ fn add_dir(z: &mut ZipWriter, dir: &Path, prefix: &str) -> usize {
         let name = format!("{}/{}", prefix, e.file_name().to_string_lossy());
         if p.is_dir() {
             n += add_dir(z, &p, &name);
-        } else if let Ok(b) = std::fs::read(&p) {
+        } else if let Ok(b) = super::vault::read(&p) {
             z.add(&name, &b);
             n += 1;
         }
@@ -66,7 +155,7 @@ fn json_str(s: &str) -> String {
 }
 
 /// Собрать файл экспорта.
-pub fn export(core: &Core, dest: &str, parts: Parts) -> Result<Json, String> {
+pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
     if dest.trim().is_empty() {
         return Err("Не выбран файл".into());
     }
@@ -114,8 +203,14 @@ pub fn export(core: &Core, dest: &str, parts: Parts) -> Result<Json, String> {
         z.add_str("settings.json", &st.to_string());
     }
     if parts.session {
-        let text = std::fs::read_to_string(dd.join("session.json")).unwrap_or_else(|_| "{}".into());
-        let sess = json::parse(&text).unwrap_or(Json::Null);
+        let text = super::vault::read_to_string(dd.join("session.json")).unwrap_or_else(|_| "{}".into());
+        let mut sess = json::parse(&text).unwrap_or(Json::Null);
+        // только выбранные работы
+        if let Some(only) = &parts.works {
+            let ws: Vec<Json> = sess.get("works").as_arr().iter().filter(|w| only.contains(&w.get("path").str_or(""))).cloned().collect();
+            sess.set("works", Json::Arr(ws));
+        }
+        let text = sess.to_string();
         let mut paths = Vec::new();
         file_paths(&sess, &mut paths);
         let mut k = 0;
@@ -124,7 +219,7 @@ pub fn export(core: &Core, dest: &str, parts: Parts) -> Result<Json, String> {
             if !inside && !parts.files {
                 continue;
             }
-            let Ok(b) = std::fs::read(&p) else { continue };
+            let Ok(b) = super::vault::read(&p) else { continue };
             let entry = if inside {
                 format!("data/{}", Path::new(&p).strip_prefix(&dd).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_default())
             } else {
@@ -143,16 +238,37 @@ pub fn export(core: &Core, dest: &str, parts: Parts) -> Result<Json, String> {
         counts.set("files", files.len());
     }
     if parts.journal {
-        let text = std::fs::read_to_string(dd.join("journal.json")).unwrap_or_else(|_| "{}".into());
+        let mut text = super::vault::read_to_string(dd.join("journal.json")).unwrap_or_else(|_| "{}".into());
+        if let Some(g) = &parts.groups {
+            text = journal_only(&json::parse(&text).unwrap_or(Json::Null), g).pretty();
+        }
         z.add_str("journal.json", &text);
         counts.set("journal", json::parse(&text).map(|j| j.get("entries").as_arr().len()).unwrap_or(0));
         // сверка с оценками преподавателя и архив прошлых лет — часть истории журнала
         if let Ok(t) = std::fs::read_to_string(dd.join("calibration.json")) {
             z.add_str("data/calibration.json", &t);
         }
-        counts.set("archive", add_dir(&mut z, &dd.join("archive"), "data/archive"));
+        match &parts.groups {
+            None => counts.set("archive", add_dir(&mut z, &dd.join("archive"), "data/archive")),
+            Some(g) => {
+                // архив только выбранных групп: группа — в первой строке записи
+                let mut n = 0;
+                if let Ok(rd) = std::fs::read_dir(dd.join("archive")) {
+                    for e in rd.flatten() {
+                        let Ok(b) = super::vault::read(e.path()) else { continue };
+                        let first = String::from_utf8_lossy(&b).lines().next().and_then(|l| json::parse(l).ok()).map(|m| m.get("group").str_or("")).unwrap_or_default();
+                        if g.contains(&first) {
+                            z.add(&format!("data/archive/{}", e.file_name().to_string_lossy()), &b);
+                            n += 1;
+                        }
+                    }
+                }
+                counts.set("archive", n);
+            }
+        }
     }
-    if parts.results {
+    // кэш результатов не разложен по группам — только при выгрузке всех работ
+    if parts.results && parts.works.is_none() {
         counts.set("results", add_dir(&mut z, &dd.join("results"), "data/results"));
     }
     if parts.looks {
@@ -173,19 +289,42 @@ pub fn export(core: &Core, dest: &str, parts: Parts) -> Result<Json, String> {
                 .with("journal", parts.journal)
                 .with("results", parts.results)
                 .with("looks", parts.looks)
-                .with("files", parts.files),
+                .with("files", parts.files)
+                .with("partial", parts.works.is_some() || parts.groups.is_some()),
         )
         .with("counts", counts.clone())
         .with("files", Json::Arr(files));
     z.add_str("manifest.json", &manifest.to_string());
-    let bytes = z.finish();
+    let mut bytes = z.finish();
+    // работы, журнал, результаты — персональные данные: пакет шифруется кодом,
+    // без кода его не открыть (код показывается преподавателю один раз)
+    let pd = parts.session || parts.journal || parts.results;
+    // код — ключ этих данных (файл ключа или код восстановления открывает и пакет);
+    // шифрование не включено — одноразовый код
+    let code = if !pd { String::new() } else { super::vault::recovery_code().unwrap_or_else(|_| super::vault::new_pack_code()) };
+    if pd {
+        bytes = super::vault::seal_pack(&code, &bytes);
+    }
     std::fs::write(dest, &bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
-    Ok(Json::obj().with("path", dest).with("bytes", bytes.len()).with("counts", counts))
+    Ok(Json::obj().with("path", dest).with("bytes", bytes.len()).with("counts", counts).with("code", code))
+}
+
+/// Содержимое пакета: зашифрованный — кодом. Без кода — ошибка «PACK_CODE».
+fn pack_bytes(path: &str, code: &str) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("не удалось открыть: {}", e))?;
+    if super::vault::is_pack(&data) {
+        if code.trim().is_empty() {
+            return Err("PACK_CODE".into());
+        }
+        // «PACK_CODE» — интерфейс попросит файл ключа или код
+        return super::vault::open_pack(code, &data).map_err(|_| "PACK_CODE: файл переноса зашифрован другим ключом — выберите файл ключа того компьютера или введите его код восстановления".to_string());
+    }
+    Ok(data)
 }
 
 /// Что лежит в файле экспорта.
-pub fn inspect(path: &str) -> Result<Json, String> {
-    let data = std::fs::read(path).map_err(|e| format!("не удалось открыть: {}", e))?;
+pub fn inspect(path: &str, code: &str) -> Result<Json, String> {
+    let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data).map_err(|_| "Это не файл экспорта «Проверки заданий»".to_string())?;
     let m = z.read_string("manifest.json").and_then(|t| json::parse(&t).ok()).ok_or("В файле нет описания (manifest.json) — это не экспорт приложения")?;
     if m.get("type").str_or("") != KIND {
@@ -195,9 +334,9 @@ pub fn inspect(path: &str) -> Result<Json, String> {
 }
 
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
-pub fn import(core: &Core, path: &str, want: Parts) -> Result<Json, String> {
-    let m = inspect(path)?;
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, String> {
+    let m = inspect(path, code)?;
+    let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data)?;
     let has = Parts::from_json(m.get("parts"));
     let dd = core.data_dir.clone();
@@ -216,7 +355,7 @@ pub fn import(core: &Core, path: &str, want: Parts) -> Result<Json, String> {
             let Some(b) = z.read(&entry) else { continue };
             // импорт на том же компьютере: исходный файл на месте и не изменился — берём его
             // (копия получила бы «сейчас» вместо времени сдачи; так чинятся и старые файлы экспорта)
-            if !entry.starts_with("data/") && std::fs::read(&orig).map(|x| x == b).unwrap_or(false) {
+            if !entry.starts_with("data/") && super::vault::read(&orig).map(|x| x == b).unwrap_or(false) {
                 remap.push((orig.clone(), orig));
                 continue;
             }
@@ -228,12 +367,14 @@ pub fn import(core: &Core, path: &str, want: Parts) -> Result<Json, String> {
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if std::fs::read(&target).map(|x| x == b).unwrap_or(false) {
+            if super::vault::read(&target).map(|x| x == b).unwrap_or(false) {
                 // уже на месте (тот же компьютер) — не перезаписываем, время файла сохраняется
                 remap.push((orig, target.to_string_lossy().to_string()));
                 continue;
             }
-            if std::fs::write(&target, &b).is_ok() {
+            // файлы студентов в папке данных — только зашифрованными
+            let saved = if target.starts_with(&dd) { super::vault::write(&target, &b) } else { std::fs::write(&target, &b) };
+            if saved.is_ok() {
                 let mt = f.get("mtime").f64_or(0.0) as u64;
                 if mt > 0 {
                     if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(&target) {
@@ -252,13 +393,25 @@ pub fn import(core: &Core, path: &str, want: Parts) -> Result<Json, String> {
             if !old_dd.is_empty() {
                 text = text.replace(&json_str(&old_dd), &json_str(&dd.to_string_lossy()));
             }
-            std::fs::write(dd.join("session.json"), text).map_err(|e| e.to_string())?;
+            let text = if want.merge {
+                let cur = super::vault::read_to_string(dd.join("session.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
+                session_merge(&cur, &json::parse(&text).unwrap_or(Json::Null)).to_string()
+            } else {
+                text
+            };
+            super::vault::write(dd.join("session.json"), text).map_err(|e| e.to_string())?;
             done.push("работы и результаты");
         }
     }
     if want.journal && has.journal {
         if let Some(t) = z.read_string("journal.json") {
-            std::fs::write(dd.join("journal.json"), t).map_err(|e| e.to_string())?;
+            let t = if want.merge {
+                let cur = super::vault::read_to_string(dd.join("journal.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
+                journal_merge(&cur, &json::parse(&t).unwrap_or(Json::Null)).pretty()
+            } else {
+                t
+            };
+            super::vault::write(dd.join("journal.json"), t).map_err(|e| e.to_string())?;
             done.push("журнал групп");
         }
     }
@@ -274,7 +427,8 @@ pub fn import(core: &Core, path: &str, want: Parts) -> Result<Json, String> {
                     if let Some(p) = t.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
-                    if std::fs::write(&t, b).is_ok() {
+                    let saved = if prefix == "data/fonts/" { std::fs::write(&t, b) } else { super::vault::write(&t, b) };
+                    if saved.is_ok() {
                         n += 1;
                     }
                 }

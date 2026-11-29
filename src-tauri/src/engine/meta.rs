@@ -370,7 +370,7 @@ pub fn read(path: &str) -> Option<FileMeta> {
             }
         }
     }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = super::vault::read(path).ok()?;
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
     let v = parse(&bytes, &name);
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());

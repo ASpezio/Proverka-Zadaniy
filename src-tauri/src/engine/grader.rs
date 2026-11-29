@@ -232,11 +232,9 @@ thread_local! {
     static ANON: std::cell::RefCell<Option<Arc<super::anon::Anon>>> = std::cell::RefCell::new(None);
 }
 
-/// Список ФИО для обезличивания: авторы всех работ и списки групп.
+/// Список ФИО для обезличивания: авторы всех работ и списки групп. Для облака
+/// обезличивание обязательно (152-ФЗ) — настройкой не выключается.
 pub fn anon_for(core: &Core) -> Option<Arc<super::anon::Anon>> {
-    if !core.settings().get("privacy").get("anonymize").bool_or(true) {
-        return None;
-    }
     let mut names: Vec<String> = Vec::new();
     {
         let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,6 +255,33 @@ pub fn anon_for(core: &Core) -> Option<Arc<super::anon::Anon>> {
 /// Включить обезличивание в этом потоке (для облачных моделей).
 pub fn set_anon(a: Option<Arc<super::anon::Anon>>) {
     ANON.with(|c| *c.borrow_mut() = a);
+}
+
+/// Подсказка модели вместо картинок, которые не ушли в облако.
+const NO_IMAGES_NOTE: &str = "\n\n[Картинки и фото работы не переданы: облачной нейросети они не отправляются, потому что на них могут быть ФИО и лица (152-ФЗ). Оценивай по тексту. Если задание можно проверить только по картинке — не снижай за него оценку, а напиши в review, что это задание нужно посмотреть преподавателю.]";
+
+/// Что уходит в облако или на сервер в интернете — только обезличенным: ФИО → «Студент N»
+/// (и незнакомые ФИО по виду — «[ФИО]»), почта и телефоны → пометки. Картинки —
+/// только если преподаватель это разрешил (`images_ok` — картинки без персональных
+/// данных, например фото задания). Локальной модели — как есть.
+pub fn guard_out(core: &Core, p: &Provider, msgs: &[Msg], images_ok: bool) -> (Vec<Msg>, Option<Arc<super::anon::Anon>>) {
+    if p.is_private() {
+        return (msgs.to_vec(), None);
+    }
+    let a = ANON.with(|c| c.borrow().clone()).or_else(|| anon_for(core)).unwrap_or_else(|| Arc::new(super::anon::Anon::new(&[])));
+    let send_images = images_ok || core.settings().get("privacy").get("cloud_images").bool_or(false);
+    let out = msgs
+        .iter()
+        .map(|m| match m {
+            Msg::System(t) => Msg::System(a.apply(t)),
+            Msg::User(t) => Msg::User(a.apply(t)),
+            Msg::UserImages { text, images } if send_images => Msg::UserImages { text: a.apply(text), images: images.clone() },
+            Msg::UserImages { text, .. } => Msg::User(format!("{}{}", a.apply(text), NO_IMAGES_NOTE)),
+            Msg::Assistant { content, tool_calls } => Msg::Assistant { content: a.apply(content), tool_calls: tool_calls.clone() },
+            Msg::Tool { call_id, name, content } => Msg::Tool { call_id: call_id.clone(), name: name.clone(), content: a.apply(content) },
+        })
+        .collect();
+    (out, Some(a))
 }
 
 fn restore_json(a: &super::anon::Anon, j: &Json) -> Json {
@@ -281,21 +306,8 @@ pub fn should_stop(core: &Core) -> bool {
 pub fn chat_cancellable(core: &Arc<Core>, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
     let (tx, rx) = mpsc::channel();
     let http = core.http.clone();
-    // облачной модели — без ФИО, почты и телефонов (152-ФЗ)
-    let anon = if p.is_local() { None } else { ANON.with(|c| c.borrow().clone()).filter(|a| !a.is_empty()) };
-    let m2: Vec<Msg> = match &anon {
-        None => msgs.to_vec(),
-        Some(a) => msgs
-            .iter()
-            .map(|m| match m {
-                Msg::System(t) => Msg::System(a.apply(t)),
-                Msg::User(t) => Msg::User(a.apply(t)),
-                Msg::UserImages { text, images } => Msg::UserImages { text: a.apply(text), images: images.clone() },
-                Msg::Assistant { content, tool_calls } => Msg::Assistant { content: a.apply(content), tool_calls: tool_calls.clone() },
-                Msg::Tool { call_id, name, content } => Msg::Tool { call_id: call_id.clone(), name: name.clone(), content: a.apply(content) },
-            })
-            .collect(),
-    };
+    // облако или сервер в интернете — без ФИО, почты, телефонов и (без разрешения) картинок
+    let (m2, anon) = guard_out(core, p, msgs, false);
     let (p2, t2, s2) = (p.clone(), tools.to_vec(), schema.cloned());
     let wid = CURRENT.with(|c| c.borrow().clone());
     let t0 = Instant::now();
@@ -530,10 +542,15 @@ pub fn run(core: Arc<Core>, ids: Vec<String>) {
     }
     let second: Vec<Provider> = checkers.into_iter().map(|(_, p)| p).collect();
     // облако + обезличивание: один список меток на всю проверку
-    let any_cloud = !provider.is_local() || second.iter().any(|s| !s.is_local());
+    let any_cloud = !provider.is_private() || second.iter().any(|s| !s.is_private());
     let anon = if any_cloud { anon_for(&core) } else { None };
     if let Some(a) = &anon {
-        core.log(&format!("Обезличивание для облачной модели включено: ФИО ({} чел.), почта и телефоны заменяются метками «Студент N». Фотографии и картинки обезличить нельзя — они уходят как есть.", a.len()));
+        let imgs = core.settings().get("privacy").get("cloud_images").bool_or(false);
+        core.log(&format!(
+            "Облачная модель или сервер в интернете: всё отправляется обезличенным (152-ФЗ) — ФИО ({} чел. из работ и списков групп, а также любые ФИО по виду), почта и телефоны заменяются метками. {}",
+            a.len(),
+            if imgs { "Картинки работ отправляются (разрешено в настройках) — обезличить их нельзя." } else { "Картинки и фото работ в облако не отправляются." }
+        ));
     }
     core.log(&format!(
         "Старт проверки: {} работ, модель {} ({}), контекст {} токенов{}",
@@ -866,7 +883,7 @@ fn transcribe(core: &Arc<Core>, p: &Provider, wid: &str) -> Result<(), String> {
     let mut texts = Vec::new();
     for (i, pg) in pages.iter().enumerate() {
         let cache = core.transcript_cache(pg.hash);
-        if let Ok(t) = std::fs::read_to_string(&cache) {
+        if let Ok(t) = super::vault::read_to_string(&cache) {
             texts.push(t);
             continue;
         }
@@ -875,7 +892,7 @@ fn transcribe(core: &Arc<Core>, p: &Provider, wid: &str) -> Result<(), String> {
         }
         let r = (|| -> Result<String, String> {
             emit_progress(core, wid, "running", "vision", &format!("{} {} из {}", if optional { "Смотрю картинку" } else { "Распознаю текст с изображения" }, i + 1, n));
-            let bytes = std::fs::read(&pg.file).map_err(|e| format!("Не удалось открыть изображение «{}»: {}", super::core::file_name(&pg.src), e))?;
+            let bytes = super::vault::read(&pg.file).map_err(|e| format!("Не удалось открыть изображение «{}»: {}", super::core::file_name(&pg.src), e))?;
             // большое фото с телефона — уменьшенная копия: быстрее и дешевле для модели
             let (mime, bytes) = super::imgfit::fit(core, super::docx::image_mime(&pg.file), bytes);
             let inside_doc = pg.src == main_path && !super::docx::is_image(&pg.src) && !pg.src.to_lowercase().ends_with(".pdf");
@@ -899,7 +916,7 @@ fn transcribe(core: &Arc<Core>, p: &Provider, wid: &str) -> Result<(), String> {
         })();
         match r {
             Ok(t) => {
-                let _ = std::fs::write(&cache, &t);
+                let _ = super::vault::write(&cache, &t);
                 texts.push(t);
             }
             Err(e) if e == STOPPED => return Err(e),
@@ -1854,8 +1871,14 @@ pub fn ask_once(core: &Arc<Core>, system: &str, build: &dyn Fn(usize) -> String,
         p2.max_tokens = reply;
         p2.structured = false;
         let msgs = vec![Msg::System(system.to_string()), Msg::User(user)];
+        let (msgs, anon) = guard_out(core, &p2, &msgs, false);
         // разовые запросы не прерываются кнопкой «Остановить» общей проверки
-        let r = llm::chat(core.http.as_ref(), &p2, &msgs, &[], None);
+        let r = llm::chat(core.http.as_ref(), &p2, &msgs, &[], None).map(|mut r| {
+            if let Some(a) = &anon {
+                r.content = a.restore(&r.content);
+            }
+            r
+        });
         match r {
             Err(LlmError::Context { n_ctx, .. }) => {
                 p.num_ctx = n_ctx.filter(|n| *n < p.num_ctx).unwrap_or((p.num_ctx as f64 * 0.75) as i64).max(2048);
@@ -1875,10 +1898,14 @@ pub fn ask_once(core: &Arc<Core>, system: &str, build: &dyn Fn(usize) -> String,
 }
 
 /// Разовый запрос с изображениями (список группы с фото и т.п.): текст ответа модели.
-pub fn vision_text(core: &Arc<Core>, system: &str, ask: &str, images: &[(String, String)]) -> Result<String, String> {
+/// `pd` — на картинках персональные данные (фото списка группы): облачной модели их не отправить.
+pub fn vision_text(core: &Arc<Core>, system: &str, ask: &str, images: &[(String, String)], pd: bool) -> Result<String, String> {
     let p = active_provider(core).ok_or("Не выбрана нейросеть — откройте раздел «Нейросеть и MCP»")?;
     if p.model.is_empty() {
         return Err("Не выбрана модель — откройте раздел «Нейросеть и MCP»".into());
+    }
+    if pd && !p.is_private() {
+        return Err(format!("Фото списка студентов нельзя отправлять облачной нейросети «{}» (152-ФЗ): на нём ФИО. Выберите локальную модель (LM Studio, Ollama) или вставьте список текстом.", p.name));
     }
     let images: Vec<(String, String)> = images.iter().map(|(m, b)| super::imgfit::fit_b64(core, m, b)).collect();
     let msgs = vec![Msg::System(system.to_string()), Msg::UserImages { text: ask.to_string(), images }];
@@ -1886,8 +1913,10 @@ pub fn vision_text(core: &Arc<Core>, system: &str, ask: &str, images: &[(String,
     p2.max_tokens = p2.max_tokens.max(4096);
     p2.temperature = 0.1;
     p2.structured = false;
+    let (msgs, anon) = guard_out(core, &p2, &msgs, true);
     let r = llm::chat(core.http.as_ref(), &p2, &msgs, &[], None).map_err(|e| vision_error(&p, &e))?;
-    let t = json::strip_think(&r.content).trim().to_string();
+    let content = anon.map(|a| a.restore(&r.content)).unwrap_or(r.content);
+    let t = json::strip_think(&content).trim().to_string();
     if t.is_empty() {
         return Err(format!("Модель «{}» вернула пустой ответ — вероятно, она не умеет читать изображения. Выберите модель с поддержкой изображений (vision).", p.model));
     }

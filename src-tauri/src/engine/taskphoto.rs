@@ -37,7 +37,7 @@ pub fn photo_text(core: &Arc<Core>, images: &[(String, String)], purpose: &str, 
             "key" => format!("Это фото с ответами (ключом) к заданию{}. Перепиши ответы с номерами вариантов и заданий.", if subject.is_empty() { String::new() } else { format!(" по предмету «{}»", subject) }),
             _ => format!("Перепиши задание с этого фото (страница {} из {}){}.", i + 1, images.len(), if subject.is_empty() { String::new() } else { format!(", предмет — {}", subject) }),
         };
-        let t = super::grader::vision_text(core, SYSTEM_VISION_TASK, &ask, std::slice::from_ref(img))?;
+        let t = super::grader::vision_text(core, SYSTEM_VISION_TASK, &ask, std::slice::from_ref(img), false)?;
         let t = json::strip_think(&t).trim().to_string();
         if purpose == "key" {
             let (a, b) = split_answers(&t);

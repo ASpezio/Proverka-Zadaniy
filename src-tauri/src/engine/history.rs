@@ -186,7 +186,7 @@ pub fn arc_load(dir: &Path) -> Vec<ArcEntry> {
             if p.extension().map(|x| x != "txt").unwrap_or(true) {
                 continue;
             }
-            let Ok(t) = std::fs::read_to_string(&p) else { continue };
+            let Ok(t) = super::vault::read_to_string(&p) else { continue };
             let mut lines = t.lines();
             let Some(Ok(m)) = lines.next().map(json::parse) else { continue };
             let sh: Vec<u64> = lines.next().unwrap_or("").split_whitespace().filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
@@ -226,7 +226,7 @@ pub fn arc_add(dir: &Path, entries: Vec<ArcEntry>) -> usize {
             e.id = format!("a{}{:03}", super::core::now_s(), i);
         }
         let body = format!("{}\n{}\n", e.meta().to_string(), e.shingles.iter().map(|x| format!("{:x}", x)).collect::<Vec<_>>().join(" "));
-        if std::fs::write(d.join(format!("{}.txt", e.id)), body).is_ok() {
+        if super::vault::write(d.join(format!("{}.txt", e.id)), body).is_ok() {
             n += 1;
         }
     }

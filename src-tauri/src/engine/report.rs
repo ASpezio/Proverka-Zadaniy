@@ -630,6 +630,22 @@ pub fn xlsx_table(sheet: &str, title: &str, heads: &[String], rows: &[Vec<String
 
 /// XLSX с заливкой каждой клетки по `fills` (цвет из четырёх оценочных или ""), `frozen` — сколько столбцов закрепить.
 pub fn xlsx_table_ex(sheet: &str, title: &str, heads: &[String], rows: &[Vec<String>], widths: &[u32], fills: &[Vec<String>], frozen: usize) -> Vec<u8> {
+    xlsx_sheets(&[XSheet { name: sheet.to_string(), title: title.to_string(), heads: heads.to_vec(), rows: rows.to_vec(), widths: widths.to_vec(), fills: fills.to_vec(), frozen }])
+}
+
+/// Лист книги Excel: заголовок, шапка таблицы, строки с заливкой оценок.
+pub struct XSheet {
+    pub name: String,
+    pub title: String,
+    pub heads: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub widths: Vec<u32>,
+    pub fills: Vec<Vec<String>>,
+    pub frozen: usize,
+}
+
+fn sheet_xml(sh: &XSheet) -> String {
+    let (title, heads, rows, widths, fills, frozen) = (&sh.title, &sh.heads, &sh.rows, &sh.widths, &sh.fills, sh.frozen);
     let tl = format!("{}3", col(frozen));
     let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane xSplit=\"{}\" ySplit=\"2\" topLeftCell=\"{}\" activePane=\"bottomRight\" state=\"frozen\"/></sheetView></sheetViews><cols>", frozen, tl);
     for (i, w) in widths.iter().enumerate() {
@@ -663,19 +679,51 @@ pub fn xlsx_table_ex(sheet: &str, title: &str, heads: &[String], rows: &[Vec<Str
         x.push_str("</row>");
     }
     x.push_str(&format!("</sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:{}1\"/></mergeCells><pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/><pageSetup paperSize=\"9\" orientation=\"landscape\"/></worksheet>", col(heads.len().max(1) - 1)));
-    // стили — как у ведомости
-    let src = xlsx_styles();
-    let wb = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>", xml_esc(sheet));
-    let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
+    x
+}
+
+/// Имя листа Excel: до 31 знака, без []:*?/\, без повторов.
+fn sheet_name(n: &str, used: &mut Vec<String>) -> String {
+    let base: String = n.chars().map(|c| if "[]:*?/\\".contains(c) { '-' } else { c }).take(28).collect();
+    let base = if base.trim().is_empty() { "Лист".to_string() } else { base.trim().to_string() };
+    let mut name = base.clone();
+    let mut k = 2;
+    while used.iter().any(|u| u.to_lowercase() == name.to_lowercase()) {
+        name = format!("{} {}", base.chars().take(26).collect::<String>(), k);
+        k += 1;
+    }
+    used.push(name.clone());
+    name
+}
+
+/// Книга Excel из нескольких листов.
+pub fn xlsx_sheets(sheets: &[XSheet]) -> Vec<u8> {
+    let mut used: Vec<String> = Vec::new();
+    let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
+    let wb = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets></workbook>",
+        names.iter().enumerate().map(|(i, n)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", xml_esc(n), i + 1, i + 1)).collect::<String>()
+    );
+    let n = sheets.len();
+    let wb_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{}<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>",
+        (1..=n).map(|i| format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>", i, i)).collect::<String>(),
+        n + 1
+    );
     let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
-    let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>";
+    let ct = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{}<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>",
+        (1..=n).map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>", i)).collect::<String>()
+    );
     let mut z = ZipWriter::new();
-    z.add_str("[Content_Types].xml", ct);
+    z.add_str("[Content_Types].xml", &ct);
     z.add_str("_rels/.rels", rels);
     z.add_str("xl/workbook.xml", &wb);
-    z.add_str("xl/_rels/workbook.xml.rels", wb_rels);
-    z.add_str("xl/worksheets/sheet1.xml", &x);
-    z.add_str("xl/styles.xml", &src);
+    z.add_str("xl/_rels/workbook.xml.rels", &wb_rels);
+    for (i, sh) in sheets.iter().enumerate() {
+        z.add_str(&format!("xl/worksheets/sheet{}.xml", i + 1), &sheet_xml(sh));
+    }
+    z.add_str("xl/styles.xml", &xlsx_styles());
     z.finish()
 }
 

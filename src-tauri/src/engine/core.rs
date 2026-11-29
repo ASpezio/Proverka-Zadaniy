@@ -728,6 +728,10 @@ pub fn migrate_data_dir(old: &Path, new: &Path) {
 impl Core {
     pub fn new(data_dir: PathBuf, http: Arc<dyn HttpClient>, emit: Emitter) -> Arc<Core> {
         let _ = std::fs::create_dir_all(&data_dir);
+        // шифрование персональных данных (152-ФЗ): ключ, расшифрованные копии, старые файлы
+        super::vault::init(&data_dir);
+        super::vault::clean_temp();
+        let migrated = super::vault::migrate(&data_dir);
         let saved = std::fs::read_to_string(data_dir.join("settings.json")).ok().map(|t| rewrite_old_dir(t, &data_dir)).and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
         // в сохранённом списке направлений ещё нет школы — добавляем один раз
         let saved = {
@@ -787,7 +791,23 @@ impl Core {
         // «Отменить» живёт до перезапуска: после него удалённые файлы Moodle уже не нужны
         let _ = std::fs::remove_dir_all(core.data_dir.join("undo"));
         core.cleanup_moodle();
+        if migrated > 0 {
+            core.log(&format!("Зашифровано файлов с персональными данными: {}", migrated));
+        }
+        if super::vault::is_locked() {
+            core.log("Данные зашифрованы, а ключ не открылся. Настройки → Приватность и шифрование → «Открыть данные».");
+        }
         core
+    }
+
+    /// Ключ открыт (код восстановления или файл ключа): перечитать работы и журнал.
+    pub fn reload_after_unlock(&self) {
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
+        self.restoring.store(true, Ordering::SeqCst);
+        self.restore_session();
+        self.restoring.store(false, Ordering::SeqCst);
+        self.refinalize_all();
+        super::vault::migrate(&self.data_dir);
     }
 
     // -------------------------------------------------------------- резервные копии и «Отменить»
@@ -833,8 +853,8 @@ impl Core {
         }
         self.save_session();
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
-        let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false) };
-        super::transfer::export(self, &dest.to_string_lossy(), parts)?;
+        let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
+        super::transfer::export(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.file_name().map(|n| { let n = n.to_string_lossy(); n.starts_with("Проверка заданий ") && n.ends_with(".proverka") }).unwrap_or(false)).collect())
@@ -853,7 +873,7 @@ impl Core {
         let mut days: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
         days.sort();
         days.reverse();
-        let count = |p: &Path, key: &str| std::fs::read_to_string(p).ok().and_then(|t| json::parse(&t).ok()).map(|j| j.get(key).as_arr().len()).unwrap_or(0);
+        let count = |p: &Path, key: &str| super::vault::read_to_string(p).ok().and_then(|t| json::parse(&t).ok()).map(|j| j.get(key).as_arr().len()).unwrap_or(0);
         Json::Arr(
             days.iter()
                 .map(|d| {
@@ -912,6 +932,10 @@ impl Core {
     /// Удалить из папки `moodle` файлы, которые больше не нужны ни одной работе
     /// (и тем, что вернёт «Отменить»), а также опустевшие папки.
     pub fn cleanup_moodle(&self) {
+        // данные не открылись — список работ пуст, и «лишними» оказались бы все файлы
+        if super::vault::is_locked() {
+            return;
+        }
         self.cleanup_files();
     }
 
@@ -919,6 +943,9 @@ impl Core {
     /// Moodle, фото и страницы сканов (с распознанным текстом), импортированные файлы,
     /// задания с фото — и опустевшие папки. Файлы состояния для «Отменить» сохраняются.
     pub fn cleanup_files(&self) {
+        if super::vault::is_locked() {
+            return;
+        }
         let mut keep: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
@@ -940,7 +967,7 @@ impl Core {
             }
         }
         // состояние до последнего удаления («Отменить»): его файлы и страницы не трогаем
-        if let Some(doc) = std::fs::read_to_string(self.data_dir.join("undo").join("session.json")).ok().and_then(|t| json::parse(&t).ok()) {
+        if let Some(doc) = super::vault::read_to_string(self.data_dir.join("undo").join("session.json")).ok().and_then(|t| json::parse(&t).ok()) {
             let mut files: Vec<String> = Vec::new();
             for w in doc.get("works").as_arr() {
                 files.push(w.get("path").str_or(""));
@@ -950,7 +977,7 @@ impl Core {
                 files.push(t.get("path").str_or(""));
             }
             for f in files {
-                if let Ok(b) = std::fs::read(&f) {
+                if let Ok(b) = super::vault::read(&f) {
                     hashes.insert(format!("{:016x}", fnv(&b)));
                 }
                 keep.insert(PathBuf::from(f));
@@ -1121,7 +1148,7 @@ impl Core {
             (
                 ws.tasks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
                 ws.tasks.iter().filter(|t| ext_of(&t.path) != "pdf").map(|t| Path::new(&t.path).with_extension("").to_string_lossy().to_lowercase()).collect::<Vec<_>>(),
-                ws.tasks.iter().filter_map(|t| std::fs::read(&t.path).ok().map(|b| (fnv(&b), b.len()))).collect::<Vec<_>>(),
+                ws.tasks.iter().filter_map(|t| super::vault::read(&t.path).ok().map(|b| (fnv(&b), b.len()))).collect::<Vec<_>>(),
             )
         };
         // pdf пропускаем, если рядом есть docx/odt с тем же именем
@@ -1140,7 +1167,7 @@ impl Core {
             if ext_of(&p) == "pdf" && stems.contains(&Path::new(&p).with_extension("").to_string_lossy().to_lowercase()) {
                 continue;
             }
-            let bytes = match std::fs::read(&p) {
+            let bytes = match super::vault::read(&p) {
                 Ok(b) => b,
                 Err(e) => {
                     errors.push(format!("{}: {}", file_name(&p), e));
@@ -1241,7 +1268,7 @@ impl Core {
         let (mains, attach) = if auto_pages { group_pages(&files, paths) } else { (files, HashMap::new()) };
         let mut fresh: Vec<Work> = Vec::new();
         for p in mains {
-            let bytes = match std::fs::read(&p) {
+            let bytes = match super::vault::read(&p) {
                 Ok(b) => b,
                 Err(e) => {
                     errors.push(format!("{}: {}", file_name(&p), e));
@@ -1383,7 +1410,7 @@ impl Core {
             }
             let hash = fnv(&img);
             let f = dir.join(format!("{:016x}-m.{}", hash, ext_of(&n)));
-            if !f.is_file() && std::fs::write(&f, &img).is_err() {
+            if !f.is_file() && super::vault::write(&f, &img).is_err() {
                 continue;
             }
             let mut pg = self.page_for(&f.to_string_lossy(), &img);
@@ -1398,7 +1425,7 @@ impl Core {
         let mut out = Vec::new();
         for n in 1..=200 {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, n));
-            let Ok(b) = std::fs::read(&f) else { break };
+            let Ok(b) = super::vault::read(&f) else { break };
             out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(&b), size: b.len() as u64, ready: true });
         }
         out
@@ -1410,7 +1437,7 @@ impl Core {
         let mut pages = Vec::new();
         for (i, b) in images.iter().enumerate() {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, i + 1));
-            if std::fs::write(&f, b).is_ok() {
+            if super::vault::write(&f, b).is_ok() {
                 pages.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
             }
         }
@@ -1433,7 +1460,7 @@ impl Core {
         if let Some(pg) = w.pages.get_mut(idx) {
             if let Some(b) = jpeg {
                 let f = dir.join(format!("{:016x}.jpg", pg.hash));
-                if std::fs::write(&f, b).is_ok() {
+                if super::vault::write(&f, b).is_ok() {
                     pg.file = f.to_string_lossy().to_string();
                 }
             }
@@ -1447,7 +1474,7 @@ impl Core {
             if *p == w.path || w.sources.contains(p) {
                 continue;
             }
-            let bytes = match std::fs::read(p) {
+            let bytes = match super::vault::read(p) {
                 Ok(b) => b,
                 Err(e) => {
                     w.notes.push(format!("Не удалось открыть «{}»: {}", file_name(p), e));
@@ -1517,11 +1544,11 @@ impl Core {
             w.marked = format!("{}{}{}", w.marked, head, t).trim().to_string();
         }
         if !images.is_empty() {
-            let key = std::fs::read(&p).map(|b| fnv(&b)).unwrap_or(w.hash ^ 0x5bd1e995);
+            let key = super::vault::read(&p).map(|b| fnv(&b)).unwrap_or(w.hash ^ 0x5bd1e995);
             let dir = self.pages_dir();
             for (i, b) in images.iter().enumerate() {
                 let f = dir.join(format!("{:016x}-{}.jpg", key, i + 1));
-                if std::fs::write(&f, b).is_ok() {
+                if super::vault::write(&f, b).is_ok() {
                     w.pages.push(Page { src: p.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
                 }
             }
@@ -1540,7 +1567,7 @@ impl Core {
         }
         let mut texts = Vec::new();
         for pg in &w.pages {
-            match std::fs::read_to_string(self.transcript_cache(pg.hash)) {
+            match super::vault::read_to_string(self.transcript_cache(pg.hash)) {
                 Ok(t) => texts.push(t),
                 Err(_) => return,
             }
@@ -2334,7 +2361,7 @@ impl Core {
     pub fn fingerprint(&self, ws: &Workspace, w: &Work) -> String {
         let mut parts: Vec<String> = vec!["cache-v1".into(), format!("{:x}", w.hash)];
         for src in &w.sources {
-            parts.push(std::fs::read(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
+            parts.push(super::vault::read(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
         }
         if let Some(set) = self.set_for_work(ws, w) {
             parts.push(set.id.clone());
@@ -2389,7 +2416,7 @@ impl Core {
         let j = o.to_json(&w.id, &w.path);
         let f = self.results_dir().join(format!("{}.json", o.fingerprint));
         drop(ws);
-        let _ = std::fs::write(f, j.to_string());
+        let _ = super::vault::write(f, j.to_string());
     }
 
     /// Взять результат из кэша, если работа, задание и модель не менялись.
@@ -2405,7 +2432,7 @@ impl Core {
                 None => return false,
             }
         };
-        let Some(saved) = std::fs::read_to_string(self.results_dir().join(format!("{}.json", fp))).ok().and_then(|t| json::parse(&t).ok()) else { return false };
+        let Some(saved) = super::vault::read_to_string(self.results_dir().join(format!("{}.json", fp))).ok().and_then(|t| json::parse(&t).ok()) else { return false };
         {
             let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             let prev = ws.outcomes.get(wid).cloned().unwrap_or_default();
@@ -2535,13 +2562,13 @@ impl Core {
         }
         drop(ws);
         let tmp = self.data_dir.join("session.json.tmp");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+        if super::vault::write(&tmp, doc.to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, self.data_dir.join("session.json"));
         }
     }
 
     fn restore_session(&self) {
-        let Some(text) = std::fs::read_to_string(self.data_dir.join("session.json")).ok() else { return };
+        let Some(text) = super::vault::read_to_string(self.data_dir.join("session.json")).ok() else { return };
         // файлы из архивов Moodle лежали в старой папке данных `ru.pspu.proverka` — после переноса
         // пути в сессии указывают туда; заменяем на новую папку
         let text = rewrite_old_dir(text, &self.data_dir);
@@ -2745,6 +2772,8 @@ impl Core {
             .with("tasks", tasks)
             .with("sets", sets)
             .with("works", works)
+            .with("vault_locked", super::vault::is_locked())
+            .with("vault_shown", super::vault::recovery_shown())
             .with("plag", plag)
             .with("running", self.running.load(Ordering::SeqCst))
             .with("pausing", self.pause.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))
@@ -3323,7 +3352,7 @@ mod data_dir_tests {
         let new = base.join("proverka");
         migrate_data_dir(&old, &new);
         assert!(new.join("session.json").exists() && !old.exists());
-        let t = rewrite_old_dir(std::fs::read_to_string(new.join("session.json")).unwrap(), &new);
+        let t = rewrite_old_dir(super::super::vault::read_to_string(new.join("session.json")).unwrap(), &new);
         assert!(t.contains("proverka") && !t.contains("ru.pspu.proverka"), "{}", t);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -96,7 +96,7 @@ pub fn fit(core: &Core, mime: &str, bytes: Vec<u8>) -> (String, Vec<u8>) {
     let _ = std::fs::create_dir_all(&dir);
     let key = format!("{:016x}_s{}", fnv(&bytes), max);
     let out = dir.join(format!("{}.{}", key, ext));
-    if let Ok(b) = std::fs::read(&out) {
+    if let Ok(b) = super::vault::read(&out) {
         if dims(&b).map(|(a, c)| a.max(c) <= max).unwrap_or(false) {
             return (out_mime.to_string(), b);
         }
@@ -116,6 +116,8 @@ pub fn fit(core: &Core, mime: &str, bytes: Vec<u8>) -> (String, Vec<u8>) {
     let _ = std::fs::remove_file(&src);
     match r.and_then(|_| std::fs::read(&out).map_err(|e| e.to_string())) {
         Ok(b) if dims(&b).map(|(a, c)| a.max(c) <= max && a > 0 && c > 0).unwrap_or(false) => {
+            // уменьшенная копия — тоже персональные данные: на диске только зашифрованной
+            let _ = super::vault::write(&out, &b);
             core.log(&format!("Изображение {}×{} уменьшено до {} px по длинной стороне ({} → {} КБ)", w, h, max, bytes.len() / 1024, b.len() / 1024));
             (out_mime.to_string(), b)
         }

@@ -3,7 +3,7 @@
 Пользовательская инструкция находится в `ИНСТРУКЦИЯ.md`. Здесь описано, как устроен код и как его безопасно менять.
 
 ## Назначение
-Настольное приложение (Windows, Tauri 2 + Rust) для автоматической проверки практических работ студентов любых направлений (СПО-9, СПО-11, специалитет, бакалавриат, магистратура) локальной или облачной LLM. Первый сценарий: ПР2 «Программное обеспечение информационных технологий», СПО-11. В заданиях есть скрытые анти-ИИ ловушки (белый текст 1 пт), приложение ищет их следы в работах и умеет автоматически ставить «2» за ИИ и списывание.
+Настольное приложение (Windows, Tauri 2 + Rust) для автоматической проверки практических работ студентов любых направлений (СПО-9, СПО-11, специалитет, бакалавриат, магистратура) локальной или облачной LLM. В заданиях есть скрытые анти-ИИ ловушки (белый текст 1 пт), приложение ищет их следы в работах и умеет автоматически ставить «2» за ИИ и списывание.
 
 ## Архитектура
 ```
@@ -50,7 +50,7 @@ python ../mock_llm.py 18080        # имитация LLM (OpenAI-совмест
 | `journal.rs` | журнал семестра (`journal.json`): реестр групп `{name, program, note}`, списки групп, `assigned` (группа → ФИО → назначенный вариант), записи оценок; `student_for` (фамилия в имени файла → студент с назначенным вариантом → номер в списке, если варианты не розданы) |
 | `extras.rs` | вопросы для устной защиты и отзыв студенту через `grader::ask_once` |
 | `localsrv.rs` | LM Studio и Ollama «в один клик»: поиск (`lms`, `LM Studio.exe`, `ollama.exe`, PATH), установка через winget, `server start/stop`, `ollama serve`, `ollama pull` / `lms get` с ходом (событие `local_progress`), `ensure_provider` |
-| `anon.rs` | обезличивание для облака (152-ФЗ): `Anon::new(ФИО)`, `apply` (фамилия в любом падеже и латиницей, имя/отчество рядом с фамилией, инициалы, почта, телефоны → «Студент N», `[почта]`, `[телефон]`), `restore` в ответе. Включается в `grader::chat_cancellable` для не-локальных провайдеров (`settings.privacy.anonymize`) |
+| `anon.rs` | обезличивание для облака (152-ФЗ): `Anon::new(ФИО)`, `apply` (фамилия в любом падеже и латиницей, имя/отчество рядом с фамилией, инициалы, почта, телефоны → «Студент N», `[почта]`, `[телефон]`), `restore` в ответе. Всегда для провайдеров не `is_private()` — через `grader::guard_out`; плюс `mask_people` для незнакомых ФИО |
 | `taskphoto.rs` | задания с фото (`SYSTEM_VISION_TASK`, разделитель «=== ОТВЕТЫ ==="), эталон нейросетью (`SYSTEM_SOLVE`), вопросы перед генерацией (`SYSTEM_PLAN`), сохранение в `data_dir/tasks_text` и `add_tasks` с `TaskMeta` |
 | `notify.rs` | уведомления Windows: `KINDS`, `wanted(settings, kind)`, `send` → событие `notify`; показывает `main.rs` (`tauri-plugin-notification`) |
 | `transfer.rs` | экспорт/импорт всего (`.proverka` = zip + `manifest.json`): части `settings/keys/session/journal/results/looks/files`; внешние файлы → `files/NNNN/<папка>/<имя>`, внутренние → `data/…`; при импорте пути в `session.json` переписываются |
@@ -137,6 +137,14 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * `save_text` — сохранить текст в выбранный файл. Событие `speed` — токенов в секунду по каждому ответу модели.
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
+
+### Версия 1.6.0
+* `crypto.rs` (новый): ChaCha20-Poly1305 (RFC 8439, тесты по векторам), SHA-256, `key_from_code`, `random` (BCryptGenRandom / /dev/urandom), DPAPI (`protect_key`/`unprotect_key`, crypt32), `to_code`/`from_code` (base32 без похожих букв).
+* `vault.rs` (новый): ключ на папку данных (`Slot`; файлы по пути — ключ своей папки), `vault.json` (`mode` account|file, `wrapped` — DPAPI, `check`, `key_file`, `recovery_shown`). Файлы `PVX1`+nonce+шифротекст. `write/read/read_to_string` (незашифрованные читаются как есть; заблокировано — запись запрещена), `plain_path` (копия для Word в «открытые-файлы», `clean_temp` при старте и выходе), `migrate`/`stats` (`PD_FILES`, `PD_DIRS`), файл ключа `.pvkey` (`key_from_file`, `save_key_file`, `set_mode`, `unlock(code, key_file)`), пакеты `PVP1` (`seal_pack`/`open_pack`, ключ из кода). Функции `_in(dir)` — для тестов (параллельные Core в тестах меняют «текущую» папку).
+* Всё чтение/запись данных с ПДн — через `vault`: session/journal/lessons/remarks, archive, results, pages и транскрипты, moodle/ (zip и веб-службы), imgfit, meta, transfer. `Core::new`: `vault::init/clean_temp/migrate`; `cleanup_files` при блокировке не работает; `reload_after_unlock`. API: `vault_status/code/save_key/mode/unlock/encrypt_now`; `open_path` → `copy`. В `state_json`: `vault_locked`, `vault_shown`.
+* Облако: `Provider::is_private()` (локальный вид + адрес этого компьютера/локальной сети); `grader::guard_out` — на всех вызовах модели (`chat_cancellable`, `ask_once`, `vision_text`): `Anon::apply` = известные ФИО + `anon::mask_people` (отчество, инициалы, подписи, «автор «…»») + контакты; картинки — только при `privacy.cloud_images` (по умолчанию нет; `NO_IMAGES_NOTE`); `vision_text(.., pd=true)` для фото списка — облаку отказ. `privacy.anonymize` больше не читается.
+* Перенос: `Parts { works, groups, merge }`, `journal_only`, `journal_merge`, `session_merge`; пакет шифруется кодом восстановления (иначе одноразовым), `PACK_CODE` → UI `askPackKey`, импорт с `key_file`/`code` (`api::pack_code`). UI `openExport` — пункты по группе×заданию и группам журнала.
+* Журнал: API `journal_topics_clear {group, codes}`, `journal_semesters {group, set}`; `journal_export` → `journal_sheet()` (одна таблица), `semesters` + `summary` (листы по семестрам и «Итог по семестрам»); `report::xlsx_sheets`/`XSheet`. UI: `editTopics` (все темы, столбец «Семестр», массовые действия), `semesterOf`, `semesterChoices`, `#jDelTopics`, `#jeSemMode`.
 
 ### Версия 1.5.6
 * `UNDO_LABEL` (автоподсказка «Отменить» в `api()`) — только для `remove`, `clear`, `merge_works`. Вызовы, которые сами показывают сообщение с `undoLast` (`group_delete`, `journal_clear`, `journal_student`), в нём быть не должны — иначе два сообщения.

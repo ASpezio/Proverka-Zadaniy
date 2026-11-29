@@ -85,6 +85,8 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "journal_student" => Some(if p.get("action").str_or("") == "delete" { "удаление студента" } else { "переименование студента" }),
         "journal_roster" if p.get("names").as_arr().is_empty() => Some("удаление списка группы"),
         "journal_topic" if p.get("action").str_or("") == "delete" => Some("удаление темы"),
+        "journal_topics_clear" => Some("удаление тем группы"),
+        "journal_semesters" => Some("семестры тем"),
         "journal_fill" => Some("«2» несдавшим"),
         "journal_variants" if !p.get("merge").bool_or(true) || p.get("variants").as_obj().len() > 1 => Some("раздача вариантов"),
         _ => None,
@@ -505,7 +507,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     ws.works.iter().find(|w| w.id == id).and_then(|w| w.pending_pdf.get(si.max(0.0) as usize).cloned())
                 }
                 .ok_or("файл не найден")?;
-                let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let data = super::vault::read(&path).map_err(|e| e.to_string())?;
                 return Ok(Json::obj().with("b64", b64(&data)).with("name", super::core::file_name(&path).as_str()));
             }
             let path = {
@@ -516,7 +518,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
             }
             .ok_or("файл не найден")?;
-            let b = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let b = super::vault::read(&path).map_err(|e| e.to_string())?;
             Ok(Json::obj().with("b64", b64(&b)))
         }
 
@@ -1233,7 +1235,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let mut fresh = Vec::new();
                 for s in subs {
-                    let h = std::fs::read(&s.main).map(|b| super::core::fnv(&b)).unwrap_or(0);
+                    let h = super::vault::read(&s.main).map(|b| super::core::fnv(&b)).unwrap_or(0);
                     let name = super::core::file_name(&s.main);
                     match ws.works.iter_mut().find(|w| w.student == s.student && w.hash == h && super::core::file_name(&w.path) == name) {
                         Some(w) => {
@@ -1333,7 +1335,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let rows: Vec<Vec<String>> = if !p.get("rows").as_arr().is_empty() {
                 p.get("rows").as_arr().iter().map(|r| r.as_arr().iter().map(|c| c.str_or("")).collect()).collect()
             } else {
-                let bytes = std::fs::read(&path).map_err(|e| format!("не удалось открыть файл: {}", e))?;
+                let bytes = super::vault::read(&path).map_err(|e| format!("не удалось открыть файл: {}", e))?;
                 super::moodle::table_rows(&path, &bytes)
             };
             let list = super::moodle::import_grades_as(&rows, &p.get("code").str_or(""), &p.get("prefer").str_or("auto"))?;
@@ -1550,7 +1552,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     match ws.download(&*core.http, &f.url) {
                         Ok(b) => {
                             let fp = dir.join(super::moodle_ws::safe_name(&f.name));
-                            if std::fs::write(&fp, &b).is_ok() {
+                            if super::vault::write(&fp, &b).is_ok() {
                                 // время сдачи — как в Moodle (по нему считается опоздание)
                                 let t = if f.mtime > 0 { f.mtime } else { s.modified };
                                 if t > 0 {
@@ -1567,7 +1569,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
                 if !s.text.trim().is_empty() {
                     let fp = dest.join(format!("{}_{}_assignsubmission_onlinetext_onlinetext.html", super::moodle_ws::safe_name(&full), s.userid));
-                    if std::fs::write(&fp, format!("<html><body>{}</body></html>", s.text)).is_ok() {
+                    if super::vault::write(&fp, format!("<html><body>{}</body></html>", s.text)).is_ok() {
                         files += 1;
                         any = true;
                     }
@@ -1724,7 +1726,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "moodle_grades" => {
             // заполнить таблицу оценок Moodle: «Оценка» и «Отзыв в виде комментария»
             let path = p.get("path").str_or("");
-            let text = std::fs::read(&path).map(|b| super::text::decode_bytes(&b)).map_err(|e| format!("не удалось открыть таблицу: {}", e))?;
+            let text = super::vault::read(&path).map(|b| super::text::decode_bytes(&b)).map_err(|e| format!("не удалось открыть таблицу: {}", e))?;
             let (mut rows, sep) = super::moodle::parse_csv(&text);
             if rows.len() < 2 {
                 return Err("Таблица пустая: скачайте её в Moodle — «Просмотр всех ответов» → «Действия с оценками» → «Скачать таблицу оценок»".into());
@@ -2188,7 +2190,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if !super::docx::is_image(&path) {
                 return Err("Это не изображение".into());
             }
-            let b = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let b = super::vault::read(&path).map_err(|e| e.to_string())?;
             Ok(Json::obj().with("b64", b64(&b)).with("mime", super::docx::image_mime(&path)).with("name", super::core::file_name(&path).as_str()))
         }
         "photo_text" => {
@@ -2353,16 +2355,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // список студентов из файла (Excel, Word, текст) или с фото / из буфера обмена
             let (text, from) = if let Some(img) = p.get("image").as_str().filter(|x| !x.is_empty()) {
                 let mime = p.get("mime").str_or("image/png");
-                (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, img.to_string())])?, "фото".to_string())
+                (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, img.to_string())], true)?, "фото".to_string())
             } else {
                 let path = p.get("path").str_or("");
                 if path.is_empty() {
                     return Err("Выберите файл со списком".into());
                 }
-                let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось открыть файл: {}", e))?;
+                let bytes = super::vault::read(&path).map_err(|e| format!("Не удалось открыть файл: {}", e))?;
                 if super::docx::is_image(&path) {
                     let mime = super::docx::image_mime(&path).to_string();
-                    (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, b64(&bytes))])?, "фото".to_string())
+                    (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, b64(&bytes))], true)?, "фото".to_string())
                 } else {
                     let ex = super::docx::extract(&path, &bytes);
                     if ex.needs_pdf {
@@ -2669,7 +2671,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let mut items = Vec::new();
             let mut skipped: Vec<String> = Vec::new();
             for (f, _) in files {
-                let Ok(bytes) = std::fs::read(&f) else { continue };
+                let Ok(bytes) = super::vault::read(&f) else { continue };
                 let name = super::core::file_name(&f);
                 let text = match super::core::extract_safe(&f, &bytes) {
                     Ok(x) if !x.needs_pdf && !x.needs_images => x.visible(),
@@ -3088,191 +3090,153 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(journal_view(core, &p))
         }
 
+        "journal_topics_clear" => {
+            // удалить темы группы (столбцы с оценками): список групп, варианты, пары и почта остаются
+            let g = p.get("group").str_or("");
+            let codes = p.get("codes").str_list();
+            let n = {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let all: Vec<String> = if codes.is_empty() {
+                    let mut c: Vec<String> = j.entries.iter().filter(|e| e.group == g).map(|e| e.code.clone()).collect();
+                    c.extend(j.topics.get(&g).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default());
+                    c.sort();
+                    c.dedup();
+                    c
+                } else {
+                    codes
+                };
+                let n: usize = all.iter().map(|c| j.delete_topic(&g, c)).sum();
+                j.save();
+                n
+            };
+            Ok(journal_view(core, &p).with("removed", n))
+        }
+        "journal_semesters" => {
+            // семестр тем: { код: «1 семестр 2026/27» } («» — по дате выдачи)
+            let g = p.get("group").str_or("");
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                for (code, sem) in p.get("set").as_obj() {
+                    let mut t = j.topic(&g, code);
+                    t.semester = sem.str_or("").trim().to_string();
+                    j.set_topic(&g, code, t);
+                }
+                j.save();
+            }
+            Ok(journal_view(core, &p))
+        }
+
         "journal_export" => {
-            // журнал в Excel или Word: какие столбцы — по галочкам (`cols`), темы — по фильтру семестра и предмета
+            // журнал в Excel или Word: столбцы — по галочкам (`cols`), темы — по фильтру семестра и предмета.
+            // `semesters` — выгрузить по семестрам: каждый своим листом (Word — своей таблицей)
+            // со своими средними, и при нескольких — сводка «средний по семестрам и за все»
             let path = p.get("path").str_or("");
             let fmt = p.get("format").str_or("xlsx");
-            let only = p.get("group").as_str().map(|s| s.to_string());
-            let cols = p.get("cols").clone();
-            let on = |k: &str, d: bool| cols.get(k).bool_or(d);
-            // пометки у оценок: «*» — нарушение, «•» — в отзыве (что именно — выбирает преподаватель)
-            let marks = p.get("marks").clone();
-            let mark_on = |k: &str, d: bool| marks.get(k).bool_or(d);
-            let dot_flags: Vec<&str> = [("ai_text", true), ("copy_text", true), ("no_variant", false)].iter().filter(|(k, d)| mark_on(k, *d)).map(|(k, _)| *k).collect();
-            let star = mark_on("violation", true);
-            let v = journal_view(core, &p);
-            let groups: Vec<Json> = v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)).cloned().collect();
-            // темы: из выбранной группы или объединение всех
-            let mut codes: Vec<String> = Vec::new();
-            let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-            for g in &groups {
-                for t in g.get("topics").as_arr() {
-                    let c = t.get("code").str_or("");
-                    let k = t.get("kind").str_or("work");
-                    if k == "custom" && !on("custom", true) {
-                        continue;
-                    }
-                    if !codes.contains(&c) {
-                        codes.push(c.clone());
-                    }
-                    kinds.insert(c, k);
+            let sems = p.get("semesters").str_list();
+            let mut sheets: Vec<(String, JSheet)> = Vec::new();
+            if sems.is_empty() {
+                sheets.push((String::new(), journal_sheet(core, &p)));
+            } else {
+                for sem in &sems {
+                    let mut p2 = p.clone();
+                    p2.set("f_semester", sem.as_str());
+                    sheets.push((sem.clone(), journal_sheet(core, &p2)));
                 }
             }
-            // по порядку: работы, тесты, свои столбцы
-            let rank = |c: &String| match kinds.get(c).map(|k| k.as_str()) {
-                Some("test") => 1u8,
-                Some("custom") => 2,
-                _ => 0,
-            };
-            codes.sort_by_key(|c| (rank(c), natural_key(c)));
-            let own_names: Vec<String> = {
-                let mut n: Vec<String> = Vec::new();
-                for g in &groups {
-                    for a in g.get("averages").as_arr() {
-                        let x = a.get("name").str_or("");
-                        if !n.contains(&x) {
-                            n.push(x);
+            // сводка по семестрам: средний за каждый и за все вместе (по всем оценкам)
+            let summary: Option<JSheet> = if sems.len() > 1 && p.get("summary").bool_or(true) {
+                let only = p.get("group").as_str().map(|s| s.to_string());
+                let mut order: Vec<(String, String)> = Vec::new();
+                let mut per: std::collections::HashMap<(String, String), Vec<(f64, usize)>> = std::collections::HashMap::new();
+                for (k, sem) in sems.iter().enumerate() {
+                    let mut p2 = p.clone();
+                    p2.set("f_semester", sem.as_str());
+                    let v = journal_view(core, &p2);
+                    for g in v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)) {
+                        let gname = g.get("name").str_or("");
+                        let graded: Vec<String> = g.get("topics").as_arr().iter().filter(|t| t.get("kind").str_or("") != "custom").map(|t| t.get("code").str_or("")).collect();
+                        for st in g.get("students").as_arr() {
+                            let key = (gname.clone(), st.get("name").str_or(""));
+                            if !order.contains(&key) {
+                                order.push(key.clone());
+                            }
+                            let n = graded.iter().filter(|c| st.get("cells").get(c.as_str()).get("grade").as_f64().is_some()).count();
+                            let e = per.entry(key).or_insert_with(|| vec![(0.0, 0); sems.len()]);
+                            e[k] = (st.get("avg").as_f64().unwrap_or(0.0), n);
                         }
                     }
                 }
-                n
-            };
-            let has_tests = codes.iter().any(|c| kinds.get(c).map(|k| k == "test").unwrap_or(false));
-            let has_works = codes.iter().any(|c| kinds.get(c).map(|k| k == "work").unwrap_or(false));
-            let with_group = only.is_none();
-            let mut heads: Vec<String> = Vec::new();
-            if on("num", true) {
-                heads.push("№".into());
-            }
-            heads.push("Студент".into());
-            if with_group {
-                heads.push("Группа".into());
-            }
-            let first_grade = heads.len();
-            heads.extend(codes.iter().cloned());
-            let last_grade = heads.len();
-            let fmt2 = |x: &Json| x.as_f64().map(|a| format!("{:.2}", a).replace('.', ",")).unwrap_or_default();
-            let mut extra: Vec<(&str, String)> = Vec::new();
-            if on("avg", true) {
-                extra.push(("avg", "Средний".into()));
-            }
-            if on("avg_works", true) && has_works && has_tests {
-                extra.push(("avg_works", "Средний по работам".into()));
-            }
-            if on("avg_tests", true) && has_tests {
-                extra.push(("avg_tests", "Средний по тестам".into()));
-            }
-            if on("avg_own", true) {
-                for n in &own_names {
-                    extra.push(("own", n.clone()));
+                let with_group = only.is_none();
+                let mut heads: Vec<String> = vec!["№".into(), "Студент".into()];
+                if with_group {
+                    heads.push("Группа".into());
                 }
-            }
-            if on("violations", true) {
-                extra.push(("violations", "Нарушения".into()));
-            }
-            if on("missing", true) {
-                extra.push(("missing", "Долги".into()));
-            }
-            heads.extend(extra.iter().map(|(_, h)| h.clone()));
-            let mut rows: Vec<Vec<String>> = Vec::new();
-            let mut n = 0;
-            for g in &groups {
-                let gname = g.get("name").str_or("");
-                for st in g.get("students").as_arr() {
-                    n += 1;
-                    let mut r: Vec<String> = Vec::new();
-                    if on("num", true) {
-                        r.push(n.to_string());
-                    }
-                    r.push(st.get("name").str_or(""));
+                for sem in &sems {
+                    heads.push(format!("Средний: {}", sem));
+                    heads.push(format!("Оценок: {}", sem));
+                }
+                heads.push("Средний за все".into());
+                let f2 = |x: f64| format!("{:.2}", x).replace('.', ",");
+                let mut rows = Vec::new();
+                let mut fills = Vec::new();
+                for (i, key) in order.iter().enumerate() {
+                    let v = per.get(key).cloned().unwrap_or_default();
+                    let mut r = vec![(i + 1).to_string(), key.1.clone()];
                     if with_group {
-                        r.push(gname.clone());
+                        r.push(key.0.clone());
                     }
-                    for c in &codes {
-                        let cell = st.get("cells").get(c);
-                        let custom = kinds.get(c).map(|k| k == "custom").unwrap_or(false);
-                        r.push(match cell.get("grade").as_f64() {
-                            Some(x) if custom => if (x - x.round()).abs() < 1e-9 { format!("{}", x.round() as i64) } else { format!("{}", x).replace('.', ",") },
-                            Some(x) => {
-                                let fl = cell.get("flag").str_or("");
-                                let dot = fl.split(',').any(|f| dot_flags.contains(&f));
-                                format!("{}{}{}", super::core::fmt_grade(x), if !star || cell.get("violation").str_or("").is_empty() { "" } else { "*" }, if dot { "•" } else { "" })
-                            }
-                            None => String::new(),
-                        });
+                    let (mut sum, mut cnt) = (0.0, 0usize);
+                    for (a, n) in &v {
+                        r.push(if *n > 0 { f2(*a) } else { String::new() });
+                        r.push(n.to_string());
+                        sum += a * *n as f64;
+                        cnt += n;
                     }
-                    for (k, name) in &extra {
-                        r.push(match *k {
-                            "avg" | "avg_works" | "avg_tests" => fmt2(st.get(k)),
-                            "own" => fmt2(st.get("avg_own").get(name)),
-                            other => st.get(other).i64_or(0).to_string(),
-                        });
-                    }
+                    r.push(if cnt > 0 { f2(sum / cnt as f64) } else { String::new() });
+                    fills.push(r.iter().map(|_| String::new()).collect());
                     rows.push(r);
                 }
-            }
-            let filt = v.get("filter");
-            let mut sub_title: Vec<String> = Vec::new();
-            for k in ["subject", "semester"] {
-                let x = filt.get(k).str_or("");
-                if !x.is_empty() {
-                    sub_title.push(x);
+                let base = if with_group { 3 } else { 2 };
+                let mut wx = vec![5, 34];
+                let mut wd = vec![500, 3400];
+                if with_group {
+                    wx.push(10);
+                    wd.push(1100);
                 }
-            }
-            let title = format!(
-                "Журнал группы{}{}",
-                only.as_ref().map(|g| format!(" {}", g)).unwrap_or_default(),
-                if sub_title.is_empty() { String::new() } else { format!(" — {}", sub_title.join(", ")) }
-            );
-            let mut legend_parts: Vec<String> = Vec::new();
-            if star {
-                legend_parts.push("* — «2» за нарушение (ИИ или списывание)".into());
-            }
-            if !dot_flags.is_empty() {
-                let what: Vec<&str> = dot_flags.iter().map(|f| match *f { "ai_text" => "упоминается ИИ", "copy_text" => "говорится о списывании", _ => "не указан вариант" }).collect();
-                legend_parts.push(format!("• — в отзыве {}", what.join(" или ")));
-            }
-            legend_parts.push("пустая клетка — оценки нет".into());
-            let legend = legend_parts.join("; ");
-            // цвет — только у оценок; дробные («3,5») — по ближайшей целой
-            let fill_of = |i: usize, x: &str| -> &'static str {
-                if i < first_grade || i >= last_grade || kinds.get(&heads[i]).map(|k| k == "custom").unwrap_or(false) {
-                    return "";
+                for _ in &sems {
+                    wx.extend([14, 10]);
+                    wd.extend([1300, 900]);
                 }
-                match x.trim_end_matches(['*', '•']).replace(',', ".").parse::<f64>().ok().map(|g| super::report::grade_bucket(g) as i64) {
-                    Some(5) => "C6EFCE",
-                    Some(4) => "DDEBF7",
-                    Some(3) => "FFEB9C",
-                    Some(0..=2) => "F8CBAD",
-                    _ => "",
-                }
+                wx.push(14);
+                wd.push(1300);
+                let gtitle = only.as_ref().map(|g| format!(" {}", g)).unwrap_or_default();
+                Some(JSheet { title: format!("Журнал группы{} — итог по семестрам: {}", gtitle, sems.join(", ")), legend: "средний за все — по всем оценкам всех выбранных семестров".into(), heads, rows, fills, wd, wx, frozen: base - 1 })
+            } else {
+                None
             };
             let bytes = if fmt == "docx" {
-                let mut widths: Vec<u32> = Vec::new();
-                if on("num", true) {
-                    widths.push(500);
+                let mut blocks: Vec<Block> = Vec::new();
+                let all: Vec<&JSheet> = sheets.iter().map(|(_, s)| s).chain(summary.iter()).collect();
+                let doc_title = all.first().map(|s| s.title.clone()).unwrap_or_default();
+                for (i, sh) in all.iter().enumerate() {
+                    if i > 0 {
+                        blocks.push(Block::PageBreak);
+                    }
+                    blocks.push(Block::Title(sh.title.clone()));
+                    blocks.push(Block::Sub(format!("Сформировано {}. {}", super::report::today_str(), sh.legend)));
+                    let trows: Vec<Vec<(String, String)>> = sh.rows.iter().zip(&sh.fills).map(|(r, f)| r.iter().cloned().zip(f.iter().cloned()).collect()).collect();
+                    blocks.push(Block::Table { heads: sh.heads.clone(), widths: sh.wd.clone(), rows: trows });
                 }
-                widths.push(3400);
-                if with_group {
-                    widths.push(1100);
-                }
-                widths.extend(codes.iter().map(|_| 900u32));
-                widths.extend(extra.iter().map(|_| 1100u32));
-                let trows: Vec<Vec<(String, String)>> = rows.iter().map(|r| r.iter().enumerate().map(|(i, x)| (x.clone(), fill_of(i, x).to_string())).collect()).collect();
-                super::report::docx_blocks(&title, &[Block::Title(title.clone()), Block::Sub(format!("Сформировано {}. {}", super::report::today_str(), legend)), Block::Table { heads: heads.clone(), widths, rows: trows }], true)
+                super::report::docx_blocks(&doc_title, &blocks, true)
             } else {
-                let mut widths: Vec<u32> = Vec::new();
-                if on("num", true) {
-                    widths.push(5);
+                let mut xs: Vec<super::report::XSheet> = Vec::new();
+                for (sem, sh) in &sheets {
+                    xs.push(super::report::XSheet { name: if sem.is_empty() { "Журнал".into() } else { sem.clone() }, title: format!("{}  ({})", sh.title, sh.legend), heads: sh.heads.clone(), rows: sh.rows.clone(), widths: sh.wx.clone(), fills: sh.fills.clone(), frozen: sh.frozen });
                 }
-                widths.push(34);
-                if with_group {
-                    widths.push(10);
+                if let Some(sh) = &summary {
+                    xs.push(super::report::XSheet { name: "Итог по семестрам".into(), title: format!("{}  ({})", sh.title, sh.legend), heads: sh.heads.clone(), rows: sh.rows.clone(), widths: sh.wx.clone(), fills: sh.fills.clone(), frozen: sh.frozen });
                 }
-                widths.extend(codes.iter().map(|c| (c.chars().count() as u32 + 2).clamp(8, 22)));
-                widths.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 2).clamp(9, 22)));
-                let fills: Vec<Vec<String>> = rows.iter().map(|r| r.iter().enumerate().map(|(i, x)| fill_of(i, x).to_string()).collect()).collect();
-                super::report::xlsx_table_ex("Журнал", &format!("{}  ({})", title, legend), &heads, &rows, &widths, &fills, if on("num", true) { 2 } else { 1 })
+                super::report::xlsx_sheets(&xs)
             };
             std::fs::write(&path, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
             Ok(Json::obj().with("path", path))
@@ -3342,10 +3306,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         // ---- перенос всего приложения одним файлом
-        "export_all" => super::transfer::export(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts"))),
-        "import_inspect" => super::transfer::inspect(&p.get("path").str_or("")),
+        "export_all" => super::transfer::export(core, &p.get("path").str_or(""), &super::transfer::Parts::from_json(p.get("parts"))),
+        "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), &pack_code(&p)?),
         "import_all" => {
-            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")))?;
+            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")), &pack_code(&p)?)?;
             Ok(core.state_json().with("imported", r.get("imported").clone()))
         }
 
@@ -3360,7 +3324,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if meta.len() > 30_000_000 {
                 return Err("Файл слишком большой".into());
             }
-            Ok(Json::obj().with("text", std::fs::read_to_string(&path).map_err(|e| format!("не удалось прочитать: {}", e))?))
+            Ok(Json::obj().with("text", super::vault::read_to_string(&path).map_err(|e| format!("не удалось прочитать: {}", e))?))
         }
         "font_import" => {
             // .ttf/.otf/.woff/.woff2 — копия в папку данных/fonts
@@ -3369,7 +3333,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if !["ttf", "otf", "woff", "woff2"].contains(&ext.as_str()) {
                 return Err("Нужен файл шрифта: .ttf, .otf, .woff или .woff2".into());
             }
-            let b = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let b = super::vault::read(&path).map_err(|e| e.to_string())?;
             let file = save_font(core, &super::core::file_name(&path), &b)?;
             Ok(Json::obj().with("file", file))
         }
@@ -3418,14 +3382,256 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(Json::obj().with("path", path))
         }
 
+        // ---------- шифрование данных (152-ФЗ) ----------
+        "vault_status" => {
+            let m = super::vault::meta();
+            let (enc, plain) = super::vault::stats(&core.data_dir);
+            Ok(Json::obj()
+                .with("on", super::vault::is_on())
+                .with("locked", super::vault::is_locked())
+                .with("mode", m.mode.as_str())
+                .with("key_file", m.key_file.as_str())
+                .with("key_file_ok", !m.key_file.is_empty() && super::vault::key_from_file(&m.key_file).is_some())
+                .with("shown", m.shown)
+                .with("encrypted", enc)
+                .with("plain", plain)
+                .with("key_file_name", super::vault::KEY_FILE_NAME))
+        }
+        "vault_code" => {
+            let c = super::vault::recovery_code()?;
+            super::vault::mark_shown();
+            Ok(Json::obj().with("code", c))
+        }
+        "vault_save_key" => {
+            super::vault::save_key_file(&p.get("path").str_or(""))?;
+            Ok(Json::obj().with("ok", true))
+        }
+        "vault_mode" => {
+            super::vault::set_mode(&p.get("mode").str_or("account"), &p.get("path").str_or(""))?;
+            Ok(Json::obj().with("ok", true))
+        }
+        "vault_unlock" => {
+            super::vault::unlock(&p.get("code").str_or(""), &p.get("key_file").str_or(""))?;
+            core.reload_after_unlock();
+            Ok(core.state_json())
+        }
+        "vault_encrypt_now" => {
+            let n = super::vault::migrate(&core.data_dir);
+            Ok(Json::obj().with("encrypted", n))
+        }
+
         "open_path" => {
             let path = p.get("path").str_or("");
-            open_in_os(&path, p.get("select").bool_or(false));
-            Ok(Json::obj().with("ok", true))
+            let select = p.get("select").bool_or(false);
+            // зашифрованный файл (из папки данных) открывается расшифрованной копией
+            let real = if select { path.clone() } else { super::vault::plain_path(&path)? };
+            open_in_os(&real, select);
+            Ok(Json::obj().with("ok", true).with("copy", real != path))
         }
 
         _ => Err(format!("неизвестная команда: {}", method)),
     }
+}
+
+/// Одна таблица журнала для выгрузки (Excel/Word): темы — по фильтру семестра/предмета в `p`.
+struct JSheet {
+    title: String,
+    legend: String,
+    heads: Vec<String>,
+    rows: Vec<Vec<String>>,
+    fills: Vec<Vec<String>>,
+    wd: Vec<u32>,
+    wx: Vec<u32>,
+    frozen: usize,
+}
+
+fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
+    let only = p.get("group").as_str().map(|s| s.to_string());
+    let cols = p.get("cols").clone();
+    let on = |k: &str, d: bool| cols.get(k).bool_or(d);
+    let marks = p.get("marks").clone();
+    let mark_on = |k: &str, d: bool| marks.get(k).bool_or(d);
+    let dot_flags: Vec<&str> = [("ai_text", true), ("copy_text", true), ("no_variant", false)].iter().filter(|(k, d)| mark_on(k, *d)).map(|(k, _)| *k).collect();
+    let star = mark_on("violation", true);
+    let v = journal_view(core, p);
+    let groups: Vec<Json> = v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)).cloned().collect();
+    // темы: из выбранной группы или объединение всех
+    let mut codes: Vec<String> = Vec::new();
+    let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for g in &groups {
+        for t in g.get("topics").as_arr() {
+            let c = t.get("code").str_or("");
+            let k = t.get("kind").str_or("work");
+            if k == "custom" && !on("custom", true) {
+                continue;
+            }
+            if !codes.contains(&c) {
+                codes.push(c.clone());
+            }
+            kinds.insert(c, k);
+        }
+    }
+    // по порядку: работы, тесты, свои столбцы
+    let rank = |c: &String| match kinds.get(c).map(|k| k.as_str()) {
+        Some("test") => 1u8,
+        Some("custom") => 2,
+        _ => 0,
+    };
+    codes.sort_by_key(|c| (rank(c), natural_key(c)));
+    let own_names: Vec<String> = {
+        let mut n: Vec<String> = Vec::new();
+        for g in &groups {
+            for a in g.get("averages").as_arr() {
+                let x = a.get("name").str_or("");
+                if !n.contains(&x) {
+                    n.push(x);
+                }
+            }
+        }
+        n
+    };
+    let has_tests = codes.iter().any(|c| kinds.get(c).map(|k| k == "test").unwrap_or(false));
+    let has_works = codes.iter().any(|c| kinds.get(c).map(|k| k == "work").unwrap_or(false));
+    let with_group = only.is_none();
+    let mut heads: Vec<String> = Vec::new();
+    if on("num", true) {
+        heads.push("№".into());
+    }
+    heads.push("Студент".into());
+    if with_group {
+        heads.push("Группа".into());
+    }
+    let first_grade = heads.len();
+    heads.extend(codes.iter().cloned());
+    let last_grade = heads.len();
+    let fmt2 = |x: &Json| x.as_f64().map(|a| format!("{:.2}", a).replace('.', ",")).unwrap_or_default();
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    if on("avg", true) {
+        extra.push(("avg", "Средний".into()));
+    }
+    if on("avg_works", true) && has_works && has_tests {
+        extra.push(("avg_works", "Средний по работам".into()));
+    }
+    if on("avg_tests", true) && has_tests {
+        extra.push(("avg_tests", "Средний по тестам".into()));
+    }
+    if on("avg_own", true) {
+        for n in &own_names {
+            extra.push(("own", n.clone()));
+        }
+    }
+    if on("violations", true) {
+        extra.push(("violations", "Нарушения".into()));
+    }
+    if on("missing", true) {
+        extra.push(("missing", "Долги".into()));
+    }
+    heads.extend(extra.iter().map(|(_, h)| h.clone()));
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut n = 0;
+    for g in &groups {
+        let gname = g.get("name").str_or("");
+        for st in g.get("students").as_arr() {
+            n += 1;
+            let mut r: Vec<String> = Vec::new();
+            if on("num", true) {
+                r.push(n.to_string());
+            }
+            r.push(st.get("name").str_or(""));
+            if with_group {
+                r.push(gname.clone());
+            }
+            for c in &codes {
+                let cell = st.get("cells").get(c);
+                let custom = kinds.get(c).map(|k| k == "custom").unwrap_or(false);
+                r.push(match cell.get("grade").as_f64() {
+                    Some(x) if custom => if (x - x.round()).abs() < 1e-9 { format!("{}", x.round() as i64) } else { format!("{}", x).replace('.', ",") },
+                    Some(x) => {
+                        let fl = cell.get("flag").str_or("");
+                        let dot = fl.split(',').any(|f| dot_flags.contains(&f));
+                        format!("{}{}{}", super::core::fmt_grade(x), if !star || cell.get("violation").str_or("").is_empty() { "" } else { "*" }, if dot { "•" } else { "" })
+                    }
+                    None => String::new(),
+                });
+            }
+            for (k, name) in &extra {
+                r.push(match *k {
+                    "avg" | "avg_works" | "avg_tests" => fmt2(st.get(k)),
+                    "own" => fmt2(st.get("avg_own").get(name)),
+                    other => st.get(other).i64_or(0).to_string(),
+                });
+            }
+            rows.push(r);
+        }
+    }
+    let filt = v.get("filter");
+    let mut sub_title: Vec<String> = Vec::new();
+    for k in ["subject", "semester"] {
+        let x = filt.get(k).str_or("");
+        if !x.is_empty() {
+            sub_title.push(x);
+        }
+    }
+    let title = format!(
+        "Журнал группы{}{}",
+        only.as_ref().map(|g| format!(" {}", g)).unwrap_or_default(),
+        if sub_title.is_empty() { String::new() } else { format!(" — {}", sub_title.join(", ")) }
+    );
+    let mut legend_parts: Vec<String> = Vec::new();
+    if star {
+        legend_parts.push("* — «2» за нарушение (ИИ или списывание)".into());
+    }
+    if !dot_flags.is_empty() {
+        let what: Vec<&str> = dot_flags.iter().map(|f| match *f { "ai_text" => "упоминается ИИ", "copy_text" => "говорится о списывании", _ => "не указан вариант" }).collect();
+        legend_parts.push(format!("• — в отзыве {}", what.join(" или ")));
+    }
+    legend_parts.push("пустая клетка — оценки нет".into());
+    let legend = legend_parts.join("; ");
+    // цвет — только у оценок; дробные («3,5») — по ближайшей целой
+    let fill_of = |i: usize, x: &str| -> &'static str {
+        if i < first_grade || i >= last_grade || kinds.get(&heads[i]).map(|k| k == "custom").unwrap_or(false) {
+            return "";
+        }
+        match x.trim_end_matches(['*', '•']).replace(',', ".").parse::<f64>().ok().map(|g| super::report::grade_bucket(g) as i64) {
+            Some(5) => "C6EFCE",
+            Some(4) => "DDEBF7",
+            Some(3) => "FFEB9C",
+            Some(0..=2) => "F8CBAD",
+            _ => "",
+        }
+    };
+    let fills: Vec<Vec<String>> = rows.iter().map(|r| r.iter().enumerate().map(|(i, x)| fill_of(i, x).to_string()).collect()).collect();
+    let mut wd: Vec<u32> = Vec::new();
+    let mut wx: Vec<u32> = Vec::new();
+    if on("num", true) {
+        wd.push(500);
+        wx.push(5);
+    }
+    wd.push(3400);
+    wx.push(34);
+    if with_group {
+        wd.push(1100);
+        wx.push(10);
+    }
+    wd.extend(codes.iter().map(|_| 900u32));
+    wx.extend(codes.iter().map(|c| (c.chars().count() as u32 + 2).clamp(8, 22)));
+    wd.extend(extra.iter().map(|_| 1100u32));
+    wx.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 2).clamp(9, 22)));
+    let frozen = if on("num", true) { 2 } else { 1 };
+    JSheet { title, legend, heads, rows, fills, wd, wx, frozen }
+}
+
+/// Код пакета переноса: введённый, из файла ключа или ключ этих данных (тот же компьютер).
+fn pack_code(p: &Json) -> Result<String, String> {
+    let kf = p.get("key_file").str_or("");
+    if !kf.is_empty() {
+        return super::vault::code_from_file(&kf);
+    }
+    let c = p.get("code").str_or("");
+    if !c.trim().is_empty() {
+        return Ok(c);
+    }
+    Ok(super::vault::recovery_code().unwrap_or_default())
 }
 
 pub fn open_in_os(path: &str, select: bool) {

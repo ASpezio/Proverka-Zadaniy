@@ -268,7 +268,7 @@ impl Journal {
     pub fn load(dir: &Path) -> Journal {
         let path = dir.join("journal.json");
         let mut j = Journal { path: path.clone(), variant_is_number: true, ..Default::default() };
-        if let Some(doc) = std::fs::read_to_string(&path).ok().and_then(|s| json::parse(&s).ok()) {
+        if let Some(doc) = super::vault::read_to_string(&path).ok().and_then(|s| json::parse(&s).ok()) {
             for (g, list) in doc.get("rosters").as_obj() {
                 j.rosters.insert(g.clone(), list.str_list());
             }
@@ -350,7 +350,7 @@ impl Journal {
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
         let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, doc.pretty()).is_ok() {
+        if super::vault::write(&tmp, doc.pretty()).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
     }

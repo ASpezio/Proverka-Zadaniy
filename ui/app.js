@@ -28,6 +28,7 @@ async function api(method, payload = {}) {
     j = await r.json();
     if (!r.ok) throw j.error || "Ошибка";
   }
+  if (method === "open_path" && j && j.copy) toast("Открыта расшифрованная копия файла: правки в ней в приложение не попадут, копия удалится при следующем запуске");
   const undoable = UNDO_LABEL[method] || (method === "journal_roster" && !(payload.names || []).length ? "Список группы удалён" : "");
   if (undoable) setTimeout(() => toast(`${undoable}.`, "ok", { label: "Отменить", run: undoLast }), 350);
   return j;
@@ -2245,7 +2246,7 @@ VIEWS.model = async (v) => {
     <div class="providers" id="provs"></div>
     <div id="provEdit"></div>
     ${fold("dc", "Проверка несколькими моделями", "Вторая и третья модели перепроверяют каждую работу — с любого сервера", `<div class="card pad" id="dcBox"></div>`)}
-    ${fold("ctxz", "Длинные работы и приватность", "Как сжимать работы, не влезающие в контекст; обезличивание для облака", `<div class="card pad" id="ctxzBox"></div>`)}
+    ${fold("ctxz", "Длинные работы и приватность", "Как сжимать работы, не влезающие в контекст; обезличивание для облака (всегда) и картинки", `<div class="card pad" id="ctxzBox"></div>`)}
     ${fold("mode", "Как модель работает с MCP", "Прямой или агентный режим, сколько работ одновременно", `<div class="card pad">
       <div class="mode-tabs" id="modeTabs"><span class="knob"></span>
         <button data-mode="direct">Прямой режим</button><button data-mode="agent">Агентный режим</button></div>
@@ -2294,6 +2295,17 @@ VIEWS.model = async (v) => {
 };
 
 const isLocal = (p) => ["lmstudio", "ollama", "llamacpp"].includes(p?.kind);
+/** Данные не уходят с компьютера и из локальной сети: локальный сервер по локальному адресу
+ *  (как `Provider::is_private` в ядре). Иначе — облако или сервер в интернете. */
+function isPrivate(p) {
+  if (!isLocal(p)) return false;
+  let h = String(p.base_url || "").toLowerCase().split("://").pop().split(/[/?]/)[0];
+  h = h.startsWith("[") ? h.slice(1).split("]")[0] : h.replace(/:\d+$/, "");
+  if (!h || h === "localhost" || h === "::1" || /\.(local|lan|localhost)$/.test(h)) return true;
+  const o = h.split(".").map(Number);
+  if (o.length === 4 && o.every((x) => !isNaN(x))) return o[0] === 127 || o[0] === 10 || (o[0] === 192 && o[1] === 168) || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 169 && o[1] === 254);
+  return !h.includes(".");
+}
 
 // ---- сворачиваемые разделы (что открыто — запоминается)
 const FOLD_DEFAULT = { trial: false, dc: true, mode: false, mcp: false, ctxz: false };
@@ -2348,7 +2360,7 @@ const QUICK_HELP = {
     </ol>
     <p class="small muted">Как работать: контекст для Ollama задаёт само приложение (поле «Контекст» в карточке Ollama). «Все настройки модели» → «Держать в памяти» — чтобы модель не выгружалась между работами. Слоёв на видеокарте: 0 — только процессор.</p>`,
   llamacpp: `<p class="small muted" style="margin-top:14px">llama.cpp — самый быстрый и гибкий способ: можно запустить сразу несколько моделей, первая станет основной, остальные — проверяющими. Нужны файлы моделей .gguf (например, скачанные LM Studio).</p>`,
-  cloud: `<p class="small" style="margin:0 0 10px;max-width:85ch">Облачные нейросети умнее локальных и не требуют видеокарты, но тексты работ уходят на сервер компании. Включите «Обезличивать студентов» (раздел «Длинные работы и приватность» ниже) — тогда вместо ФИО и почты в облако уйдёт «Студент 1», «Студент 2», а оценки вернутся к настоящим именам (152-ФЗ).</p>
+  cloud: `<p class="small" style="margin:0 0 10px;max-width:85ch">Облачные нейросети умнее локальных и не требуют видеокарты, но тексты работ уходят на сервер компании. Поэтому в облако всё уходит обезличенным (152-ФЗ): вместо ФИО — «Студент 1», «Студент 2» или «[ФИО]», вместо почты и телефонов — пометки, картинки работ — только если вы разрешите (раздел «Длинные работы и приватность» ниже). Оценки и отзывы возвращаются к настоящим именам.</p>
     <ol class="help-steps"><li><b>Получите ключ API</b> — кнопка «Где взять ключ» откроет страницу сервиса.</li><li><b>Добавьте сервис</b> кнопкой «Подключить» и вставьте ключ в поле «Ключ API».</li><li><b>Выберите модель</b> из списка (кнопка «Загрузить список») и нажмите «Проверить связь».</li></ol>`,
   mcphelp: `<div class="help-cols"><div><b>Что это</b><p class="small">MCP (Model Context Protocol) — общий язык, на котором нейросеть просит у программы данные. Приложение — MCP-сервер: модель запрашивает у него текст работы, условие, эталон, ловушки и сдаёт оценку инструментом <code>submit_grade</code>.</p></div>
     <div><b>Прямой режим</b><p class="small">Приложение само вызывает инструменты и отдаёт модели всё сразу. Подходит любой модели, даже маленькой.</p></div>
@@ -2526,17 +2538,20 @@ function renderCtxPrivacy() {
   if (!box) return;
   const st = settings();
   const mode = st.compress || "dense";
-  const anon = st.privacy?.anonymize !== false;
-  const cloud = (st.providers || []).some((p) => !isLocal(p) && (p.id === st.active_provider || (st.double_check?.checkers || []).some((c) => c.provider === p.id)));
+  const imgs = !!st.privacy?.cloud_images;
+  const cloud = (st.providers || []).some((p) => !isPrivate(p) && (p.id === st.active_provider || (st.double_check?.checkers || []).some((c) => c.provider === p.id)));
   box.innerHTML = `
     <div class="small" style="margin:0 0 10px;max-width:85ch">Если работа не помещается в контекст модели, её нужно сократить. Выберите как:</div>
     <div class="cmp-list" role="radiogroup">${COMPRESS.map(([k, t, d]) => `<label class="cmp ${mode === k ? "on" : ""}"><input type="radio" name="cmp" value="${k}" ${mode === k ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}</div>
-    <label class="switch" style="margin-top:18px"><input type="checkbox" id="anonOn" ${anon ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Обезличивать студентов для облачных нейросетей (152-ФЗ)</b><small>Перед отправкой в облако ФИО студентов из работ и списков групп заменяются на «Студент 1», «Студент 2», почта и телефоны — на пометки. В ведомость и отзывы вернутся настоящие имена. Локальных моделей это не касается. Фото и картинки обезличить нельзя — они уходят как есть.</small></span></label>
-    ${cloud && !anon ? `<div class="ev" style="margin-top:10px"><span class="w medium"></span><div>Выбрана облачная нейросеть, а обезличивание выключено — ФИО студентов будут отправлены в облачный сервис.</div></div>` : ""}
+    <div class="ev" style="margin-top:18px"><span class="w ok"></span><div><b>Обезличивание для облака — всегда (152-ФЗ).</b> Всё, что уходит облачной нейросети или серверу в интернете (в том числе LM Studio или Ollama на чужом адресе), отправляется без персональных данных: ФИО студентов из работ и списков групп → «Студент 1», «Студент 2»; любые другие ФИО по виду («Иванов И. И.», «Выполнила: …», имя с отчеством, автор в свойствах файла) → «[ФИО]»; почта и телефоны → пометки. В ведомость и отзывы возвращаются настоящие имена. Фото списка группы облаку не отправляется вовсе. Модели на этом компьютере или в локальной сети получают работы как есть.${cloud ? " <b>Сейчас выбрана облачная модель или сервер в интернете.</b>" : ""}</div></div>
+    <label class="switch" style="margin-top:12px"><input type="checkbox" id="cloudImgs" ${imgs ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Отправлять облачной модели картинки и фото работ</b><small>Обезличить картинки нельзя: на фото тетради или скриншоте могут быть ФИО и лица. По умолчанию выключено — облако получает только текст, а задания, которые видны только на картинке, модель просит посмотреть вас. Включайте, только если уверены, что на картинках нет персональных данных.</small></span></label>
     <div class="section-actions" style="margin-top:12px"><button class="btn sm ghost" id="anonTry">Посмотреть, что уйдёт в облако</button></div>
     <div id="anonOut"></div>`;
   $$('input[name="cmp"]', box).forEach((r) => (r.onchange = async () => { await saveSettings({ compress: r.value }); renderCtxPrivacy(); toast("Способ сжатия сохранён"); }));
-  $("#anonOn").onchange = async (e) => { await saveSettings({ privacy: { ...(st.privacy || {}), anonymize: e.target.checked } }); renderCtxPrivacy(); };
+  $("#cloudImgs").onchange = async (e) => {
+    if (e.target.checked && !(await askConfirm("Картинки и фото работ будут уходить облачной нейросети как есть — обезличить их нельзя. На них могут быть ФИО, подписи и лица студентов. Включить?", { ok: "Включить" }))) { e.target.checked = false; return; }
+    await saveSettings({ privacy: { ...(st.privacy || {}), cloud_images: e.target.checked } }); renderCtxPrivacy();
+  };
   $("#anonTry").onclick = async () => {
     const t = await askText("Вставьте кусок работы с ФИО студента", "", "например титульный лист работы");
     if (!t) return;
@@ -4572,6 +4587,7 @@ function renderJournal() {
       <button class="btn sm" id="jDebt" title="Кто что должен — список для куратора (Word или Excel)">Должники…</button>
       <span class="j-sp"></span>
       <button class="btn ghost sm danger" id="jClear">${ICON.trash}Очистить оценки</button>
+      ${(g.topics || []).length ? `<button class="btn ghost sm danger" id="jDelTopics" title="Убрать все темы (столбцы) и их оценки. Группа, список студентов, варианты и пары остаются">${ICON.trash}Удалить все темы</button>` : ""}
       <button class="btn ghost sm danger" id="jDelGroup">${ICON.trash}Удалить группу</button>
     </div>
     ${g.students.length ? `<div class="journal-wrap"><table class="jt">
@@ -4620,6 +4636,15 @@ function renderJournal() {
     renderJournal(); toast("Оценки группы удалены", "ok", { label: "Отменить", run: undoLast });
   };
   $("#jDelGroup").onclick = () => deleteGroup(S.jGroup);
+  $("#jDelTopics")?.addEventListener("click", async () => {
+    const f = S.jFilter.semester || S.jFilter.subject;
+    const codes = f ? (g.topics || []).map((t) => t.code) : [];
+    const what = f ? `темы по фильтру (${[S.jFilter.subject, S.jFilter.semester].filter(Boolean).join(", ")}): ${codes.length}` : "все темы";
+    if (!(await askConfirm(`Удалить ${what} группы «${S.jGroup}» вместе с их оценками? Группа, список студентов, варианты и пары останутся.`, { ok: "Удалить" }))) return;
+    const r = await api("journal_topics_clear", { group: S.jGroup, codes });
+    await loadJournal(); renderJournal(); SND.play("delete");
+    toast(`Удалено оценок: ${r.removed}`, "ok", { label: "Отменить", run: undoLast });
+  });
   $$(".jt td.cell").forEach((td) => (td.onclick = () => editCell(S.jGroup, td.dataset.s, td.dataset.c)));
   $$(".jt td[data-stud]").forEach((td) => (td.onclick = () => editStudent(S.jGroup, td.dataset.stud)));
   $$(".jt th[data-topic]").forEach((th) => (th.onclick = () => editTopic(S.jGroup, th.dataset.topic)));
@@ -4704,20 +4729,43 @@ function editTopic(group, code, kindNew = "") {
 }
 
 /** Все темы группы сразу: вид, предмет, удаление; свои средние по выбранным темам. */
-function editTopics(group) {
-  const g = S.journal.groups.find((x) => x.name === group);
+/** Семестр по дате (как `semester_of_date` в ядре): сентябрь–январь — 1-й, февраль–август — 2-й. */
+function semesterOf(d) {
+  const y = d.getFullYear(), m = d.getMonth() + 1;
+  return m >= 9 ? `1 семестр ${y}/${String((y + 1) % 100).padStart(2, "0")}` : m === 1 ? `1 семестр ${y - 1}/${String(y % 100).padStart(2, "0")}` : `2 семестр ${y - 1}/${String(y % 100).padStart(2, "0")}`;
+}
+/** Семестры для выбора: из журнала и ближайшие по календарю. */
+function semesterChoices(extra = []) {
+  const now = new Date();
+  const near = [-6, 0, 6].map((k) => semesterOf(new Date(now.getFullYear(), now.getMonth() + k, 15)));
+  return [...new Set([...(S.journal?.semesters || []), ...near, ...extra].filter(Boolean))].sort((a, b) => {
+    const ya = a.match(/(\d{4})/)?.[1] || "", yb = b.match(/(\d{4})/)?.[1] || "";
+    return ya.localeCompare(yb) || a.localeCompare(b, "ru");
+  });
+}
+
+async function editTopics(group) {
+  // все темы группы — без фильтра семестра и предмета: здесь их и раскладывают по семестрам
+  let full;
+  try { full = await api("journal", {}); } catch (_) { full = S.journal; }
+  const g = (full.groups || []).find((x) => x.name === group) || S.journal.groups.find((x) => x.name === group);
   const topics = orderedTopics(g);
+  const semOpts = semesterChoices((full.semesters || []));
   let avgs = (g.averages || []).map((a) => ({ name: a.name, codes: [...a.codes] }));
   openDrawer(`<h2>Темы группы ${esc(group)}</h2>
-    <p class="small muted" style="margin-top:0">Вид определяет, куда идёт оценка: «работа» — в средний по работам, «тест» — в средний по тестам, «свой столбец» — никуда (пропуски, посещения). Тесты узнаются по названию сами («Тестирование по разделу», «Итоговый тест»). Показаны темы по текущему фильтру семестра и предмета.</p>
-    <table class="tp-table"><thead><tr><th>Тема</th><th>Вид</th><th>Предмет</th><th>Выдано</th><th></th></tr></thead><tbody>
-    ${topics.map((t) => `<tr><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
+    <p class="small muted" style="margin-top:0">Вид определяет, куда идёт оценка: «работа» — в средний по работам, «тест» — в средний по тестам, «свой столбец» — никуда (пропуски, посещения). Тесты узнаются по названию сами («Тестирование по разделу», «Итоговый тест»). Семестр — по дате выдачи (сентябрь–январь — 1-й, февраль–август — 2-й) или какой выберете: по нему журнал фильтруется, средние считаются отдельно за каждый семестр, а выгрузка делится по семестрам. Показаны все темы группы.</p>
+    <div class="section-actions tp-bulk"><label class="idea"><input type="checkbox" class="cbx" id="tpAll"><span>все</span></label>
+      <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
+      <button class="btn sm" id="tpBulkGo">Назначить семестр</button><button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
+    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th></th></tr></thead><tbody>
+    ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
       <td><input class="input sm" data-ts="${esc(t.code)}" list="tpSubjs2" value="${esc(t.subject)}" placeholder="—"></td>
+      <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}" style="min-width:150px"></td>
       <td class="small">${esc(fmtDay(t.issued) || "—")}</td>
-      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted small">Тем пока нет.</td></tr>`}
-    </tbody></table><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
-    <div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="tpsSave">Сохранить виды и предметы</button><button class="btn sm ghost" id="tpsNew">${ICON.plus}Новая тема</button></div>
+      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="7" class="muted small">Тем пока нет.</td></tr>`}
+    </tbody></table><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist><datalist id="tpSems2">${semOpts.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
+    <div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="tpsSave">Сохранить виды, предметы и семестры</button><button class="btn sm ghost" id="tpsNew">${ICON.plus}Новая тема</button>${topics.length ? `<span style="flex:1"></span><button class="btn sm ghost danger" id="tpsDelAll" title="Убрать все темы и их оценки. Группа, список студентов, варианты и пары остаются">${ICON.trash}Удалить все темы</button>` : ""}</div>
     <h3 class="sec">Свои средние</h3>
     <p class="small muted">Например «Средний за модуль 1» — по ПР1–ПР4. Появится отдельным столбцом журнала и в выгрузке.</p>
     <div id="avgList"></div>
@@ -4739,13 +4787,37 @@ function editTopics(group) {
     renderJournal(); toast(list.length ? "Свои средние сохранены" : "Свои средние убраны");
   };
   $("#tpsSave").onclick = async () => {
+    const sems = {};
     for (const t of topics) {
       const kind = $(`[data-tk="${CSS.escape(t.code)}"]`).value, subject = $(`[data-ts="${CSS.escape(t.code)}"]`).value.trim();
+      const sem = $(`[data-tsem="${CSS.escape(t.code)}"]`).value.trim();
+      if (sem !== (t.semester_set || "")) sems[t.code] = sem;
       if (kind === (t.kind_set || "") && subject === (t.subject || "")) continue;
-      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: t.semester_set, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit } });
+      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit } });
     }
+    if (Object.keys(sems).length) await api("journal_semesters", { group, set: sems });
     await loadJournal(); closeDrawer(); renderJournal(); toast("Сохранено");
   };
+  const picked = () => $$("[data-tsel]").filter((c) => c.checked).map((c) => c.dataset.tsel);
+  $("#tpAll").onchange = (e) => $$("[data-tsel]").forEach((c) => (c.checked = e.target.checked));
+  $("#tpBulkGo").onclick = async () => {
+    const codes = picked();
+    if (!codes.length) { toast("Отметьте темы галочками", "err"); return; }
+    let sem = $("#tpBulkSem").value;
+    if (sem === "__other") { sem = ((await askText("Название семестра", semesterOf(new Date()), "например «1 семестр 2026/27» или «Осень 2026»")) || "").trim(); if (!sem) return; }
+    await api("journal_semesters", { group, set: Object.fromEntries(codes.map((c) => [c, sem])) });
+    await loadJournal(); renderJournal(); editTopics(group); toast(`Семестр «${sem || "по дате выдачи"}» — для тем: ${codes.length}`, "ok", { label: "Отменить", run: undoLast });
+  };
+  const delTopics = async (codes, all) => {
+    const n = all ? topics.length : codes.length;
+    if (!n) { toast("Отметьте темы галочками", "err"); return; }
+    if (!(await askConfirm(`Удалить ${all ? "все темы" : `отмеченные темы (${n})`} группы «${group}» вместе с их оценками? Группа, список студентов, варианты и пары останутся.`, { ok: "Удалить" }))) return;
+    const r = await api("journal_topics_clear", { group, codes: all ? [] : codes });
+    await loadJournal(); renderJournal(); closeDrawer(); SND.play("delete");
+    toast(`Удалено тем: ${n}, оценок: ${r.removed}`, "ok", { label: "Отменить", run: undoLast });
+  };
+  $("#tpBulkDel").onclick = () => delTopics(picked(), false);
+  $("#tpsDelAll")?.addEventListener("click", () => delTopics([], true));
   $("#tpsNew").onclick = () => editTopic(group, "");
   $$("[data-tedit]").forEach((b) => (b.onclick = () => editTopic(group, b.dataset.tedit)));
 }
@@ -5348,13 +5420,19 @@ async function exportJournal(fmt) {
       <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${cols[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
       <div class="field"><span>Пометки у оценок</span><div class="snd-ev">${JEXP_MARKS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jm="${k}" ${(marks[k] ?? d) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
         <small class="muted">Если в отзыве просто комментарий к работе, без ИИ и списывания, — оценка выгружается без пометки.</small></div>
-      <p class="small muted" style="margin:0">Темы — по фильтру журнала${S.jFilter.semester || S.jFilter.subject ? ` (${esc([S.jFilter.subject, S.jFilter.semester].filter(Boolean).join(", "))})` : " (все семестры и предметы)"}. Цветом выделяются только оценки, дробные — по ближайшей целой.</p>
+      <div class="field"><span>Семестры</span>
+        <select class="select input" id="jeSemMode"><option value="filter">как в журнале сейчас${S.jFilter.semester ? ` (${esc(S.jFilter.semester)})` : " (все семестры вместе)"}</option>${(S.journal?.semesters || []).length > 1 ? `<option value="split">по семестрам — каждый отдельно, со своими средними</option>` : ""}</select>
+        <div class="snd-ev" id="jeSems" style="display:none">${(S.journal?.semesters || []).map((x) => `<label class="idea"><input type="checkbox" class="cbx" data-jsem="${esc(x)}" ${!S.jFilter.semester || S.jFilter.semester === x ? "checked" : ""}><span>${esc(x)}</span></label>`).join("")}</div>
+        <label class="idea" id="jeSumL" style="display:none"><input type="checkbox" class="cbx" id="jeSum" checked><span>Итоговый ${fmt === "docx" ? "раздел" : "лист"}: средний за каждый семестр и за все вместе</span></label>
+        <small class="muted">${fmt === "docx" ? "Каждый семестр — своя таблица с новой страницы." : "Каждый семестр — свой лист книги."} Семестр темы задаётся в «Темы и средние» (по умолчанию — по дате выдачи).</small></div>
+      <p class="small muted" style="margin:0">Предмет — по фильтру журнала${S.jFilter.subject ? ` (${esc(S.jFilter.subject)})` : " (все предметы)"}. Цветом выделяются только оценки, дробные — по ближайшей целой.</p>
     </div>
     <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="jeNo">Отмена</button><button class="btn primary" id="jeOk">${ICON.down}Сохранить…</button></div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#jeNo", m).onclick = close;
+  $("#jeSemMode", m).onchange = (e) => { const on = e.target.value === "split"; $("#jeSems", m).style.display = on ? "" : "none"; $("#jeSumL", m).style.display = on ? "" : "none"; };
   $("#jeOk", m).onclick = async () => {
     cols = Object.fromEntries($$("[data-jc]", m).map((c) => [c.dataset.jc, c.checked]));
     marks = Object.fromEntries($$("[data-jm]", m).map((c) => [c.dataset.jm, c.checked]));
@@ -5364,7 +5442,10 @@ async function exportJournal(fmt) {
     const path = await pickSave(name, fmt);
     if (!path) return;
     try {
-      await api("journal_export", { path, format: fmt, group: grp || null, cols, marks, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
+      const split = $("#jeSemMode", m).value === "split";
+      const semesters = split ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
+      if (split && !semesters.length) { toast("Отметьте хотя бы один семестр", "err"); return; }
+      await api("journal_export", { path, format: fmt, group: grp || null, cols, marks, f_semester: split ? "" : S.jFilter.semester, f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked });
       close();
       toast("Журнал сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path }) });
     } catch (e) { toast(String(e), "err"); }
@@ -6129,6 +6210,7 @@ const EXPORT_PARTS = [
   ["results", "Кэш результатов", "повторная проверка без изменений не тратит время"],
   ["looks", "Оформление", "стиль, цвета, свои темы и шрифты"],
   ["files", "Сами файлы заданий и работ", "файл станет больше, зато откроется на другом компьютере целиком"],
+  ["merge", "Добавить к тому, что уже есть", "работы — к текущим (та же работа заменяется), журнал — только группы из файла. Без галочки — заменить всё"],
 ];
 function partsModal(title, lead, avail, okText) {
   return new Promise((resolve) => {
@@ -6149,28 +6231,113 @@ function partsModal(title, lead, avail, okText) {
     }));
   });
 }
+/** Экспорт: что выгрузить — по разделам и по пунктам (какие работы, журнал каких групп). */
 async function openExport() {
-  const parts = await partsModal("Экспорт", "Отметьте, что сохранить в файл. Его можно открыть кнопкой «Импорт» на этом или другом компьютере.", Object.fromEntries(EXPORT_PARTS.map(([k]) => [k, true])), "Сохранить файл…");
+  const ws = works();
+  // работы: группа → задание
+  const combos = [];
+  for (const w of ws) {
+    const g = w.group || "Без группы", k = setKey(w);
+    let c = combos.find((x) => x.g === g && x.k === k);
+    if (!c) combos.push((c = { g, k, paths: [], done: 0 }));
+    c.paths.push(w.path);
+    if (w.outcome?.status === "done") c.done++;
+  }
+  combos.sort((a, b) => a.g.localeCompare(b.g, "ru") || setShort(a.k).localeCompare(setShort(b.k), "ru"));
+  const jgroups = [...new Set([...groupsList().map((g) => g.name), ...(S.journal?.groups || []).map((g) => g.name)])].sort((a, b) => a.localeCompare(b, "ru"));
+  const m = document.createElement("div");
+  m.className = "modal-veil";
+  const part = (k, t, d, on) => `<label class="cmp"><input type="checkbox" class="cbx" data-part="${k}" ${on ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`;
+  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(680px,100%)">
+    <div class="modal-head"><h2>Экспорт</h2></div>
+    <div class="modal-body" style="display:grid;gap:8px;max-height:70vh;overflow:auto">
+      <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Работы, журнал и результаты — персональные данные: файл шифруется ключом этих данных, на другом компьютере его откроет файл ключа или код восстановления (Настройки → Приватность и шифрование).</p>
+      ${part("session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ, решения «ИИ?» и «нужен взгляд» — чтобы продолжить проверку на другом устройстве", true)}
+      <div class="exp-items" data-for="session">${combos.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllW" checked><span><b>все работы</b> (${ws.length})</span></label></div>
+        ${combos.map((c, i) => `<label class="idea"><input type="checkbox" class="cbx" data-combo="${i}" checked><span>${esc(c.g)} — ${esc(setShort(c.k))}: работ ${c.paths.length}${c.done < c.paths.length ? `, не проверено ${c.paths.length - c.done}` : ""}</span></label>`).join("")}` : `<span class="small muted">Работ нет</span>`}</div>
+      ${part("files", "Файлы работ и заданий", "без них на другом компьютере работы не откроются и не проверятся заново", true)}
+      ${part("journal", "Журнал групп", "оценки, списки групп, варианты, пары, календарь, архив прошлых лет", true)}
+      <div class="exp-items" data-for="journal">${jgroups.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllG" checked><span><b>все группы</b> (${jgroups.length})</span></label></div>
+        ${jgroups.map((g) => `<label class="idea"><input type="checkbox" class="cbx" data-jg="${esc(g)}" checked><span>${esc(g)}</span></label>`).join("")}` : `<span class="small muted">Групп нет</span>`}</div>
+      ${part("results", "Кэш результатов", "повторная проверка без изменений не тратит время (только при выгрузке всех работ)", true)}
+      ${part("settings", "Настройки", "нейросети, правила проверки, критерии, группы", true)}
+      ${part("keys", "Ключи API облачных нейросетей и Moodle", "не включайте, если файл увидят другие", false)}
+      ${part("looks", "Оформление", "стиль, цвета, свои темы и шрифты", true)}
+    </div>
+    <div class="modal-foot"><span class="small muted" id="exSum"></span><span style="flex:1"></span><button class="btn ghost" data-r="0">Отмена</button><button class="btn primary" data-r="1">Сохранить файл…</button></div></div>`;
+  document.body.appendChild(m);
+  requestAnimationFrame(() => m.classList.add("on"));
+  const sync = () => {
+    const on = (k) => $(`[data-part="${k}"]`, m).checked;
+    $$(".exp-items", m).forEach((x) => (x.style.display = on(x.dataset.for) ? "" : "none"));
+    const wsOn = $$("[data-combo]", m).filter((c) => c.checked);
+    const allW = $("#exAllW", m); if (allW) allW.checked = wsOn.length === combos.length;
+    const gOn = $$("[data-jg]", m).filter((c) => c.checked);
+    const allG = $("#exAllG", m); if (allG) allG.checked = gOn.length === jgroups.length;
+    const partialW = wsOn.length < combos.length;
+    const r = $(`[data-part="results"]`, m); r.disabled = partialW; if (partialW) r.checked = false;
+    const nW = wsOn.reduce((a, c) => a + combos[+c.dataset.combo].paths.length, 0);
+    $("#exSum", m).textContent = [on("session") ? `работ: ${nW}` : "", on("journal") ? `групп в журнале: ${gOn.length}` : ""].filter(Boolean).join(" • ");
+  };
+  $("#exAllW", m)?.addEventListener("change", (e) => { $$("[data-combo]", m).forEach((c) => (c.checked = e.target.checked)); sync(); });
+  $("#exAllG", m)?.addEventListener("change", (e) => { $$("[data-jg]", m).forEach((c) => (c.checked = e.target.checked)); sync(); });
+  $$("input", m).forEach((i) => i.addEventListener("change", sync));
+  sync();
+  const parts = await new Promise((resolve) => {
+    $$("[data-r]", m).forEach((b) => (b.onclick = () => {
+      const p = Object.fromEntries($$("[data-part]", m).map((c) => [c.dataset.part, c.checked]));
+      const wsOn = $$("[data-combo]", m).filter((c) => c.checked);
+      if (p.session && wsOn.length < combos.length) p.works = wsOn.flatMap((c) => combos[+c.dataset.combo].paths);
+      const gOn = $$("[data-jg]", m).filter((c) => c.checked).map((c) => c.dataset.jg);
+      if (p.journal && gOn.length < jgroups.length) p.groups = gOn;
+      m.classList.remove("on"); setTimeout(() => m.remove(), 250);
+      resolve(b.dataset.r === "1" ? p : null);
+    }));
+  });
   if (!parts) return;
+  if (parts.session && parts.works && !parts.works.length) { toast("Не выбрано ни одной работы", "err"); return; }
   const path = await pickSave(`Проверка_заданий_${new Date().toISOString().slice(0, 10)}.proverka`, "proverka");
   if (!path) return;
   try {
     const r = await api("export_all", { path, parts });
-    toast(`Сохранено: ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ`, "ok", { label: "Показать", run: () => api("open_path", { path: r.path, select: true }) });
+    toast(`Сохранено: ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${r.code ? " — зашифровано ключом этих данных" : ""}`, "ok", { label: "Показать", run: () => api("open_path", { path: r.path, select: true }) });
   } catch (e) { toast(String(e), "err"); }
+}
+
+/** Файл переноса зашифрован другим ключом: файл ключа того компьютера или код. */
+function askPackKey(msg) {
+  return new Promise((resolve) => {
+    const md = simpleModal("Файл переноса зашифрован", `<p style="margin-top:0">${esc(String(msg).replace(/^PACK_CODE:?\s*/, "") || "Файл зашифрован ключом другого компьютера.")}</p>
+      <div class="section-actions"><button class="btn primary" id="pkFile">Выбрать файл ключа…</button></div>
+      <label class="field" style="margin-top:12px"><span>…или код восстановления того компьютера</span><input class="input" id="pkCode" placeholder="XXXX-XXXX-XXXX-…" autocomplete="off" spellcheck="false"></label>`,
+      { width: 540, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn" id="pkGo">Открыть кодом</button>` });
+    let done = false;
+    const fin = (v) => { done = true; md.close(); resolve(v); };
+    $("#pkFile", md.el).onclick = async () => { const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" }); if (f[0]) fin({ key_file: f[0] }); };
+    $("#pkGo", md.el).onclick = () => { const c = $("#pkCode", md.el).value.trim(); if (c) fin({ code: c }); };
+    $("[data-close2]", md.el).onclick = () => fin(null);
+    new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
+  });
 }
 async function openImport() {
   const picked = await pickFiles({ multiple: false, title: "Файл экспорта", only: [{ name: "Экспорт «Проверки заданий»", extensions: ["proverka", "zip"] }] });
   if (!picked.length) return;
-  let man;
-  try { man = await api("import_inspect", { path: picked[0] }); } catch (e) { toast(String(e), "err"); return; }
+  let man, key = {};
+  for (;;) {
+    try { man = await api("import_inspect", { path: picked[0], ...key }); break; } catch (e) {
+      if (!String(e).includes("PACK_CODE")) { toast(String(e), "err"); return; }
+      const k = await askPackKey(e);
+      if (!k) return;
+      key = k;
+    }
+  }
   const has = man.parts || {};
   const c = man.counts || {};
   const when = man.created ? new Date(man.created * 1000).toLocaleString("ru-RU") : "";
-  const parts = await partsModal("Импорт", `Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}. Отмеченное заменит текущее; «Отменить» вернёт как было.`, { settings: !!has.settings, session: !!has.session, journal: !!has.journal, results: !!has.results, looks: !!has.looks }, "Загрузить");
+  const parts = await partsModal("Импорт", `Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}${has.partial ? " (выгружена часть работ или групп)" : ""}. «Отменить» вернёт как было.`, { settings: !!has.settings, session: !!has.session, journal: !!has.journal, results: !!has.results, looks: !!has.looks, merge: true }, "Загрузить");
   if (!parts) return;
   try {
-    S.state = await api("import_all", { path: picked[0], parts });
+    S.state = await api("import_all", { path: picked[0], parts, ...key });
     S.journal = null;
     applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
     updateRail(); go(S.view);
@@ -6277,6 +6444,85 @@ function bindPerf(box) {
   $$("#pfMore input, #pfMore select", box).forEach((x) => (x.onchange = () => save(read())));
 }
 
+// ---------------------------------------------------------------- шифрование данных (152-ФЗ)
+async function renderVault(box) {
+  if (!box) return;
+  let v;
+  try { v = await api("vault_status"); } catch (e) { box.innerHTML = `<h3>Приватность и шифрование</h3><p class="small muted">${esc(String(e))}</p>`; return; }
+  const file = v.mode === "file";
+  box.innerHTML = `<h3>Приватность и шифрование</h3>
+    ${v.locked ? `<div class="ev"><span class="w strong"></span><div><b>Данные зашифрованы и не открыты.</b> Работы, журнал и результаты не видны, пока вы не откроете их файлом ключа или кодом восстановления.</div></div><button class="btn primary sm" id="vUnlock" style="justify-self:start">Открыть данные…</button>` : `
+    <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (ChaCha20-Poly1305): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
+    <label class="field"><span>Где хранится ключ</span><select class="select input" id="vMode" style="width:auto">
+      <option value="account" ${!file ? "selected" : ""}>под учётной записью Windows + файл ключа для восстановления</option>
+      <option value="file" ${file ? "selected" : ""}>только в файле ключа (например, на флешке): без него ничего не открыть</option></select></label>
+    <p class="small muted" style="margin:0">${file ? "Приложение ищет файл ключа там, куда вы его сохранили, и в корне каждой флешки. Нет файла — данные не открываются (работы, журнал не видны), пока вы не вставите флешку или не укажете файл." : "Ключ открывается сам, только когда вы вошли в Windows под своей учётной записью. Другой пользователь, другой компьютер или переустановленная Windows без файла ключа или кода восстановления данные не откроют."}</p>
+    <div class="ev"><span class="w ${v.key_file_ok ? "ok" : "medium"}"></span><div>Файл ключа: ${v.key_file ? `<a href="#" id="vKeyShow">${esc(v.key_file)}</a>${v.key_file_ok ? "" : " — <b>не найден</b>"}` : "<b>ещё не сохранён</b>"}. Им открываются данные на новом компьютере, резервные копии и файлы переноса. Храните его отдельно от компьютера (флешка, сейф) и никому не передавайте.</div></div>
+    <div class="section-actions"><button class="btn sm" id="vSave">${ICON.down}Сохранить файл ключа…</button><button class="btn sm ghost" id="vCode">Показать код восстановления</button></div>`}`;
+  $("#vUnlock", box)?.addEventListener("click", () => openVaultUnlock());
+  $("#vNow", box)?.addEventListener("click", async () => { const r = await api("vault_encrypt_now"); toast(`Зашифровано файлов: ${r.encrypted}`, "ok"); renderVault(box); });
+  $("#vKeyShow", box)?.addEventListener("click", (e) => { e.preventDefault(); api("open_path", { path: v.key_file, select: true }); });
+  $("#vSave", box)?.addEventListener("click", async () => {
+    const path = await pickSave(v.key_file_name, "pvkey");
+    if (!path) return;
+    try { await api("vault_save_key", { path }); toast("Файл ключа сохранён. Уберите его в надёжное место (флешка, сейф)", "ok"); renderVault(box); } catch (e) { toast(String(e), "err"); }
+  });
+  $("#vCode", box)?.addEventListener("click", async () => {
+    try {
+      const r = await api("vault_code");
+      const md = simpleModal("Код восстановления", `<p class="small" style="margin-top:0">Этот код заменяет файл ключа: им открываются данные на новом компьютере. Запишите его и храните отдельно от компьютера. Кто знает код — может прочитать данные.</p><div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(r.code)}</div>`, { width: 560, foot: `<span style="flex:1"></span><button class="btn" id="vcCopy">Копировать</button><button class="btn primary" data-close2>Готово</button>` });
+      $("#vcCopy", md.el).onclick = () => copyText(r.code);
+      $("[data-close2]", md.el).onclick = () => md.close();
+    } catch (e) { toast(String(e), "err"); }
+  });
+  $("#vMode", box)?.addEventListener("change", async (e) => {
+    const mode = e.target.value;
+    try {
+      if (mode === "file") {
+        if (!(await askConfirm("Ключ будет храниться только в файле. Без этого файла (или кода восстановления) приложение не откроет работы, журнал и результаты — даже на этом компьютере. Сохраните файл на флешку и держите её при себе.\n\nВыбрать, куда сохранить файл ключа?", { ok: "Выбрать место" }))) { e.target.value = "account"; return; }
+        const path = await pickSave(v.key_file_name, "pvkey");
+        if (!path) { e.target.value = "account"; return; }
+        await api("vault_mode", { mode, path });
+        toast("Теперь данные открываются только файлом ключа", "ok");
+      } else {
+        await api("vault_mode", { mode });
+        toast("Ключ снова защищён учётной записью Windows", "ok");
+      }
+    } catch (err) { toast(String(err), "err"); }
+    renderVault(box);
+  });
+}
+
+/** Окно «Открыть данные»: файл ключа или код восстановления. */
+function openVaultUnlock() {
+  const md = simpleModal("Данные зашифрованы", `<p style="margin-top:0">Работы, журнал и результаты проверки на этом компьютере зашифрованы, а ключ не открылся: другой компьютер или пользователь Windows, переустановленная Windows или выбран режим «только по файлу ключа», а флешки с ключом нет.</p>
+    <p class="small muted">Откройте данные файлом ключа («${esc("Проверка заданий — ключ шифрования.pvkey")}») или кодом восстановления. Пока данные не открыты, приложение их не меняет и не удаляет.</p>
+    <div class="section-actions"><button class="btn primary" id="vuFile">Выбрать файл ключа…</button></div>
+    <label class="field" style="margin-top:12px"><span>…или код восстановления</span><input class="input" id="vuCode" placeholder="XXXX-XXXX-XXXX-…" autocomplete="off" spellcheck="false"></label>`,
+    { width: 560, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Позже</button><button class="btn" id="vuGo">Открыть кодом</button>` });
+  const done = async (payload) => {
+    try {
+      S.state = await api("vault_unlock", payload);
+      S.journal = null;
+      md.close(); updateRail(); go(S.view); toast("Данные открыты", "ok");
+    } catch (e) { toast(String(e), "err"); }
+  };
+  $("#vuFile", md.el).onclick = async () => {
+    const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" });
+    if (f[0]) done({ key_file: f[0] });
+  };
+  $("#vuGo", md.el).onclick = () => { const c = $("#vuCode", md.el).value.trim(); if (c) done({ code: c }); else $("#vuCode", md.el).focus(); };
+  $("[data-close2]", md.el).onclick = () => md.close();
+}
+
+/** Первый запуск с шифрованием: напомнить убрать файл ключа в надёжное место. */
+async function vaultFirstHint() {
+  let v;
+  try { v = await api("vault_status"); } catch (_) { return; }
+  if (!v.on || v.shown) return;
+  toast(v.key_file ? `Данные шифруются. Файл ключа сохранён в «Документы» — скопируйте его на флешку` : "Данные шифруются. Сохраните файл ключа на флешку", "ok", { label: "Настройки", run: () => openSettings() });
+}
+
 // ---------------------------------------------------------------- настройки приложения
 async function openSettings() {
   const st = settings();
@@ -6289,6 +6535,7 @@ async function openSettings() {
   openDrawer(`
     <h2>Настройки</h2>
     <div class="set-sec" id="sPerf">${perfHtml2()}</div>
+    <div class="set-sec" id="sVault"><h3>Приватность и шифрование</h3><p class="small muted">Загрузка…</p></div>
     <div class="set-sec"><h3>Внешний вид</h3>
       <button class="btn sm" id="sLook" style="justify-self:start">Темы и шрифты…</button>
       ${sw("sAnim", st.animations !== false, "Анимации", "Плавные переходы, оценки красной ручкой, штамп «Проверено».")}
@@ -6350,6 +6597,7 @@ async function openSettings() {
     </div>`);
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
   bindPerf($("#sPerf"));
+  renderVault($("#sVault"));
   $("#sAnim").onchange = async (e) => { document.body.classList.toggle("no-anim", !e.target.checked); await saveSettings({ animations: e.target.checked }); };
   $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
   $("#sVol").oninput = (e) => { S.volPreview = +e.target.value; };
@@ -6473,6 +6721,9 @@ window.addEventListener("resize", moveRibbon);
   const first = !st.tasks.length ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
   go(first);
   extractPdfs();
+  // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
+  if (st.vault_locked) setTimeout(() => openVaultUnlock(), 400);
+  else if (!st.vault_shown && TAURI) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
   api("app_info").then((info) => {
     const b = info.build || "";

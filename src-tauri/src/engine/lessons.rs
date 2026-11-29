@@ -73,7 +73,7 @@ fn similarity(a: &[u32], b: &[u32]) -> f64 {
 }
 
 pub fn lessons_load(dir: &Path) -> Vec<Lesson> {
-    let Ok(t) = std::fs::read_to_string(lessons_path(dir)) else { return Vec::new() };
+    let Ok(t) = super::vault::read_to_string(lessons_path(dir)) else { return Vec::new() };
     let Ok(j) = json::parse(&t) else { return Vec::new() };
     j.as_arr()
         .iter()
@@ -107,7 +107,7 @@ fn lessons_save(dir: &Path, all: &[Lesson]) {
                 .with("date", r.date)
         })
         .collect();
-    let _ = std::fs::write(lessons_path(dir), Json::Arr(arr).to_string());
+    let _ = super::vault::write(lessons_path(dir), Json::Arr(arr).to_string());
 }
 
 /// Запомнить правку (та же работа — заменить). Хранится не больше 2000 последних.
@@ -226,7 +226,7 @@ fn remarks_path(dir: &Path) -> PathBuf {
 }
 
 pub fn remarks_load(dir: &Path) -> Vec<Remark> {
-    let Ok(t) = std::fs::read_to_string(remarks_path(dir)) else { return Vec::new() };
+    let Ok(t) = super::vault::read_to_string(remarks_path(dir)) else { return Vec::new() };
     let Ok(j) = json::parse(&t) else { return Vec::new() };
     j.as_arr()
         .iter()
@@ -246,7 +246,7 @@ fn remarks_save(dir: &Path, all: &[Remark]) {
         .iter()
         .map(|r| Json::obj().with("text", r.text.as_str()).with("count", r.count).with("pinned", r.pinned).with("codes", r.codes.clone()).with("last", r.last))
         .collect();
-    let _ = std::fs::write(remarks_path(dir), Json::Arr(arr).to_string());
+    let _ = super::vault::write(remarks_path(dir), Json::Arr(arr).to_string());
 }
 
 fn norm(s: &str) -> String {

@@ -15,6 +15,8 @@ pub mod history;
 pub mod imgfit;
 pub mod lessons;
 pub mod meta;
+pub mod crypto;
+pub mod vault;
 pub mod perf;
 pub mod http;
 pub mod journal;

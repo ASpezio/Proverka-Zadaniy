@@ -326,6 +326,8 @@ fn main() {
             // серверы llama.cpp, запущенные приложением, не должны остаться висеть
             if let tauri::RunEvent::Exit = ev {
                 engine::llamacpp::stop_all();
+                // расшифрованные копии файлов, открытые в Word, не должны оставаться на диске
+                engine::vault::clean_temp();
             }
         });
 }

@@ -73,7 +73,7 @@ pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::write(&out, bytes).is_ok() {
+        if super::vault::write(&out, bytes).is_ok() {
             n += 1;
             // время сдачи из архива: по нему видно, кто сдал работу первым
             let t = z.mtime(name);
