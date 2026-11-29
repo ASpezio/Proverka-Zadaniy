@@ -2194,6 +2194,56 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""))?;
             Ok(core.state_json().with("task_path", tp).with("key_path", kp))
         }
+        "work_task" => {
+            // условие варианта, который решал студент, и ответы к нему — для карточки работы
+            let id = p.get("id").str_or("");
+            let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+            let w = ws.works.iter().find(|w| w.id == id).ok_or("работа не найдена")?;
+            let set = core.set_for_work(&ws, w).ok_or("для этой работы не найдено задание")?;
+            let scan = core.scan(&ws, w);
+            let vid = scan.variant_used.clone().or(scan.variant_shown()).filter(|v| set.variants.contains_key(v.as_str()));
+            let many = set.variants.len() > 1;
+            let (task, key) = match vid.as_deref().and_then(|v| set.variants.get(v)).or_else(|| if many { None } else { set.variants.values().next() }) {
+                Some(v) => (v.task_visible.trim().to_string(), v.key.trim().to_string()),
+                None => {
+                    // вариант не определён — все варианты подряд
+                    let (mut t, mut k) = (String::new(), String::new());
+                    for (id, v) in &set.variants {
+                        t.push_str(&format!("=== Вариант {} ===\n{}\n\n", id, v.task_visible.trim()));
+                        if !v.key.trim().is_empty() {
+                            k.push_str(&format!("=== Вариант {} ===\n{}\n\n", id, v.key.trim()));
+                        }
+                    }
+                    (t.trim().to_string(), k.trim().to_string())
+                }
+            };
+            let general = set.general_key.trim().to_string();
+            // файлы набора: условие и ответы; файл отдельного варианта — только этого варианта
+            let files = |kind: super::assign::DocKind| -> Json {
+                Json::Arr(
+                    ws.tasks
+                        .iter()
+                        .filter(|t| set.files.contains(&t.name) && t.kind == kind)
+                        .filter(|t| match (super::text::find_variant(&t.name), vid.as_deref()) {
+                            (Some(fv), Some(v)) => fv == v,
+                            _ => true,
+                        })
+                        .map(|t| Json::obj().with("name", t.name.as_str()).with("path", t.path.as_str()))
+                        .collect(),
+                )
+            };
+            Ok(Json::obj()
+                .with("code", set.code.as_str())
+                .with("title", set.title.as_str())
+                .with("variant", vid.clone())
+                .with("variants", set.variants.len())
+                .with("task", task)
+                .with("key", key)
+                .with("general_key", general)
+                .with("hidden", vid.as_deref().and_then(|v| set.variants.get(v)).map(|v| v.hidden.len()).unwrap_or(0))
+                .with("task_files", files(super::assign::DocKind::Task))
+                .with("key_files", files(super::assign::DocKind::Key)))
+        }
         "set_text" => {
             // условие и ответы набора одним текстом (для «Нет ответов» и генератора)
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());

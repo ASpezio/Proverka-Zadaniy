@@ -1976,6 +1976,26 @@ function itemText(x) {
 }
 const textItems = (a) => (Array.isArray(a) ? a : a ? [a] : []).map(itemText).filter(Boolean);
 
+/** Условие варианта, который решал студент, или ответы к нему. */
+async function openWorkTask(id, which) {
+  let t;
+  try { t = await api("work_task", { id }); } catch (e) { toast(String(e), "err"); return; }
+  const vtxt = t.variant && t.variant !== "*" ? `вариант ${t.variant}` : t.variants > 1 ? "вариант не определён — показаны все" : "";
+  const files = which === "key" ? t.key_files : t.task_files;
+  const body = which === "key" ? [t.key, t.general_key && (t.general_key.length > 60 || t.general_key.includes("\n")) ? `=== Общее для всех вариантов ===\n${t.general_key}` : ""].filter(Boolean).join("\n\n") : t.task;
+  const md = simpleModal(`${which === "key" ? "Ответы" : "Условие"}: ${t.code}${vtxt ? ` — ${vtxt}` : ""}`, `
+    ${t.title && t.title !== t.code && !(body || "").trim().startsWith(t.title) ? `<div class="small muted" style="margin:-4px 0 8px">${esc(t.title)}</div>` : ""}
+    ${which === "task" && t.hidden ? `<div class="small muted" style="margin-bottom:8px">Скрытых ловушек в этом варианте: ${t.hidden} (в тексте ниже их нет — только то, что видит студент).</div>` : ""}
+    <div class="wt-text">${body ? esc(body) : `<span class="muted">${which === "key" ? "Ответов к этому варианту нет." : "Текст условия пустой (возможно, задание — скан или фото)."}</span>`}</div>
+    ${files?.length ? `<div class="link-list" style="margin-top:10px">${files.map((f) => `<div class="link-row"><a href="#" data-op="${esc(f.path)}" title="Открыть файл в программе">${esc(f.name)}</a> <a href="#" class="small muted" data-op="${esc(f.path)}" data-sel="1">в папке</a></div>`).join("")}</div>` : ""}`,
+    { width: 720, foot: `<span style="flex:1"></span>${which === "task" && (t.key || t.general_key) ? `<button class="btn ghost" id="wtOther">Ответы</button>` : which === "key" ? `<button class="btn ghost" id="wtOther">Условие</button>` : ""}<button class="btn" id="wtCopy">Копировать</button><button class="btn primary" data-close2>Закрыть</button>` });
+  $$("[data-op]", md.el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.op, select: a.dataset.sel === "1" }); }));
+  $("#wtCopy", md.el).onclick = () => copyText(body);
+  $("[data-close2]", md.el).onclick = () => md.close();
+  const other = $("#wtOther", md.el);
+  if (other) other.onclick = () => { md.close(); openWorkTask(id, which === "key" ? "task" : "key"); };
+}
+
 async function openWork(id) {
   const w = await api("work", { id });
   const o = w.outcome;
@@ -1990,6 +2010,7 @@ async function openWork(id) {
   openDrawer(`
     <h2>${esc(w.student_in_roster ? w.student : w.name)}</h2>
     <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • вариант ${w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан"} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${esc(w.path)}</div>
+    ${w.assignment_id ? `<div class="wd-task section-actions" style="margin:-8px 0 14px"><button class="btn ghost sm lock-ok" data-wtask="task" title="Условие задания, которое решал студент">Условие${w.variant || w.variant_checked ? ` варианта ${esc(w.variant || w.variant_checked)}` : ""} (${esc(w.assignment)})</button>${w.assignment_has_key ? `<button class="btn ghost sm lock-ok" data-wtask="key" title="Ответы к этому варианту">Ответы${w.variant || w.variant_checked ? ` к варианту ${esc(w.variant || w.variant_checked)}` : ""}</button>` : ""}</div>` : ""}
     ${o.checked_at || o.tokens_in || o.tokens_out ? `<div class="muted small" style="margin:-10px 0 16px">${o.checked_at && (o.status === "done" || o.override_grade != null) ? `Проверено: <b>${esc(fmtWhen(o.checked_at))}</b>` : ""}${o.model ? ` • модель ${esc(o.model)}` : ""}${o.duration_ms ? ` • ${(o.duration_ms / 1000).toFixed(0)} с` : ""}${o.tokens_in || o.tokens_out ? ` • токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}${o.from_cache ? ` • <span title="Работа, задание и модель не менялись — нейросеть не вызывалась">результат прошлой проверки (${esc(fmtWhen(o.from_cache))})</span>` : ""}${o.status === "done" && !S.run.running ? ` <button class="btn ghost sm lock-ok" id="wdFresh" title="Проверить нейросетью ещё раз, не беря сохранённый результат">Проверить заново</button>` : ""}</div>` : ""}
     <div style="display:flex;gap:18px;align-items:center;margin-bottom:8px">
       ${gradeSvg(o.final_grade, "d" + id)}
@@ -2024,9 +2045,9 @@ async function openWork(id) {
     ${w.file_meta?.length ? `<h3 class="sec">Свойства файла</h3>
       <div class="small muted" style="margin-bottom:6px">Прочитаны из самого файла: автор, кто последним изменял, в какой программе создан, сколько минут правился, примечания. Нейросеть их тоже видит.</div>
       ${w.file_meta.map((x) => `<div class="ev"><span class="w ${/python-docx|openpyxl|python-pptx|xlsxwriter|generated by|chatgpt|openai|gemini|deepseek|gigachat/i.test(x) ? "medium" : "ok"}"></span><div>${esc(x)}</div></div>`).join("")}` : ""}
-    ${w.source_paths?.length ? `<h3 class="sec">Файлы работы <span class="count">${w.source_paths.length + 1}</span></h3>
-      <div class="small muted" style="margin-bottom:8px">Нейросеть проверяет все файлы вместе: их текст идёт подряд, каждый под заголовком «=== Файл … ===».</div>
-      <div class="link-list">${[w.path, ...w.source_paths].map((p, k) => `<div class="link-row"><a href="#" data-open-path="${esc(p)}" title="Открыть файл">${esc(p.split(/[\\/]/).pop())}</a>${k === 0 ? ` <span class="small muted">— главный</span>` : ""}</div>`).join("")}</div>` : ""}
+    <h3 class="sec">Файлы работы <span class="count">${(w.source_paths || []).length + 1}</span></h3>
+      ${w.source_paths?.length ? `<div class="small muted" style="margin-bottom:8px">Нейросеть проверяет все файлы вместе: их текст идёт подряд, каждый под заголовком «=== Файл … ===».</div>` : ""}
+      <div class="link-list">${[w.path, ...(w.source_paths || [])].map((p, k) => `<div class="link-row"><a href="#" data-open-path="${esc(p)}" title="Открыть файл в программе">${esc(p.split(/[\\/]/).pop())}</a>${k === 0 && w.source_paths?.length ? ` <span class="small muted">— главный</span>` : ""} <a href="#" class="small muted" data-open-path="${esc(p)}" data-select="1" title="Открыть папку с этим файлом">в папке</a></div>`).join("")}</div>
     ${w.links?.length ? `<h3 class="sec">Ссылки в работе <span class="count">${w.links.length}</span></h3>
       ${!settings().links?.enabled ? `<div class="small muted" style="margin-bottom:8px">Нейросеть их не открывает. Чтобы открывала, включите «Открывать ссылки из работ» на шаге «Проверка» и проверьте работу заново.</div>` : ""}
       <div class="link-list">${w.links.map((u) => {
@@ -2088,7 +2109,8 @@ async function openWork(id) {
   };
   $("#recheck").onclick = () => { closeDrawer(); startCheck([id]); };
   $("#openFile").onclick = () => api("open_path", { path: w.path });
-  $$("[data-open-path]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.openPath }); }));
+  $$("[data-open-path]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.openPath, select: a.dataset.select === "1" }); }));
+  $$("[data-wtask]").forEach((b) => (b.onclick = () => openWorkTask(id, b.dataset.wtask)));
   $$("[data-url]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_url", { url: a.dataset.url }).catch((x) => toast(String(x), "err")); }));
   // миниатюры фото и страниц скана
   (async () => {

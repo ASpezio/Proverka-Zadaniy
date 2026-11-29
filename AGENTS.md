@@ -138,6 +138,10 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.5.4
+* API `work_task {id}` → `{code, title, variant, variants, task, key, general_key, hidden, task_files, key_files}`: вариант — `scan.variant_used` / `variant_shown()`; без варианта — все варианты с заголовками «=== Вариант N ===»; файлы — `ws.tasks` набора по `DocKind`, файл отдельного варианта (`text::find_variant(name)`) — только своего. В JSON работы — `assignment_has_key`.
+* UI: `openWorkTask(id, "task"|"key")`, кнопки `[data-wtask]` в карточке; «Файлы работы» — всегда (и для одного файла), ссылки «в папке» (`open_path {select:true}`).
+
 ### Версия 1.5.3
 * `meta.rs` (новый): `FileMeta` из `docProps/core.xml`, `app.xml`, `custom.xml`, примечаний (`word/comments.xml`, `xl/comments*.xml`, `ppt/comments/*`); `read(path)` с кэшем по mtime+размеру; `generator()` — `GENERATORS` (библиотеки и нейросети) + отпечаток шаблона python-docx (`created` 2013-12-23T23:15); `edited_after` — потом сохранён человеком в офисной программе; `summary()` — строка для отчёта и запроса.
 * `detect::placeholders(visible, task_all)` — заготовки «[Вставьте скриншот]» и т. п. (`PH_START`, `PH_LINE`; круглые скобки и «» — только явные призывы; «[Скриншот 1]» без призыва — подпись, пропуск; есть в условии любого варианта — пропуск). Evidence `kind: placeholder`.

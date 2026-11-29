@@ -2641,6 +2641,7 @@ impl Core {
             .with("assignment", set.map(|s| s.code.clone()))
             .with("assignment_id", set.map(|s| s.id.clone()))
             .with("assignment_scope", set.map(|s| s.scope.clone()))
+            .with("assignment_has_key", set.map(|s| s.has_key()).unwrap_or(false))
             .with("program", self.program_of(&w.group))
             .with("assignment_foreign", set.map(|s| w.assignment.is_none() && !self.set_fits(s, &w.group, &self.program_of(&w.group))).unwrap_or(false))
             .with("assignment_manual", w.assignment.clone())
