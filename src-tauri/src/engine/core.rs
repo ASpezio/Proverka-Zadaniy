@@ -10,7 +10,7 @@ use super::journal::{Entry, Journal};
 use super::json::{self, Json};
 use super::settings;
 use super::text;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3037,6 +3037,12 @@ impl Core {
 
     /// Записывает текущие оценки в журнал группы. Возвращает число записей.
     pub fn journal_add_current(&self) -> usize {
+        self.journal_add_scoped("", "")
+    }
+
+    /// Записывает в журнал оценки только части работ: `group` — группа или направление
+    /// («» — все), `set` — задание (id набора, «__none» — без задания, «» — любое).
+    pub fn journal_add_scoped(&self, group: &str, set: &str) -> usize {
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = Vec::new();
         let mut topics: Vec<(String, String, String, String)> = Vec::new();
@@ -3045,6 +3051,13 @@ impl Core {
         let arch_on = self.settings().get("archive").get("enabled").bool_or(true);
         let task_sh: HashSet<u64> = ws.sets.iter().flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).flat_map(|t| detect::shingle_set(&t)).collect();
         for w in &ws.works {
+            let no_group = group == "Без группы" && w.group.trim().is_empty();
+            if !group.is_empty() && !no_group && w.group != group && self.program_of(&w.group) != group {
+                continue;
+            }
+            if !super::report::set_matches(self, &ws, w, set) {
+                continue;
+            }
             let Some(o) = ws.outcomes.get(&w.id) else { continue };
             let Some(g) = o.final_grade() else { continue };
             let set = self.set_for_work(&ws, w);
@@ -3093,6 +3106,11 @@ impl Core {
                 });
             }
         }
+        // сроки сдачи (Moodle, «Срок сдачи…») — в календарь журнала, если там ещё пусто
+        let picked: Vec<String> = ws.works.iter().filter(|w| (group.is_empty() || w.group == group || self.program_of(&w.group) == group || (group == "Без группы" && w.group.trim().is_empty())) && super::report::set_matches(self, &ws, w, set)).map(|w| w.id.clone()).collect();
+        if !picked.is_empty() {
+            self.deadlines_to_journal(&ws, &picked, false);
+        }
         drop(ws);
         super::history::cal_add(&self.data_dir, cal);
         let added = super::history::arc_add(&self.data_dir, arc);
@@ -3109,6 +3127,39 @@ impl Core {
             j.touch_topic(&g, &c, "", &t, &sub);
         }
         j.save();
+        n
+    }
+
+    /// Сроки сдачи работ — в календарь журнала группы (срок темы «группа + задание»).
+    /// `ids` — только эти работы (пусто — все); `overwrite` — заменить уже указанный в
+    /// журнале срок (преподаватель только что задал срок), иначе — только пустой.
+    pub fn deadlines_to_journal(&self, ws: &Workspace, ids: &[String], overwrite: bool) -> usize {
+        let tz = super::report::TZ_MIN.load(Ordering::Relaxed) * 60;
+        // группа + задание → самый частый срок у её работ
+        let mut by: BTreeMap<(String, String), BTreeMap<u64, usize>> = BTreeMap::new();
+        for w in ws.works.iter().filter(|w| w.deadline > 0 && (ids.is_empty() || ids.contains(&w.id))) {
+            let Some(set) = self.set_for_work(ws, w) else { continue };
+            let g = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
+            *by.entry((g, set.code.clone())).or_default().entry(w.deadline).or_default() += 1;
+        }
+        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
+        for ((g, code), m) in by {
+            let Some((&dl, _)) = m.iter().max_by_key(|(_, c)| **c) else { continue };
+            let loc = dl as i64 + tz;
+            let s = format!("{}T{:02}:{:02}", ymd(loc), loc.rem_euclid(86400) / 3600, loc.rem_euclid(3600) / 60);
+            let mut t = j.topic(&g, &code);
+            if t.deadline == s || (!t.deadline.is_empty() && !overwrite) {
+                continue;
+            }
+            t.deadline = s;
+            j.ensure_group(&g);
+            j.set_topic(&g, &code, t);
+            n += 1;
+        }
+        if n > 0 {
+            j.save();
+        }
         n
     }
 

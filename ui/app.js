@@ -3865,7 +3865,7 @@ VIEWS.report = async (v) => {
       <button class="btn" data-exp="xlsx">${ICON.down}Excel</button>
       <button class="btn" data-exp="csv">${ICON.down}CSV</button>
       <button class="btn" id="fbAll">${ICON.down}Отзывы всем</button>
-      <button class="btn" id="toJournal">В журнал группы</button>
+      <button class="btn" id="toJournal" title="Записать оценки в журнал группы — только работы, выбранные в «Ведомость для»">${(() => { const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup; const k = S.filters.rSet || ""; return g || k ? `В журнал: ${esc([g, k ? setShort(k) : ""].filter(Boolean).join(", "))}` : "В журнал группы"; })()}</button>
       <button class="btn" id="toMoodle" title="Заполнить таблицу оценок Moodle">Оценки в Moodle</button>
       <button class="btn" id="anBtn" title="Какие задания решают неверно, где больше ИИ, частые ошибки">Аналитика</button>
       <button class="btn" id="defBtn" title="Кого вызвать на устную защиту: признаки ИИ, списывание, совпадения с архивом — с вопросами">План защиты</button>
@@ -3928,8 +3928,12 @@ VIEWS.report = async (v) => {
   $("#anBtn").onclick = () => openAnalytics();
   $("#defBtn").onclick = () => exportDefensePlan(S.filters.rGroup === "all" ? "" : S.filters.rGroup);
   $("#toJournal").onclick = async () => {
-    const r = await api("journal_add");
-    toast(`Записано в журнал: ${r.added}`, "ok", { label: "Открыть журнал", run: () => go("journal") });
+    // только то, что выбрано в «Ведомость для»: группа (или направление) и задание
+    const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
+    const k = S.filters.rSet || "";
+    const what = [g ? `группа ${g}` : "", k ? setShort(k) : ""].filter(Boolean).join(", ");
+    const r = await api("journal_add", { only_group: g, only_set: k });
+    toast(`Записано в журнал${what ? ` (${what})` : ""}: ${r.added}`, "ok", { label: "Открыть журнал", run: () => { if (g && groupsList().some((x) => x.name === g)) S.jGroup = g; go("journal"); } });
   };
   const rg = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
   const rep = await api("report_preview", { group: rg, set: S.filters.rSet || "" });
@@ -4495,7 +4499,19 @@ VIEWS.journal = async (v) => {
   $("#jMoodle").onclick = () => openMoodleJournal();
   $("#jCal").onclick = () => openCalendar();
   $("#jAn").onclick = () => openJournalAnalytics();
-  $("#jAdd").onclick = async () => { const r = await loadJournal("journal_add"); toast(`Записано оценок: ${r.added}`); SND.play("add"); renderJournal(); };
+  $("#jAdd").onclick = async () => {
+    // проверенные работы нескольких групп — спросить, писать ли только открытую
+    const gs = [...new Set(works().filter((w) => w.outcome.final_grade != null).map((w) => w.group || "Без группы"))];
+    let only = "";
+    if (gs.length > 1) {
+      const cur = S.jGroup && gs.includes(S.jGroup) ? S.jGroup : "";
+      const how = await askChoice("Какие оценки записать в журнал?", [...(cur ? [[cur, `Только группу ${cur}`]] : []), ...gs.filter((x) => x !== cur).map((x) => [x, `Только группу ${x}`]), ["__all", `Все группы (${gs.join(", ")})`]]);
+      if (!how) return;
+      only = how === "__all" ? "" : how;
+    }
+    const r = await loadJournal("journal_add", { only_group: only });
+    toast(`Записано оценок${only ? ` (${only})` : ""}: ${r.added}`); SND.play("add"); renderJournal();
+  };
   $$("[data-jexp]", v).forEach((b) => (b.onclick = () => exportJournal(b.dataset.jexp)));
   await loadJournal();
   renderJournal();

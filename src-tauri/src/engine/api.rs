@@ -1285,6 +1285,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                     }
                 }
+                // срок, указанный при импорте, — и в календарь журнала группы
+                if p.get("deadline").f64_or(0.0) > 0.0 {
+                    let ids: Vec<String> = ws.works.iter().filter(|w| subs.iter().any(|s| s.main == w.path)).map(|w| w.id.clone()).collect();
+                    core.deadlines_to_journal(&ws, &ids, true);
+                }
             }
             // студентов — в список группы (журнал), если их там ещё нет
             if p.get("roster").bool_or(true) {
@@ -1853,7 +1858,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "journal" => Ok(journal_view(core, &p)),
 
         "journal_add" => {
-            let n = core.journal_add_current();
+            // only_group / only_set — записать только выбранную в ведомости группу и задание
+            let n = core.journal_add_scoped(&p.get("only_group").str_or(""), &p.get("only_set").str_or(""));
             Ok(journal_view(core, &p).with("added", n))
         }
 
@@ -2163,6 +2169,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 for w in ws.works.iter_mut().filter(|w| ids.contains(&w.id)) {
                     w.deadline = at;
+                }
+                // и в календарь журнала группы: срок темы «группа + задание»
+                if at > 0 {
+                    core.deadlines_to_journal(&ws, &ids, true);
                 }
             }
             for id in &ids {
