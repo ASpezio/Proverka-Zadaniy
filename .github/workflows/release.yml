@@ -116,9 +116,29 @@ jobs:
         continue-on-error: true
         timeout-minutes: 10
         run: |
-          $nsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-          if (-not $nsis) { $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
-          if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress | Out-Null; $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          # makensis: в PATH, в Program Files или в пакетах choco; нет — ставим
+          function Find-Nsis {
+            $c = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+            if ($c) { return $c }
+            foreach ($d in @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS", "C:\ProgramData\chocolatey\bin", "C:\ProgramData\chocolatey\lib")) {
+              if (Test-Path $d) {
+                $f = Get-ChildItem $d -Recurse -Filter makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($f) { return $f.FullName }
+              }
+            }
+            return $null
+          }
+          $nsis = Find-Nsis
+          if (-not $nsis) {
+            choco install nsis -y --no-progress
+            $nsis = Find-Nsis
+          }
+          if (-not $nsis) {
+            winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
+            $nsis = Find-Nsis
+          }
+          if (-not $nsis) { throw "NSIS (makensis) не найден и не установился" }
+          Write-Host "makensis: $nsis"
           & $nsis /V2 "/DVERSION=$env:VERSION" tools/setup.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis завершился с ошибкой $LASTEXITCODE" }
           if ($env:SIGN_PFX_BASE64) {
@@ -171,3 +191,15 @@ jobs:
             dist/Proverka-Setup.exe
           generate_release_notes: true
           fail_on_unmatched_files: false
+
+      # релиз этой версии уже есть, но в нём нет установщика (в прошлый раз не собрался) — догрузить
+      - name: Догрузить установщик в релиз
+        if: steps.rel.outputs.exists == 'true' && hashFiles('dist/Proverka-Setup.exe') != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $names = gh release view "v$env:VERSION" --repo "$env:GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+          if ($names -notcontains "Proverka-Setup.exe") {
+            gh release upload "v$env:VERSION" dist/Proverka-Setup.exe --repo "$env:GITHUB_REPOSITORY"
+          } else { Write-Host "установщик уже в релизе" }
