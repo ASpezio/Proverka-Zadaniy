@@ -16,6 +16,7 @@ pub mod imgfit;
 pub mod lessons;
 pub mod meta;
 pub mod crypto;
+pub mod calc;
 pub mod vault;
 pub mod perf;
 pub mod http;

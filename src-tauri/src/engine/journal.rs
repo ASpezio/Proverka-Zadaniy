@@ -193,6 +193,36 @@ pub fn parse_local(s: &str) -> Option<i64> {
     Some(days * 86400 + hh * 3600 + mm * 60)
 }
 
+/// Заменить имя темы в формуле: «ПР1» целым словом и «[ПР1]».
+pub fn rename_in_formula(expr: &str, from: &str, to: &str) -> String {
+    let new = if to.chars().all(|c| c.is_alphanumeric() || c == '_') { to.to_string() } else { format!("[{}]", to) };
+    let mut out = expr.replace(&format!("[{}]", from), &format!("[{}]", to));
+    if from.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        let ch: Vec<char> = out.chars().collect();
+        let f: Vec<char> = from.chars().collect();
+        let mut res = String::new();
+        let mut i = 0;
+        let mut in_br = false;
+        while i < ch.len() {
+            if ch[i] == '[' {
+                in_br = true;
+            } else if ch[i] == ']' {
+                in_br = false;
+            }
+            let word_start = i == 0 || !(ch[i - 1].is_alphanumeric() || ch[i - 1] == '_');
+            if !in_br && word_start && ch[i..].starts_with(&f) && ch.get(i + f.len()).map(|c| !(c.is_alphanumeric() || *c == '_')).unwrap_or(true) {
+                res.push_str(&new);
+                i += f.len();
+                continue;
+            }
+            res.push(ch[i]);
+            i += 1;
+        }
+        out = res;
+    }
+    out
+}
+
 /// Семестр по дате «2026-10-05»: сентябрь–январь — 1-й, февраль–август — 2-й семестр учебного года.
 pub fn semester_of_date(ymd: &str) -> String {
     let (Some(y), Some(m)) = (ymd.get(0..4).and_then(|x| x.parse::<i64>().ok()), ymd.get(5..7).and_then(|x| x.parse::<i64>().ok())) else { return String::new() };
@@ -262,6 +292,27 @@ pub struct Journal {
     pub topics: BTreeMap<String, BTreeMap<String, Topic>>,
     /// группа → свои средние: (название, коды тем)
     pub averages: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    /// группа → расчётные столбцы (формулы), по порядку
+    pub calcs: BTreeMap<String, Vec<Calc>>,
+}
+
+/// Расчётный столбец: название, формула (`calc.rs`), точность (-1 — оценкой 2–5).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Calc {
+    pub name: String,
+    pub expr: String,
+    pub digits: i64,
+    /// подсветка как у оценок (цвет по значению 2–5)
+    pub as_grade: bool,
+}
+
+impl Calc {
+    pub fn from_json(j: &Json) -> Calc {
+        Calc { name: j.get("name").str_or("").trim().to_string(), expr: j.get("expr").str_or("").trim().to_string(), digits: j.get("digits").i64_or(2).clamp(-1, 4), as_grade: j.get("as_grade").bool_or(false) }
+    }
+    pub fn to_json(&self) -> Json {
+        Json::obj().with("name", self.name.as_str()).with("expr", self.expr.as_str()).with("digits", self.digits).with("as_grade", self.as_grade)
+    }
 }
 
 impl Journal {
@@ -292,6 +343,12 @@ impl Journal {
                 let v: Vec<(String, Vec<String>)> = list.as_arr().iter().map(|a| (a.get("name").str_or(""), a.get("codes").str_list())).filter(|(n, c)| !n.is_empty() && !c.is_empty()).collect();
                 if !v.is_empty() {
                     j.averages.insert(g.clone(), v);
+                }
+            }
+            for (g, list) in doc.get("calcs").as_obj() {
+                let v: Vec<Calc> = list.as_arr().iter().map(Calc::from_json).filter(|c| !c.name.is_empty() && !c.expr.is_empty()).collect();
+                if !v.is_empty() {
+                    j.calcs.insert(g.clone(), v);
                 }
             }
             j.groups = doc
@@ -335,10 +392,15 @@ impl Journal {
         for (g, list) in &self.averages {
             avgs.set(g, Json::Arr(list.iter().map(|(n, c)| Json::obj().with("name", n.as_str()).with("codes", c.clone())).collect()));
         }
+        let mut calcs = Json::obj();
+        for (g, list) in &self.calcs {
+            calcs.set(g, Json::Arr(list.iter().map(|c| c.to_json()).collect()));
+        }
         let doc = Json::obj()
             .with("version", 2)
             .with("topics", topics)
             .with("averages", avgs)
+            .with("calcs", calcs)
             .with("assigned", to_json(&self.assigned))
             .with("teams", to_json(&self.teams))
             .with("emails", to_json(&self.emails))
@@ -459,6 +521,12 @@ impl Journal {
                 m.entry(to.to_string()).or_insert(t);
             }
         }
+        // формулы расчётных столбцов: «ПР1» → новое имя («[Тест 1]» — в скобках)
+        if let Some(list) = self.calcs.get_mut(group) {
+            for c in list.iter_mut() {
+                c.expr = rename_in_formula(&c.expr, from, to);
+            }
+        }
         if let Some(list) = self.averages.get_mut(group) {
             for (_, c) in list.iter_mut() {
                 for x in c.iter_mut() {
@@ -519,6 +587,7 @@ impl Journal {
             self.emails.remove(name);
             self.topics.remove(name);
             self.averages.remove(name);
+            self.calcs.remove(name);
             self.entries.retain(|e| e.group != name);
         }
     }
@@ -605,6 +674,9 @@ impl Journal {
         }
         if let Some(a) = self.averages.remove(old) {
             self.averages.insert(new.to_string(), a);
+        }
+        if let Some(a) = self.calcs.remove(old) {
+            self.calcs.insert(new.to_string(), a);
         }
         for e in self.entries.iter_mut() {
             if e.group == old {

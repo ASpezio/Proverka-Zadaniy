@@ -50,7 +50,7 @@ impl Parts {
 fn journal_only(doc: &Json, groups: &[String]) -> Json {
     let keep = |g: &str| groups.iter().any(|x| x == g);
     let mut out = doc.clone();
-    for k in ["topics", "averages", "assigned", "teams", "emails", "rosters"] {
+    for k in ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters"] {
         let mut o = Json::obj();
         for (g, v) in doc.get(k).as_obj() {
             if keep(g) {
@@ -76,7 +76,7 @@ fn journal_merge(cur: &Json, inc: &Json) -> Json {
     };
     let ours = |g: &str| inc_groups.iter().any(|x| x == g);
     let mut out = if cur.is_null() { Json::obj() } else { cur.clone() };
-    for k in ["topics", "averages", "assigned", "teams", "emails", "rosters"] {
+    for k in ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters"] {
         let mut o = Json::obj();
         for (g, v) in cur.get(k).as_obj() {
             if !ours(g) {

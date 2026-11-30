@@ -87,6 +87,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "journal_topic" if p.get("action").str_or("") == "delete" => Some("удаление темы"),
         "journal_topics_clear" => Some("удаление тем группы"),
         "journal_semesters" => Some("семестры тем"),
+        "journal_calcs" => Some("расчётные столбцы"),
         "journal_fill" => Some("«2» несдавшим"),
         "journal_variants" if !p.get("merge").bool_or(true) || p.get("variants").as_obj().len() > 1 => Some("раздача вариантов"),
         _ => None,
@@ -3090,6 +3091,70 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(journal_view(core, &p))
         }
 
+        "journal_calcs" => {
+            // расчётные столбцы группы (по порядку); `to` — те же столбцы ещё в эти группы
+            let g = p.get("group").str_or("");
+            let list: Vec<super::journal::Calc> = p.get("calcs").as_arr().iter().map(super::journal::Calc::from_json).filter(|c| !c.name.is_empty() && !c.expr.is_empty()).collect();
+            for c in &list {
+                super::calc::parse(&c.expr).map_err(|e| format!("«{}»: {}", c.name, e))?;
+            }
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = vec![g.clone()];
+                targets.extend(p.get("to").str_list());
+                for t in targets {
+                    if t == g {
+                        if list.is_empty() {
+                            j.calcs.remove(&t);
+                        } else {
+                            j.calcs.insert(t, list.clone());
+                        }
+                    } else {
+                        // в другие группы — добавить, заменив одноимённые
+                        let e = j.calcs.entry(t).or_default();
+                        for c in &list {
+                            e.retain(|x| x.name != c.name);
+                            e.push(c.clone());
+                        }
+                    }
+                }
+                j.save();
+            }
+            Ok(journal_view(core, &p))
+        }
+        "journal_calc_test" => {
+            // проверить формулу: значения для первых студентов группы или ошибка
+            let g = p.get("group").str_or("");
+            let expr = p.get("expr").str_or("");
+            super::calc::parse(&expr)?;
+            let c = super::journal::Calc { name: "\u{1}проверка".into(), expr, digits: p.get("digits").i64_or(2).clamp(-1, 4), as_grade: false };
+            let saved = {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = j.calcs.get(&g).cloned();
+                let mut list = saved.clone().unwrap_or_default();
+                // формула видит столбцы до себя
+                let upto = p.get("index").as_f64().map(|i| i.max(0.0) as usize).unwrap_or(list.len()).min(list.len());
+                list.truncate(upto);
+                list.push(c.clone());
+                j.calcs.insert(g.clone(), list);
+                saved
+            };
+            let v = journal_view(core, &Json::obj().with("f_semester", p.get("f_semester").str_or("")).with("f_subject", p.get("f_subject").str_or("")));
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                match saved {
+                    Some(x) => j.calcs.insert(g.clone(), x),
+                    None => j.calcs.remove(&g),
+                };
+            }
+            let grp = v.get("groups").as_arr().iter().find(|x| x.get("name").str_or("") == g).cloned().unwrap_or(Json::Null);
+            let err = grp.get("calcs").as_arr().last().map(|x| x.get("error").str_or("")).unwrap_or_default();
+            if !err.is_empty() {
+                return Err(err);
+            }
+            let vals: Vec<Json> = grp.get("students").as_arr().iter().map(|st| Json::obj().with("name", st.get("name").str_or("")).with("value", st.get("calc").get(&c.name).clone())).collect();
+            Ok(Json::obj().with("values", Json::Arr(vals)))
+        }
         "journal_topics_clear" => {
             // удалить темы группы (столбцы с оценками): список групп, варианты, пары и почта остаются
             let g = p.get("group").str_or("");
@@ -3372,6 +3437,82 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         // сохранить текст в файл, выбранный в окне «Сохранить как»
+        "stats_export" => {
+            // отчёт статистики: Word (текст, таблицы, графики PNG) или Excel (таблицы по листам)
+            let path = p.get("path").str_or("");
+            if path.is_empty() {
+                return Err("Не выбран файл".into());
+            }
+            let title = p.get("title").str_or("Статистика");
+            let bytes = if p.get("format").str_or("docx") == "xlsx" {
+                let sheets: Vec<super::report::XSheet> = p
+                    .get("sheets")
+                    .as_arr()
+                    .iter()
+                    .map(|sh| {
+                        let heads = sh.get("heads").str_list();
+                        let rows: Vec<Vec<String>> = sh.get("rows").as_arr().iter().map(|r| r.as_arr().iter().map(|c| c.as_str().map(|x| x.to_string()).unwrap_or_else(|| c.to_string())).collect()).collect();
+                        let fills: Vec<Vec<String>> = sh.get("fills").as_arr().iter().map(|r| r.str_list()).collect();
+                        let widths: Vec<u32> = if sh.get("widths").as_arr().is_empty() { heads.iter().enumerate().map(|(i, h)| if i == 0 { 30 } else { (h.chars().count() as u32 + 2).clamp(9, 24) }).collect() } else { sh.get("widths").as_arr().iter().map(|x| x.i64_or(12) as u32).collect() };
+                        super::report::XSheet { name: sh.get("name").str_or("Лист"), title: sh.get("title").str_or(""), heads, rows, widths, fills, frozen: sh.get("frozen").i64_or(1) as usize }
+                    })
+                    .collect();
+                if sheets.is_empty() {
+                    return Err("Нечего выгружать".into());
+                }
+                super::report::xlsx_sheets(&sheets)
+            } else {
+                let mut blocks: Vec<Block> = Vec::new();
+                for b in p.get("blocks").as_arr() {
+                    let t = b.get("text").str_or("");
+                    match b.get("type").str_or("").as_str() {
+                        "title" => blocks.push(Block::Title(t)),
+                        "sub" => blocks.push(Block::Sub(t)),
+                        "heading" => blocks.push(Block::Heading(t)),
+                        "para" => blocks.push(Block::Para(t)),
+                        "bold" => blocks.push(Block::Bold(t)),
+                        "break" => blocks.push(Block::PageBreak),
+                        "table" => {
+                            let heads = b.get("heads").str_list();
+                            let n = heads.len().max(1) as u32;
+                            let first = if n > 1 { 3000u32.min(15000 / n * 2) } else { 15000 };
+                            let widths: Vec<u32> = (0..n).map(|i| if i == 0 { first } else { (15000 - first) / (n - 1).max(1) }).collect();
+                            let rows: Vec<Vec<(String, String)>> = b
+                                .get("rows")
+                                .as_arr()
+                                .iter()
+                                .enumerate()
+                                .map(|(ri, r)| r.as_arr().iter().enumerate().map(|(ci, c)| (c.as_str().map(|x| x.to_string()).unwrap_or_else(|| c.to_string()), b.get("fills").as_arr().get(ri).map(|f| f.as_arr().get(ci).map(|x| x.str_or("")).unwrap_or_default()).unwrap_or_default())).collect())
+                                .collect();
+                            blocks.push(Block::Table { heads, widths, rows });
+                        }
+                        "image" => {
+                            let data = b.get("png").str_or("");
+                            let raw = data.split(',').last().unwrap_or("");
+                            let png = b64_decode(raw);
+                            if png.len() > 8 && &png[1..4] == b"PNG" {
+                                blocks.push(Block::Image { png, w: b.get("w").i64_or(800) as u32, h: b.get("h").i64_or(400) as u32, caption: b.get("caption").str_or("") });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                super::report::docx_blocks(&title, &blocks, p.get("landscape").bool_or(true))
+            };
+            std::fs::write(&path, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            Ok(Json::obj().with("path", path))
+        }
+        "save_b64" => {
+            // картинка графика (PNG) и т. п. — из интерфейса
+            let path = p.get("path").str_or("");
+            let data = p.get("data").str_or("");
+            let b = b64_decode(data.split(',').last().unwrap_or(""));
+            if b.is_empty() {
+                return Err("данные повреждены".into());
+            }
+            std::fs::write(&path, b).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            Ok(Json::obj().with("path", path))
+        }
         "save_text" => {
             let path = p.get("path").str_or("");
             if path.is_empty() {
@@ -3520,6 +3661,19 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
             extra.push(("own", n.clone()));
         }
     }
+    // расчётные столбцы (формулы) — с их точностью
+    let mut calc_digits: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    if on("calc", true) {
+        for g in &groups {
+            for c in g.get("calcs").as_arr() {
+                let x = c.get("name").str_or("");
+                if !calc_digits.contains_key(&x) {
+                    calc_digits.insert(x.clone(), c.get("digits").i64_or(2));
+                    extra.push(("calc", x));
+                }
+            }
+        }
+    }
     if on("violations", true) {
         extra.push(("violations", "Нарушения".into()));
     }
@@ -3558,6 +3712,10 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
                 r.push(match *k {
                     "avg" | "avg_works" | "avg_tests" => fmt2(st.get(k)),
                     "own" => fmt2(st.get("avg_own").get(name)),
+                    "calc" => st.get("calc").get(name).as_f64().map(|x| {
+                        let d = calc_digits.get(name).copied().unwrap_or(2).max(0) as usize;
+                        format!("{:.*}", d, x).replace('.', ",")
+                    }).unwrap_or_default(),
                     other => st.get(other).i64_or(0).to_string(),
                 });
             }
@@ -3801,8 +3959,13 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         extra.dedup();
         students.extend(extra);
         let avgs: Vec<(String, Vec<String>)> = j.averages.get(g).cloned().unwrap_or_default();
+        let calcs: Vec<super::journal::Calc> = j.calcs.get(g).cloned().unwrap_or_default();
+        // разобранные формулы и первая ошибка каждой
+        let parsed: Vec<Result<super::calc::Formula, String>> = calcs.iter().map(|c| super::calc::parse(&c.expr)).collect();
+        let mut calc_err: Vec<String> = parsed.iter().map(|r| r.as_ref().err().cloned().unwrap_or_default()).collect();
         let mut rows = Json::arr();
         for stu in &students {
+            let mut tv: Vec<(String, Option<f64>, String)> = Vec::new();
             let mut cells = Json::obj();
             let (mut sa, mut na, mut sw, mut nw, mut stt, mut nt, mut viol, mut missing, mut flags) = (0f64, 0, 0f64, 0, 0f64, 0, 0i64, 0i64, 0i64);
             let mut shown: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
@@ -3812,6 +3975,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 let raw = e.and_then(|e| e.grade);
                 // тесты на 0–1,9 — это «2» (по настройке)
                 let val = raw.map(|x| if kind == "test" && tests_min2 && x < 2.0 { 2.0 } else { x });
+                tv.push((c.clone(), val, kind.to_string()));
                 if let Some(e) = e {
                     if !e.violation.is_empty() {
                         viol += 1;
@@ -3860,6 +4024,50 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 own.set(name, if vals.is_empty() { Json::Null } else { Json::Num(r2(vals.iter().sum::<f64>() / vals.len() as f64)) });
             }
             let avg = |s: f64, n: i32| if n > 0 { Json::Num(r2(s / n as f64)) } else { Json::Null };
+            // расчётные столбцы: формулы над оценками, средними и прошлыми столбцами
+            let mut calc_o = Json::obj();
+            if !calcs.is_empty() {
+                let af = |s: f64, n: i32| if n > 0 { Some(s / n as f64) } else { None };
+                let cnt = |g: f64| Some(shown.values().filter(|v| (**v - g).abs() < 1e-9).count() as f64);
+                let mut names: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
+                for (k, v) in [
+                    ("все", af(sa, na)),
+                    ("средний", af(sa, na)),
+                    ("работы", af(sw, nw)),
+                    ("тесты", af(stt, nt)),
+                    ("оценок", Some(na as f64)),
+                    ("сдано", Some(na as f64)),
+                    ("тем", Some(na as f64 + missing as f64)),
+                    ("долги", Some(missing as f64)),
+                    ("нарушения", Some(viol as f64)),
+                    ("пятерки", cnt(5.0)),
+                    ("четверки", cnt(4.0)),
+                    ("тройки", cnt(3.0)),
+                    ("двойки", cnt(2.0)),
+                ] {
+                    names.insert(k.to_string(), v);
+                }
+                for (name, _) in &avgs {
+                    names.insert(super::calc::norm(name), own.get(name).as_f64());
+                }
+                let mut cx = super::calc::Ctx { topics: &tv, names };
+                for (k, c) in calcs.iter().enumerate() {
+                    let v = match &parsed[k] {
+                        Ok(f) => match f.eval(&cx) {
+                            Ok(v) => v.map(|x| if c.digits < 0 { super::calc::grade_of(x) } else { let p = 10f64.powi(c.digits.min(4) as i32); (x * p + 1e-9 * x.signum()).round() / p }),
+                            Err(e) => {
+                                if calc_err[k].is_empty() {
+                                    calc_err[k] = e;
+                                }
+                                None
+                            }
+                        },
+                        Err(_) => None,
+                    };
+                    calc_o.set(&c.name, v);
+                    cx.names.insert(super::calc::norm(&c.name), v);
+                }
+            }
             rows.push(
                 Json::obj()
                     .with("name", stu.as_str())
@@ -3869,6 +4077,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("avg_works", avg(sw, nw))
                     .with("avg_tests", avg(stt, nt))
                     .with("avg_own", own)
+                    .with("calc", calc_o)
                     .with("violations", viol)
                     .with("flags", flags)
                     .with("missing", missing),
@@ -3899,6 +4108,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .with("has_tests", has_tests)
                 .with("has_works", has_works)
                 .with("averages", Json::Arr(avgs.iter().map(|(n, c)| Json::obj().with("name", n.as_str()).with("codes", c.clone())).collect()))
+                .with("calcs", Json::Arr(calcs.iter().zip(&calc_err).map(|(c, e)| c.to_json().with("error", e.as_str())).collect()))
                 .with("students", rows),
         );
     }

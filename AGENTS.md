@@ -138,6 +138,13 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.7.0
+* `calc.rs` (новый): формулы расчётных столбцов — лексер (числа с запятой, `[имя с пробелами]`, `;`/`,` между аргументами), разбор (сравнения, + - * / ^ %, вызовы, диапазоны `A:B`), значения `V::One(Option<f64>)`/`V::List`, функции (`сред`, `сумма`, `оценка`, `если`…), `Ctx { topics: [(код, оценка, вид)], names }`, `grade_of`, `norm`. Тест `formulas`.
+* `journal.rs`: `Calc { name, expr, digits (-1 — оценкой), as_grade }`, `Journal.calcs` (сохранение, удаление/переименование группы), `rename_in_formula` при переименовании темы. Перенос: `calcs` в `journal_only/merge`.
+* `journal_view`: `tv` (темы студента), имена (`все`, `работы`, `тесты`, `сдано`, `тем`, `долги`, `нарушения`, `пятерки`…, свои средние), `calc` у студента, `calcs` у группы (с `error`). API `journal_calcs {group, calcs, to}`, `journal_calc_test {group, expr, digits, index}`. Выгрузка: столбцы `calc` (`cols.calc`).
+* `report.rs`: `Block::Image { png, w, h, caption }` (docx с `word/media`, `package_docx_img`). API `stats_export {format docx|xlsx, blocks|sheets}`, `save_b64`.
+* UI: `openCalcs`, `calcPresets`, `calcCell`, `jHidden`/`openJournalCols` (localStorage `jHide`), `#jCalc`, `#jCols`, `th[data-calc]`. Статистика: `openJournalStats` (вместо `openJournalAnalytics`), `gradeStats`, SVG-графики `svgBars/svgHBars/svgStacks/svgLines`, `svgToPng` (canvas, белый фон).
+
 ### Версия 1.6.0
 * `crypto.rs` (новый): ChaCha20-Poly1305 (RFC 8439, тесты по векторам), SHA-256, `key_from_code`, `random` (BCryptGenRandom / /dev/urandom), DPAPI (`protect_key`/`unprotect_key`, crypt32), `to_code`/`from_code` (base32 без похожих букв).
 * `vault.rs` (новый): ключ на папку данных (`Slot`; файлы по пути — ключ своей папки), `vault.json` (`mode` account|file, `wrapped` — DPAPI, `check`, `key_file`, `recovery_shown`). Файлы `PVX1`+nonce+шифротекст. `write/read/read_to_string` (незашифрованные читаются как есть; заблокировано — запись запрещена), `plain_path` (копия для Word в «открытые-файлы», `clean_temp` при старте и выходе), `migrate`/`stats` (`PD_FILES`, `PD_DIRS`), файл ключа `.pvkey` (`key_from_file`, `save_key_file`, `set_mode`, `unlock(code, key_file)`), пакеты `PVP1` (`seal_pack`/`open_pack`, ключ из кода). Функции `_in(dir)` — для тестов (параллельные Core в тестах меняют «текущую» папку).

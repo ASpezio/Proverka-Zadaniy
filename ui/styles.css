@@ -1475,3 +1475,44 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 /* экспорт: пункты внутри раздела */
 .exp-items { display: grid; gap: 4px; margin: -2px 0 6px 34px; padding: 8px 10px; border-left: 2px solid var(--line, #ddd); }
 .exp-items .exp-head { margin-bottom: 2px; }
+
+/* расчётные столбцы журнала */
+.jt th.calc { cursor: pointer; background: color-mix(in srgb, var(--accent, #7a3cf0) 8%, transparent); }
+.jt th.calc.bad { color: var(--pen, #d62f2f); }
+.jt td.calc { background: color-mix(in srgb, var(--accent, #7a3cf0) 4%, transparent); }
+.cl-row { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line, #ddd); border-radius: var(--r-s, 8px); margin-bottom: 8px; }
+.cl-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cl-top [data-cn] { flex: 1 1 220px; min-width: 0; }
+.cl-f { display: flex; gap: 8px; align-items: center; }
+.cl-f .input { flex: 1; font-family: var(--mono, ui-monospace, monospace); }
+.cl-eq { font-weight: 700; opacity: .6; }
+.cl-prev { min-height: 1.3em; }
+.cl-prev .ok-t { color: #2f9e44; font-weight: 700; }
+.cl-prev .bad-t { color: var(--pen, #d62f2f); }
+.cl-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip-btn { border: 1px solid var(--line, #ddd); background: transparent; color: inherit; border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.chip-btn:hover { border-color: var(--accent, #7a3cf0); }
+.cl-help summary { cursor: pointer; font-size: 13px; }
+.cl-help code { font-size: 12px; }
+
+/* статистика журнала */
+.js-modal { width: min(1180px, 100%); }
+.js-kpi { gap: 10px 22px; }
+.js-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
+.js-chart { margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--line, #ddd); border-radius: var(--r-m, 14px); background: var(--card, transparent); color: var(--ink, inherit); min-width: 0; }
+.js-chart figcaption { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
+.js-chart figcaption .icon-btn { margin-left: auto; }
+.js-svg { overflow-x: auto; }
+.js-svg svg { max-width: 100%; height: auto; display: block; }
+.js-metric { margin: 4px 0 8px; display: flex; gap: 8px; align-items: center; }
+.js-heat { overflow: auto; max-height: 60vh; border: 1px solid var(--line, #ddd); border-radius: var(--r-s, 8px); }
+.js-heat table { border-collapse: collapse; font-size: 12px; min-width: 100%; }
+.js-heat th, .js-heat td { padding: 4px 6px; border-bottom: 1px solid var(--line, #eee); text-align: center; white-space: nowrap; }
+.js-heat th { position: sticky; top: 0; background: var(--paper, #fff); z-index: 1; }
+.js-heat td:first-child, .js-heat th:first-child { text-align: left; position: sticky; left: 0; background: var(--paper, #fff); }
+.js-heat td.h5 { background: #c6efce; color: #14532d; }
+.js-heat td.h4 { background: #ddebf7; color: #1e3a8a; }
+.js-heat td.h3 { background: #ffeb9c; color: #713f12; }
+.js-heat td.h2 { background: #f8cbad; color: #7f1d1d; }
+.js-heat td.hd { color: var(--pen, #d62f2f); }
+.ok-t { color: #2f9e44; }
