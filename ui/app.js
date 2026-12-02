@@ -776,6 +776,57 @@ function extractPdfs() {
   return PREP;
 }
 
+/** Текст страницы PDF по расположению: куски pdf.js идут в порядке рисования
+ *  (Word и LibreOffice рисуют цифры и знаки отдельно), поэтому собираем строки по высоте
+ *  и раскладываем куски слева направо, пробелы — по расстоянию между кусками. */
+function pdfPageText(tc) {
+  const items = (tc.items || [])
+    .filter((t) => t.str != null && t.transform)
+    .map((t) => {
+      const h = Math.abs(t.height || t.transform[3] || t.transform[0] || 10) || 10;
+      return { s: t.str, x: t.transform[4], y: t.transform[5], w: t.width || 0, h };
+    })
+    // одни пробелы — это промежутки, пробел поставим по расстоянию
+    .filter((t) => t.s.trim().length);
+  if (!items.length) return "";
+  // строки: сверху вниз, близкие по высоте (индексы и степени — в той же строке)
+  items.sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines = [];
+  for (const it of items) {
+    const ln = lines.find((l) => Math.abs(l.y - it.y) <= Math.max(2, 0.55 * Math.max(l.h, it.h)));
+    if (ln) { ln.items.push(it); if (it.h > ln.h) { ln.h = it.h; ln.y = it.y; } } else lines.push({ y: it.y, h: it.h, items: [it] });
+  }
+  lines.sort((a, b) => b.y - a.y);
+  let out = "", prev = null;
+  for (const l of lines) {
+    l.items.sort((a, b) => a.x - b.x);
+    const segs = [];
+    for (const it of l.items) {
+      // кусок внутри другого (точка или цифры другим шрифтом посреди строки) — вставляем на место
+      const host = segs.find((g) => g.x < it.x - 0.5 && g.end > it.x + 0.5 && g.s.length > 1);
+      if (host) {
+        let k = Math.round(((it.x - host.x) / Math.max(1, host.end - host.x)) * host.s.length);
+        k = Math.max(0, Math.min(host.s.length, k));
+        // ближайший пробел: на его месте и стоял пропущенный кусок
+        let best = -1;
+        for (let d = 0; d <= 4 && best < 0; d++) for (const c of [k - d, k + d]) if (best < 0 && c >= 0 && c < host.s.length && host.s[c] === " ") best = c;
+        if (best >= 0) k = /^[.,:;!?)»%]/.test(it.s) ? best : best + 1;
+        host.s = host.s.slice(0, k) + it.s + host.s.slice(k);
+        continue;
+      }
+      const last = segs[segs.length - 1];
+      if (last && it.x - last.end > 0.15 * it.h && !/\s$/.test(last.s)) last.s += " ";
+      if (last && it.x - last.end <= 0.15 * it.h && last.end >= it.x - 0.15 * it.h) { last.s += it.s; last.end = Math.max(last.end, it.x + it.w); continue; }
+      segs.push({ s: it.s, x: it.x, end: it.x + it.w });
+    }
+    const s = segs.map((g) => g.s).join("");
+    if (prev) out += prev.y - l.y > 1.9 * Math.max(prev.h, l.h) ? "\n\n" : "\n";
+    out += s.replace(/\s+$/, "");
+    prev = l;
+  }
+  return out;
+}
+
 const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 const jpegB64 = (canvas) => canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
 
@@ -828,15 +879,7 @@ async function prepareFiles() {
       let text = "";
       for (let i = 1; i <= doc.numPages; i++) {
         const page = await doc.getPage(i);
-        const tc = await page.getTextContent();
-        let lastY = null;
-        for (const t of tc.items) {
-          const y = t.transform?.[5];
-          if (lastY !== null && Math.abs(y - lastY) > 3) text += "\n";
-          text += t.str + (t.hasEOL ? "\n" : "");
-          lastY = y;
-        }
-        text += "\n\n";
+        text += pdfPageText(await page.getTextContent()) + "\n\n";
       }
       await api("set_pdf_text", { id: it.id, text });
       // скан или фото, сохранённые в PDF: текста почти нет — отрисовываем страницы
@@ -865,15 +908,7 @@ async function prepareFiles() {
         const doc = await pdfjs.getDocument({ data: b64ToBytes(b64) }).promise;
         let text = "";
         for (let i = 1; i <= doc.numPages; i++) {
-          const tc = await (await doc.getPage(i)).getTextContent();
-          let lastY = null;
-          for (const t of tc.items) {
-            const y = t.transform?.[5];
-            if (lastY !== null && Math.abs(y - lastY) > 3) text += "\n";
-            text += t.str + (t.hasEOL ? "\n" : "");
-            lastY = y;
-          }
-          text += "\n\n";
+          text += pdfPageText(await (await doc.getPage(i)).getTextContent()) + "\n\n";
         }
         const images = [];
         if (text.replace(/\s+/g, "").length < 60 * doc.numPages) {
@@ -4323,7 +4358,7 @@ function openMoodleJournal() {
       <label class="field"><span>Группа</span><select class="select input" id="mjGroup">${groups.map((g) => `<option ${g === g0 ? "selected" : ""}>${esc(g)}</option>`).join("")}<option value="__new">новая группа…</option></select></label>
       <details class="adv" ${mwsOn() ? "open" : ""}><summary>Напрямую с сайта Moodle</summary><div class="adv-body" style="display:grid;gap:10px">
         ${mwsOn() ? `<div id="mjWs"></div>
-          <div class="section-actions"><button class="btn primary" id="mjWsGet">${ICON.down}Загрузить оценки и отзывы курса</button><button class="btn" id="mjWsPush">Отправить оценки в задания Moodle…</button></div>
+          <div class="section-actions"><button class="btn primary" id="mjWsGet">${ICON.down}Загрузить оценки и отзывы курса</button><button class="btn" id="mjWsPush">Отправить оценки в задания Moodle…</button><button class="btn" id="mjWsDates" title="Даты открытия и сроки сдачи заданий и тестов курса — в темы журнала">Сроки сдачи из Moodle…</button></div>
           <p class="small muted" style="margin:0">Загрузка берёт все задания и тесты курса (с отзывами) — как экспорт журнала оценок, только без файла. Настройки «Заменять оценки» и «Добавлять студентов» — ниже. Отправка ставит оценки журнала в задания Moodle (тесты Moodle считает сам) — сначала покажу, что куда уйдёт.</p>
           <div id="mjWsOut"></div>`
         : `<p class="small muted" style="margin:0">Подключите Moodle в настройках («Moodle напрямую») — оценки и отзывы будут загружаться и отправляться без файлов.</p>`}
@@ -4393,6 +4428,34 @@ function openMoodleJournal() {
         S.state = await api("state"); updateRail();
         out.innerHTML = importedHtml(r.imported); SND.play("add");
       } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
+    };
+    $("#mjWsDates", m).onclick = async () => {
+      if (!pick) return;
+      const g0 = await group(); if (!g0) return;
+      const x = pick();
+      let sel = new Set([g0]);
+      const drawPlan = async () => {
+        out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю сроки заданий и тестов курса…</span></div>`;
+        let r;
+        try { r = await api("moodle_ws_dates", { course: x.course, groups: [...sel], dry: true, overwrite: $("#mjDtOver", m)?.checked ?? true }); } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+        const dt = (v) => (!v ? "—" : v.length > 10 ? fmtWhen(Math.floor(new Date(v).getTime() / 1000)) : fmtDay(v));
+        out.innerHTML = `<div class="field"><span>Группы журнала</span><div class="snd-ev">${groups.map((n) => `<label class="idea"><input type="checkbox" class="cbx" data-dtg="${esc(n)}" ${sel.has(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}</div></div>
+          <label class="idea"><input type="checkbox" class="cbx" id="mjDtOver" checked><span>заменять даты, которые уже есть в журнале</span></label>
+          <label class="idea"><input type="checkbox" class="cbx" id="mjDtNew"><span>создать темы для заданий, которых нет в журнале</span></label>
+          ${r.quiz_error ? `<p class="small muted">Тесты не прочитаны: ${esc(r.quiz_error)} — ключу не хватает прав на тесты.</p>` : ""}
+          <table class="tp-table"><thead><tr><th>Группа</th><th>В Moodle</th><th>Тема журнала</th><th>Открыто</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${r.plan.map((p) => `<tr class="${p.action === "skip" ? "sc-skip" : ""}"><td>${esc(p.group)}</td><td>${esc(p.moodle)}${p.kind === "test" ? ` <span class="chip warn">тест</span>` : ""}</td><td>${p.exists ? `<b>${esc(p.code)}</b>` : `<span class="muted">${esc(p.code)} — нет в журнале</span>`}</td><td class="small">${p.old_issued && p.old_issued !== p.issued ? `<s class="muted">${esc(fmtDay(p.old_issued))}</s> → ` : ""}${esc(dt(p.issued))}</td><td class="small">${p.old_deadline && p.old_deadline !== p.deadline ? `<s class="muted">${esc(dt(p.old_deadline))}</s> → ` : ""}${esc(dt(p.deadline))}</td><td class="small">${p.action === "update" ? "обновится" : p.action === "same" ? "без изменений" : "пропущу"}</td></tr>`).join("") || `<tr><td colspan="6" class="muted small">В курсе нет заданий и тестов со сроками.</td></tr>`}</tbody></table>
+          <div class="section-actions"><button class="btn primary" id="mjDtGo">Записать сроки в журнал</button></div>`;
+        $$("[data-dtg]", out).forEach((c) => (c.onchange = () => { c.checked ? sel.add(c.dataset.dtg) : sel.delete(c.dataset.dtg); if (sel.size) drawPlan(); }));
+        $("#mjDtGo", m).onclick = async () => {
+          try {
+            const r2 = await loadJournal("moodle_ws_dates", { course: x.course, groups: [...sel], dry: false, overwrite: $("#mjDtOver", m).checked, create: $("#mjDtNew", m).checked });
+            if (S.view === "journal") renderJournal();
+            out.innerHTML = `<div class="ev"><span class="w ok"></span><div>Сроки записаны: обновлено тем ${r2.updated}${r2.created ? `, новых ${r2.created}` : ""}. Работы, сданные позже срока, получат ограничение по правилу «Сдано позже срока».</div></div>`;
+            toast("Сроки из Moodle — в журнале", "ok", { label: "Отменить", run: undoLast }); SND.play("done");
+          } catch (e) { toast(String(e), "err"); }
+        };
+      };
+      drawPlan();
     };
     $("#mjWsPush", m).onclick = async () => {
       if (!pick) return;
@@ -4539,6 +4602,10 @@ function calcPresets(g) {
     ["Худшая оценка", "мин(все_оценки)", 0, ""],
     ["Пятёрок", "пятерки", 0, "сколько «5»"],
     ["Двоек", "двойки", 0, "сколько «2»"],
+    ["ИИ", "ии()", 0, "сколько работ с ИИ — по проверке и по отзыву («ИИ», «нейросеть» в комментарии)"],
+    ["Списано", "списано()", 0, "сколько списанных работ — по проверке и по отзыву"],
+    ["Нарушений всего", "нарушения()", 0, "ИИ и списывание вместе"],
+    ["Итог: 3 нарушения и больше — «2»", "если(нарушения() >= 3; 2; оценка(все))", -1, "порог можно поменять"],
   ];
   if (works.length > 1) list.push([`Средний за ${works[0]}–${works[works.length - 1]}`, `сред(${q(works[0])}:${q(works[works.length - 1])})`, 2, "диапазон тем — поменяйте границы в формуле"]);
   return list;
@@ -4564,8 +4631,8 @@ async function openCalcs(group, focus) {
       <details class="cl-help"><summary>Что можно писать в формуле</summary>
         <div class="small" style="display:grid;gap:6px;margin-top:8px">
           <div><b>Темы</b> (щёлкните, чтобы вставить): ${topics.map((c) => `<a href="#" data-ins="${esc(q(c))}">${esc(c)}</a>`).join(", ") || "—"}. Название с пробелами — в квадратных скобках: <code>[Тест 1]</code>. Диапазон тем по порядку журнала: <code>ПР1:ПР5</code>.</div>
-          <div><b>Готовые значения:</b> ${["все", "работы", "тесты", "оценок", "сдано", "тем", "долги", "нарушения", "пятерки", "четверки", "тройки", "двойки", "все_оценки", "оценки_работ", "оценки_тестов"].map((x) => `<a href="#" data-ins="${x}">${x}</a>`).join(", ")}${(g.averages || []).length ? `; свои средние: ${g.averages.map((a) => `<a href="#" data-ins="[${esc(a.name)}]">[${esc(a.name)}]</a>`).join(", ")}` : ""}.</div>
-          <div><b>Функции:</b> <code>сред(…)</code>, <code>сумма(…)</code>, <code>мин(…)</code>, <code>макс(…)</code>, <code>кол(…)</code> — сколько оценок, <code>пустых(…)</code> — сколько без оценки, <code>сколько(5; все_оценки)</code>, <code>медиана(…)</code>, <code>округл(x; 1)</code>, <code>вверх(x)</code>, <code>вниз(x)</code>, <code>оценка(x)</code> — в 2–5 (пороги: <code>оценка(x; 4,5; 3,5; 2,5)</code>), <code>процент(a; b)</code>, <code>если(условие; тогда; иначе)</code>, <code>и(…)</code>, <code>или(…)</code>, <code>пусто(x)</code>, <code>или0(x)</code> — пустое как 0.</div>
+          <div><b>Готовые значения:</b> ${["все", "работы", "тесты", "оценок", "сдано", "тем", "долги", "нарушения", "ии", "списано", "пятерки", "четверки", "тройки", "двойки", "все_оценки", "оценки_работ", "оценки_тестов"].map((x) => `<a href="#" data-ins="${x}">${x}</a>`).join(", ")}${(g.averages || []).length ? `; свои средние: ${g.averages.map((a) => `<a href="#" data-ins="[${esc(a.name)}]">[${esc(a.name)}]</a>`).join(", ")}` : ""}.</div>
+          <div><b>Функции:</b> <code>сред(…)</code>, <code>сумма(…)</code>, <code>мин(…)</code>, <code>макс(…)</code>, <code>кол(…)</code> — сколько оценок, <code>пустых(…)</code> — сколько без оценки, <code>сколько(5; все_оценки)</code>, <code>медиана(…)</code>, <code>округл(x; 1)</code>, <code>вверх(x)</code>, <code>вниз(x)</code>, <code>оценка(x)</code> — в 2–5 (пороги: <code>оценка(x; 4,5; 3,5; 2,5)</code>), <code>процент(a; b)</code>, <code>если(условие; тогда; иначе)</code>, <code>и(…)</code>, <code>или(…)</code>, <code>пусто(x)</code>, <code>или0(x)</code> — пустое как 0, <code>ии(…)</code>, <code>списано(…)</code>, <code>нарушения(…)</code> — сколько нарушений по указанным темам (<code>ии(ПР1:ПР5)</code>) или по всем (<code>ии()</code>).</div>
           <div><b>Знаки:</b> <code>+ - * / ^ %</code>, сравнения <code>&gt; &lt; &gt;= &lt;= = &lt;&gt;</code>, скобки. Между значениями в функциях — «;», дробная часть — запятой: <code>0,6*работы</code>. Пустая оценка в функциях пропускается, в арифметике даёт пустую клетку.</div>
         </div></details>
       ${others.length ? `<div class="field"><span>Добавить эти столбцы и в другие группы</span><div class="snd-ev">${others.map((x) => `<label class="idea"><input type="checkbox" class="cbx" data-to="${esc(x)}"><span>${esc(x)}</span></label>`).join("")}</div></div>` : ""}
@@ -4653,6 +4720,7 @@ VIEWS.journal = async (v) => {
       <button class="btn primary" id="jAdd">Записать текущую проверку</button>
       <button class="btn" id="jCal">${ICON.cal || ""}Календарь</button>
       <button class="btn" id="jMoodle" title="Загрузить оценки из Moodle в журнал или выгрузить журнал в Moodle">Moodle ⇄ журнал</button>
+      <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel или с фото; создать график; выгрузить график групп">График занятий</button>
       <button class="btn" id="jAn" title="Средние, успеваемость, качество, СОУ, графики по темам и студентам, группа риска — с выгрузкой в Word, Excel и HTML">Статистика</button>
       <button class="btn" id="jGroups">Группы и направления</button>
       <button class="btn" data-jexp="xlsx">${ICON.down}Excel</button>
@@ -4663,6 +4731,7 @@ VIEWS.journal = async (v) => {
   $("#jMoodle").onclick = () => openMoodleJournal();
   $("#jCal").onclick = () => openCalendar();
   $("#jAn").onclick = () => openJournalStats();
+  $("#jSched").onclick = () => openSchedule();
   $("#jAdd").onclick = async () => {
     // проверенные работы нескольких групп — спросить, писать ли только открытую
     const gs = [...new Set(works().filter((w) => w.outcome.final_grade != null).map((w) => w.group || "Без группы"))];
@@ -4755,7 +4824,7 @@ function renderJournal() {
         ${topics.map((t) => cell(s, t)).join("")}
         ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
         ${calcs.map((c) => `<td class="avg calc">${calcCell(s.calc?.[c.name], c)}</td>`).join("")}
-        ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
+        ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad" title="ИИ: ${s.viol_ai || 0}, списано: ${s.viol_copy || 0}">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
         ${hid.missing ? "" : `<td>${s.missing ? `<span class="chip warn">${s.missing}</span>` : `<span class="muted">0</span>`}</td>`}
       </tr>`).join("")}</tbody></table></div>
       <p class="small muted j-legend"><span class="gm g2 v mini">2</span> «2» за ИИ или списывание · <span class="gm g4 f mini">4</span> в отзыве (например, из Moodle) упоминается ИИ · <span class="gm g4 cp mini">4</span> в отзыве говорится о списывании или чужой работе · «2» без заливки — работа оценена на «2» или не сдана · <span class="nv-l">в?</span> по отзыву не указан вариант · <i class="cm-l"></i> есть комментарий (наведите на оценку) · <span class="miss due">—</span> долг: работа уже оценивалась у других или срок прошёл${j.opts?.tests_min2 ? " · тесты на 0–1,9 показаны как «2»" : ""}. Щёлкните по заголовку темы, чтобы задать даты, вид, удалить её или поставить «2» несдавшим.</p>`
@@ -4861,7 +4930,9 @@ function editTopic(group, code, kindNew = "") {
     ${!isNew ? `<p class="small muted">${t.issued && !t.issued_set ? `Дата выдачи сейчас взята по первой оценке: ${esc(fmtDay(t.issued))}. ` : ""}Срок сдачи из календаря работает как срок Moodle: работа, сданная позже, получит ограничение по правилу «Сдано позже срока».</p>` : ""}
     <div class="section-actions" style="margin-top:12px"><button class="btn primary" id="tpSave">Сохранить</button>
       ${!isNew && t.kind !== "custom" ? `<button class="btn" id="tpFill" ${missing ? "" : "disabled"}>«2» несдавшим (${missing})</button>` : ""}
+      ${!isNew && S.journal.groups.length > 1 ? `<button class="btn ghost" id="tpMove" title="Скопировать тему с датами в другие группы или перенести вместе с оценками">В другую группу…</button>` : ""}
       ${!isNew ? `<button class="btn ghost danger" id="tpDel">${ICON.trash}Удалить тему</button>` : ""}</div>`);
+  $("#tpMove")?.addEventListener("click", () => moveTopics(group, [code], () => closeDrawer()));
   $("#tpKind").onchange = () => ($(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value));
   const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim() });
   $("#tpSave").onclick = async () => {
@@ -4914,7 +4985,7 @@ async function editTopics(group) {
     <p class="small muted" style="margin-top:0">Вид определяет, куда идёт оценка: «работа» — в средний по работам, «тест» — в средний по тестам, «свой столбец» — никуда (пропуски, посещения). Тесты узнаются по названию сами («Тестирование по разделу», «Итоговый тест»). Семестр — по дате выдачи (сентябрь–январь — 1-й, февраль–август — 2-й) или какой выберете: по нему журнал фильтруется, средние считаются отдельно за каждый семестр, а выгрузка делится по семестрам. Показаны все темы группы.</p>
     <div class="section-actions tp-bulk"><label class="idea"><input type="checkbox" class="cbx" id="tpAll"><span>все</span></label>
       <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
-      <button class="btn sm" id="tpBulkGo">Назначить семестр</button><button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
+      <button class="btn sm" id="tpBulkGo">Назначить семестр</button>${S.journal.groups.length > 1 ? `<button class="btn sm" id="tpBulkMove" title="Скопировать отмеченные темы в другие группы или перенести с оценками">В другую группу…</button>` : ""}<button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
     <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th></th></tr></thead><tbody>
     ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
@@ -4975,9 +5046,464 @@ async function editTopics(group) {
     toast(`Удалено тем: ${n}, оценок: ${r.removed}`, "ok", { label: "Отменить", run: undoLast });
   };
   $("#tpBulkDel").onclick = () => delTopics(picked(), false);
+  $("#tpBulkMove")?.addEventListener("click", () => { const c = picked(); if (!c.length) { toast("Отметьте темы галочками", "err"); return; } moveTopics(group, c, () => closeDrawer()); });
   $("#tpsDelAll")?.addEventListener("click", () => delTopics([], true));
   $("#tpsNew").onclick = () => editTopic(group, "");
   $$("[data-tedit]").forEach((b) => (b.onclick = () => editTopic(group, b.dataset.tedit)));
+}
+
+// ---------------------------------------------------------------- график занятий
+const SC_KINDS = ["Лекция", "Практика", "Лабораторная", "Тест"];
+const SC_WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+const scWeekday = (d) => { if (!d || d.length < 10) return ""; const x = new Date(d + "T12:00:00"); return SC_WD[(x.getDay() + 6) % 7]; };
+const scDmy = (d) => (d && d.length >= 10 ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : "");
+/** Номера работ из строк темы: «ПР 3. …», «ПР 4.1. …» → «3, 4.1». */
+const scNums = (topic) => (String(topic || "").match(/(?:^|\n)\s*(?:ПР|ЛР|Практическая работа|Лабораторная работа)\s*№?\s*(\d+(?:\.\d+)?)/gi) || []).map((x) => x.match(/(\d+(?:\.\d+)?)\s*$/)[1]).join(", ");
+const scKindOf = (topic) => { const t = String(topic || ""); const k = []; if (/(^|\n)\s*Лекци/i.test(t)) k.push("Лекция"); if (/(^|\n)\s*(ПР|Практическ)/i.test(t)) k.push("Практика"); if (/(^|\n)\s*(ЛР|Лабораторн)/i.test(t)) k.push("Лабораторная"); if (/тест|контроль за|зач[её]т|экзамен/i.test(t)) k.push("Тест"); return k.join("\n"); };
+function scLoadDraft() { try { const d = JSON.parse(localStorage.getItem("schedDraft") || "null"); if (d && Array.isArray(d.rows)) return d; } catch (e) { /* нет хранилища */ } return null; }
+function scSaveDraft(d) { try { localStorage.setItem("schedDraft", JSON.stringify(d)); } catch (e) { /* нет хранилища */ } }
+const scEmpty = () => ({ title: "График занятий по дисциплине «»", head: ["График занятий по дисциплине «»", ""], parts: ["Группа 1"], rows: [] });
+
+/** Разложить темы по занятиям. Темы — строки по порядку; без «Лекция/ПР/тест» — практические работы
+ *  с номерами по порядку. mode: block — лекция со своими работами в один день, even — поровну, one — по одной.
+ *  Возвращает {days: [[строки]…], total, empty, note} или {error}. */
+function scDistribute(text, nDays, mode, finalAlone) {
+  let lines = String(text || "").split("\n").map((x) => x.trim()).filter(Boolean);
+  if (!lines.length) return { error: "Впишите темы — каждую с новой строки" };
+  if (!nDays) return { error: "Сначала расставьте даты занятий (выше) — темы лягут на них" };
+  // нумерация: строки без шифра — практические работы по порядку
+  // работа без шифра — следующая по номеру после предыдущей
+  let pr = 0;
+  const isTest = (l) => /тест|контроль за|зач[её]т|экзамен/i.test(l) && !/^(ПР|ЛР|Лекци)/i.test(l);
+  const isLect = (l) => /^Лекци/i.test(l);
+  const isWork = (l) => /^(ПР|ЛР|Практическ|Лабораторн)/i.test(l);
+  lines = lines.map((l) => { const m = l.match(/^(?:ПР|Практическая работа)\s*№?\s*(\d+)/i); if (m) { pr = +m[1]; return l; } return isLect(l) || isWork(l) || isTest(l) ? l : `ПР ${++pr}. ${l}`; });
+  const w = (l) => (isTest(l) ? 0.5 : 1);
+  const finalIdx = finalAlone ? lines.map((l, i) => ({ l, i })).filter(({ l }) => isTest(l) && /итог|за семестр|контроль за|зач[её]т|экзамен/i.test(l)).map(({ i }) => i).pop() : undefined;
+  let finalLine = null;
+  if (finalIdx != null && finalIdx === lines.length - 1 && nDays > 1) finalLine = lines.pop();
+  const days = nDays - (finalLine ? 1 : 0);
+  // единицы: тема, или блок «лекция + её работы и тесты»
+  let units = [];
+  if (mode === "block") {
+    for (const l of lines) { if (isLect(l) || !units.length) units.push([l]); else units[units.length - 1].push(l); }
+  } else {
+    // тест не начинает занятие — он идёт за предыдущей темой
+    for (const l of lines) { if (isTest(l) && units.length && mode !== "one") units[units.length - 1].push(l); else units.push([l]); }
+  }
+  let note = "";
+  // блоков меньше, чем занятий: самый большой блок делится — лекция отдельно, её работы на следующем занятии
+  if (mode === "block") {
+    const wt = (u) => u.reduce((b, l) => b + w(l), 0);
+    while (units.length < days) {
+      let bi = -1;
+      units.forEach((u, i) => { if (u.length > 1 && (bi < 0 || wt(u) > wt(units[bi]))) bi = i; });
+      if (bi < 0) break;
+      const u = units[bi];
+      // тест не начинает занятие: делим перед первой не-тестовой темой после первой
+      let cut = 1;
+      while (cut < u.length - 1 && isTest(u[cut])) cut++;
+      if (cut >= u.length || u.slice(cut).every(isTest)) cut = Math.max(1, Math.ceil(u.length / 2));
+      units.splice(bi, 1, u.slice(0, cut), u.slice(cut));
+    }
+  }
+  if (mode === "one" && units.length > days) { note = "Тем больше, чем занятий, — разложено поровну. "; mode = "even"; }
+  // блоков больше, чем дней: соседние объединяются поровну; меньше — часть занятий без тем
+  const out = [];
+  let rest = units.reduce((a, u) => a + u.reduce((b, l) => b + w(l), 0), 0);
+  let k = 0;
+  for (let d = 0; d < days; d++) {
+    const left = days - d;
+    if (k >= units.length) { out.push([]); continue; }
+    const target = rest / left;
+    const chunk = [];
+    let cw = 0;
+    while (k < units.length) {
+      const uw = units[k].reduce((b, l) => b + w(l), 0);
+      const unitsLeft = units.length - k;
+      // хватит на это занятие; каждому следующему занятию — хотя бы одна тема
+      if (chunk.length && (cw + uw / 2 > target || unitsLeft <= left - 1)) break;
+      chunk.push(...units[k]); cw += uw; k++;
+      if (mode === "one") break;
+    }
+    rest -= cw;
+    out.push(chunk);
+  }
+  // не влезло (режим «по одной» при нехватке дней) — в последнее занятие
+  while (k < units.length) { out[out.length - 1].push(...units[k]); k++; }
+  if (finalLine) out.push([finalLine]);
+  const empty = out.filter((x) => !x.length).length;
+  if (empty && !note) note = "Занятий больше, чем тем: в пустые впишите повторение, консультации или уберите их.";
+  return { days: out, total: lines.length + (finalLine ? 1 : 0), empty, note };
+}
+
+/** График занятий: загрузить (Word, Excel, фото) в журналы групп, создать в приложении, выгрузить из журнала. */
+function openSchedule(tab = "load") {
+  const groups = (S.journal?.groups || []).map((g) => ({ name: g.name, program: g.program || "" }));
+  const progs = [...new Set(groups.map((g) => g.program).filter(Boolean))];
+  let opts = { deadline: "next", days: 7, tests_same: true, overwrite: true, create: true };
+  try { opts = { ...opts, ...JSON.parse(localStorage.getItem("schedOpts") || "{}") }; } catch (e) { /* нет хранилища */ }
+  const st = { tab, sched: null, src: "", map: {}, plans: {}, codes: {}, prog: "", ed: scLoadDraft() || scEmpty(), edPart: 0, exProg: "", exSel: new Set(S.jGroup ? [S.jGroup] : []) };
+  const md = simpleModal("График занятий", `<div class="seg sc-tabs" id="scTabs"><button data-t="load">Загрузить в журнал</button><button data-t="create">Создать график</button><button data-t="export">Выгрузить из журнала</button></div><div id="scBody"></div>`,
+    { width: 1180, foot: `<div id="scFoot" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;width:100%"></div>` });
+  const el = md.el;
+  el.querySelector(".modal").classList.add("sc-modal");
+  const body = $("#scBody", el), foot = $("#scFoot", el);
+  const setTab = (t) => { st.tab = t; $$("#scTabs button", el).forEach((b) => b.classList.toggle("on", b.dataset.t === t)); render(); };
+  $$("#scTabs button", el).forEach((b) => (b.onclick = () => setTab(b.dataset.t)));
+  const busy = (msg) => { S.genOut = $("#scBusy", el); if (S.genOut) S.genOut.innerHTML = msg ? `<div class="thinking"><div class="spinner"></div><span id="gnMsg">${esc(msg)}</span></div>` : ""; };
+  const groupLine = (g) => `${esc(g.name)}${g.program ? ` <span class="muted small">${esc(g.program)}</span>` : ""}`;
+  const progSelect = (id, cur) => progs.length ? `<select class="select input sm" id="${id}" style="width:auto"><option value="">все направления</option>${progs.map((p) => `<option ${cur === p ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>` : "";
+
+  // ---------- загрузка
+  const autoMap = () => {
+    const parts = st.sched?.parts || [];
+    st.map = {};
+    const norm = (x) => String(x || "").toLowerCase().replace(/ё/g, "е").replace(/\s+/g, "");
+    groups.forEach((g) => {
+      const i = parts.findIndex((p) => { const head = norm(String(p).split(" — ")[0]); return head && (head === norm(g.name) || norm(p).includes(norm(g.name))); });
+      if (i >= 0) st.map[g.name] = i;
+    });
+    if (!Object.keys(st.map).length && S.jGroup && groups.some((g) => g.name === S.jGroup)) st.map[S.jGroup] = 0;
+  };
+  const replan = async () => {
+    st.plans = {};
+    const targets = Object.entries(st.map);
+    for (const [g, part] of targets) {
+      try { st.plans[g] = await api("schedule_plan", { group: g, sched: st.sched, part, ...opts }); } catch (e) { st.plans[g] = { error: String(e) }; }
+    }
+    renderLoad();
+  };
+  const readSource = async (payload, what) => {
+    busy(payload.images ? "Нейросеть читает фото графика…" : "Читаю график…");
+    try {
+      const g = S.jGroup || groups[0]?.name || "";
+      const r = await api("schedule_plan", { group: g || "—", ...payload, ...opts });
+      st.sched = r.sched; st.src = what; st.codes = {};
+      autoMap();
+      busy("");
+      await replan();
+    } catch (e) { busy(""); toast(String(e), "err"); }
+  };
+  const planRow = (g, it, i) => {
+    const key = `${g}|${i}`;
+    const code = st.codes[key] ?? it.code;
+    const chg = (a, b) => (a && a !== b ? `<s class="muted">${esc(a.length > 10 ? fmtWhen(Math.floor(new Date(a).getTime() / 1000)) : fmtDay(a))}</s> → ` : "");
+    const dl = it.deadline ? `${chg(it.old_deadline, it.deadline)}${esc(fmtWhen(Math.floor(new Date(it.deadline).getTime() / 1000)))}` : `<span class="muted">—</span>`;
+    return `<tr class="${it.action === "skip" ? "sc-skip" : ""}"><td><input type="checkbox" class="cbx" data-pick="${esc(key)}" ${it.action !== "skip" ? "checked" : ""}></td>
+      <td>${esc(scDmy(it.date))}</td><td><span class="chip ${it.kind === "test" ? "warn" : ""}">${it.kind === "test" ? "тест" : "работа"}</span></td>
+      <td><input class="input sm sc-code" data-code="${esc(key)}" value="${esc(code)}"></td><td class="small">${esc(it.title)}</td>
+      <td class="small">${chg(it.old_issued, it.issued)}${esc(fmtDay(it.issued))}</td><td class="small">${dl}</td>
+      <td class="small">${it.exists ? "есть в журнале" : it.action === "create" ? `<b class="ok-t">новая тема</b>` : "нет в журнале"}</td></tr>`;
+  };
+  const renderLoad = () => {
+    const sc = st.sched;
+    const parts = sc?.labels?.length ? sc.labels : sc?.parts || [];
+    const shownGroups = groups.filter((g) => !st.prog || g.program === st.prog);
+    body.innerHTML = `
+      <div class="sc-src">
+        <button class="btn" id="scFile">${ICON.plus}Из файла (Word, Excel)…</button>
+        <button class="btn" id="scPhoto" title="Фото или скан графика — прочитает нейросеть с поддержкой изображений">${ICON.plus}С фото…</button>
+        <span class="small muted">Шаблон для заполнения:</span><button class="btn sm ghost" data-tpl="docx">${ICON.down}Word</button><button class="btn sm ghost" data-tpl="xlsx">${ICON.down}Excel</button>
+      </div>
+      <div id="scBusy"></div>
+      ${!sc ? `<div class="sc-empty"><p><b>Загрузите график занятий</b> — таблицу «Дата | Вид занятия | № | Тема» из Word или Excel, фото графика или создайте его на вкладке «Создать график».</p><p class="small muted">Из графика в журнал попадают даты выдачи работ и тестов и сроки сдачи; лекции пропускаются. Если в файле несколько таблиц (подгрупп), выберете, какая таблица для какой группы — можно загрузить сразу во все группы направления.</p></div>` : `
+      <div class="sc-info"><b>${esc(sc.title || "График")}</b>${(sc.head || []).filter((h) => h !== sc.title).map((h) => `<div class="small muted">${esc(h)}</div>`).join("")}<div class="small muted">${esc(st.src)} · строк: ${sc.rows.length}${parts.length > 1 ? ` · таблиц: ${parts.length}` : ""}</div></div>
+      <h3 class="sec">Куда загрузить</h3>
+      <div class="sc-genrow">${progSelect("scProg", st.prog)}<button class="btn sm ghost" id="scAll">отметить все${st.prog ? " группы направления" : ""}</button><button class="btn sm ghost" id="scNone">снять</button><span class="small muted">${parts.length > 1 ? "Для каждой группы выберите её таблицу из графика." : "Один график можно загрузить сразу в несколько групп."}</span></div>
+      <div class="sc-map">${shownGroups.map((g) => `<label class="sc-mg ${st.map[g.name] != null ? "on" : ""}"><input type="checkbox" class="cbx" data-mg="${esc(g.name)}" ${st.map[g.name] != null ? "checked" : ""}><span>${groupLine(g)}</span>${parts.length > 1 ? `<select class="select input sm" data-mp="${esc(g.name)}">${parts.map((p, i) => `<option value="${i}" ${(st.map[g.name] ?? -1) === i ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>` : ""}</label>`).join("") || `<p class="small muted">В журнале нет групп — создайте группу в «Список и варианты».</p>`}</div>
+      <h3 class="sec">Сроки</h3>
+      <div class="sc-opts">
+        <label class="field"><span>Срок сдачи работ</span><select class="select input sm" id="scDl"><option value="next" ${opts.deadline === "next" ? "selected" : ""}>до следующего занятия (конец дня)</option><option value="days" ${opts.deadline === "days" ? "selected" : ""}>через N дней</option><option value="same" ${opts.deadline === "same" ? "selected" : ""}>в день занятия</option><option value="none" ${opts.deadline === "none" ? "selected" : ""}>не ставить</option></select></label>
+        <label class="field" id="scDaysL" style="${opts.deadline === "days" ? "" : "display:none"}"><span>Дней</span><input class="input sm" type="number" min="0" max="120" id="scDays" value="${opts.days}"></label>
+        <label class="idea"><input type="checkbox" class="cbx" id="scTests" ${opts.tests_same ? "checked" : ""}><span>тесты — срок в день теста</span></label>
+        <label class="idea"><input type="checkbox" class="cbx" id="scOver" ${opts.overwrite ? "checked" : ""}><span>заменить уже указанные даты</span></label>
+        <label class="idea"><input type="checkbox" class="cbx" id="scCreate" ${opts.create ? "checked" : ""}><span>создать темы, которых нет в журнале</span></label>
+      </div>
+      <h3 class="sec">Что изменится</h3>
+      ${Object.keys(st.map).length ? Object.keys(st.map).map((g) => { const pl = st.plans[g]; if (!pl) return `<div class="small muted">${esc(g)}: считаю…</div>`; if (pl.error) return `<div class="ev"><span class="w bad"></span><div>${esc(g)}: ${esc(pl.error)}</div></div>`; const its = pl.items.filter((x) => x.kind !== "lecture"); const lect = pl.items.length - its.length; return `<details class="sc-plan" open><summary><b>${esc(g)}</b> <span class="small muted">${parts.length > 1 ? `таблица «${esc(String(parts[st.map[g]] || "").split(" — ")[0])}», ` : ""}работ и тестов: ${its.length}, обновится ${its.filter((x) => x.exists).length}, новых ${its.filter((x) => x.action === "create").length}${lect ? `, лекций пропущено: ${lect}` : ""}</span></summary>
+        <div class="rg-wrap"><table class="rg-table sc-table"><thead><tr><th></th><th>Дата</th><th>Что</th><th>Шифр</th><th>Название</th><th>Выдано</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${pl.items.map((it, i) => (it.kind === "lecture" ? "" : planRow(g, it, i))).join("")}</tbody></table></div></details>`; }).join("") : `<p class="small muted">Отметьте группы, в журнал которых загрузить даты.</p>`}`}`;
+    foot.innerHTML = `${sc ? `<button class="btn ghost" id="scToEd" title="Открыть строки графика в редакторе, поправить и сохранить в Word или Excel">Изменить в редакторе</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="scClose">Закрыть</button>${sc ? `<button class="btn primary" id="scApply" ${Object.keys(st.map).length ? "" : "disabled"}>Применить к журналу${Object.keys(st.map).length > 1 ? ` (${Object.keys(st.map).length} групп)` : ""}</button>` : ""}`;
+    bindLoad();
+  };
+  const saveOpts = () => { try { localStorage.setItem("schedOpts", JSON.stringify(opts)); } catch (e) { /* нет хранилища */ } };
+  let replanT = 0;
+  const later = () => { clearTimeout(replanT); replanT = setTimeout(replan, 250); };
+  const bindLoad = () => {
+    $("#scClose", el).onclick = md.close;
+    $("#scFile", el).onclick = async () => {
+      const picked = await pickFiles({ multiple: false, title: "График занятий", only: [{ name: "График: Word, Excel, CSV", extensions: ["docx", "xlsx", "csv", "txt"] }] });
+      if (picked[0]) readSource({ path: picked[0] }, picked[0].split(/[\\/]/).pop());
+    };
+    $("#scPhoto", el).onclick = async () => {
+      const imgs = await pickPhotos("Фото графика занятий");
+      if (imgs.length) readSource({ images: imgs.map(({ b64, mime }) => ({ b64, mime })) }, `фото: ${imgs.length}`);
+    };
+    $$("[data-tpl]", el).forEach((b) => (b.onclick = async () => {
+      const path = await pickSave(`Шаблон графика занятий.${b.dataset.tpl}`, b.dataset.tpl);
+      if (!path) return;
+      try { await api("schedule_template", { path, format: b.dataset.tpl }); toast("Шаблон сохранён — заполните и загрузите", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
+    }));
+    if (!st.sched) return;
+    $("#scProg", el)?.addEventListener("change", (e) => { st.prog = e.target.value; renderLoad(); });
+    $("#scAll", el).onclick = () => { groups.filter((g) => !st.prog || g.program === st.prog).forEach((g) => { if (st.map[g.name] == null) st.map[g.name] = 0; }); renderLoad(); later(); };
+    $("#scNone", el).onclick = () => { st.map = {}; renderLoad(); };
+    $$("[data-mg]", el).forEach((c) => (c.onchange = () => { const g = c.dataset.mg; if (c.checked) st.map[g] = +($(`[data-mp="${CSS.escape(g)}"]`, el)?.value || 0); else delete st.map[g]; renderLoad(); later(); }));
+    $$("[data-mp]", el).forEach((sel) => (sel.onchange = () => { st.map[sel.dataset.mp] = +sel.value; later(); }));
+    const opt = () => { opts = { deadline: $("#scDl", el).value, days: +$("#scDays", el).value || 0, tests_same: $("#scTests", el).checked, overwrite: $("#scOver", el).checked, create: $("#scCreate", el).checked }; saveOpts(); $("#scDaysL", el).style.display = opts.deadline === "days" ? "" : "none"; later(); };
+    ["#scDl", "#scDays", "#scTests", "#scOver", "#scCreate"].forEach((x) => { const i = $(x, el); if (i) i.onchange = opt; });
+    $$("[data-code]", el).forEach((i) => (i.oninput = () => (st.codes[i.dataset.code] = i.value.trim())));
+    $("#scToEd", el).onclick = () => { st.ed = JSON.parse(JSON.stringify({ title: st.sched.title, head: st.sched.head?.length ? st.sched.head : [st.sched.title, ""], parts: (st.sched.parts || []).length ? st.sched.parts.map((p) => String(p).split(" — ")[0]) : ["Группа 1"], rows: st.sched.rows })); st.edPart = 0; scSaveDraft(st.ed); setTab("create"); };
+    $("#scApply", el).onclick = async () => {
+      let total = 0, created = 0, groupsDone = 0;
+      for (const g of Object.keys(st.map)) {
+        const pl = st.plans[g];
+        if (!pl || pl.error) continue;
+        const items = pl.items.map((it, i) => ({ it, i })).filter(({ it, i }) => it.kind !== "lecture" && $(`[data-pick="${CSS.escape(`${g}|${i}`)}"]`, el)?.checked).map(({ it, i }) => ({ code: (st.codes[`${g}|${i}`] ?? it.code) || it.code, kind: it.kind, title: it.title, issued: it.issued, deadline: it.deadline }));
+        if (!items.length) continue;
+        try { const r = await loadJournal("schedule_apply", { group: g, items, semester: pl.semester || st.sched.semester || "" }); total += r.updated + r.created; created += r.created; groupsDone++; } catch (e) { toast(`${g}: ${e}`, "err"); }
+      }
+      renderJournal();
+      if (!groupsDone) { toast("Ничего не отмечено", "err"); return; }
+      md.close();
+      toast(`Даты по графику: групп ${groupsDone}, тем ${total}${created ? `, новых ${created}` : ""}`, "ok", { label: "Отменить", run: undoLast });
+    };
+  };
+
+  // ---------- редактор
+  const edSave = () => scSaveDraft(st.ed);
+  const edRows = () => st.ed.rows.map((r, i) => ({ r, i })).filter(({ r }) => (r.part || 0) === st.edPart);
+  const renderCreate = () => {
+    const ed = st.ed;
+    if (!ed.parts?.length) ed.parts = ["Группа 1"];
+    if (st.edPart >= ed.parts.length) st.edPart = 0;
+    const rows = edRows();
+    const wdOn = new Set(rows.map(({ r }) => (new Date(r.date + "T12:00:00").getDay() + 6) % 7).filter((x) => !isNaN(x)));
+    body.innerHTML = `
+      <div class="grid2"><label class="field"><span>Заголовок</span><input class="input" id="edTitle" value="${esc(ed.head?.[0] ?? ed.title)}" placeholder="График занятий по дисциплине КОД «Название»"></label>
+        <label class="field"><span>Вторая строка</span><input class="input" id="edSub" value="${esc(ed.head?.[1] || "")}" placeholder="Курс или группа, специальность, 1 семестр 2026/2027 учебного года"></label></div>
+      <div class="sc-parts">${ed.parts.map((p, k) => `<button class="chip-btn ${k === st.edPart ? "on" : ""}" data-part="${k}">${esc(p || `Таблица ${k + 1}`)} <span class="muted small">${ed.rows.filter((r) => (r.part || 0) === k).length}</span></button>`).join("")}
+        <button class="btn sm ghost" id="edAddPart" title="Ещё одна таблица — для другой группы или подгруппы, с теми же темами">${ICON.plus}Подгруппа</button></div>
+      <div class="sc-partbar"><label class="field"><span>Подпись таблицы</span><input class="input sm" id="edPartName" value="${esc(ed.parts[st.edPart] || "")}" placeholder="Группа 1"></label>
+        <span class="small muted" id="edLabel"></span>${ed.parts.length > 1 ? `<button class="btn sm ghost danger" id="edDelPart">Удалить таблицу</button>` : ""}</div>
+      <details class="sc-gen" ${rows.length ? "" : "open"}><summary>Расставить даты по дням недели</summary>
+        <div class="sc-genrow"><label class="rg-n">с <input class="input sm" type="date" id="edFrom" value="${esc(rows[0]?.r.date || "")}"></label><label class="rg-n">по <input class="input sm" type="date" id="edTo" value="${esc(rows[rows.length - 1]?.r.date || "")}"></label>
+          <span class="sc-wd">${SC_WD.slice(0, 6).map((d, i) => `<label class="idea"><input type="checkbox" class="cbx" data-wd="${i}" ${wdOn.has(i) ? "checked" : ""}><span>${d}</span></label>`).join("")}</span>
+          <label class="rg-n">часов <input class="input sm" id="edHours" value="${esc(rows[0]?.r.hours || "2")}" style="width:56px"></label>
+          <button class="btn sm" id="edGen">Расставить</button></div>
+        <p class="small muted">Строки таблицы получат даты по порядку; если дат больше — добавятся пустые строки. Праздники уберите вручную.</p></details>
+      <details class="sc-gen" id="edAutoBox"><summary>Раскидать темы по дням автоматически</summary>
+        <p class="small muted">Впишите темы по порядку — каждую с новой строки: «Лекция 1. …», «ПР 1. …», «Тестирование по разделу №1», «Итоговое тестирование». Номера можно не писать: строки без «Лекция»/«ПР»/«тест» станут практическими работами по порядку. Сначала расставьте даты — темы лягут на них.</p>
+        <textarea class="input sc-topic" id="edAutoList" rows="7" placeholder="Лекция 1. Аппаратное обеспечение&#10;ПР 1. Аппаратное обеспечение&#10;Лекция 2. Программное обеспечение&#10;ПР 2. Программное обеспечение&#10;Тестирование по разделу №1&#10;Итоговое тестирование">${esc(rows.map(({ r }) => r.topic || "").filter(Boolean).join("\n"))}</textarea>
+        <div class="sc-genrow"><select class="select input sm" id="edAutoMode" style="width:auto"><option value="block">лекция и её работы — в один день</option><option value="even">поровну по занятиям, по порядку</option><option value="one">одна тема — одно занятие</option></select>
+          <label class="idea"><input type="checkbox" class="cbx" id="edAutoFinal" checked><span>итоговый тест — отдельным последним занятием</span></label>
+          <button class="btn sm" id="edAutoGo">Раскидать</button></div>
+        <p class="small muted" id="edAutoNote"></p></details>
+      <div class="rg-wrap sc-ed"><table class="rg-table"><thead><tr><th>№</th><th>Дата</th><th>День</th><th>Часы</th><th>Вид занятия</th><th>№ работ</th><th>Тема — каждая с новой строки</th><th></th></tr></thead><tbody>
+        ${rows.map(({ r, i }, n) => `<tr><td class="rg-i">${n + 1}</td><td><input class="input sm" type="date" data-ed="${i}" data-f="date" value="${esc(r.date || "")}"></td><td class="small">${scWeekday(r.date)}</td>
+          <td><input class="input sm" data-ed="${i}" data-f="hours" value="${esc(r.hours || "")}" style="width:48px"></td>
+          <td><div class="sc-kinds">${SC_KINDS.map((k) => `<button class="chip-btn ${String(r.kind || "").split(/\n|\s*\/\s*/).some((x) => x.trim().toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) ? "on" : ""}" data-ek="${i}" data-k="${k}">${k === "Лабораторная" ? "Лаб." : k}</button>`).join("")}</div></td>
+          <td><input class="input sm" data-ed="${i}" data-f="nums" value="${esc(r.nums || "")}" placeholder="${esc(scNums(r.topic))}" style="width:72px"></td>
+          <td><textarea class="input sm sc-topic" rows="${Math.max(2, String(r.topic || "").split("\n").length)}" data-ed="${i}" data-f="topic" placeholder="Лекция 1. …&#10;ПР 1. …&#10;Тестирование по разделу №1">${esc(r.topic || "")}</textarea></td>
+          <td class="sc-rowbtn"><button class="icon-btn" data-up="${i}" title="Выше">↑</button><button class="icon-btn" data-dn="${i}" title="Ниже">↓</button><button class="icon-btn" data-rm="${i}" title="Удалить строку">✕</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small" style="padding:14px">Строк пока нет. Расставьте даты по дням недели, добавьте строку вручную или возьмите темы из журнала.</td></tr>`}
+      </tbody></table></div>
+      <div class="section-actions"><button class="btn sm" id="edAdd">${ICON.plus}Строка</button><span class="sc-hrs"><span class="small muted">Часы всем строкам таблицы:</span><input class="input sm" id="edHoursAll" style="width:56px" value="${esc(rows[0]?.r.hours || "")}"><label class="idea"><input type="checkbox" class="cbx" id="edHoursEmpty"><span>только пустым</span></label><button class="btn sm ghost" id="edHoursGo">Поставить</button></span><button class="btn sm ghost" id="edFromJ" title="Темы с датами выдачи из журнала выбранных групп">Взять из журнала…</button><span style="flex:1"></span><button class="btn sm ghost danger" id="edClear">Очистить всё</button></div>`;
+    foot.innerHTML = `<span class="small muted">Черновик сохраняется сам.</span><span style="flex:1"></span><button class="btn" data-edsave="docx">${ICON.down}Word</button><button class="btn" data-edsave="xlsx">${ICON.down}Excel</button><button class="btn primary" id="edToLoad">Загрузить в журнал…</button>`;
+    bindCreate();
+    updLabel();
+  };
+  const updLabel = () => {
+    const rows = edRows().map(({ r }) => r).filter((r) => r.date);
+    const x = $("#edLabel", el);
+    if (!x || !rows.length) return;
+    const days = [...new Set(rows.map((r) => scWeekday(r.date)))].join(", ");
+    x.textContent = `в документе: «${st.ed.parts[st.edPart] || "Таблица"} — с ${scDmy(rows[0].date)} по ${scDmy(rows[rows.length - 1].date)} (${days}…)»`;
+  };
+  const edSched = () => {
+    const ed = st.ed;
+    const rows = ed.rows.filter((r) => r.date).map((r) => ({ ...r, kind: r.kind || scKindOf(r.topic), nums: r.nums || scNums(r.topic) }));
+    rows.sort((a, b) => (a.part || 0) - (b.part || 0) || a.date.localeCompare(b.date));
+    return { title: ed.head?.[0] || ed.title || "График занятий", head: (ed.head || []).filter(Boolean), parts: ed.parts, rows };
+  };
+  const bindCreate = () => {
+    const ed = st.ed;
+    $("#edTitle", el).oninput = (e) => { ed.head = [e.target.value, ed.head?.[1] || ""]; ed.title = e.target.value; edSave(); };
+    $("#edSub", el).oninput = (e) => { ed.head = [ed.head?.[0] || ed.title || "", e.target.value]; edSave(); };
+    $$("[data-part]", el).forEach((b) => (b.onclick = () => { st.edPart = +b.dataset.part; renderCreate(); }));
+    $("#edPartName", el).oninput = (e) => { ed.parts[st.edPart] = e.target.value; edSave(); updLabel(); };
+    $("#edAddPart", el).onclick = () => {
+      // новая таблица с теми же темами — даты расставить заново
+      const k = ed.parts.length;
+      ed.parts.push(`Группа ${k + 1}`);
+      ed.rows.push(...edRows().map(({ r }) => ({ ...r, date: "", part: k })));
+      st.edPart = k; edSave(); renderCreate();
+      toast("Таблица скопирована — расставьте даты для этой группы");
+    };
+    $("#edDelPart", el)?.addEventListener("click", async () => {
+      if (!(await askConfirm(`Удалить таблицу «${ed.parts[st.edPart]}» со всеми строками?`, { ok: "Удалить" }))) return;
+      ed.rows = ed.rows.filter((r) => (r.part || 0) !== st.edPart).map((r) => ({ ...r, part: (r.part || 0) > st.edPart ? r.part - 1 : r.part || 0 }));
+      ed.parts.splice(st.edPart, 1); st.edPart = 0; edSave(); renderCreate();
+    });
+    $$("[data-ed]", el).forEach((i) => (i.oninput = i.onchange = () => {
+      const r = ed.rows[+i.dataset.ed];
+      r[i.dataset.f] = i.value;
+      if (i.dataset.f === "topic") { i.rows = Math.max(2, i.value.split("\n").length); const n = i.closest("tr").querySelector('[data-f="nums"]'); if (n) n.placeholder = scNums(i.value); }
+      if (i.dataset.f === "date" && i.type === "date" && i.onchange === i.oninput) { const td = i.closest("tr").children[2]; td.textContent = scWeekday(i.value); }
+      edSave();
+    }));
+    $$("[data-ek]", el).forEach((b) => (b.onclick = () => {
+      const r = ed.rows[+b.dataset.ek];
+      const cur = String(r.kind || "").split(/\n|\s*\/\s*/).map((x) => x.trim()).filter(Boolean);
+      const k = b.dataset.k, has = cur.some((x) => x.toLowerCase().startsWith(k.slice(0, 4).toLowerCase()));
+      const next = has ? cur.filter((x) => !x.toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) : [...cur, k];
+      r.kind = SC_KINDS.filter((x) => next.some((y) => y.toLowerCase().startsWith(x.slice(0, 4).toLowerCase()))).join("\n");
+      b.classList.toggle("on", !has); edSave();
+    }));
+    const move = (i, d) => { const list = edRows().map(({ i }) => i); const pos = list.indexOf(i); const j = list[pos + d]; if (j == null) return; const a = ed.rows[i], b = ed.rows[j]; // меняем содержимое, даты остаются на месте
+      [a.kind, b.kind] = [b.kind, a.kind]; [a.nums, b.nums] = [b.nums, a.nums]; [a.topic, b.topic] = [b.topic, a.topic]; [a.hours, b.hours] = [b.hours, a.hours]; edSave(); renderCreate(); };
+    $$("[data-up]", el).forEach((b) => (b.onclick = () => move(+b.dataset.up, -1)));
+    $$("[data-dn]", el).forEach((b) => (b.onclick = () => move(+b.dataset.dn, 1)));
+    $$("[data-rm]", el).forEach((b) => (b.onclick = () => { ed.rows.splice(+b.dataset.rm, 1); edSave(); renderCreate(); }));
+    $("#edAdd", el).onclick = () => { const last = edRows().slice(-1)[0]?.r; ed.rows.push({ date: last?.date ? "" : "", hours: last?.hours || "2", kind: "", nums: "", topic: "", part: st.edPart }); edSave(); renderCreate(); $$(".sc-topic", el).slice(-1)[0]?.focus(); };
+    $("#edGen", el).onclick = () => {
+      const from = $("#edFrom", el).value, to = $("#edTo", el).value, hours = $("#edHours", el).value.trim();
+      const wd = $$("[data-wd]", el).filter((c) => c.checked).map((c) => +c.dataset.wd);
+      if (!from || !to || !wd.length) { toast("Укажите период и дни недели", "err"); return; }
+      const dates = [];
+      for (let d = new Date(from + "T12:00:00"); d <= new Date(to + "T12:00:00") && dates.length < 200; d.setDate(d.getDate() + 1)) if (wd.includes((d.getDay() + 6) % 7)) dates.push(d.toISOString().slice(0, 10));
+      if (!dates.length) { toast("В этом периоде нет выбранных дней", "err"); return; }
+      const mine = edRows().map(({ r }) => r);
+      dates.forEach((d, k) => { if (mine[k]) { mine[k].date = d; if (hours) mine[k].hours = hours; } else ed.rows.push({ date: d, hours, kind: "", nums: "", topic: "", part: st.edPart }); });
+      const extra = mine.length - dates.length;
+      edSave(); renderCreate();
+      toast(extra > 0 ? `Дат ${dates.length}, а строк ${mine.length}: у последних ${extra} дата осталась прежней` : `Расставлено дат: ${dates.length}`);
+    };
+    $("#edFromJ", el).onclick = () => pickGroups("Темы из журнала — в график", async (sel) => {
+      try { const r = await api("schedule_from_journal", { groups: sel, subject: S.jFilter.subject || "" }); st.ed = { title: r.title, head: r.head.length > 1 ? r.head : [r.title, ""], parts: r.parts, rows: r.rows }; st.edPart = 0; edSave(); renderCreate(); toast(`Строк из журнала: ${r.rows.length}. Добавьте лекции, часы и проверьте темы`); } catch (e) { toast(String(e), "err"); }
+    });
+    $("#edHoursGo", el).onclick = () => {
+      const h = $("#edHoursAll", el).value.trim(), only = $("#edHoursEmpty", el).checked;
+      let n = 0;
+      edRows().forEach(({ r }) => { if (!only || !String(r.hours || "").trim()) { r.hours = h; n++; } });
+      edSave(); renderCreate(); toast(`Часы «${h || "—"}» — строк: ${n}`);
+    };
+    $("#edAutoGo", el).onclick = () => {
+      const res = scDistribute($("#edAutoList", el).value, edRows().map(({ r }) => r).filter((r) => r.date).length, $("#edAutoMode", el).value, $("#edAutoFinal", el).checked);
+      if (res.error) { $("#edAutoNote", el).textContent = res.error; toast(res.error, "err"); return; }
+      const before = JSON.stringify(ed.rows);
+      const dated = edRows().map(({ r }) => r).filter((r) => r.date).sort((a, b) => a.date.localeCompare(b.date));
+      dated.forEach((r, k) => { const lines = res.days[k] || []; r.topic = lines.join("\n"); r.kind = scKindOf(r.topic); r.nums = scNums(r.topic); });
+      edSave(); renderCreate();
+      $("#edAutoBox", el).open = true;
+      const note = `Тем: ${res.total}, занятий: ${dated.length}${res.empty ? `, без тем осталось: ${res.empty}` : ""}. ${res.note || ""}`;
+      $("#edAutoNote", el).textContent = note;
+      toast("Темы разложены по дням — посмотрите таблицу", "ok", { label: "Вернуть как было", run: () => { st.ed.rows = JSON.parse(before); edSave(); renderCreate(); } });
+    };
+    $("#edClear", el).onclick = async () => { if (!(await askConfirm("Очистить график целиком?", { ok: "Очистить" }))) return; st.ed = scEmpty(); st.edPart = 0; edSave(); renderCreate(); };
+    $$("[data-edsave]", el).forEach((b) => (b.onclick = () => exportSched(edSched(), b.dataset.edsave)));
+    $("#edToLoad", el).onclick = () => {
+      const sc = edSched();
+      if (!sc.rows.length) { toast("В графике нет строк с датами", "err"); return; }
+      st.sched = { ...sc, labels: sc.parts }; st.src = "создан в приложении"; st.codes = {};
+      autoMap(); setTab("load"); replan();
+    };
+  };
+  /** Сохранить график: одним файлом или по файлу на таблицу. */
+  const exportSched = async (sc, fmt) => {
+    if (!sc.rows.length) { toast("В графике нет строк с датами", "err"); return; }
+    const many = (sc.parts || []).length > 1;
+    let split = false;
+    if (many) { const c = await askChoice("Как сохранить", [["one", `Одним файлом — ${fmt === "xlsx" ? "лист" : "таблица"} на каждую группу`], ["split", "Каждую группу — отдельным файлом в папку"]]); if (!c) return; split = c === "split"; }
+    try {
+      if (split) {
+        const dir = (await pickFiles({ directory: true, title: "Папка для графиков" }))[0];
+        if (!dir) return;
+        await withProgress("Сохраняю графики", async (step) => { step("Создаю файлы по группам…", null); const r = await api("schedule_export", { dir, format: fmt, sched: sc }); return { path: dir, note: `Файлов: ${r.files}` }; });
+      } else {
+        const path = await pickSave(`График занятий.${fmt}`, fmt);
+        if (!path) return;
+        await withProgress("Сохраняю график", async (step) => { step("Создаю документ…", null); return api("schedule_export", { path, format: fmt, sched: sc }); }, path);
+      }
+    } catch (e) { toast(String(e), "err"); }
+  };
+  /** Выбор групп: по одной, несколько, всё направление. */
+  const pickGroups = (title, done) => {
+    const sel = new Set(st.exSel);
+    let prog = st.exProg;
+    const m2 = simpleModal(title, `<div id="pgBox"></div>`, { width: 560, foot: `<span style="flex:1"></span><button class="btn ghost" id="pgNo">Отмена</button><button class="btn primary" id="pgOk">Готово</button>` });
+    const draw = () => {
+      const shown = groups.filter((g) => !prog || g.program === prog);
+      $("#pgBox", m2.el).innerHTML = `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${progSelect("pgProg", prog)}<button class="btn sm ghost" id="pgAll">отметить все</button><button class="btn sm ghost" id="pgNone">снять</button></div>
+        <div class="snd-ev" style="margin-top:10px">${shown.map((g) => `<label class="idea"><input type="checkbox" class="cbx" data-pg="${esc(g.name)}" ${sel.has(g.name) ? "checked" : ""}><span>${groupLine(g)}</span></label>`).join("")}</div>`;
+      $("#pgProg", m2.el)?.addEventListener("change", (e) => { prog = e.target.value; draw(); });
+      $("#pgAll", m2.el).onclick = () => { shown.forEach((g) => sel.add(g.name)); draw(); };
+      $("#pgNone", m2.el).onclick = () => { sel.clear(); draw(); };
+      $$("[data-pg]", m2.el).forEach((c) => (c.onchange = () => (c.checked ? sel.add(c.dataset.pg) : sel.delete(c.dataset.pg))));
+    };
+    draw();
+    $("#pgNo", m2.el).onclick = m2.close;
+    $("#pgOk", m2.el).onclick = () => { const list = groups.map((g) => g.name).filter((n) => sel.has(n)); if (!list.length) { toast("Выберите группы", "err"); return; } st.exSel = new Set(list); st.exProg = prog; m2.close(); done(list); };
+  };
+
+  // ---------- выгрузка из журнала
+  const renderExport = () => {
+    const shown = groups.filter((g) => !st.exProg || g.program === st.exProg);
+    const subjects = S.journal?.subjects || [];
+    body.innerHTML = `<p class="small muted" style="margin-top:0">График по журналу: темы групп с датами выдачи (или датой первой оценки), по таблице на группу. Лекций в журнале нет — их можно дописать в редакторе.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${progSelect("exProg", st.exProg)}<button class="btn sm ghost" id="exAll">отметить все${st.exProg ? " направления" : ""}</button><button class="btn sm ghost" id="exNone">снять</button>
+        ${subjects.length ? `<select class="select input sm" id="exSubj" style="width:auto"><option value="">все предметы</option>${subjects.map((x) => `<option ${S.jFilter.subject === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}</div>
+      <div class="sc-map" style="margin-top:10px">${shown.map((g) => `<label class="sc-mg ${st.exSel.has(g.name) ? "on" : ""}"><input type="checkbox" class="cbx" data-ex="${esc(g.name)}" ${st.exSel.has(g.name) ? "checked" : ""}><span>${groupLine(g)}</span></label>`).join("") || `<p class="small muted">Групп нет.</p>`}</div>`;
+    foot.innerHTML = `<span class="small muted">Выбрано групп: ${st.exSel.size}</span><span style="flex:1"></span><button class="btn ghost" id="exEd">Открыть в редакторе</button><button class="btn" data-exs="docx">${ICON.down}Word</button><button class="btn" data-exs="xlsx">${ICON.down}Excel</button>`;
+    $("#exProg", el)?.addEventListener("change", (e) => { st.exProg = e.target.value; renderExport(); });
+    $("#exAll", el).onclick = () => { shown.forEach((g) => st.exSel.add(g.name)); renderExport(); };
+    $("#exNone", el).onclick = () => { st.exSel.clear(); renderExport(); };
+    $$("[data-ex]", el).forEach((c) => (c.onchange = () => { c.checked ? st.exSel.add(c.dataset.ex) : st.exSel.delete(c.dataset.ex); renderExport(); }));
+    const fromJ = async () => {
+      const list = groups.map((g) => g.name).filter((n) => st.exSel.has(n));
+      if (!list.length) { toast("Выберите группы", "err"); return null; }
+      return api("schedule_from_journal", { groups: list, subject: $("#exSubj", el)?.value || "" });
+    };
+    $$("[data-exs]", el).forEach((b) => (b.onclick = async () => { try { const r = await fromJ(); if (r) exportSched(r, b.dataset.exs); } catch (e) { toast(String(e), "err"); } }));
+    $("#exEd", el).onclick = async () => { try { const r = await fromJ(); if (!r) return; st.ed = { title: r.title, head: r.head.length > 1 ? r.head : [r.title, ""], parts: r.parts, rows: r.rows }; st.edPart = 0; edSave(); setTab("create"); } catch (e) { toast(String(e), "err"); } };
+  };
+
+  const render = () => (st.tab === "create" ? renderCreate() : st.tab === "export" ? renderExport() : renderLoad());
+  setTab(tab);
+  return md;
+}
+
+/** Темы группы — в другие группы: копия (название, вид, даты, сроки) или перенос вместе с оценками. */
+function moveTopics(group, codes, after) {
+  const others = (S.journal.groups || []).map((g) => g.name).filter((x) => x !== group);
+  if (!others.length) { toast("Других групп нет — создайте группу в «Список и варианты»", "err"); return; }
+  const md = simpleModal(codes.length === 1 ? `Тема ${codes[0]} — в другую группу` : `Темы (${codes.length}) — в другую группу`, `
+    <p class="small muted" style="margin-top:0">${codes.map(esc).join(", ")}</p>
+    <div class="seg" id="mvMode" role="radiogroup"><button data-m="copy" class="on">Скопировать</button><button data-m="move">Перенести с оценками</button></div>
+    <p class="small muted" id="mvHelp"></p>
+    <div class="field"><span>Куда</span><div class="snd-ev" id="mvTo">${others.map((x, i) => `<label class="idea"><input type="${"checkbox"}" class="cbx" name="mvTo" value="${esc(x)}" ${i === 0 && others.length === 1 ? "checked" : ""}><span>${esc(x)}</span></label>`).join("")}</div></div>`,
+    { width: 560, foot: `<span style="flex:1"></span><button class="btn ghost" id="mvNo">Отмена</button><button class="btn primary" id="mvOk">Скопировать</button>` });
+  const el = md.el;
+  let mode = "copy";
+  const draw = () => {
+    $$("#mvMode button", el).forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+    $("#mvHelp", el).textContent = mode === "copy"
+      ? "В выбранных группах появятся такие же темы: название, вид, предмет, семестр, дата выдачи и срок сдачи. Оценки остаются здесь. Если тема там уже есть — её даты и название заменятся."
+      : `Тема уйдёт из «${group}» в выбранную группу вместе с оценками (например, если её выдали не той группе). Студенты с оценками добавятся в список группы. Можно отменить.`;
+    $$('input[name="mvTo"]', el).forEach((c) => (c.type = mode === "move" ? "radio" : "checkbox"));
+    $("#mvOk", el).textContent = mode === "copy" ? "Скопировать" : "Перенести";
+  };
+  $$("#mvMode button", el).forEach((b) => (b.onclick = () => { mode = b.dataset.m; draw(); }));
+  draw();
+  $("#mvNo", el).onclick = md.close;
+  $("#mvOk", el).onclick = async () => {
+    const to = $$('input[name="mvTo"]', el).filter((c) => c.checked).map((c) => c.value);
+    if (!to.length) { toast("Выберите группу", "err"); return; }
+    try {
+      const r = await loadJournal("journal_topics_move", { group, codes, to, move: mode === "move" });
+      md.close(); after?.(); renderJournal();
+      toast(mode === "move" ? `Перенесено в «${to[0]}»: тем ${codes.length}, оценок ${r.grades}` : `Скопировано тем: ${codes.length} → ${to.join(", ")}`, "ok", mode === "move" ? { label: "Отменить", run: undoLast } : undefined);
+    } catch (e) { toast(String(e), "err"); }
+  };
 }
 
 /** Календарь заданий: какой группе что выдано и до какого срока. */
@@ -5201,11 +5727,88 @@ function svgToPng(svg, scale = 2) {
   });
 }
 
-/** Статистика журнала: показатели, графики, таблицы и выгрузка (Word с графиками, Excel, HTML, картинки). */
+/** Сгруппированные столбцы: cats — подписи, series: [{name, color, values}] (значения по cats). */
+function svgGroupBars(cats, series, o = {}) {
+  const w = o.w || 640, h = o.h || 260, pl = 40, pb = 54, pt = 18, pr = 10;
+  let max = o.max ?? Math.max(1, ...series.flatMap((s) => s.values.map((v) => v || 0)));
+  let ticks = o.ticks;
+  if (!ticks) { const step = o.max != null ? max / 5 : Math.max(1, Math.ceil(max / 4)); if (o.max == null) max = step * 4; ticks = Array.from({ length: (o.max != null ? 5 : 4) + 1 }, (_, i) => step * i); }
+  const cw = (w - pl - pr) / Math.max(1, cats.length);
+  const bw = Math.min(30, (cw * 0.78) / Math.max(1, series.length));
+  const y = (v) => pt + (h - pt - pb) * (1 - v / max);
+  const fmt = o.fmt || ((v) => String(Math.round(v * 100) / 100).replace(".", ","));
+  let g = ticks.map((t) => `<line x1="${pl}" x2="${w - pr}" y1="${y(t)}" y2="${y(t)}" stroke="currentColor" stroke-opacity=".12"/><text x="${pl - 6}" y="${y(t) + 4}" text-anchor="end" font-size="11" fill="currentColor" fill-opacity=".7">${svgEsc(fmt(t))}</text>`).join("");
+  if (o.ref != null) g += `<line x1="${pl}" x2="${w - pr}" y1="${y(o.ref)}" y2="${y(o.ref)}" stroke="#e03131" stroke-dasharray="4 4" stroke-opacity=".7"/>`;
+  cats.forEach((c, i) => {
+    const x0 = pl + cw * i + (cw - bw * series.length) / 2;
+    series.forEach((s, k) => {
+      const v = s.values[i];
+      if (v == null) return;
+      g += `<rect x="${x0 + k * bw + 1}" y="${y(v)}" width="${bw - 2}" height="${Math.max(0, h - pb - y(v))}" rx="3" fill="${s.color}"><title>${svgEsc(`${c} — ${s.name}: ${fmt(v)}`)}</title></rect>`;
+      if (bw >= 16) g += `<text x="${x0 + k * bw + bw / 2}" y="${y(v) - 4}" text-anchor="middle" font-size="10.5" font-weight="600" fill="currentColor">${svgEsc(fmt(v))}</text>`;
+    });
+    g += `<text x="${pl + cw * i + cw / 2}" y="${h - pb + 16}" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity=".85">${svgEsc(clip(c, Math.max(4, Math.floor(cw / 7))))}</text>`;
+  });
+  let lx = pl;
+  series.forEach((s) => { g += `<rect x="${lx}" y="${h - 16}" width="10" height="10" rx="2" fill="${s.color}"/><text x="${lx + 14}" y="${h - 7}" font-size="11" fill="currentColor">${svgEsc(s.name)}</text>`; lx += 30 + s.name.length * 6.5; });
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" font-family="Segoe UI, Arial, sans-serif">${g}</svg>`;
+}
+
+/** Горизонтальные столбцы по нескольким рядам (студент: работы, тесты, общий). */
+function svgHMulti(rows, series, o = {}) {
+  const w = o.w || 640, bh = 7, gap = 8, pl = Math.min(260, 16 + Math.max(60, ...rows.map((r) => Math.min(34, String(r.label).length) * 7.6))), pr = 50, pt = 8;
+  const rh = bh * series.length + gap;
+  const h = pt * 2 + rows.length * rh + 22;
+  const max = o.max ?? 5;
+  const x = (v) => pl + (w - pl - pr) * (v / max);
+  const fmt = (v) => String(Math.round(v * 100) / 100).replace(".", ",");
+  let g = "";
+  if (o.ref != null) g += `<line x1="${x(o.ref)}" x2="${x(o.ref)}" y1="${pt}" y2="${h - 26}" stroke="#e03131" stroke-dasharray="4 4" stroke-opacity=".7"/>`;
+  rows.forEach((r, i) => {
+    const yy = pt + i * rh;
+    g += `<text x="${pl - 8}" y="${yy + (bh * series.length) / 2 + 4}" text-anchor="end" font-size="12" fill="currentColor">${svgEsc(clip(r.label, 34))}</text>`;
+    series.forEach((s, k) => {
+      const v = r.values[k];
+      if (v == null) return;
+      g += `<rect x="${pl}" y="${yy + k * bh}" width="${Math.max(2, x(v) - pl)}" height="${bh - 1}" rx="2" fill="${s.color}"><title>${svgEsc(`${r.label} — ${s.name}: ${fmt(v)}`)}</title></rect>`;
+    });
+    const last = r.values[series.length - 1];
+    if (last != null) g += `<text x="${x(Math.max(...r.values.filter((v) => v != null))) + 6}" y="${yy + (bh * series.length) / 2 + 4}" font-size="11" font-weight="600" fill="currentColor">${fmt(last)}</text>`;
+  });
+  let lx = pl;
+  series.forEach((s) => { g += `<rect x="${lx}" y="${h - 16}" width="10" height="10" rx="2" fill="${s.color}"/><text x="${lx + 14}" y="${h - 7}" font-size="11" fill="currentColor">${svgEsc(s.name)}</text>`; lx += 30 + s.name.length * 6.5; });
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" font-family="Segoe UI, Arial, sans-serif">${g}</svg>`;
+}
+
+const KIND_COL = { work: "#5b6ee1", test: "#e8590c", all: "#1d2550" };
+const MONTHS_RU = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+/** Графики статистики: id, название, что показывает и как считается. */
+const JS_CHARTS = [
+  ["dist", "Распределение оценок", "Сколько каких оценок поставлено по выбранным темам. Под столбцом — доля от всех оценок. Серый столбец — долги: тема выдана, срок прошёл, оценки нет."],
+  ["kinds", "Средний балл: по работам, по тестам и общий", "Среднее арифметическое всех оценок за работы, за тесты и за всё вместе. Красная линия — «3». Если тесты заметно ниже работ — теория усвоена хуже практики (или работы списывают)."],
+  ["dist_kind", "Оценки за работы и за тесты", "Сколько «5», «4», «3», «2» отдельно за работы и за тесты — видно, где больше двоек и пятёрок."],
+  ["topics", "Средний балл, качество и успеваемость по темам", "По каждой теме в порядке выдачи: средний балл (левая шкала), качество — доля «4» и «5», успеваемость — доля «3»–«5» (правая шкала, %). Провал линии — трудная тема."],
+  ["stacks", "Оценки по темам", "Из чего складывается каждая тема: сколько «5», «4», «3», «2» и сколько студентов ещё без оценки."],
+  ["months", "Динамика по месяцам", "Средний балл за работы, тесты и общий по месяцам выдачи тем. Показывает, растёт успеваемость группы к концу семестра или падает."],
+  ["students", "Студенты — выбранный показатель", "Каждый студент по выбранному показателю (средний балл, СОУ, долги или расчётный столбец), по убыванию. Красная линия — «3»."],
+  ["students_kinds", "Студенты: работы, тесты и общий", "У каждого студента — средний по работам, по тестам и общий. Длинная полоса работ и короткая тестов — повод проверить, сам ли студент делает работы."],
+  ["debts", "Долги по темам", "Сколько студентов не сдали тему, у которой уже прошёл срок сдачи (тема с датой выдачи или сроком)."],
+  ["viol", "Нарушения по темам: ИИ и списывание", "Сколько оценок по теме помечено как ИИ или списывание — по решению проверки или по словам в отзыве («ИИ», «нейросеть», «списано»)."],
+  ["viol_students", "Нарушения по студентам", "У кого сколько нарушений: ИИ и списывание отдельно. Только студенты, у которых нарушения есть."],
+  ["groups", "Группы: средний балл и качество", "Сравнение групп: средний балл (столбец) и качество под ним. Есть, только если выбрано «все группы»."],
+  ["groups_kinds", "Группы: работы, тесты и общий", "Средний по работам, тестам и общий в каждой группе."],
+];
+const JS_DEFAULT = ["dist", "kinds", "topics", "stacks", "months", "students", "students_kinds", "debts", "viol", "groups", "groups_kinds"];
+const JS_SECTIONS = [["insights", "Выводы"], ["topics_t", "Таблица по темам"], ["risk", "Группа риска"], ["students_t", "Таблица по студентам"], ["heat", "Тепловая карта"], ["groups_t", "Таблица по группам"], ["how", "Как считается"]];
+
+/** Статистика журнала: показатели, графики на выбор, выводы, таблицы и выгрузка (Word с графиками, Excel, HTML, картинки). */
 async function openJournalStats() {
   const j0 = S.journal;
   if (!j0?.groups.length) { toast("Журнал пуст"); return; }
   const st = { group: S.jGroup || j0.groups[0].name, kind: "all", semester: S.jFilter.semester || "", subject: S.jFilter.subject || "", metric: "avg" };
+  let show = new Set(JS_DEFAULT), secs = new Set(JS_SECTIONS.map((x) => x[0]));
+  try { const a = JSON.parse(localStorage.getItem("jsCharts") || "null"); if (Array.isArray(a)) show = new Set(a); const b = JSON.parse(localStorage.getItem("jsSecs") || "null"); if (Array.isArray(b)) secs = new Set(b); } catch (e) { /* нет хранилища */ }
+  const keep = () => { try { localStorage.setItem("jsCharts", JSON.stringify([...show])); localStorage.setItem("jsSecs", JSON.stringify([...secs])); } catch (e) { /* нет хранилища */ } };
   let j = j0;
   const m = document.createElement("div");
   m.className = "modal-veil";
@@ -5213,18 +5816,21 @@ async function openJournalStats() {
       <div class="an-filters"><select class="select input sm" id="jsGroup">${j0.groups.map((g) => `<option ${g.name === st.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}${j0.groups.length > 1 ? `<option value="__all">все группы — сравнение</option>` : ""}</select>
       <select class="select input sm" id="jsSem"><option value="">все семестры</option>${(j0.semesters || []).map((x) => `<option ${x === st.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
       ${(j0.subjects || []).length ? `<select class="select input sm" id="jsSub"><option value="">все предметы</option>${j0.subjects.map((x) => `<option ${x === st.subject ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}
-      <div class="seg" id="jsKind"><button data-k="all" class="on">Всё</button><button data-k="work">Работы</button><button data-k="test">Тесты</button></div></div></div>
+      <div class="seg" id="jsKind"><button data-k="all" class="on">Всё</button><button data-k="work">Работы</button><button data-k="test">Тесты</button></div>
+      <button class="btn sm" id="jsPick" title="Какие графики и разделы показывать и выгружать">Графики и разделы…</button></div></div>
     <div class="modal-body" id="jsBody"></div>
-    <div class="modal-foot"><span class="small muted">Выгрузить:</span>
-      <button class="btn sm" id="jsDocx">${ICON.down}Word с графиками</button><button class="btn sm" id="jsXlsx">${ICON.down}Excel</button><button class="btn sm ghost" id="jsHtml" title="Страница для браузера: графики и таблицы, можно распечатать в PDF">${ICON.down}HTML</button><span style="flex:1"></span><button class="btn ghost sm" id="jsClose">Закрыть</button></div></div>`;
+    <div class="modal-foot"><span class="small muted">Выгрузить выбранное:</span>
+      <button class="btn sm" id="jsDocx">${ICON.down}Word с графиками</button><button class="btn sm" id="jsXlsx">${ICON.down}Excel</button><button class="btn sm" id="jsHtml" title="Отчёт для браузера: графики, выводы и таблицы — можно распечатать в PDF">${ICON.down}HTML-отчёт</button><span style="flex:1"></span><button class="btn ghost sm" id="jsClose">Закрыть</button></div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); document.removeEventListener("keydown", onKey); };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
+  const onKey = (e) => { if (e.key === "Escape" && !document.querySelector(".modal-veil.on:not(.js-veil) ~ .modal-veil")) close(); };
+  m.classList.add("js-veil");
   document.addEventListener("keydown", onKey);
   $("#jsClose", m).onclick = close;
   let model = null;
-  const charts = []; // [{id, title, svg}]
+  const charts = []; // [{id, title, desc, note, svg}]
+  const f2 = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
 
   const build = () => {
     const groups = st.group === "__all" ? j.groups : j.groups.filter((g) => g.name === st.group);
@@ -5234,77 +5840,156 @@ async function openJournalStats() {
     topics.sort((a, b) => String(a.issued || "9999").localeCompare(String(b.issued || "9999")) || a.code.localeCompare(b.code, "ru", { numeric: true }));
     const students = groups.flatMap((g) => g.students.map((s) => ({ ...s, group: g.name, g })));
     const val = (s, code) => s.cells?.[code]?.grade;
+    const hasT = (s, code) => (s.g.topics || []).some((x) => x.code === code);
+    const vk = (s, code) => s.cells?.[code]?.violation || "";
     const all = students.flatMap((s) => topics.map((t) => val(s, t.code)));
+    const ofK = (k) => students.flatMap((s) => topics.filter((t) => t.kind === k).map((t) => val(s, t.code)));
     const per = topics.map((t) => {
-      const sts = students.filter((s) => (s.g.topics || []).some((x) => x.code === t.code));
+      const sts = students.filter((s) => hasT(s, t.code));
       const vals = sts.map((s) => val(s, t.code));
-      return { t, ...gradeStats(vals), of: sts.length, viol: sts.filter((s) => s.cells?.[t.code]?.violation).length, ai: sts.filter((s) => hasFlag(s.cells?.[t.code], "ai_text") || hasFlag(s.cells?.[t.code], "copy_text")).length, due: sts.filter((s) => t.due && val(s, t.code) == null).length };
+      return { t, ...gradeStats(vals), of: sts.length, viol: sts.filter((s) => vk(s, t.code)).length, ai: sts.filter((s) => vk(s, t.code) === "ai").length, copy: sts.filter((s) => vk(s, t.code) === "plagiarism").length, due: sts.filter((s) => t.due && val(s, t.code) == null).length };
     });
     const stud = students.map((s) => {
-      const vs = topics.filter((t) => (s.g.topics || []).some((x) => x.code === t.code)).map((t) => val(s, t.code));
+      const mine = topics.filter((t) => hasT(s, t.code));
+      const vs = mine.map((t) => val(s, t.code));
       const gs = gradeStats(vs);
       const got = vs.filter((x) => x != null);
       const half = Math.floor(got.length / 2);
       const trend = got.length >= 4 ? got.slice(half).reduce((a, b) => a + b, 0) / (got.length - half) - got.slice(0, half).reduce((a, b) => a + b, 0) / half : null;
-      const debts = topics.filter((t) => t.due && (s.g.topics || []).some((x) => x.code === t.code) && val(s, t.code) == null).length;
-      return { s, ...gs, debts, trend, viol: topics.filter((t) => s.cells?.[t.code]?.violation).length };
+      const debts = mine.filter((t) => t.due && val(s, t.code) == null).length;
+      const avgK = (k) => gradeStats(mine.filter((t) => t.kind === k).map((t) => val(s, t.code))).avg;
+      return { s, group: s.group, ...gs, debts, trend, avgW: avgK("work"), avgT: avgK("test"), ai: mine.filter((t) => vk(s, t.code) === "ai").length, copy: mine.filter((t) => vk(s, t.code) === "plagiarism").length, viol: mine.filter((t) => vk(s, t.code)).length };
     });
-    const total = gradeStats(all);
+    const total = gradeStats(all), totW = gradeStats(ofK("work")), totT = gradeStats(ofK("test"));
     const missing = per.reduce((a, p) => a + p.due, 0);
     const risk = stud.filter((x) => (x.avg != null && x.avg < 3) || x.debts >= 2 || x.viol > 0).sort((a, b) => (a.avg ?? 0) - (b.avg ?? 0));
     const byGroup = j.groups.map((g) => {
       const ts = (g.topics || []).filter(ofKind);
-      return { g, ...gradeStats(g.students.flatMap((s) => ts.map((t) => val(s, t.code)))), students: g.students.length };
+      const v = (k) => g.students.flatMap((s) => ts.filter((t) => !k || t.kind === k).map((t) => val({ ...s, g }, t.code)));
+      return { g, ...gradeStats(v()), w: gradeStats(v("work")).avg, tst: gradeStats(v("test")).avg, students: g.students.length };
     }).filter((x) => x.n);
+    // по месяцам выдачи тем
+    const months = [];
+    topics.forEach((t) => { const k = String(t.issued || "").slice(0, 7); if (k.length === 7 && !months.includes(k)) months.push(k); });
+    months.sort();
+    const byMonth = months.map((mo) => {
+      const ts = topics.filter((t) => String(t.issued || "").startsWith(mo));
+      const v = (k) => students.flatMap((s) => ts.filter((t) => !k || t.kind === k).filter((t) => hasT(s, t.code)).map((t) => val(s, t.code)));
+      return { mo, label: `${MONTHS_RU[+mo.slice(5, 7) - 1]} ${mo.slice(2, 4)}`, all: gradeStats(v()).avg, w: gradeStats(v("work")).avg, t: gradeStats(v("test")).avg };
+    });
     const calcs = groups.length === 1 ? groups[0].calcs || [] : [];
-    return { groups, topics, students, per, stud, total, missing, risk, byGroup, calcs };
+    return { groups, topics, students, per, stud, total, totW, totT, missing, risk, byGroup, byMonth, calcs };
+  };
+
+  /** Выводы простыми словами: что хорошо, что плохо и почему. */
+  const insights = () => {
+    const { per, stud, total, totW, totT, missing, risk, byMonth, byGroup, students } = model;
+    const out = [];
+    if (total.n) {
+      const lvl = total.avg >= 4.5 ? "отличный" : total.avg >= 3.8 ? "хороший" : total.avg >= 3 ? "удовлетворительный" : "низкий";
+      out.push(["", `Общий уровень — <b>${lvl}</b>: средний балл ${f2(total.avg)}, качество ${fmtP(total.quality)}, успеваемость ${fmtP(total.pass)}, всего оценок ${total.n}.`]);
+    }
+    if (totW.n && totT.n) {
+      const d = totW.avg - totT.avg;
+      out.push([Math.abs(d) >= 0.5 ? "warn" : "", Math.abs(d) < 0.25 ? `Работы и тесты сдаются ровно: ${f2(totW.avg)} и ${f2(totT.avg)}.` : d > 0 ? `Тесты ниже работ на ${f2(d)} (${f2(totT.avg)} против ${f2(totW.avg)}): практика выходит лучше теории${d >= 0.7 ? " — стоит проверить, сами ли студенты делают работы" : ""}.` : `Работы ниже тестов на ${f2(-d)} (${f2(totW.avg)} против ${f2(totT.avg)}): теорию знают, практические задания даются труднее.`]);
+    }
+    const graded = per.filter((p) => p.n >= 2);
+    if (graded.length >= 2) {
+      const best = graded.reduce((a, b) => (b.avg > a.avg ? b : a)), worst = graded.reduce((a, b) => (b.avg < a.avg ? b : a));
+      if (best !== worst) out.push(["", `Лучше всего сдана <b>${esc(best.t.code)}</b> (${f2(best.avg)}), хуже всего — <b>${esc(worst.t.code)}</b> (${f2(worst.avg)}${worst.d[2] ? `, «2» — ${worst.d[2]}` : ""}).${worst.avg < 3.2 ? " Тему стоит разобрать ещё раз или упростить задание." : ""}`]);
+    }
+    const notDone = per.filter((p) => p.of && p.n / p.of < 0.6 && p.t.due);
+    if (notDone.length) out.push(["warn", `Мало сдали: ${notDone.map((p) => `<b>${esc(p.t.code)}</b> (${p.n} из ${p.of})`).join(", ")}.`]);
+    if (missing) out.push(["warn", `Долгов — ${missing}. Больше всего у: ${stud.filter((x) => x.debts).sort((a, b) => b.debts - a.debts).slice(0, 5).map((x) => `${esc(x.s.name)} (${x.debts})`).join(", ")}.`]);
+    const vAi = stud.reduce((a, x) => a + x.ai, 0), vCp = stud.reduce((a, x) => a + x.copy, 0);
+    if (vAi + vCp) out.push(["bad", `Нарушений — ${vAi + vCp}: ИИ ${vAi}, списывание ${vCp} (${fmtP(((vAi + vCp) / Math.max(1, total.n)) * 100)} всех оценок). Повторно: ${stud.filter((x) => x.viol >= 2).map((x) => esc(x.s.name)).join(", ") || "никто"}.`]);
+    if (byMonth.length >= 2) {
+      const a = byMonth.find((x) => x.all != null), b = [...byMonth].reverse().find((x) => x.all != null);
+      if (a && b && a !== b) { const d = b.all - a.all; out.push([d < -0.3 ? "warn" : "", Math.abs(d) < 0.2 ? `По месяцам средний держится ровно (${f2(a.all)} → ${f2(b.all)}).` : d > 0 ? `Группа растёт: средний с ${f2(a.all)} (${a.label}) до ${f2(b.all)} (${b.label}).` : `Средний снижается: с ${f2(a.all)} (${a.label}) до ${f2(b.all)} (${b.label}) — к концу семестра нагрузка или сложность выше.`]); }
+    }
+    const up = stud.filter((x) => x.trend != null && x.trend >= 0.5).sort((a, b) => b.trend - a.trend), down = stud.filter((x) => x.trend != null && x.trend <= -0.5).sort((a, b) => a.trend - b.trend);
+    if (up.length) out.push(["ok", `Заметно подтянулись: ${up.slice(0, 5).map((x) => `${esc(x.s.name)} (▲ ${f2(x.trend)})`).join(", ")}.`]);
+    if (down.length) out.push(["warn", `Стали сдавать хуже: ${down.slice(0, 5).map((x) => `${esc(x.s.name)} (▼ ${f2(-x.trend)})`).join(", ")}.`]);
+    const gapS = stud.filter((x) => x.avgW != null && x.avgT != null && x.avgW - x.avgT >= 1.2);
+    if (gapS.length) out.push(["warn", `Работы намного лучше тестов (разница больше 1 балла): ${gapS.slice(0, 6).map((x) => `${esc(x.s.name)} (${f2(x.avgW)} / ${f2(x.avgT)})`).join(", ")}.`]);
+    const top = stud.filter((x) => x.avg != null && x.avg >= 4.5 && !x.debts && !x.viol);
+    if (top.length) out.push(["ok", `Без долгов и нарушений со средним от 4,5: ${top.map((x) => esc(x.s.name)).join(", ")}.`]);
+    if (risk.length) out.push(["bad", `В группе риска ${risk.length} из ${students.length}: средний ниже «3», два долга и больше или нарушения.`]);
+    if (byGroup.length > 1 && model.groups.length > 1) { const b = byGroup.reduce((a, x) => (x.avg > a.avg ? x : a)), w = byGroup.reduce((a, x) => (x.avg < a.avg ? x : a)); if (b !== w) out.push(["", `Сильнее всех группа <b>${esc(b.g.name)}</b> (${f2(b.avg)}), слабее — <b>${esc(w.g.name)}</b> (${f2(w.avg)}).`]); }
+    return out;
   };
 
   const draw = () => {
     model = build();
-    const { topics, per, stud, total, missing, risk, byGroup, calcs } = model;
+    const { topics, per, stud, total, totW, totT, missing, risk, byGroup, byMonth, calcs } = model;
     charts.length = 0;
     const kindName = st.kind === "work" ? "работы" : st.kind === "test" ? "тесты" : "работы и тесты";
     if (!topics.length) { $("#jsBody", m).innerHTML = emptyArt("Нечего считать", "Для этой группы и фильтра нет тем с оценками."); return; }
-    // графики
-    charts.push({ id: "dist", title: "Распределение оценок", svg: svgBars([5, 4, 3, 2].map((k) => ({ label: `«${k}»`, value: total.d[k], color: ST_COL[k], sub: total.n ? `${Math.round((total.d[k] / total.n) * 100)} %` : "" })).concat(missing ? [{ label: "нет (долг)", value: missing, color: ST_COL[0] }] : []), { fmt: (v) => String(Math.round(v)), h: 240 }) });
-    charts.push({ id: "topics", title: "Средний балл, качество и успеваемость по темам", svg: svgLines(per.map((p) => p.t.code), [
+    const add = (id, svg, note = "") => { const d = JS_CHARTS.find((x) => x[0] === id); if (svg) charts.push({ id, title: d[1], desc: d[2], note, svg }); };
+    const wide = Math.max(980, per.length * 80);
+    add("dist", svgBars([5, 4, 3, 2].map((k) => ({ label: `«${k}»`, value: total.d[k], color: ST_COL[k], sub: total.n ? `${Math.round((total.d[k] / total.n) * 100)} %` : "" })).concat(missing ? [{ label: "нет (долг)", value: missing, color: ST_COL[0] }] : []), { fmt: (v) => String(Math.round(v)), h: 240 }), total.n ? `Чаще всего — «${[5, 4, 3, 2].reduce((a, k) => (total.d[k] > total.d[a] ? k : a), 5)}».` : "");
+    if (st.kind === "all" && totW.n && totT.n) {
+      add("kinds", svgBars([{ label: "Работы", value: totW.avg, color: KIND_COL.work, sub: `${totW.n} оц.` }, { label: "Тесты", value: totT.avg, color: KIND_COL.test, sub: `${totT.n} оц.` }, { label: "Общий", value: total.avg, color: KIND_COL.all, sub: `${total.n} оц.` }].map((x) => ({ ...x, value: Math.round(x.value * 100) / 100 })), { max: 5, ref: 3, ticks: [0, 1, 2, 3, 4, 5], h: 240 }), `Работы ${f2(totW.avg)}, тесты ${f2(totT.avg)}, общий ${f2(total.avg)}.`);
+      add("dist_kind", svgGroupBars(["«5»", "«4»", "«3»", "«2»"], [{ name: "работы", color: KIND_COL.work, values: [5, 4, 3, 2].map((k) => totW.d[k]) }, { name: "тесты", color: KIND_COL.test, values: [5, 4, 3, 2].map((k) => totT.d[k]) }], { fmt: (v) => String(Math.round(v)), h: 240 }));
+    }
+    add("topics", svgLines(per.map((p) => p.t.code), [
       { name: "средний балл", color: "#5b6ee1", values: per.map((p) => p.avg), axis: "grade" },
       { name: "качество, %", color: "#2f9e44", values: per.map((p) => p.quality), axis: "pct", dash: true },
       { name: "успеваемость, %", color: "#f59f00", values: per.map((p) => p.pass), axis: "pct", dash: true },
-    ], { w: Math.max(980, per.length * 80), h: 300 }) });
-    charts.push({ id: "stacks", title: "Оценки по темам", svg: svgStacks(per.map((p) => ({ label: p.t.code, parts: [[p.d[5], ST_COL[5], "«5»"], [p.d[4], ST_COL[4], "«4»"], [p.d[3], ST_COL[3], "«3»"], [p.d[2], ST_COL[2], "«2»"], [p.of - p.n, ST_COL[0], "нет оценки"]] })), { legend: [[ST_COL[5], "5"], [ST_COL[4], "4"], [ST_COL[3], "3"], [ST_COL[2], "2"], [ST_COL[0], "нет"]] }) });
-    const metricOf = (x) => (st.metric === "avg" ? x.avg : st.metric === "debts" ? x.debts : st.metric === "sou" ? x.sou : x.s.calc?.[st.metric]);
-    const metricName = st.metric === "avg" ? "средний балл" : st.metric === "debts" ? "долги" : st.metric === "sou" ? "СОУ, %" : st.metric;
+    ], { w: wide, h: 300 }));
+    add("stacks", svgStacks(per.map((p) => ({ label: p.t.code, parts: [[p.d[5], ST_COL[5], "«5»"], [p.d[4], ST_COL[4], "«4»"], [p.d[3], ST_COL[3], "«3»"], [p.d[2], ST_COL[2], "«2»"], [p.of - p.n, ST_COL[0], "нет оценки"]] })), { legend: [[ST_COL[5], "5"], [ST_COL[4], "4"], [ST_COL[3], "3"], [ST_COL[2], "2"], [ST_COL[0], "нет"]] }));
+    if (byMonth.length) add("months", svgLines(byMonth.map((x) => x.label), [
+      ...(st.kind !== "test" ? [{ name: "работы", color: KIND_COL.work, values: byMonth.map((x) => x.w) }] : []),
+      ...(st.kind !== "work" ? [{ name: "тесты", color: KIND_COL.test, values: byMonth.map((x) => x.t) }] : []),
+      ...(st.kind === "all" ? [{ name: "общий", color: KIND_COL.all, values: byMonth.map((x) => x.all), dash: true }] : []),
+    ].map((s) => ({ ...s, axis: "grade" })), { w: Math.max(640, byMonth.length * 110), h: 260 }));
+    const metricOf = (x) => (st.metric === "avg" ? x.avg : st.metric === "debts" ? x.debts : st.metric === "sou" ? x.sou : st.metric === "avgW" ? x.avgW : st.metric === "avgT" ? x.avgT : st.metric === "viol" ? x.viol : x.s.calc?.[st.metric]);
+    const metricName = { avg: "средний балл", debts: "долги", sou: "СОУ, %", avgW: "средний по работам", avgT: "средний по тестам", viol: "нарушения" }[st.metric] || st.metric;
     const sorted = [...stud].sort((a, b) => (metricOf(b) ?? -1) - (metricOf(a) ?? -1));
-    charts.push({ id: "students", title: `Студенты — ${metricName}`, svg: svgHBars(sorted.map((x) => { const v = metricOf(x); return { label: model.groups.length > 1 ? `${x.s.name} (${x.group})` : x.s.name, value: v, color: st.metric === "debts" ? (v ? ST_COL[2] : ST_COL[5]) : st.metric === "sou" ? "#5b6ee1" : v != null ? ST_COL[gradeTone(v)] : ST_COL[0], note: st.metric === "avg" && x.debts ? `долгов ${x.debts}` : "" }; }), { max: st.metric === "avg" || (st.metric !== "debts" && st.metric !== "sou") ? 5 : st.metric === "sou" ? 100 : undefined, ref: st.metric === "avg" ? 3 : undefined, fmt: st.metric === "sou" ? (v) => `${Math.round(v)} %` : undefined }) });
-    if (byGroup.length > 1) charts.push({ id: "groups", title: "Группы: средний балл и качество", svg: svgBars(byGroup.map((x) => ({ label: x.g.name, value: Math.round(x.avg * 100) / 100, color: ST_COL[gradeTone(x.avg)], sub: `кач. ${fmtP(x.quality)}` })), { max: 5, ref: 3, ticks: [0, 1, 2, 3, 4, 5] }) });
-    const kpi = (v, t, cls = "") => `<div><b class="${cls}">${v}</b><span>${t}</span></div>`;
-    const chartBox = (c) => `<figure class="js-chart"><figcaption>${esc(c.title)}<button class="icon-btn" data-png="${c.id}" title="Сохранить картинкой (PNG)">${ICON.down}</button></figcaption><div class="js-svg">${c.svg}</div></figure>`;
-    const ch = (id) => charts.find((c) => c.id === id);
-    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}`)}">${v != null ? String(v).replace(".", ",") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
+    const lbl = (x) => (model.groups.length > 1 ? `${x.s.name} (${x.group})` : x.s.name);
+    const isCount = st.metric === "debts" || st.metric === "viol";
+    charts.push({ id: "students", title: `Студенты — ${metricName}`, desc: JS_CHARTS.find((x) => x[0] === "students")[2], note: "", svg: svgHBars(sorted.map((x) => { const v = metricOf(x); return { label: lbl(x), value: v, color: isCount ? (v ? ST_COL[2] : ST_COL[5]) : st.metric === "sou" ? "#5b6ee1" : v != null ? ST_COL[gradeTone(v)] : ST_COL[0], note: st.metric === "avg" && x.debts ? `долгов ${x.debts}` : "" }; }), { max: isCount ? undefined : st.metric === "sou" ? 100 : 5, ref: isCount || st.metric === "sou" ? undefined : 3, fmt: st.metric === "sou" ? (v) => `${Math.round(v)} %` : isCount ? (v) => String(Math.round(v)) : undefined }) });
+    if (st.kind === "all" && totW.n && totT.n) add("students_kinds", svgHMulti([...stud].sort((a, b) => (b.avg ?? -1) - (a.avg ?? -1)).map((x) => ({ label: lbl(x), values: [x.avgW, x.avgT, x.avg] })), [{ name: "работы", color: KIND_COL.work }, { name: "тесты", color: KIND_COL.test }, { name: "общий", color: KIND_COL.all }], { max: 5, ref: 3 }));
+    const dueP = per.filter((p) => p.t.due);
+    if (dueP.length) add("debts", svgBars(dueP.map((p) => ({ label: p.t.code, value: p.due, color: p.due ? ST_COL[2] : ST_COL[5], sub: `из ${p.of}` })), { fmt: (v) => String(Math.round(v)), w: Math.max(640, dueP.length * 70), h: 240 }), missing ? `Всего долгов: ${missing}.` : "Долгов нет.");
+    if (per.some((p) => p.viol)) {
+      add("viol", svgGroupBars(per.map((p) => p.t.code), [{ name: "ИИ", color: "#7a3cf0", values: per.map((p) => p.ai) }, { name: "списывание", color: "#e03131", values: per.map((p) => p.copy) }], { fmt: (v) => String(Math.round(v)), w: wide, h: 240 }));
+      const vs = stud.filter((x) => x.viol).sort((a, b) => b.viol - a.viol);
+      add("viol_students", svgStacks(vs.map((x) => ({ label: x.s.name, parts: [[x.ai, "#7a3cf0", "ИИ"], [x.copy, "#e03131", "списывание"]] })), { legend: [["#7a3cf0", "ИИ"], ["#e03131", "списывание"]] }));
+    }
+    if (byGroup.length > 1 && model.groups.length > 1) {
+      add("groups", svgBars(byGroup.map((x) => ({ label: x.g.name, value: Math.round(x.avg * 100) / 100, color: ST_COL[gradeTone(x.avg)], sub: `кач. ${fmtP(x.quality)}` })), { max: 5, ref: 3, ticks: [0, 1, 2, 3, 4, 5] }));
+      add("groups_kinds", svgGroupBars(byGroup.map((x) => x.g.name), [{ name: "работы", color: KIND_COL.work, values: byGroup.map((x) => x.w) }, { name: "тесты", color: KIND_COL.test, values: byGroup.map((x) => x.tst) }, { name: "общий", color: KIND_COL.all, values: byGroup.map((x) => x.avg) }], { max: 5, ref: 3, ticks: [0, 1, 2, 3, 4, 5] }));
+    }
+    const kpi = (v, t, cls = "", tip = "") => `<div title="${esc(tip)}"><b class="${cls}">${v}</b><span>${t}</span></div>`;
+    const chartBox = (c) => `<figure class="js-chart"><figcaption>${esc(c.title)}<button class="icon-btn" data-png="${c.id}" title="Сохранить картинкой (PNG)">${ICON.down}</button></figcaption><div class="js-svg">${c.svg}</div><p class="js-desc">${esc(c.desc)}${c.note ? ` <b>${esc(c.note)}</b>` : ""}</p></figure>`;
+    const shown = charts.filter((c) => show.has(c.id));
+    const small = shown.filter((c) => ["dist", "kinds", "dist_kind", "groups", "groups_kinds", "debts"].includes(c.id) && !(c.id === "debts" && per.length > 8));
+    const big = shown.filter((c) => !small.includes(c));
+    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? (vv === "ai" ? " (ИИ)" : " (списано)") : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
+    const ins = insights();
+    const vAll = stud.reduce((a, x) => a + x.viol, 0);
     $("#jsBody", m).innerHTML = `
       <div class="hist-sum js-kpi">
         ${kpi(model.students.length, "студентов")}${kpi(topics.length, st.kind === "test" ? "тестов" : st.kind === "work" ? "работ" : "тем")}${kpi(total.n, "оценок")}
-        ${kpi(fmtNum(total.avg), "средний балл")}${kpi(fmtNum(total.med), "медиана")}${kpi(fmtP(total.pass), "успеваемость")}${kpi(fmtP(total.quality), "качество")}${kpi(fmtP(total.sou), "СОУ")}
-        ${kpi(missing, "долгов", missing ? "bad" : "")}${kpi(per.reduce((a, p) => a + p.viol, 0), "«2» за нарушения", per.some((p) => p.viol) ? "bad" : "")}
+        ${kpi(fmtNum(total.avg), "средний балл", "", "среднее всех оценок")}${st.kind === "all" && totW.n && totT.n ? kpi(fmtNum(totW.avg), "по работам", "", "среднее оценок за работы") + kpi(fmtNum(totT.avg), "по тестам", "", "среднее оценок за тесты") : ""}${kpi(fmtNum(total.med), "медиана", "", "середина ряда оценок")}${kpi(fmtP(total.pass), "успеваемость", "", "доля оценок 3–5")}${kpi(fmtP(total.quality), "качество", "", "доля оценок 4–5")}${kpi(fmtP(total.sou), "СОУ", "", "5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %")}
+        ${kpi(missing, "долгов", missing ? "bad" : "")}${kpi(vAll, "нарушений", vAll ? "bad" : "", "ИИ и списывание — по проверке и по отзыву")}
       </div>
-      <p class="small muted" style="margin:-4px 0 12px">${esc(model.groups.length > 1 ? "Все группы" : model.groups[0].name)} — ${kindName}${st.semester ? `, ${esc(st.semester)}` : ""}${st.subject ? `, ${esc(st.subject)}` : ""}. Успеваемость — доля оценок 3–5, качество — 4–5, СОУ — степень обученности (5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %). Наведите на столбец или точку — подсказка; стрелка в углу графика — сохранить его картинкой.</p>
-      <div class="js-grid">${chartBox(ch("dist"))}${ch("groups") ? chartBox(ch("groups")) : chartBox(ch("stacks"))}</div>
-      ${chartBox(ch("topics"))}
-      ${ch("groups") ? chartBox(ch("stacks")) : ""}
-      <div class="js-metric small">Студенты по: <select class="select input sm" id="jsMetric" style="width:auto"><option value="avg">среднему баллу</option><option value="sou">СОУ</option><option value="debts">долгам</option>${calcs.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (расчётный)</option>`).join("")}</select></div>
-      ${chartBox(ch("students"))}
-      <h3 class="sec">По темам</h3>
-      <table class="hist-table an-table"><thead><tr><th>Тема</th><th>Средний</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th><th>5 / 4 / 3 / 2</th><th>Сдали</th><th>Нарушения</th></tr></thead><tbody>
-        ${per.map((p) => `<tr><td><b>${esc(p.t.code)}</b>${p.t.title ? `<div class="small muted">${esc(p.t.title)}</div>` : ""}</td><td><b>${fmtNum(p.avg)}</b></td><td>${fmtNum(p.med)}</td><td>${fmtP(p.pass)}</td><td>${fmtP(p.quality)}</td><td>${fmtP(p.sou)}</td><td class="nowrap">${p.d[5]} / ${p.d[4]} / ${p.d[3]} / ${p.d[2]}</td><td class="nowrap">${p.n} из ${p.of}</td><td>${p.viol || ""}${p.ai ? ` <span class="muted small">(пометки: ${p.ai})</span>` : ""}</td></tr>`).join("")}</tbody></table>
-      <h3 class="sec">Группа риска <span class="muted small">— средний ниже «3», два долга и больше или «2» за нарушения</span></h3>
-      ${risk.length ? `<table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th><th>Долги</th><th>Нарушения</th><th>Динамика</th></tr></thead><tbody>${risk.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b class="${x.avg != null && x.avg < 3 ? "bad" : ""}">${fmtNum(x.avg)}</b></td><td>${x.debts || ""}</td><td>${x.viol || ""}</td><td>${trendTxt(x.trend)}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">Никого — все сдают и учатся на «3» и выше.</p>`}
-      <h3 class="sec">По студентам</h3>
-      <table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th><th>Медиана</th><th>СОУ</th><th>Оценок</th><th>5 / 4 / 3 / 2</th><th>Долги</th><th>Динамика</th>${calcs.map((c) => `<th>${esc(c.name)}</th>`).join("")}</tr></thead><tbody>
-        ${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.med)}</td><td>${fmtP(x.sou)}</td><td>${x.n}</td><td class="nowrap">${x.d[5]} / ${x.d[4]} / ${x.d[3]} / ${x.d[2]}</td><td>${x.debts || ""}</td><td>${trendTxt(x.trend)}</td>${calcs.map((c) => `<td>${calcCell(x.s.calc?.[c.name], c)}</td>`).join("")}</tr>`).join("")}</tbody></table>
-      <h3 class="sec">Тепловая карта оценок</h3>${heat}
-      ${byGroup.length > 1 ? `<h3 class="sec">По группам</h3><table class="hist-table an-table"><thead><tr><th>Группа</th><th>Студентов</th><th>Оценок</th><th>Средний</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th></tr></thead><tbody>${byGroup.map((x) => `<tr><td><b>${esc(x.g.name)}</b></td><td>${x.students}</td><td>${x.n}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.med)}</td><td>${fmtP(x.pass)}</td><td>${fmtP(x.quality)}</td><td>${fmtP(x.sou)}</td></tr>`).join("")}</tbody></table>` : ""}`;
+      <p class="small muted" style="margin:-4px 0 12px">${esc(model.groups.length > 1 ? "Все группы" : model.groups[0].name)} — ${kindName}${st.semester ? `, ${esc(st.semester)}` : ""}${st.subject ? `, ${esc(st.subject)}` : ""}. Под каждым графиком — что он показывает и как считается. Наведите на столбец или точку — подсказка; стрелка в углу — сохранить картинкой. Какие графики показывать — «Графики и разделы…».</p>
+      ${secs.has("insights") && ins.length ? `<section class="js-ins"><h3 class="sec">Выводы</h3><ul>${ins.map(([c, t]) => `<li class="${c}">${t}</li>`).join("")}</ul></section>` : ""}
+      ${small.length ? `<div class="js-grid">${small.map(chartBox).join("")}</div>` : ""}
+      ${big.map((c) => (c.id === "students" ? `<div class="js-metric small">Студенты по: <select class="select input sm" id="jsMetric" style="width:auto"><option value="avg">среднему баллу</option>${st.kind === "all" ? `<option value="avgW">среднему по работам</option><option value="avgT">среднему по тестам</option>` : ""}<option value="sou">СОУ</option><option value="debts">долгам</option><option value="viol">нарушениям</option>${calcs.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (расчётный)</option>`).join("")}</select></div>` : "") + chartBox(c)).join("")}
+      ${secs.has("topics_t") ? `<h3 class="sec">По темам</h3>
+      <table class="hist-table an-table"><thead><tr><th>Тема</th><th>Вид</th><th>Выдано</th><th>Средний</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th><th>5 / 4 / 3 / 2</th><th>Сдали</th><th>Долги</th><th>ИИ / списано</th></tr></thead><tbody>
+        ${per.map((p) => `<tr><td><b>${esc(p.t.code)}</b>${p.t.title ? `<div class="small muted">${esc(p.t.title)}</div>` : ""}</td><td class="small">${p.t.kind === "test" ? "тест" : "работа"}</td><td class="small nowrap">${esc(fmtDay(p.t.issued) || "—")}</td><td><b>${fmtNum(p.avg)}</b></td><td>${fmtNum(p.med)}</td><td>${fmtP(p.pass)}</td><td>${fmtP(p.quality)}</td><td>${fmtP(p.sou)}</td><td class="nowrap">${p.d[5]} / ${p.d[4]} / ${p.d[3]} / ${p.d[2]}</td><td class="nowrap">${p.n} из ${p.of}</td><td>${p.due || ""}</td><td class="nowrap">${p.viol ? `${p.ai} / ${p.copy}` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
+      ${secs.has("risk") ? `<h3 class="sec">Группа риска <span class="muted small">— средний ниже «3», два долга и больше или нарушения</span></h3>
+      ${risk.length ? `<table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Долги</th><th>ИИ / списано</th><th>Динамика</th><th>Почему в списке</th></tr></thead><tbody>${risk.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b class="${x.avg != null && x.avg < 3 ? "bad" : ""}">${fmtNum(x.avg)}</b></td><td>${fmtNum(x.avgW)}</td><td>${fmtNum(x.avgT)}</td><td>${x.debts || ""}</td><td>${x.viol ? `${x.ai} / ${x.copy}` : ""}</td><td>${trendTxt(x.trend)}</td><td class="small">${riskWhy(x)}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">Никого — все сдают и учатся на «3» и выше.</p>`}` : ""}
+      ${secs.has("students_t") ? `<h3 class="sec">По студентам</h3>
+      <table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th>${st.kind === "all" ? "<th>Работы</th><th>Тесты</th>" : ""}<th>Медиана</th><th>СОУ</th><th>Оценок</th><th>5 / 4 / 3 / 2</th><th>Долги</th><th>ИИ / списано</th><th>Динамика</th>${calcs.map((c) => `<th>${esc(c.name)}</th>`).join("")}</tr></thead><tbody>
+        ${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b>${fmtNum(x.avg)}</b></td>${st.kind === "all" ? `<td>${fmtNum(x.avgW)}</td><td>${fmtNum(x.avgT)}</td>` : ""}<td>${fmtNum(x.med)}</td><td>${fmtP(x.sou)}</td><td>${x.n}</td><td class="nowrap">${x.d[5]} / ${x.d[4]} / ${x.d[3]} / ${x.d[2]}</td><td>${x.debts || ""}</td><td class="nowrap">${x.viol ? `${x.ai} / ${x.copy}` : ""}</td><td>${trendTxt(x.trend)}</td>${calcs.map((c) => `<td>${calcCell(x.s.calc?.[c.name], c)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : ""}
+      ${secs.has("heat") ? `<h3 class="sec">Тепловая карта оценок <span class="muted small">— «*» нарушение, «—» долг</span></h3>${heat}` : ""}
+      ${secs.has("groups_t") && byGroup.length > 1 && model.groups.length > 1 ? `<h3 class="sec">По группам</h3><table class="hist-table an-table"><thead><tr><th>Группа</th><th>Студентов</th><th>Оценок</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th></tr></thead><tbody>${byGroup.map((x) => `<tr><td><b>${esc(x.g.name)}</b></td><td>${x.students}</td><td>${x.n}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.w)}</td><td>${fmtNum(x.tst)}</td><td>${fmtNum(x.med)}</td><td>${fmtP(x.pass)}</td><td>${fmtP(x.quality)}</td><td>${fmtP(x.sou)}</td></tr>`).join("")}</tbody></table>` : ""}
+      ${secs.has("how") ? `<h3 class="sec">Как считается</h3><dl class="js-how">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>` : ""}`;
     const ms = $("#jsMetric", m); if (ms) { ms.value = st.metric; ms.onchange = (e) => { st.metric = e.target.value; draw(); }; }
     $$("[data-png]", m).forEach((b) => (b.onclick = async () => {
       const c = charts.find((x) => x.id === b.dataset.png);
@@ -5313,6 +5998,7 @@ async function openJournalStats() {
       try { const r = await svgToPng(c.svg); await api("save_b64", { path, data: r.png }); toast("График сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
     }));
   };
+  const riskWhy = (x) => [x.avg != null && x.avg < 3 ? `средний ${f2(x.avg)} — ниже «3»` : "", x.debts >= 2 ? `долгов ${x.debts}` : "", x.viol ? `нарушений ${x.viol}` : ""].filter(Boolean).join("; ");
   const trendTxt = (t) => (t == null ? `<span class="muted">—</span>` : Math.abs(t) < 0.25 ? `<span class="muted">ровно</span>` : t > 0 ? `<span class="ok-t">▲ ${fmtNum(t)}</span>` : `<span class="bad">▼ ${fmtNum(-t)}</span>`);
   const reload = async () => {
     try { j = await api("journal", { f_semester: st.semester, f_subject: st.subject }); } catch (e) { toast(String(e), "err"); return; }
@@ -5322,25 +6008,39 @@ async function openJournalStats() {
   $("#jsSem", m).onchange = (e) => { st.semester = e.target.value; reload(); };
   $("#jsSub", m)?.addEventListener("change", (e) => { st.subject = e.target.value; reload(); });
   $$("#jsKind button", m).forEach((b) => (b.onclick = () => { st.kind = b.dataset.k; $$("#jsKind button", m).forEach((x) => x.classList.toggle("on", x === b)); draw(); }));
+  $("#jsPick", m).onclick = () => {
+    const md = simpleModal("Графики и разделы", `<p class="small muted" style="margin-top:0">Отмеченное показывается здесь и попадает в выгрузку (Word, HTML). Excel — таблицы.</p>
+      <div class="js-pick"><div><b>Графики</b>${JS_CHARTS.map(([id, t, d]) => `<label class="idea" title="${esc(d)}"><input type="checkbox" class="cbx" data-pc="${id}" ${show.has(id) ? "checked" : ""}><span>${esc(t)}</span></label>`).join("")}</div>
+      <div><b>Разделы</b>${JS_SECTIONS.map(([id, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-ps="${id}" ${secs.has(id) ? "checked" : ""}><span>${esc(t)}</span></label>`).join("")}</div></div>`,
+      { width: 720, foot: `<button class="btn sm ghost" id="pkAll">Все</button><button class="btn sm ghost" id="pkBase">Основные</button><button class="btn sm ghost" id="pkNone">Ничего</button><span style="flex:1"></span><button class="btn primary" id="pkOk">Готово</button>` });
+    const set = (ids, sids) => { $$("[data-pc]", md.el).forEach((c) => (c.checked = ids.includes(c.dataset.pc))); $$("[data-ps]", md.el).forEach((c) => (c.checked = sids.includes(c.dataset.ps))); };
+    $("#pkAll", md.el).onclick = () => set(JS_CHARTS.map((x) => x[0]), JS_SECTIONS.map((x) => x[0]));
+    $("#pkBase", md.el).onclick = () => set(["dist", "kinds", "topics", "students"], ["insights", "topics_t", "risk", "students_t"]);
+    $("#pkNone", md.el).onclick = () => set([], []);
+    $("#pkOk", md.el).onclick = () => { show = new Set($$("[data-pc]", md.el).filter((c) => c.checked).map((c) => c.dataset.pc)); secs = new Set($$("[data-ps]", md.el).filter((c) => c.checked).map((c) => c.dataset.ps)); keep(); md.close(); draw(); };
+  };
 
   // ----- выгрузка
   const scopeTitle = () => `${model.groups.length > 1 ? "Все группы" : `Группа ${model.groups[0].name}`} — ${st.kind === "work" ? "работы" : st.kind === "test" ? "тесты" : "работы и тесты"}${st.semester ? `, ${st.semester}` : ""}${st.subject ? `, ${st.subject}` : ""}`;
   const tables = () => {
-    const { per, stud, risk, byGroup, total, missing, calcs, topics } = model;
-    const g2 = model.groups.length > 1;
+    const { per, stud, risk, byGroup, total, totW, totT, missing, calcs, topics } = model;
+    const g2 = model.groups.length > 1, both = st.kind === "all";
     const f = (x) => (x == null ? "" : String(Math.round(x * 100) / 100).replace(".", ","));
     const p = (x) => (x == null ? "" : `${Math.round(x)} %`);
+    const vAi = stud.reduce((a, x) => a + x.ai, 0), vCp = stud.reduce((a, x) => a + x.copy, 0);
     return {
-      kpi: { heads: ["Показатель", "Значение"], rows: [["Студентов", model.students.length], ["Тем", topics.length], ["Оценок", total.n], ["Средний балл", f(total.avg)], ["Медиана", f(total.med)], ["Успеваемость (3–5)", p(total.pass)], ["Качество (4–5)", p(total.quality)], ["СОУ", p(total.sou)], ["Оценок «5» / «4» / «3» / «2»", `${total.d[5]} / ${total.d[4]} / ${total.d[3]} / ${total.d[2]}`], ["Долгов", missing]].map((r) => r.map(String)) },
-      topics: { heads: ["Тема", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ", "«5»", "«4»", "«3»", "«2»", "Сдали", "Из", "Нарушения"], rows: per.map((x) => [x.t.code, f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou), x.d[5], x.d[4], x.d[3], x.d[2], x.n, x.of, x.viol].map(String)) },
-      students: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Медиана", "СОУ", "Оценок", "«5»", "«4»", "«3»", "«2»", "Долги", "Нарушения", "Динамика", ...calcs.map((c) => c.name)], rows: stud.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), f(x.med), p(x.sou), x.n, x.d[5], x.d[4], x.d[3], x.d[2], x.debts, x.viol, x.trend == null ? "" : (x.trend > 0 ? "+" : "") + f(x.trend), ...calcs.map((c) => { const v = x.s.calc?.[c.name]; return v == null ? "" : String(c.digits < 0 ? Math.round(v) : v.toFixed(Math.max(0, c.digits))).replace(".", ","); })].map(String)) },
-      risk: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Долги", "Нарушения"], rows: risk.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), x.debts, x.viol].map(String)) },
-      heat: { heads: ["Студент", ...topics.map((t) => t.code), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ","); }), f(x.avg)]) },
-      groups: byGroup.length > 1 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
+      kpi: { heads: ["Показатель", "Значение"], rows: [["Студентов", model.students.length], ["Тем", topics.length], ["Оценок", total.n], ["Средний балл", f(total.avg)], ...(both && totW.n && totT.n ? [["Средний по работам", f(totW.avg)], ["Средний по тестам", f(totT.avg)]] : []), ["Медиана", f(total.med)], ["Успеваемость (3–5)", p(total.pass)], ["Качество (4–5)", p(total.quality)], ["СОУ", p(total.sou)], ["Оценок «5» / «4» / «3» / «2»", `${total.d[5]} / ${total.d[4]} / ${total.d[3]} / ${total.d[2]}`], ["Долгов", missing], ["Нарушений: ИИ / списывание", `${vAi} / ${vCp}`]].map((r) => r.map(String)) },
+      topics: { heads: ["Тема", "Вид", "Выдано", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ", "«5»", "«4»", "«3»", "«2»", "Сдали", "Из", "Долги", "ИИ", "Списано"], rows: per.map((x) => [x.t.code, x.t.kind === "test" ? "тест" : "работа", fmtDay(x.t.issued), f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou), x.d[5], x.d[4], x.d[3], x.d[2], x.n, x.of, x.due, x.ai, x.copy].map(String)) },
+      students: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", ...(both ? ["Работы", "Тесты"] : []), "Медиана", "СОУ", "Оценок", "«5»", "«4»", "«3»", "«2»", "Долги", "ИИ", "Списано", "Динамика", ...calcs.map((c) => c.name)], rows: stud.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), ...(both ? [f(x.avgW), f(x.avgT)] : []), f(x.med), p(x.sou), x.n, x.d[5], x.d[4], x.d[3], x.d[2], x.debts, x.ai, x.copy, x.trend == null ? "" : (x.trend > 0 ? "+" : "") + f(x.trend), ...calcs.map((c) => { const v = x.s.calc?.[c.name]; return v == null ? "" : String(c.digits < 0 ? Math.round(v) : v.toFixed(Math.max(0, c.digits))).replace(".", ","); })].map(String)) },
+      risk: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Долги", "ИИ", "Списано", "Почему в списке"], rows: risk.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), x.debts, x.ai, x.copy, riskWhy(x)].map(String)) },
+      heat: { heads: ["Студент", ...topics.map((t) => t.code), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
+      groups: byGroup.length > 1 && g2 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Работы", "Тесты", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.w), f(x.tst), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
     };
   };
-  const heatFills = (t) => t.heat.rows.map((r) => r.map((v, i) => { if (i === 0 || i === r.length - 1 || !v) return ""; const g = gradeTone(+v.replace(",", ".")); return { 5: "C6EFCE", 4: "DDEBF7", 3: "FFEB9C", 2: "F8CBAD" }[g] || ""; }));
+  const heatFills = (t) => t.heat.rows.map((r) => r.map((v, i) => { if (i === 0 || i === r.length - 1 || !v) return ""; const g = gradeTone(+v.replace("*", "").replace(",", ".")); return { 5: "C6EFCE", 4: "DDEBF7", 3: "FFEB9C", 2: "F8CBAD" }[g] || ""; }));
   const fileBase = () => `Статистика_${(model.groups.length > 1 ? "все_группы" : model.groups[0].name).replace(/[\\/:*?"<>|]/g, "")}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}`;
+  const picked = () => charts.filter((c) => show.has(c.id));
+  const plain = (h) => String(h).replace(/<[^>]+>/g, "").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
   $("#jsXlsx", m).onclick = async () => {
     if (!model?.topics.length) return;
     const path = await pickSave(`${fileBase()}.xlsx`, "xlsx");
@@ -5348,53 +6048,119 @@ async function openJournalStats() {
     const t = tables(), title = `Статистика журнала: ${scopeTitle()}`;
     const sheets = [
       { name: "Сводка", title, ...t.kpi, widths: [36, 18] },
+      ...(secs.has("insights") ? [{ name: "Выводы", title, heads: ["Вывод"], rows: insights().map(([, x]) => [plain(x)]), widths: [140] }] : []),
       { name: "По темам", title, ...t.topics },
       { name: "По студентам", title, ...t.students, widths: [34] },
       { name: "Группа риска", title, ...t.risk, widths: [34] },
       { name: "Оценки", title, ...t.heat, fills: heatFills(t), widths: [34] },
       ...(t.groups ? [{ name: "По группам", title, ...t.groups }] : []),
     ];
-    try { await api("stats_export", { format: "xlsx", path, sheets }); toast("Статистика сохранена", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
+    await withProgress("Сохраняю статистику в Excel", async () => api("stats_export", { format: "xlsx", path, sheets }), path);
   };
   $("#jsDocx", m).onclick = async () => {
     if (!model?.topics.length) return;
     const path = await pickSave(`${fileBase()}.docx`, "docx");
     if (!path) return;
-    toast("Рисую графики…");
-    try {
+    await withProgress("Сохраняю статистику в Word", async (step) => {
       const t = tables();
-      const img = async (id) => { const c = charts.find((x) => x.id === id); if (!c) return []; const r = await svgToPng(c.svg); return [{ type: "image", png: r.png, w: r.w, h: r.h, caption: c.title }]; };
+      const list = picked();
+      const imgs = {};
+      for (let i = 0; i < list.length; i++) { step(`Рисую график ${i + 1} из ${list.length}: ${list[i].title}`, i / (list.length + 1)); const r = await svgToPng(list[i].svg); imgs[list[i].id] = [{ type: "image", png: r.png, w: r.w, h: r.h, caption: list[i].title }, { type: "para", text: list[i].desc + (list[i].note ? " " + list[i].note : "") }]; }
+      step("Собираю документ", list.length / (list.length + 1));
+      const img = (id) => imgs[id] || [];
       const blocks = [
         { type: "title", text: "Статистика журнала" },
         { type: "sub", text: `${scopeTitle()}. Сформировано ${new Date().toLocaleDateString("ru-RU")}` },
         { type: "heading", text: "Показатели" }, { type: "table", ...t.kpi },
-        { type: "para", text: "Успеваемость — доля оценок 3–5, качество — доля оценок 4–5, СОУ — степень обученности (5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %)." },
-        ...(await img("dist")), ...(await img("groups")), { type: "break" },
-        { type: "heading", text: "По темам" }, ...(await img("topics")), ...(await img("stacks")), { type: "table", ...t.topics }, { type: "break" },
-        { type: "heading", text: "По студентам" }, ...(await img("students")), { type: "table", ...t.students },
-        { type: "heading", text: "Группа риска" }, ...(t.risk.rows.length ? [{ type: "table", ...t.risk }] : [{ type: "para", text: "Никого." }]),
-        { type: "break" }, { type: "heading", text: "Оценки (тепловая карта)" }, { type: "table", ...t.heat, fills: heatFills(t) },
-        ...(t.groups ? [{ type: "heading", text: "По группам" }, { type: "table", ...t.groups }] : []),
+        ...(secs.has("insights") ? [{ type: "heading", text: "Выводы" }, ...insights().map(([, x]) => ({ type: "para", text: "• " + plain(x) }))] : []),
+        ...img("dist"), ...img("kinds"), ...img("dist_kind"), ...img("groups"), ...img("groups_kinds"), { type: "break" },
+        { type: "heading", text: "По темам" }, ...img("topics"), ...img("stacks"), ...img("months"), ...img("debts"), ...img("viol"), ...(secs.has("topics_t") ? [{ type: "table", ...t.topics }] : []), { type: "break" },
+        { type: "heading", text: "По студентам" }, ...img("students"), ...img("students_kinds"), ...img("viol_students"), ...(secs.has("students_t") ? [{ type: "table", ...t.students }] : []),
+        ...(secs.has("risk") ? [{ type: "heading", text: "Группа риска" }, ...(t.risk.rows.length ? [{ type: "table", ...t.risk }] : [{ type: "para", text: "Никого." }])] : []),
+        ...(secs.has("heat") ? [{ type: "break" }, { type: "heading", text: "Оценки (тепловая карта)" }, { type: "table", ...t.heat, fills: heatFills(t) }] : []),
+        ...(t.groups && secs.has("groups_t") ? [{ type: "heading", text: "По группам" }, { type: "table", ...t.groups }] : []),
+        ...(secs.has("how") ? [{ type: "heading", text: "Как считается" }, ...JS_HOW.map(([a, b]) => ({ type: "para", text: `${a} — ${b}` }))] : []),
       ];
-      await api("stats_export", { format: "docx", path, title: "Статистика журнала", blocks, landscape: true });
-      toast("Статистика сохранена", "ok", { label: "Открыть", run: () => api("open_path", { path }) });
-    } catch (e) { toast(String(e), "err"); }
+      return api("stats_export", { format: "docx", path, title: "Статистика журнала", blocks, landscape: true });
+    }, path);
   };
   $("#jsHtml", m).onclick = async () => {
     if (!model?.topics.length) return;
     const path = await pickSave(`${fileBase()}.html`, "html");
     if (!path) return;
-    const t = tables();
-    const tbl = (x) => `<table><thead><tr>${x.heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${x.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-    const fig = (id) => { const c = charts.find((x) => x.id === id); return c ? `<figure><figcaption>${esc(c.title)}</figcaption>${c.svg}</figure>` : ""; };
-    const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Статистика журнала</title>
-<style>body{font:15px/1.5 "Segoe UI",Arial,sans-serif;color:#1d2433;background:#fff;max-width:1100px;margin:24px auto;padding:0 16px}h1{margin:0}h2{margin-top:32px;border-bottom:2px solid #e5e7f0;padding-bottom:4px}.sub{color:#5a6175;margin:4px 0 20px}figure{margin:16px 0;color:#1d2433}figure svg{max-width:100%;height:auto}figcaption{font-weight:600;margin-bottom:6px}table{border-collapse:collapse;width:100%;margin:10px 0 18px;font-size:13px}th,td{border:1px solid #d7dbe8;padding:5px 8px;text-align:center}th{background:#eef1f8}td:first-child,th:first-child{text-align:left}@media print{h2{break-before:page}}</style></head><body>
-<h1>Статистика журнала</h1><p class="sub">${esc(scopeTitle())}. Сформировано ${new Date().toLocaleDateString("ru-RU")}.</p>
-<h2>Показатели</h2>${tbl(t.kpi)}${fig("dist")}${fig("groups")}<h2>По темам</h2>${fig("topics")}${fig("stacks")}${tbl(t.topics)}<h2>По студентам</h2>${fig("students")}${tbl(t.students)}<h2>Группа риска</h2>${t.risk.rows.length ? tbl(t.risk) : "<p>Никого.</p>"}<h2>Оценки</h2>${tbl(t.heat)}${t.groups ? `<h2>По группам</h2>${tbl(t.groups)}` : ""}
-<p class="sub">Успеваемость — доля оценок 3–5, качество — 4–5, СОУ — степень обученности (5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %).</p></body></html>`;
-    try { await api("save_text", { path, text: html }); toast("Отчёт сохранён — откроется в браузере, его можно распечатать в PDF", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
+    await withProgress("Собираю HTML-отчёт", async () => api("save_text", { path, text: statsHtml(model, tables(), picked(), secs.has("insights") ? insights() : [], secs, scopeTitle()) }), path);
   };
   draw();
+}
+
+const JS_HOW = [
+  ["Средний балл", "среднее арифметическое всех оценок по выбранным темам. Дробные оценки из Moodle (4,25) входят как есть."],
+  ["Средний по работам / по тестам", "то же, только по темам вида «работа» или «тест». Вид темы задаётся в «Темы и средние» или угадывается по названию."],
+  ["Медиана", "оценка посередине, если выстроить все оценки по порядку. Меньше зависит от единичных «2» и «5», чем средний."],
+  ["Успеваемость", "доля оценок «3», «4» и «5» среди всех поставленных."],
+  ["Качество", "доля оценок «4» и «5» среди всех поставленных."],
+  ["СОУ", "степень обученности учащихся: «5» = 100 %, «4» = 64 %, «3» = 36 %, «2» = 16 %, среднее по всем оценкам."],
+  ["Долг", "тема выдана (есть дата выдачи или срок, и он прошёл), а оценки у студента нет."],
+  ["Нарушение", "оценка с пометкой ИИ или списывание — по решению проверки или по словам в отзыве преподавателя («ИИ», «нейросеть», «списано», «чужая работа»)."],
+  ["Динамика", "средний второй половины оценок студента минус средний первой половины (нужно хотя бы 4 оценки). ▲ — стал сдавать лучше, ▼ — хуже."],
+  ["Группа риска", "средний ниже «3», два долга и больше или хотя бы одно нарушение."],
+];
+
+/** Красивый HTML-отчёт статистики: шапка, показатели, выводы, графики с пояснениями, таблицы. */
+function statsHtml(model, t, charts, ins, secs, scope) {
+  const { total, totW, totT, missing, stud } = model;
+  const f = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
+  const vAll = stud.reduce((a, x) => a + x.viol, 0);
+  const tone = (v) => { const g = gradeTone(+String(v).replace("*", "").replace(",", ".")); return g ? ` class="g${g}"` : ""; };
+  const tbl = (x, heat = false) => `<div class="tw"><table><thead><tr>${x.heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${x.rows.map((r) => `<tr>${r.map((c, i) => `<td${heat && i > 0 && i < r.length - 1 && c ? tone(c) : ""}>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const fig = (c) => `<figure class="card"><figcaption>${esc(c.title)}</figcaption><div class="svg">${c.svg}</div><p class="desc">${esc(c.desc)}${c.note ? ` <b>${esc(c.note)}</b>` : ""}</p></figure>`;
+  const byId = (ids) => charts.filter((c) => ids.includes(c.id));
+  const toc = [];
+  const sec = (id, title, html) => { if (!html) return ""; toc.push([id, title]); return `<section id="${id}"><h2>${esc(title)}</h2>${html}</section>`; };
+  const kpi = (v, l, cls = "") => `<div class="kpi ${cls}"><b>${v}</b><span>${l}</span></div>`;
+  const sections = [
+    sec("ins", "Выводы", ins.length ? `<ul class="ins">${ins.map(([c, x]) => `<li class="${c}">${x}</li>`).join("")}</ul>` : ""),
+    sec("overview", "Общая картина", byId(["dist", "kinds", "dist_kind", "groups", "groups_kinds"]).map(fig).join("") ? `<div class="grid">${byId(["dist", "kinds", "dist_kind", "groups", "groups_kinds"]).map(fig).join("")}</div>` : ""),
+    sec("topics", "По темам", byId(["topics", "stacks", "months", "debts", "viol"]).map(fig).join("") + (secs.has("topics_t") ? tbl(t.topics) : "")),
+    sec("students", "По студентам", byId(["students", "students_kinds", "viol_students"]).map(fig).join("") + (secs.has("students_t") ? tbl(t.students) : "")),
+    secs.has("risk") ? sec("risk", "Группа риска", t.risk.rows.length ? tbl(t.risk) : "<p class=\"muted\">Никого — все сдают и учатся на «3» и выше.</p>") : "",
+    secs.has("heat") ? sec("heat", "Оценки по темам", `<p class="muted">«*» — нарушение (ИИ или списывание).</p>${tbl(t.heat, true)}`) : "",
+    t.groups && secs.has("groups_t") ? sec("groups", "По группам", tbl(t.groups)) : "",
+    secs.has("how") ? sec("how", "Как считается", `<dl class="how">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>`) : "",
+  ].join("");
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Статистика журнала — ${esc(scope)}</title>
+<style>
+:root{--ink:#1d2550;--ink2:#4a5379;--ink3:#8790b0;--line:#dde3f0;--paper:#f6f8fc;--card:#fff;--w:#5b6ee1;--t:#e8590c;--g5:#2f9e44;--g4:#1c7ed6;--g3:#f59f00;--g2:#e03131}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:15px/1.55 "Segoe UI",system-ui,-apple-system,Arial,sans-serif;color:var(--ink);background:var(--paper)}
+header{background:var(--ink);color:#e8ebff;padding:36px 0 30px;background-image:linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px);background-size:100% 26px}
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+header h1{margin:0;font:700 34px/1.15 Georgia,"Times New Roman",serif;letter-spacing:-.01em}header p{margin:8px 0 0;color:#aab2e0}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;margin:-18px 0 8px;position:relative}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;box-shadow:0 8px 24px -16px rgba(29,37,80,.35)}
+.kpi b{display:block;font:700 26px/1.1 Georgia,serif;font-variant-numeric:tabular-nums}.kpi span{font-size:12.5px;color:var(--ink2)}.kpi.bad b{color:var(--g2)}
+nav{position:sticky;top:0;z-index:5;background:rgba(246,248,252,.92);backdrop-filter:blur(6px);border-bottom:1px solid var(--line);margin:14px 0 0}
+nav .wrap{display:flex;gap:4px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px}nav a{color:var(--ink2);text-decoration:none;font-size:13.5px;padding:5px 10px;border-radius:999px}nav a:hover{background:#e6eaf5;color:var(--ink)}
+section{margin:34px 0}h2{font:700 24px/1.2 Georgia,serif;margin:0 0 14px;padding-bottom:8px;border-bottom:2px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:0 0 14px;break-inside:avoid}
+figcaption{font-weight:650;margin-bottom:10px}.svg{overflow-x:auto;color:var(--ink)}.svg svg{max-width:100%;height:auto;display:block}
+.desc{margin:10px 0 0;color:var(--ink2);font-size:13.5px;border-top:1px dashed var(--line);padding-top:8px}
+.ins{list-style:none;margin:0;padding:0;display:grid;gap:8px}.ins li{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--w);border-radius:10px;padding:10px 14px}
+.ins li.ok{border-left-color:var(--g5)}.ins li.warn{border-left-color:var(--g3)}.ins li.bad{border-left-color:var(--g2)}
+.tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 14px}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:center;white-space:nowrap}
+th{background:#eef1f8;color:var(--ink2);font-weight:600;position:sticky;top:0}td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:inherit}tbody tr:nth-child(even){background:#fafbfe}tbody tr{background:#fff}
+td.g5{background:#d3f9d8;color:#14532d}td.g4{background:#dbe7ff;color:#1e3a8a}td.g3{background:#fff3bf;color:#713f12}td.g2{background:#ffd8d8;color:#7f1d1d}
+.how{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}.how dt{font-weight:650}.how dd{margin:0;color:var(--ink2)}.muted{color:var(--ink3)}
+footer{color:var(--ink3);font-size:12.5px;padding:24px 0 40px}
+@media (max-width:640px){.grid{grid-template-columns:1fr}.how{grid-template-columns:1fr}header h1{font-size:26px}}
+@media print{body{background:#fff}nav{display:none}header{background:#fff;color:var(--ink);padding:0 0 10px;border-bottom:3px solid var(--ink)}header p{color:var(--ink2)}.kpis{margin:12px 0}section{break-before:auto}h2{break-after:avoid}.card,.kpi{box-shadow:none}}
+</style></head><body>
+<header><div class="wrap"><h1>Статистика журнала</h1><p>${esc(scope)} · сформировано ${new Date().toLocaleDateString("ru-RU")}</p></div></header>
+<div class="wrap"><div class="kpis">${kpi(model.students.length, "студентов")}${kpi(model.topics.length, "тем")}${kpi(total.n, "оценок")}${kpi(f(total.avg), "средний балл")}${totW.n && totT.n ? kpi(f(totW.avg), "по работам") + kpi(f(totT.avg), "по тестам") : ""}${kpi(fmtP(total.pass), "успеваемость")}${kpi(fmtP(total.quality), "качество")}${kpi(fmtP(total.sou), "СОУ")}${kpi(missing, "долгов", missing ? "bad" : "")}${kpi(vAll, "нарушений", vAll ? "bad" : "")}</div></div>
+<nav><div class="wrap">${toc.map(([id, tt]) => `<a href="#${id}">${esc(tt)}</a>`).join("")}</div></nav>
+<main class="wrap">${sections}</main>
+<footer class="wrap">Отчёт сформирован приложением «Проверка заданий». Распечатать или сохранить в PDF — Ctrl+P.</footer></body></html>`;
 }
 
 /** Варианты для n студентов (или пар) по порядку списка: cycle — с from по to и снова,
@@ -5615,7 +6381,8 @@ function editRoster(group) {
     <div class="rg-wrap"><table class="rg-table"><thead><tr><th>№</th><th>ФИО</th><th title="Номер пары: у напарников одинаковый">Пара</th><th>Вариант</th><th></th></tr></thead><tbody id="rgBody"></tbody></table></div>
     <button class="btn sm ghost" id="rgAdd" style="margin-top:8px">${ICON.plus}Добавить студента</button>
     <label class="switch" style="margin-top:14px"><input type="checkbox" id="rgNum" ${S.journal.variant_is_number ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Если варианты не розданы: номер варианта = номер в списке</b><small>«Вариант 12.docx» будет записан студенту, который 12-й в списке. Фамилия в имени файла важнее.</small></span></label>
-    <div class="section-actions" style="margin-top:14px"><button class="btn primary" id="rgSave">Сохранить</button>${group && g?.roster.length ? `<button class="btn ghost danger" id="rgDel">Удалить список</button>` : ""}</div>`);
+    <div class="section-actions" style="margin-top:14px"><button class="btn primary" id="rgSave">Сохранить</button>${group && g?.roster.length ? `<span class="rg-exp" title="Выгружается сохранённый список: ФИО, вариант, пара"><span class="small muted">Выгрузить список с вариантами:</span><select class="select input sm" id="rgExpOrder" style="width:auto"><option value="list">как в списке</option><option value="az">по алфавиту</option><option value="variant">по варианту</option></select><button class="btn sm" data-rgexp="docx">${ICON.down}Word</button><button class="btn sm" data-rgexp="xlsx">${ICON.down}Excel</button><button class="btn sm ghost" data-rgexp="csv">CSV</button></span><button class="btn ghost danger" id="rgDel">Удалить список</button>` : ""}</div>`);
+  $$("[data-rgexp]").forEach((b) => (b.onclick = () => exportVariants(group, b.dataset.rgexp, $("#rgExpOrder").value)));
   const body = $("#rgBody");
   const render = () => {
     body.innerHTML = rows.length
@@ -5832,10 +6599,10 @@ function editCell(group, student, code) {
 
 const JEXP_COLS = [
   ["num", "№ по порядку"], ["avg", "Средний"], ["avg_works", "Средний по работам"], ["avg_tests", "Средний по тестам"],
-  ["avg_own", "Свои средние"], ["calc", "Расчётные столбцы (формулы)"], ["custom", "Свои столбцы (пропуски, посещения)"], ["violations", "Нарушения"], ["missing", "Долги"],
+  ["avg_own", "Свои средние"], ["calc", "Расчётные столбцы (формулы)"], ["custom", "Свои столбцы (пропуски, посещения)"], ["viol_ai", "ИИ — сколько работ с ИИ", false], ["viol_copy", "Списано — сколько списанных работ", false], ["violations", "Нарушения (ИИ и списывание вместе)"], ["missing", "Долги"],
 ];
 const JEXP_MARKS = [
-  ["violation", "«*» — «2» за нарушение (ИИ или списывание)", true],
+  ["violation", "«*» — нарушение: ИИ или списывание (по проверке или по отзыву)", true],
   ["ai_text", "«•» — в отзыве упоминается ИИ", true],
   ["copy_text", "«•» — в отзыве говорится о списывании", true],
   ["no_variant", "«•» — в работе не указан вариант («Вариант?»)", false],
@@ -5849,7 +6616,7 @@ async function exportJournal(fmt) {
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(520px,100%)"><div class="modal-head"><h2>Журнал в ${fmt === "docx" ? "Word" : "Excel"}</h2></div>
     <div class="modal-body" style="display:grid;gap:10px">
       <label class="field"><span>Группа</span><select class="select input" id="jeGroup">${groups.map((g) => `<option ${g.name === S.jGroup ? "selected" : ""}>${esc(g.name)}</option>`).join("")}<option value="">все группы в одной таблице</option></select></label>
-      <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${cols[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
+      <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${(cols[k] ?? d !== false) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div></div>
       <div class="field"><span>Пометки у оценок</span><div class="snd-ev">${JEXP_MARKS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jm="${k}" ${(marks[k] ?? d) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
         <small class="muted">Если в отзыве просто комментарий к работе, без ИИ и списывания, — оценка выгружается без пометки.</small></div>
       <div class="field"><span>Семестры</span>
@@ -5877,9 +6644,9 @@ async function exportJournal(fmt) {
       const split = $("#jeSemMode", m).value === "split";
       const semesters = split ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
       if (split && !semesters.length) { toast("Отметьте хотя бы один семестр", "err"); return; }
-      await api("journal_export", { path, format: fmt, group: grp || null, cols, marks, f_semester: split ? "" : S.jFilter.semester, f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked });
+      const payload = { path, format: fmt, group: grp || null, cols, marks, f_semester: split ? "" : S.jFilter.semester, f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked };
       close();
-      toast("Журнал сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path }) });
+      await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
     } catch (e) { toast(String(e), "err"); }
   };
 }
@@ -6121,7 +6888,69 @@ function applyTheme(id, styleId = settings().look_style) {
   const dark = st.palette ? t.dark : st.dark;
   if (dark) root.dataset.dark = ""; else delete root.dataset.dark;
   renderSetState();
+  // цвета обложки — для заставки при следующем запуске
+  requestAnimationFrame(() => {
+    try {
+      const cs = getComputedStyle($("#app") || root);
+      const v = (k) => cs.getPropertyValue(k).trim();
+      localStorage.setItem("bootLook", JSON.stringify({ dark: !!dark, vars: { cover: v("--cover"), "cover-ink": v("--cover-ink"), accent: v("--ribbon") || v("--pen"), grid: v("--grid") } }));
+    } catch (e) { /* хранилище недоступно */ }
+  });
 }
+
+/** Заставка при запуске: что сейчас делается и полоса хода. */
+function splash(msg, frac) {
+  const m = $("#spMsg"), b = $("#spBar");
+  if (m && msg) m.textContent = msg;
+  if (b && frac != null) b.style.width = `${Math.round(Math.max(0.06, Math.min(1, frac)) * 100)}%`;
+}
+function splashDone() {
+  const s = $("#splash");
+  if (!s || s.classList.contains("done")) return;
+  splash("Готово", 1);
+  setTimeout(() => { s.classList.add("done"); setTimeout(() => s.remove(), 450); }, 120);
+}
+
+/** Окно хода долгой операции: что делается, полоса, время; в конце — «Открыть» / ошибка.
+ *  fn(step) — step(сообщение, доля 0–1 или null). События ядра «busy» тоже двигают полосу. */
+async function withProgress(title, fn, openPath) {
+  const m = document.createElement("div");
+  m.className = "modal-veil pg-veil";
+  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-live="polite"><div class="modal-head"><h2>${esc(title)}</h2></div>
+    <div class="modal-body"><div id="pgBody"><div class="pg-msg" id="pgMsg">Начинаю…</div><div class="pg-bar ind" id="pgBar"><i></i></div><div class="pg-time" id="pgTime">0 с</div></div></div>
+    <div class="modal-foot" id="pgFoot"><span style="flex:1"></span></div></div>`;
+  document.body.appendChild(m);
+  requestAnimationFrame(() => m.classList.add("on"));
+  const t0 = Date.now();
+  const tick = setInterval(() => { const s = Math.round((Date.now() - t0) / 1000); const x = $("#pgTime", m); if (x) x.textContent = s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${s % 60} с`; }, 500);
+  const step = (msg, frac) => {
+    if (msg) $("#pgMsg", m).textContent = msg;
+    const bar = $("#pgBar", m);
+    if (frac == null) bar.classList.add("ind"); else { bar.classList.remove("ind"); bar.querySelector("i").style.width = `${Math.round(Math.max(0.02, Math.min(1, frac)) * 100)}%`; }
+  };
+  S.busyStep = (b) => step(b.msg, b.total ? b.done / b.total : null);
+  const close = () => { clearInterval(tick); m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
+  try {
+    const r = await fn(step);
+    clearInterval(tick);
+    const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
+    const path = (r && r.path) || openPath;
+    $("#pgBody", m).innerHTML = `<div class="pg-done"><span class="w">✓</span><span>Готово за ${secs} с</span></div>${path ? `<p class="small muted" style="word-break:break-all;margin:8px 0 0">${esc(path)}</p>` : ""}${r && r.note ? `<p class="small" style="margin:8px 0 0">${esc(r.note)}</p>` : ""}`;
+    $("#pgFoot", m).innerHTML = `${path ? `<button class="btn ghost" id="pgDir">Показать в папке</button><button class="btn" id="pgOpen">Открыть</button>` : ""}<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
+    $("#pgOk", m).onclick = close;
+    $("#pgOpen", m)?.addEventListener("click", () => { api("open_path", { path }).catch((e) => toast(String(e), "err")); close(); });
+    $("#pgDir", m)?.addEventListener("click", () => { api("open_path", { path, select: true }).catch((e) => toast(String(e), "err")); close(); });
+    SND.play("done");
+    return r;
+  } catch (e) {
+    clearInterval(tick);
+    $("#pgBody", m).innerHTML = `<div class="pg-done err"><span class="w">!</span><span>Не получилось</span></div><p class="small" style="margin:8px 0 0">${esc(String(e))}</p>`;
+    $("#pgFoot", m).innerHTML = `<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
+    $("#pgOk", m).onclick = close;
+    return null;
+  } finally { S.busyStep = null; }
+}
+onEvent("busy", (b) => { try { S.busyStep?.(typeof b === "string" ? JSON.parse(b) : b); } catch (e) { /* не наше событие */ } });
 // новые окна поверх приложения получают тот же стиль (кроме «Оформления» с превью)
 new MutationObserver((ms) => {
   const st = document.documentElement.dataset.skin;
@@ -6731,8 +7560,11 @@ async function openExport() {
   const path = await pickSave(`Проверка_заданий_${new Date().toISOString().slice(0, 10)}.proverka`, "proverka");
   if (!path) return;
   try {
-    const r = await api("export_all", { path, parts });
-    toast(`Сохранено: ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${r.code ? " — зашифровано ключом этих данных" : ""}`, "ok", { label: "Показать", run: () => api("open_path", { path: r.path, select: true }) });
+    await withProgress("Выгрузка данных", async (step) => {
+      step("Готовлю выгрузку…", null);
+      const r = await api("export_all", { path, parts });
+      return { path: r.path, note: `Размер: ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${r.code ? ". Зашифровано ключом этих данных — на другом компьютере понадобится файл ключа или код восстановления." : ""}` };
+    }, path);
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -6769,11 +7601,16 @@ async function openImport() {
   const parts = await partsModal("Импорт", `Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}${has.partial ? " (выгружена часть работ или групп)" : ""}. «Отменить» вернёт как было.`, { settings: !!has.settings, session: !!has.session, journal: !!has.journal, results: !!has.results, looks: !!has.looks, merge: true }, "Загрузить");
   if (!parts) return;
   try {
-    S.state = await api("import_all", { path: picked[0], parts, ...key });
-    S.journal = null;
-    applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
-    updateRail(); go(S.view);
-    toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}`, "ok", { label: "Отменить", run: undoLast });
+    const ok = await withProgress("Загрузка данных", async (step) => {
+      step("Читаю файл…", null);
+      S.state = await api("import_all", { path: picked[0], parts, ...key });
+      S.journal = null;
+      step("Применяю оформление и шрифты…", 0.95);
+      applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
+      updateRail(); go(S.view);
+      return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}. Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z.` };
+    });
+    if (ok) toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}`, "ok", { label: "Отменить", run: undoLast });
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -7130,16 +7967,26 @@ window.addEventListener("resize", moveRibbon);
 
 // ---------------------------------------------------------------- старт
 (async function init() {
+  splash("Запускаю ядро…", 0.15);
   devPoll();
+  // долгий запуск: зашифрованные данные, большой журнал — показываем, сколько ждём
+  const t0 = Date.now();
+  const slow = setInterval(() => splash(`Загружаю работы, журнал и настройки… ${Math.round((Date.now() - t0) / 1000)} с`), 1000);
   try {
+    splash("Загружаю работы, журнал и настройки…", 0.35);
     await refresh();
   } catch (e) {
+    clearInterval(slow);
+    splashDone();
     ($("#view") || {}).innerHTML = emptyArt("Ядро не отвечает", String(e));
     return;
   }
+  clearInterval(slow);
+  splash("Применяю оформление…", 0.7);
   applyTheme(settings().theme || "paper");
   applyFonts();
   loadCustomFonts().then(() => applyFonts());
+  splash("Открываю раздел…", 0.9);
   // новая версия на GitHub (по настройке: при запуске или раз в неделю)
   if (TAURI) setTimeout(() => checkUpdates(true), 4000);
   setTimeout(checkReminders, 6000);
@@ -7152,6 +7999,7 @@ window.addEventListener("resize", moveRibbon);
   S.run.running = st.running;
   const first = !st.tasks.length ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
   go(first);
+  splashDone();
   extractPdfs();
   // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
   if (st.vault_locked) setTimeout(() => openVaultUnlock(), 400);

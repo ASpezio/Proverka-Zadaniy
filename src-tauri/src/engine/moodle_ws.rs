@@ -130,6 +130,12 @@ impl Ws {
     }
 
     /// Студенты курса: [{id, fullname, firstname, lastname, email, groups:[{id,name}]}]
+    /// Тесты курса: [{id, name, timeopen, timeclose}] (без прав на тесты — пусто).
+    pub fn quizzes(&self, http: &dyn HttpClient, courseid: i64) -> Result<Vec<Json>, String> {
+        let j = self.call(http, "mod_quiz_get_quizzes_by_courses", &[("courseids[0]".into(), courseid.to_string())])?;
+        Ok(j.get("quizzes").as_arr().to_vec())
+    }
+
     pub fn users(&self, http: &dyn HttpClient, courseid: i64) -> Result<Vec<Json>, String> {
         let j = self.call(http, "core_enrol_get_enrolled_users", &[("courseid".into(), courseid.to_string())])?;
         Ok(j.as_arr().to_vec())

@@ -12,6 +12,8 @@ pub struct Ctx<'a> {
     pub topics: &'a [(String, Option<f64>, String)],
     /// именованные значения: работы, тесты, все, сдано, долги, свои средние, прошлые столбцы…
     pub names: HashMap<String, Option<f64>>,
+    /// нарушения по темам: норм. код → «ai» | «plagiarism»
+    pub viol: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -313,7 +315,9 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("оценок", "сколько оценок"),
     ("сдано", "сколько тем сдано (есть оценка)"),
     ("долги", "сколько выданных тем без оценки"),
-    ("нарушения", "сколько «2» за нарушения"),
+    ("нарушения", "сколько нарушений: ИИ и списывание вместе (по проверке и по отзыву)"),
+    ("ии", "сколько работ с ИИ"),
+    ("списано", "сколько списанных работ"),
     ("пятерки", "сколько «5»"),
     ("четверки", "сколько «4»"),
     ("тройки", "сколько «3»"),
@@ -396,7 +400,27 @@ fn eval(n: &Node, cx: &Ctx) -> Result<V, String> {
                     None => Ok(None),
                 }
             };
+            // ии(ПР1:ПР5), списано(тест1; ПР2), нарушения(…) — по выбранным темам
+            let viol_count = |want: &str| -> Result<f64, String> {
+                let mut codes: Vec<String> = Vec::new();
+                for a in args {
+                    match a {
+                        Node::Name(n) => codes.push(norm(n)),
+                        Node::Range(a, b) => {
+                            let pos = |x: &str| cx.topics.iter().position(|(c, _, _)| norm(c) == norm(x));
+                            let (Some(i), Some(j)) = (pos(a), pos(b)) else { return Err(format!("диапазон «{}:{}»: нет такой темы", a, b)) };
+                            let (i, j) = if i <= j { (i, j) } else { (j, i) };
+                            codes.extend(cx.topics[i..=j].iter().map(|(c, _, _)| norm(c)));
+                        }
+                        _ => return Err(format!("{}(…): укажите темы или диапазон, например {}(ПР1:ПР5)", f, f)),
+                    }
+                }
+                Ok(cx.viol.iter().filter(|(c, v)| (args.is_empty() || codes.contains(c)) && (want.is_empty() || v.as_str() == want)).count() as f64)
+            };
             match fname.as_str() {
+                "ии" | "ai" => V::One(Some(viol_count("ai")?)),
+                "списано" | "списывание" => V::One(Some(viol_count("plagiarism")?)),
+                "нарушения" | "нарушений" => V::One(Some(viol_count("")?)),
                 "сред" | "среднее" | "срзнач" | "avg" | "average" => V::One(mean(&all(args)?)),
                 "сумма" | "сумм" | "sum" => {
                     let v = nums(args)?;
@@ -488,7 +512,7 @@ mod tests {
         names.insert("все".into(), Some(3.75));
         names.insert("долги".into(), Some(1.0));
         names.insert("модуль 1".into(), Some(4.5));
-        Ctx { topics: t, names }
+        Ctx { topics: t, names, viol: HashMap::new() }
     }
 
     #[test]
@@ -500,9 +524,16 @@ mod tests {
             ("Тест 1".into(), Some(3.0), "test".into()),
             ("Пропуски".into(), Some(2.0), "custom".into()),
         ];
-        let c = cx(&t);
+        let mut c = cx(&t);
+        c.viol.insert("пр2".into(), "ai".into());
+        c.viol.insert("тест 1".into(), "plagiarism".into());
         let r = |s: &str| run(s, &c, 2).unwrap();
         assert_eq!(r("сред(работы; тесты)"), Some(3.5));
+        assert_eq!(r("ии()"), Some(1.0));
+        assert_eq!(r("списано()"), Some(1.0));
+        assert_eq!(r("нарушения()"), Some(2.0));
+        assert_eq!(r("нарушения(ПР1:ПР3)"), Some(1.0));
+        assert_eq!(r("ии(ПР1:ПР3) + списано([Тест 1])"), Some(2.0));
         assert_eq!(r("0,6*работы + 0,4*тесты"), Some(3.6));
         assert_eq!(r("=(работы+тесты)/2"), Some(3.5));
         assert_eq!(r("сумма(ПР1:ПР3)"), Some(8.0));

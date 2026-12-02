@@ -294,13 +294,23 @@ fn p(text: &str, bold: bool, size_half_pt: u32, align: &str, color: &str) -> Str
 }
 
 fn cell(text: &str, width: u32, bold: bool, fill: &str, align: &str) -> String {
+    // несколько строк в ячейке — отдельные абзацы
+    let paras: String = text
+        .split('\n')
+        .map(|line| {
+            format!(
+                "<w:p><w:pPr><w:spacing w:after=\"0\"/>{}</w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>{}<w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                if align.is_empty() { String::new() } else { format!("<w:jc w:val=\"{}\"/>", align) },
+                if bold { "<w:b/>" } else { "" },
+                xml_esc(line)
+            )
+        })
+        .collect();
     format!(
-        "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{}<w:vAlign w:val=\"center\"/></w:tcPr><w:p><w:pPr><w:spacing w:after=\"0\"/>{}</w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>{}<w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+        "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{}<w:vAlign w:val=\"center\"/></w:tcPr>{}</w:tc>",
         width,
         if fill.is_empty() { String::new() } else { format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>", fill) },
-        if align.is_empty() { String::new() } else { format!("<w:jc w:val=\"{}\"/>", align) },
-        if bold { "<w:b/>" } else { "" },
-        xml_esc(text)
+        paras
     )
 }
 
@@ -517,6 +527,8 @@ pub fn work_label(w: &Work) -> String {
 pub enum Block {
     Title(String),
     Sub(String),
+    /// подзаголовок жирным по центру
+    SubBold(String),
     Heading(String),
     Para(String),
     Bold(String),
@@ -558,6 +570,7 @@ pub fn docx_blocks(title: &str, blocks: &[Block], landscape: bool) -> Vec<u8> {
             }
             Block::Title(t) => body.push_str(&p(t, true, 28, "center", "")),
             Block::Sub(t) => body.push_str(&p(t, false, 21, "center", "404040")),
+            Block::SubBold(t) => body.push_str(&p(t, true, 24, "center", "")),
             Block::Heading(t) => body.push_str(&p(t, true, 24, "", "1D2550")),
             Block::Para(t) => body.push_str(&para_lines(t, 22)),
             Block::Bold(t) => body.push_str(&p(t, true, 22, "", "")),
@@ -593,7 +606,7 @@ pub fn docx_blocks(title: &str, blocks: &[Block], landscape: bool) -> Vec<u8> {
                     tbl.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
                     for (i, (t, fill)) in r.iter().enumerate() {
                         let w = widths.get(i).copied().unwrap_or(1000);
-                        tbl.push_str(&cell(t, w, !fill.is_empty(), fill, if i == 0 { "" } else { "center" }));
+                        tbl.push_str(&cell(t, w, !fill.is_empty(), fill, if i == 0 || w >= 3000 { "" } else { "center" }));
                     }
                     tbl.push_str("</w:tr>");
                 }

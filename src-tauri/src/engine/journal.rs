@@ -504,6 +504,65 @@ impl Journal {
         before - self.entries.len()
     }
 
+    /// Скопировать или перенести тему в другую группу. Перенос забирает и оценки
+    /// (у кого в группе-получателе по теме уже есть оценка — она остаётся).
+    /// Возвращает, сколько оценок перенесено.
+    pub fn copy_topic(&mut self, from: &str, code: &str, to: &str, move_it: bool) -> usize {
+        if from == to {
+            return 0;
+        }
+        self.ensure_group(to);
+        let src = self.topic(from, code);
+        let mut dst = self.topic(to, code);
+        // у получателя заполняем всё, что задано у источника; заголовок Moodle — свой у каждой группы
+        let fill = |d: &mut String, s: &String| {
+            if !s.is_empty() {
+                *d = s.clone();
+            }
+        };
+        fill(&mut dst.kind, &src.kind);
+        fill(&mut dst.title, &src.title);
+        fill(&mut dst.subject, &src.subject);
+        fill(&mut dst.semester, &src.semester);
+        fill(&mut dst.issued, &src.issued);
+        fill(&mut dst.deadline, &src.deadline);
+        fill(&mut dst.note, &src.note);
+        fill(&mut dst.unit, &src.unit);
+        fill(&mut dst.short, &src.short);
+        if move_it {
+            fill(&mut dst.moodle, &src.moodle);
+            fill(&mut dst.mscale, &src.mscale);
+        }
+        if dst.is_empty() {
+            dst.kind = auto_kind(code, &dst.title).to_string();
+        }
+        self.set_topic(to, code, dst);
+        if !move_it {
+            return 0;
+        }
+        let taken: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == code).map(|e| e.student.clone()).collect();
+        let mut n = 0;
+        for e in self.entries.iter_mut() {
+            if e.group == from && e.code == code && !taken.contains(&e.student) {
+                e.group = to.to_string();
+                n += 1;
+            }
+        }
+        // студентов с перенесёнными оценками — в список получателя, если список ведётся
+        let moved: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == code).map(|e| e.student.clone()).collect();
+        if let Some(r) = self.rosters.get_mut(to) {
+            if !r.is_empty() {
+                for s in moved {
+                    if !r.contains(&s) {
+                        r.push(s);
+                    }
+                }
+            }
+        }
+        self.delete_topic(from, code);
+        n
+    }
+
     /// Переименовать тему группы (код столбца). Если такая уже есть — оценки объединяются.
     pub fn rename_topic(&mut self, group: &str, from: &str, to: &str) {
         if from == to || to.trim().is_empty() {
@@ -844,6 +903,17 @@ mod tests {
         j.ensure_group("1гр");
         j.delete_group("1гр", true);
         assert!(j.groups.is_empty() && j.topics.is_empty() && j.entries.is_empty());
+        // копия и перенос темы в другую группу
+        j.ensure_group("А");
+        j.set_topic("А", "ПР5", Topic { kind: "work".into(), title: "Сети".into(), issued: "2026-10-01".into(), deadline: "2026-10-08T23:59".into(), ..Default::default() });
+        j.upsert(Entry { group: "А".into(), student: "Грушин Олег".into(), code: "ПР5".into(), grade: Some(5.0), ..Default::default() });
+        assert_eq!(j.copy_topic("А", "ПР5", "Б", false), 0);
+        assert_eq!(j.topic("Б", "ПР5").deadline, "2026-10-08T23:59");
+        assert_eq!(j.codes_of("А"), vec!["ПР5".to_string()]);
+        assert_eq!(j.copy_topic("А", "ПР5", "В", true), 1);
+        assert!(j.codes_of("А").is_empty());
+        assert_eq!(j.entries[0].group, "В");
+        assert_eq!(j.topic("В", "ПР5").title, "Сети");
     }
 }
 

@@ -155,10 +155,16 @@ fn json_str(s: &str) -> String {
 }
 
 /// Собрать файл экспорта.
+/// Ход долгой операции для окна состояния: (что делается, сделано, всего).
+fn busy(core: &Core, msg: &str, done: usize, total: usize) {
+    (core.emit)("busy", Json::obj().with("msg", msg).with("done", done).with("total", total).to_string());
+}
+
 pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
     if dest.trim().is_empty() {
         return Err("Не выбран файл".into());
     }
+    busy(core, "Сохраняю текущие данные", 0, 0);
     core.save_session();
     core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
     core.save_settings();
@@ -214,7 +220,11 @@ pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
         let mut paths = Vec::new();
         file_paths(&sess, &mut paths);
         let mut k = 0;
-        for p in paths {
+        let total = paths.len();
+        for (i, p) in paths.into_iter().enumerate() {
+            if i % 5 == 0 {
+                busy(core, &format!("Добавляю файлы работ: {} из {}", i, total), i, total);
+            }
             let inside = Path::new(&p).starts_with(&dd);
             if !inside && !parts.files {
                 continue;
@@ -238,6 +248,7 @@ pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
         counts.set("files", files.len());
     }
     if parts.journal {
+        busy(core, "Добавляю журнал и архив", 0, 0);
         let mut text = super::vault::read_to_string(dd.join("journal.json")).unwrap_or_else(|_| "{}".into());
         if let Some(g) = &parts.groups {
             text = journal_only(&json::parse(&text).unwrap_or(Json::Null), g).pretty();
@@ -295,6 +306,7 @@ pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
         .with("counts", counts.clone())
         .with("files", Json::Arr(files));
     z.add_str("manifest.json", &manifest.to_string());
+    busy(core, "Упаковываю", 0, 0);
     let mut bytes = z.finish();
     // работы, журнал, результаты — персональные данные: пакет шифруется кодом,
     // без кода его не открыть (код показывается преподавателю один раз)
@@ -303,8 +315,10 @@ pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
     // шифрование не включено — одноразовый код
     let code = if !pd { String::new() } else { super::vault::recovery_code().unwrap_or_else(|_| super::vault::new_pack_code()) };
     if pd {
+        busy(core, "Шифрую", 0, 0);
         bytes = super::vault::seal_pack(&code, &bytes);
     }
+    busy(core, "Записываю файл", 0, 0);
     std::fs::write(dest, &bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
     Ok(Json::obj().with("path", dest).with("bytes", bytes.len()).with("counts", counts).with("code", code))
 }
@@ -335,6 +349,7 @@ pub fn inspect(path: &str, code: &str) -> Result<Json, String> {
 
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
 pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, String> {
+    busy(core, "Открываю и расшифровываю файл", 0, 0);
     let m = inspect(path, code)?;
     let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data)?;
@@ -347,7 +362,11 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
     let stamp = now_s();
     let mut remap: Vec<(String, String)> = Vec::new();
     if want.session && has.session {
-        for f in m.get("files").as_arr() {
+        let total = m.get("files").as_arr().len();
+        for (i, f) in m.get("files").as_arr().iter().enumerate() {
+            if i % 5 == 0 {
+                busy(core, &format!("Распаковываю файлы работ: {} из {}", i, total), i, total);
+            }
             let (orig, entry) = (f.get("orig").str_or(""), f.get("entry").str_or(""));
             if entry.contains("..") {
                 continue;

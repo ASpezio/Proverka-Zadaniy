@@ -35,9 +35,11 @@ def fn(name, a):
         return {"sitename": "Учебный Moodle", "fullname": "Преподаватель Пробный", "userid": 2, "release": "4.3"}
     if name == "core_enrol_get_users_courses":
         return [{"id": 7, "fullname": "Компьютерные сети", "shortname": "КС"}]
+    if name == "mod_quiz_get_quizzes_by_courses":
+        return {"quizzes": [{"id": 5, "name": "Тестирование по Разделу 1", "timeopen": NOW - 3 * 86400, "timeclose": NOW + 86400}]}
     if name == "mod_assign_get_assignments":
         return {"courses": [{"id": 7, "assignments": [
-            {"id": 1, "cmid": 31, "name": "Практическая работа 1", "duedate": NOW - 86400, "grade": 100, "intro": "Рассчитайте адрес сети"},
+            {"id": 1, "cmid": 31, "name": "Практическая работа 1", "duedate": NOW - 86400, "allowsubmissionsfromdate": NOW - 8 * 86400, "grade": 100, "intro": "Рассчитайте адрес сети"},
             {"id": 2, "cmid": 32, "name": "Практическая работа 2", "duedate": NOW + 7 * 86400, "grade": 5, "intro": ""}]}]}
     if name == "core_enrol_get_enrolled_users":
         return USERS
