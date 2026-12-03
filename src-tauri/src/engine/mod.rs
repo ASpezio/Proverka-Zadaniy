@@ -38,6 +38,7 @@ pub mod office;
 pub mod report;
 pub mod roster;
 pub mod schedule;
+pub mod jimport;
 pub mod variants;
 pub mod settings;
 pub mod text;

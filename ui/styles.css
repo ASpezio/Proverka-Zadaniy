@@ -1596,3 +1596,26 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .js-pick { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
 .js-pick > div { display: grid; gap: 4px; align-content: start; }
 @media (max-width: 640px) { .js-pick, .js-how { grid-template-columns: 1fr; } }
+
+/* посещаемость */
+.j-modebar { display: flex; gap: 10px; align-items: center; margin: 2px 0 10px; }
+.jt.att td.acell { cursor: pointer; text-align: center; font-weight: 700; min-width: 44px; user-select: none; transition: background .15s; }
+.jt.att td.acell:focus { outline: 2px solid var(--uv); outline-offset: -2px; }
+.jt.att td.acell.future { background: repeating-linear-gradient(135deg, transparent 0 6px, color-mix(in srgb, var(--line) 45%, transparent) 6px 7px); }
+.a-in, .am.a-in { background: color-mix(in srgb, var(--g5) 18%, transparent); color: var(--g5); }
+.a-late, .am.a-late { background: color-mix(in srgb, var(--g3) 24%, transparent); color: color-mix(in srgb, var(--g3) 70%, var(--ink)); }
+.a-out, .am.a-out { background: color-mix(in srgb, var(--g2) 16%, transparent); color: var(--g2); }
+.a-exc, .am.a-exc { background: color-mix(in srgb, var(--g4) 16%, transparent); color: var(--g4); }
+.am { display: inline-block; min-width: 22px; text-align: center; border-radius: 5px; padding: 0 4px; font-weight: 700; }
+.jt.att th.th-les { cursor: pointer; min-width: 52px; }
+.jt.att th.th-les.future .th-code { opacity: .55; }
+.jt.att .th-tp { display: block; font-size: 10.5px; font-weight: 600; color: var(--uv); white-space: nowrap; }
+.jt.att tfoot td { border-top: 2px solid var(--line-2); text-align: center; font-weight: 600; }
+.a-pct { font-weight: 700; font-variant-numeric: tabular-nums; }
+.a-pct.hi { color: var(--g5); } .a-pct.mid { color: color-mix(in srgb, var(--g3) 70%, var(--ink)); } .a-pct.lo { color: var(--g2); }
+.a-help { max-width: 560px; line-height: 1.6; }
+.le-topics { display: grid; gap: 2px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-s, 8px); padding: 6px 10px; }
+.tp-lchips { display: flex; flex-wrap: wrap; gap: 4px; }
+.tp-lchips .chip-btn.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.jt th.k-exam { border-bottom: 2px solid color-mix(in srgb, #c2255c 55%, transparent); }
+.jt th.k-exam .th-kind { background: color-mix(in srgb, #c2255c 16%, transparent); color: #a61e4d; }

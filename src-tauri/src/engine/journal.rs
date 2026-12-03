@@ -25,8 +25,9 @@ pub struct Entry {
 /// Тема журнала (столбец) в группе: вид, предмет, семестр, когда выдана и до какого срока.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Topic {
-    /// "" — определить по названию, "work" — работа, "test" — тест, "custom" — свой столбец
-    /// (пропуски, посещения…): в средний балл и долги не входит
+    /// "" — определить по названию, "work" — работа, "test" — тест, "exam" — итоговая
+    /// аттестация (итоговый тест, зачёт, экзамен: в средний не входит, своё значение «итоговая»),
+    /// "custom" — свой столбец (пропуски, посещения…): в средний балл и долги не входит
     pub kind: String,
     pub title: String,
     pub subject: String,
@@ -79,7 +80,7 @@ pub fn auto_short(code: &str, title: &str) -> String {
     }
     let src = if title.is_empty() { code } else { title };
     let low = src.to_lowercase().replace('ё', "е");
-    let is_test = auto_kind(code, title) == "test";
+    let is_test = matches!(auto_kind(code, title), "test" | "exam");
     // номер после «раздел», «модуль», «тема»
     let num_after = |w: &str| -> Option<String> {
         let i = low.find(w)? + w.len();
@@ -115,12 +116,39 @@ pub fn auto_short(code: &str, title: &str) -> String {
 
 /// Вид темы по названию: «Тестирование по разделу 2», «Итоговый тест», «Quiz 1» — тест.
 pub fn auto_kind(code: &str, title: &str) -> &'static str {
-    let t = format!("{} {}", code, title).to_lowercase();
-    if t.contains("тест") || t.contains("test") || t.contains("quiz") || t.contains("опрос") || t.contains("зачёт по тест") {
+    let t = format!("{} {}", code, title).to_lowercase().replace('ё', "е");
+    if is_exam_text(&t) {
+        "exam"
+    } else if t.contains("тест") || t.contains("test") || t.contains("quiz") || t.contains("опрос") || t.contains("зачёт по тест") {
         "test"
     } else {
         "work"
     }
+}
+
+/// Итоговая аттестация: итоговый тест, зачёт, экзамен, контроль за семестр.
+pub fn is_exam_text(low: &str) -> bool {
+    let low = low.to_lowercase().replace('ё', "е");
+    low.contains("экзамен") || low.contains("итоговый тест") || low.contains("итоговое тест") || low.contains("итоговая аттестац") || low.contains("промежуточная аттестац") || low.contains("контроль за семестр") || low.contains("итоговый контроль") || (low.contains("зачет") && !low.contains("зачет по тест"))
+}
+
+/// Отметка посещаемости: «+» был, «+-» опоздал или ушёл раньше, «н» не был, «у» — уважительная.
+pub fn att_norm(m: &str) -> String {
+    let m = m.trim().to_lowercase();
+    match m.as_str() {
+        "+" | "п" | "1" | "да" | "был" | "✓" | "v" => "+".into(),
+        "+-" | "±" | "+/-" | "оп" | "о" | "-+" => "+-".into(),
+        "н" | "-" | "0" | "нб" | "н/б" | "нет" => "н".into(),
+        "у" | "ув" | "б" => "у".into(),
+        _ => String::new(),
+    }
+}
+
+/// Занятие группы: дата «2026-10-23» и пометка («Д» — дистанционно).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lesson {
+    pub date: String,
+    pub note: String,
 }
 
 /// Слова в отзыве, по которым оценка помечается «упоминается ИИ».
@@ -294,6 +322,10 @@ pub struct Journal {
     pub averages: BTreeMap<String, Vec<(String, Vec<String>)>>,
     /// группа → расчётные столбцы (формулы), по порядку
     pub calcs: BTreeMap<String, Vec<Calc>>,
+    /// группа → занятия по датам (посещаемость)
+    pub lessons: BTreeMap<String, Vec<Lesson>>,
+    /// группа → ФИО → дата → отметка («+», «+-», «н», «у»)
+    pub attend: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 /// Расчётный столбец: название, формула (`calc.rs`), точность (-1 — оценкой 2–5).
@@ -351,6 +383,25 @@ impl Journal {
                     j.calcs.insert(g.clone(), v);
                 }
             }
+            for (g, list) in doc.get("lessons").as_obj() {
+                let mut v: Vec<Lesson> = list.as_arr().iter().map(|l| Lesson { date: l.get("date").str_or(""), note: l.get("note").str_or("") }).filter(|l| l.date.len() == 10).collect();
+                v.sort_by(|a, b| a.date.cmp(&b.date));
+                if !v.is_empty() {
+                    j.lessons.insert(g.clone(), v);
+                }
+            }
+            for (g, m) in doc.get("attendance").as_obj() {
+                let mut gm: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                for (st, d) in m.as_obj() {
+                    let dm: BTreeMap<String, String> = d.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
+                    if !dm.is_empty() {
+                        gm.insert(st.clone(), dm);
+                    }
+                }
+                if !gm.is_empty() {
+                    j.attend.insert(g.clone(), gm);
+                }
+            }
             j.groups = doc
                 .get("groups")
                 .as_arr()
@@ -396,8 +447,28 @@ impl Journal {
         for (g, list) in &self.calcs {
             calcs.set(g, Json::Arr(list.iter().map(|c| c.to_json()).collect()));
         }
+        let mut lessons = Json::obj();
+        for (g, list) in &self.lessons {
+            if !list.is_empty() {
+                lessons.set(g, Json::Arr(list.iter().map(|l| Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str())).collect()));
+            }
+        }
+        let mut attendance = Json::obj();
+        for (g, m) in &self.attend {
+            let mut o = Json::obj();
+            for (st, d) in m {
+                let mut x = Json::obj();
+                for (k, v) in d {
+                    x.set(k, v.as_str());
+                }
+                o.set(st, x);
+            }
+            attendance.set(g, o);
+        }
         let doc = Json::obj()
             .with("version", 2)
+            .with("lessons", lessons)
+            .with("attendance", attendance)
             .with("topics", topics)
             .with("averages", avgs)
             .with("calcs", calcs)
@@ -647,6 +718,8 @@ impl Journal {
             self.topics.remove(name);
             self.averages.remove(name);
             self.calcs.remove(name);
+            self.lessons.remove(name);
+            self.attend.remove(name);
             self.entries.retain(|e| e.group != name);
         }
     }
@@ -665,6 +738,9 @@ impl Journal {
             if let Some(x) = m.get_mut(group) {
                 x.remove(student);
             }
+        }
+        if let Some(x) = self.attend.get_mut(group) {
+            x.remove(student);
         }
         let before = self.entries.len();
         self.entries.retain(|e| !(e.group == group && e.student == student));
@@ -688,6 +764,14 @@ impl Journal {
             if let Some(x) = m.get_mut(group) {
                 if let Some(v) = x.remove(from) {
                     x.entry(to.to_string()).or_insert(v);
+                }
+            }
+        }
+        if let Some(x) = self.attend.get_mut(group) {
+            if let Some(v) = x.remove(from) {
+                let to_m = x.entry(to.to_string()).or_default();
+                for (d, m) in v {
+                    to_m.entry(d).or_insert(m);
                 }
             }
         }
@@ -737,11 +821,90 @@ impl Journal {
         if let Some(a) = self.calcs.remove(old) {
             self.calcs.insert(new.to_string(), a);
         }
+        if let Some(a) = self.lessons.remove(old) {
+            self.lessons.insert(new.to_string(), a);
+        }
+        if let Some(a) = self.attend.remove(old) {
+            self.attend.insert(new.to_string(), a);
+        }
         for e in self.entries.iter_mut() {
             if e.group == old {
                 e.group = new.to_string();
             }
         }
+    }
+
+    /// Занятия группы по дате.
+    pub fn lessons_of(&self, group: &str) -> Vec<Lesson> {
+        self.lessons.get(group).cloned().unwrap_or_default()
+    }
+
+    /// Добавить или изменить занятие (`old` — прежняя дата, если её поменяли: отметки переезжают).
+    pub fn set_lesson(&mut self, group: &str, old: &str, l: Lesson) {
+        if l.date.len() != 10 {
+            return;
+        }
+        let list = self.lessons.entry(group.to_string()).or_default();
+        let from = if old.is_empty() { l.date.clone() } else { old.to_string() };
+        list.retain(|x| x.date != from && x.date != l.date);
+        list.push(l.clone());
+        list.sort_by(|a, b| a.date.cmp(&b.date));
+        if from != l.date {
+            if let Some(m) = self.attend.get_mut(group) {
+                for d in m.values_mut() {
+                    if let Some(v) = d.remove(&from) {
+                        d.insert(l.date.clone(), v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Добавить занятия, которых ещё нет (из графика, по дням недели, по датам выдачи).
+    pub fn add_lessons(&mut self, group: &str, dates: &[(String, String)]) -> usize {
+        let list = self.lessons.entry(group.to_string()).or_default();
+        let mut n = 0;
+        for (d, note) in dates {
+            if d.len() == 10 && !list.iter().any(|x| &x.date == d) {
+                list.push(Lesson { date: d.clone(), note: note.clone() });
+                n += 1;
+            }
+        }
+        list.sort_by(|a, b| a.date.cmp(&b.date));
+        n
+    }
+
+    /// Удалить занятие вместе с отметками.
+    pub fn delete_lesson(&mut self, group: &str, date: &str) {
+        if let Some(l) = self.lessons.get_mut(group) {
+            l.retain(|x| x.date != date);
+        }
+        if let Some(m) = self.attend.get_mut(group) {
+            for d in m.values_mut() {
+                d.remove(date);
+            }
+            m.retain(|_, d| !d.is_empty());
+        }
+    }
+
+    /// Отметка посещаемости («» — снять).
+    pub fn set_mark(&mut self, group: &str, student: &str, date: &str, mark: &str) {
+        let m = att_norm(mark);
+        let g = self.attend.entry(group.to_string()).or_default();
+        if m.is_empty() {
+            if let Some(d) = g.get_mut(student) {
+                d.remove(date);
+                if d.is_empty() {
+                    g.remove(student);
+                }
+            }
+        } else {
+            g.entry(student.to_string()).or_default().insert(date.to_string(), m);
+        }
+    }
+
+    pub fn mark(&self, group: &str, student: &str, date: &str) -> String {
+        self.attend.get(group).and_then(|m| m.get(student)).and_then(|d| d.get(date)).cloned().unwrap_or_default()
     }
 
     pub fn upsert(&mut self, e: Entry) {

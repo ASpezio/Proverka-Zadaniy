@@ -743,15 +743,109 @@ fn sheet_name(n: &str, used: &mut Vec<String>) -> String {
     name
 }
 
+/// Блок листа: заголовок, шапка, строки (несколько блоков — друг под другом, как в журнале
+/// «оценки / оценки с „2“ за несданные / посещаемость»).
+#[derive(Clone, Debug, Default)]
+pub struct XBlock {
+    pub title: String,
+    pub heads: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub fills: Vec<Vec<String>>,
+}
+
+/// Лист из нескольких блоков.
+#[derive(Clone, Debug, Default)]
+pub struct XPage {
+    pub name: String,
+    pub widths: Vec<u32>,
+    pub frozen: usize,
+    pub blocks: Vec<XBlock>,
+}
+
+fn page_xml(pg: &XPage) -> String {
+    let width = pg.blocks.iter().map(|b| b.heads.len().max(b.rows.iter().map(|r| r.len()).max().unwrap_or(0))).max().unwrap_or(1).max(1);
+    // один блок — закреплена шапка, несколько — только первые столбцы
+    let pane = if pg.blocks.len() <= 1 {
+        format!("<pane xSplit=\"{}\" ySplit=\"2\" topLeftCell=\"{}3\" activePane=\"bottomRight\" state=\"frozen\"/>", pg.frozen, col(pg.frozen))
+    } else if pg.frozen > 0 {
+        format!("<pane xSplit=\"{}\" topLeftCell=\"{}1\" activePane=\"topRight\" state=\"frozen\"/>", pg.frozen, col(pg.frozen))
+    } else {
+        String::new()
+    };
+    let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\">{}</sheetView></sheetViews><cols>", pane);
+    for (i, w) in pg.widths.iter().enumerate() {
+        x.push_str(&format!("<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>", i + 1, i + 1, w));
+    }
+    x.push_str("</cols><sheetData>");
+    let s = |r: usize, c: usize, v: &str, style: u32| format!("<c r=\"{}{}\" t=\"inlineStr\" s=\"{}\"><is><t xml:space=\"preserve\">{}</t></is></c>", col(c), r, style, xml_esc(v));
+    let mut merges: Vec<String> = Vec::new();
+    let mut rn = 0usize;
+    for (bi, b) in pg.blocks.iter().enumerate() {
+        if bi > 0 {
+            rn += 1;
+        }
+        if !b.title.is_empty() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{}\">{}</row>", rn, s(rn, 0, &b.title, 1)));
+            merges.push(format!("A{}:{}{}", rn, col(width - 1), rn));
+        }
+        if !b.heads.is_empty() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{}\">", rn));
+            for (i, h) in b.heads.iter().enumerate() {
+                x.push_str(&s(rn, i, h, 2));
+            }
+            x.push_str("</row>");
+        }
+        for (k, r) in b.rows.iter().enumerate() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{}\">", rn));
+            for (c, v) in r.iter().enumerate() {
+                let t = v.trim();
+                let st = match b.fills.get(k).and_then(|f| f.get(c)).map(|f| f.as_str()).unwrap_or("") {
+                    "C6EFCE" => 4,
+                    "DDEBF7" => 5,
+                    "FFEB9C" => 6,
+                    "F8CBAD" => 7,
+                    "HEAD" => 2,
+                    _ => 3,
+                };
+                match t.replace(',', ".").parse::<f64>() {
+                    Ok(n) if !t.is_empty() && t.len() < 15 && n.is_finite() => x.push_str(&format!("<c r=\"{}{}\" s=\"{}\"><v>{}</v></c>", col(c), rn, st, n)),
+                    _ => x.push_str(&s(rn, c, t, st)),
+                }
+            }
+            x.push_str("</row>");
+        }
+    }
+    x.push_str("</sheetData>");
+    if !merges.is_empty() {
+        x.push_str(&format!("<mergeCells count=\"{}\">{}</mergeCells>", merges.len(), merges.iter().map(|m| format!("<mergeCell ref=\"{}\"/>", m)).collect::<String>()));
+    }
+    x.push_str("<pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/><pageSetup paperSize=\"9\" orientation=\"landscape\"/></worksheet>");
+    x
+}
+
+/// Книга Excel из листов с блоками.
+pub fn xlsx_pages(pages: &[XPage]) -> Vec<u8> {
+    let mut used: Vec<String> = Vec::new();
+    let names: Vec<String> = pages.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
+    package_xlsx(&names, pages.iter().map(page_xml).collect())
+}
+
 /// Книга Excel из нескольких листов.
 pub fn xlsx_sheets(sheets: &[XSheet]) -> Vec<u8> {
     let mut used: Vec<String> = Vec::new();
     let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
+    package_xlsx(&names, sheets.iter().map(sheet_xml).collect())
+}
+
+fn package_xlsx(names: &[String], xmls: Vec<String>) -> Vec<u8> {
     let wb = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets></workbook>",
         names.iter().enumerate().map(|(i, n)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", xml_esc(n), i + 1, i + 1)).collect::<String>()
     );
-    let n = sheets.len();
+    let n = names.len();
     let wb_rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{}<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>",
         (1..=n).map(|i| format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>", i, i)).collect::<String>(),
@@ -767,8 +861,8 @@ pub fn xlsx_sheets(sheets: &[XSheet]) -> Vec<u8> {
     z.add_str("_rels/.rels", rels);
     z.add_str("xl/workbook.xml", &wb);
     z.add_str("xl/_rels/workbook.xml.rels", &wb_rels);
-    for (i, sh) in sheets.iter().enumerate() {
-        z.add_str(&format!("xl/worksheets/sheet{}.xml", i + 1), &sheet_xml(sh));
+    for (i, sx) in xmls.iter().enumerate() {
+        z.add_str(&format!("xl/worksheets/sheet{}.xml", i + 1), sx);
     }
     z.add_str("xl/styles.xml", &xlsx_styles());
     z.finish()

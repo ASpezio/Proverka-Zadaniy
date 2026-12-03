@@ -294,7 +294,7 @@ fn find_cols(head: &[String]) -> Option<Cols> {
 }
 
 /// Все листы книги Excel: (название листа, строки).
-fn xlsx_all(bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
+pub fn xlsx_all(bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
     let text = super::office::from_xlsx(bytes).marked;
     let mut out: Vec<(String, Vec<Vec<String>>)> = Vec::new();
     for line in text.lines() {
