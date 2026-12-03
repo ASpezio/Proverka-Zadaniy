@@ -138,6 +138,11 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.9.1
+* `jimport`: `legend_marks` (что значат «•»/«*» по пояснениям книги → ai | plagiarism | mixed), `Opts.marks` (выбор в окне), пометка у оценки → `Entry.violation`; в сводке `marks {sym: {count, legend, meaning}}`, `violations`; студенты считаются один раз; новые записи — `file = "из Excel"`.
+* Новое значение нарушения `mixed` («ИИ или списывание»): в `journal_view` идёт в `violations`, но не в `viol_ai`/`viol_copy`. UI `violName`.
+* `journal_set {violation: none|ai|plagiarism|mixed}`; без поля — сохраняется прежнее нарушение записи (раньше правка его снимала). В `editCell` — выбор нарушения.
+
 ### Версия 1.9.0
 * Посещаемость: `journal::Lesson {date, note}`, `Journal.lessons` (группа → занятия по дате), `Journal.attend` (группа → ФИО → дата → «+» | «+-» | «н» | «у»), `att_norm`, `set_lesson` (смена даты переносит отметки), `add_lessons`, `delete_lesson`, `set_mark`, `mark`; переименование и удаление группы и студента их учитывают. API `journal_lesson {group, date, old, note, issue[], remove}` (issue — темам дата выдачи = дата занятия), `journal_lessons_add {dates[], from_topics}`, `journal_marks {marks[] | date+all(+only_empty)}`; `schedule_apply {lessons[]}` добавляет занятия. В `journal_view`: у группы `lessons [{date, note, held, topics, present}]`, `lessons_held`; у студента `att`, `att_present`, `att_late`, `att_excused`, `att_missed`, `att_pct`; имена формул `посещено`, `пропущено`, `занятий`, `посещаемость`. UI: `S.jMode` (localStorage `jMode`), `attHtml`/`bindAttendance`, `editLesson`, `genLessons`, чипы занятий в `editTopic`.
 * Вид темы `exam` (`journal::is_exam_text`, `auto_kind`): вне `avg`/`avg_works`/`avg_tests`, `avg_exam`, имена `итоговая`/`экзамен`/`аттестация`, список `оценки_итоговой`. В выгрузке — после «Долги», перед расчётными.

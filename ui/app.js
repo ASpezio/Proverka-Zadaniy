@@ -4558,6 +4558,7 @@ async function loadJournal(method = "journal", payload = {}) {
   S.journal = await api(method, { ...payload, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
   return S.journal;
 }
+const violName = (v) => ({ ai: "ИИ", plagiarism: "списывание", mixed: "ИИ или списывание" }[v] || "нарушение");
 const KIND_NAME = { work: "работа", test: "тест", exam: "итоговая аттестация", custom: "свой столбец" };
 const fmtDay = (d) => (d ? d.slice(8, 10) + "." + d.slice(5, 7) : "");
 const fmtNum = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
@@ -4796,7 +4797,7 @@ function renderJournal() {
   };
   const cell = (s, t) => {
     const x = s.cells[t.code];
-    const tip = x ? [x.file, x.raw != null && x.raw !== x.grade ? `в Moodle ${fmtG(x.raw)}` : "", x.comment, hasFlag(x, "ai_text") ? "в отзыве упоминается ИИ" : "", hasFlag(x, "copy_text") ? "в отзыве говорится о списывании" : "", hasFlag(x, "no_variant") ? "в работе не указан вариант" : ""].filter(Boolean).join(" — ") : t.kind === "custom" ? "пусто — щёлкните, чтобы вписать" : t.due ? "нет оценки — долг" : "нет оценки";
+    const tip = x ? [x.file, x.violation ? `нарушение: ${violName(x.violation)}` : "", x.raw != null && x.raw !== x.grade ? `в Moodle ${fmtG(x.raw)}` : "", x.comment, hasFlag(x, "ai_text") ? "в отзыве упоминается ИИ" : "", hasFlag(x, "copy_text") ? "в отзыве говорится о списывании" : "", hasFlag(x, "no_variant") ? "в работе не указан вариант" : ""].filter(Boolean).join(" — ") : t.kind === "custom" ? "пусто — щёлкните, чтобы вписать" : t.due ? "нет оценки — долг" : "нет оценки";
     if (t.kind === "custom") return `<td class="cell custom" data-s="${esc(s.name)}" data-c="${esc(t.code)}" title="${esc(tip)}">${x && x.grade != null ? `<span class="cv">${fmtNum(x.grade)}</span>` : `<span class="miss">·</span>`}</td>`;
     const gr = x?.grade;
     return `<td class="cell" data-s="${esc(s.name)}" data-c="${esc(t.code)}" title="${esc(tip)}">${gr != null ? `<span class="gm g${gradeTone(gr)} ${fmtG(gr).length > 3 ? "long" : ""} ${x.violation ? "v" : ""} ${hasFlag(x, "ai_text") ? "f" : ""} ${hasFlag(x, "copy_text") ? "cp" : ""}">${fmtG(gr)}</span>${hasFlag(x, "no_variant") ? `<sup class="nv" title="в работе не указан вариант">в?</sup>` : ""}${x.comment ? `<i class="cm" aria-label="есть комментарий"></i>` : ""}` : `<span class="miss ${t.due ? "due" : ""}">—</span>`}</td>`;
@@ -6232,7 +6233,7 @@ async function openJournalStats() {
     const shown = charts.filter((c) => show.has(c.id));
     const small = shown.filter((c) => ["dist", "kinds", "exam", "dist_kind", "groups", "groups_kinds", "debts"].includes(c.id) && !(c.id === "debts" && per.length > 8));
     const big = shown.filter((c) => !small.includes(c));
-    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? (vv === "ai" ? " (ИИ)" : " (списано)") : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
+    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
     const ins = insights();
     const vAll = stud.reduce((a, x) => a + x.viol, 0);
     $("#jsBody", m).innerHTML = `
@@ -6830,7 +6831,7 @@ function editStudent(group, student) {
         ${spark}
       </div>
       <table class="hist-table"><thead><tr><th>Работа</th><th>Оценка</th><th>Вариант</th><th>Когда</th><th>Файл / пометка</th></tr></thead><tbody>
-      ${hist.map((h) => `<tr><td><b>${esc(h.code)}</b></td><td>${h.grade != null ? `<span class="gm g${Math.floor(h.grade)} ${h.violation ? "v" : ""}">${fmtG(h.grade)}</span>` : "—"}</td><td>${esc(h.variant || "—")}</td><td class="small">${h.date ? esc(fmtWhen(h.date)) : "—"}</td><td class="small">${esc(h.file || "")}${h.violation ? ` <span class="chip solid-bad">${h.violation === "ai" ? "ИИ" : "списывание"}</span>` : ""}${h.comment ? `<div class="muted">${esc(h.comment)}</div>` : ""}</td></tr>`).join("")}
+      ${hist.map((h) => `<tr><td><b>${esc(h.code)}</b></td><td>${h.grade != null ? `<span class="gm g${Math.floor(h.grade)} ${h.violation ? "v" : ""}">${fmtG(h.grade)}</span>` : "—"}</td><td>${esc(h.variant || "—")}</td><td class="small">${h.date ? esc(fmtWhen(h.date)) : "—"}</td><td class="small">${esc(h.file || "")}${h.violation ? ` <span class="chip solid-bad">${violName(h.violation)}</span>` : ""}${h.comment ? `<div class="muted">${esc(h.comment)}</div>` : ""}</td></tr>`).join("")}
       </tbody></table>
       ${viol >= 2 ? `<div class="review" style="margin-top:10px"><b>Повторные нарушения: ${viol}.</b> Стоит поговорить со студентом.</div>` : ""}` : `<p class="muted">Оценок в журнале пока нет.</p>`}
     <h3 class="sec">Изменить</h3>
@@ -6879,15 +6880,18 @@ function editCell(group, student, code) {
     return;
   }
   openDrawer(`<h2>${esc(student)}</h2><p class="muted">${esc(code)}${t.title ? ` — ${esc(t.title)}` : ""} • ${esc(group)}</p>
-    ${x ? `<p class="small">Сейчас: «${fmtG(x.grade)}»${x.raw != null && x.raw !== x.grade ? ` (в Moodle ${fmtG(x.raw)})` : ""}${x.violation ? ` (${x.violation === "ai" ? "ИИ" : "списывание"})` : ""}, ${esc(x.file)}, ${new Date(x.date * 1000).toLocaleDateString("ru-RU")}</p>` : `<p class="small muted">Оценки нет.</p>`}
+    ${x ? `<p class="small">Сейчас: «${fmtG(x.grade)}»${x.raw != null && x.raw !== x.grade ? ` (в Moodle ${fmtG(x.raw)})` : ""}${x.violation ? ` (${violName(x.violation)})` : ""}${x.file ? `, ${esc(x.file)}` : ""}${x.date ? `, ${new Date(x.date * 1000).toLocaleDateString("ru-RU")}` : ""}</p>` : `<p class="small muted">Оценки нет.</p>`}
     ${hasFlag(x, "ai_text") ? `<div class="ev"><span class="w medium"></span><div>В отзыве упоминается ИИ или нейросеть. Проверьте, нужно ли считать это нарушением.</div></div>` : ""}
     ${hasFlag(x, "copy_text") ? `<div class="ev"><span class="w medium"></span><div>В отзыве говорится о списывании или чужой работе. Проверьте, нужно ли считать это нарушением.</div></div>` : ""}
     ${hasFlag(x, "no_variant") ? `<div class="ev"><span class="w medium"></span><div>По отзыву — в работе не указан вариант.</div></div>` : ""}
     <div class="override" id="jc">${gradeScale().map((gr) => `<button class="g${Math.floor(gr)} ${x?.grade === gr ? "on" : ""}" data-g="${gr}">${fmtG(gr)}</button>`).join("")}</div>
     <label class="field jc-any"><span>или точная оценка (например, 2,6 за тест)</span><input class="input" id="jcAny" inputmode="decimal" placeholder="от 0 до 5" value="${x?.grade != null && !gradeScale().includes(x.grade) ? fmtG(x.grade) : ""}"></label>
+    <div class="field" style="margin-top:12px"><span>Нарушение</span><div class="seg" id="jcViol">${[["none", "нет"], ["ai", "ИИ"], ["plagiarism", "списывание"], ["mixed", "ИИ или списывание"]].map(([v, tt]) => `<button type="button" data-v="${v}" class="${(x?.violation_own || "none") === v ? "on" : ""}">${tt}</button>`).join("")}</div>${x?.violation && !x.violation_own ? `<small class="muted">Сейчас нарушение видно по словам в отзыве (${violName(x.violation)}).</small>` : ""}</div>
     <label class="field" style="margin-top:12px"><span>Комментарий / отзыв</span><textarea class="input" id="jcCom" rows="3" placeholder="например: защитил устно">${esc(x?.comment || "")}</textarea></label><div class="remarks" id="jcRemarks"></div>
     <div class="section-actions" style="margin-top:12px"><button class="btn primary" id="jcSave">Сохранить</button>${x ? `<button class="btn ghost danger" id="jcDel">Убрать оценку</button>` : ""}</div>`);
   let sel = x?.grade ?? null;
+  let viol = x?.violation_own || "none";
+  $$("#jcViol button").forEach((b) => (b.onclick = () => { viol = b.dataset.v; $$("#jcViol button").forEach((y) => y.classList.toggle("on", y === b)); }));
   remarkChips($("#jcRemarks"), $("#jcCom"), { code });
   $$("#jc [data-g]").forEach((b) => (b.onclick = () => { sel = +b.dataset.g; $("#jcAny").value = ""; $$("#jc button").forEach((y) => y.classList.toggle("on", +y.dataset.g === sel)); }));
   $("#jcAny").oninput = (e) => {
@@ -6897,7 +6901,7 @@ function editCell(group, student, code) {
   $("#jcAny").onkeydown = (e) => { if (e.key === "Enter") $("#jcSave").click(); };
   $("#jcSave").onclick = async () => {
     if (sel == null) { toast("Выберите оценку", "err"); return; }
-    await loadJournal("journal_set", { group, student, code, grade: sel, comment: $("#jcCom").value });
+    await loadJournal("journal_set", { group, student, code, grade: sel, comment: $("#jcCom").value, violation: viol });
     closeDrawer(); renderJournal();
   };
   $("#jcDel")?.addEventListener("click", async () => { await loadJournal("journal_set", { group, student, code, grade: null }); closeDrawer(); renderJournal(); });
@@ -6919,12 +6923,12 @@ async function importJournalXlsx() {
   if (!picked[0]) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
-  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true };
+  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {} };
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
     { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
   $("#jiNo", el).onclick = md.close;
-  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att });
+  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks });
   const draw = async () => {
     $("#jiBody", el).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю таблицы…</span></div>`;
     let r;
@@ -6936,9 +6940,11 @@ async function importJournalXlsx() {
       <label class="idea"><input type="checkbox" class="cbx" id="jiOver" ${st.over ? "checked" : ""}><span>заменять оценки, которые уже есть в журнале</span></label>
       <label class="idea"><input type="checkbox" class="cbx" id="jiAdd" ${st.add ? "checked" : ""}><span>добавить в список группы студентов, которых в нём нет</span></label>
       <div class="hist-sum" style="margin-top:10px">
-        <div><b>${tot("students")}</b><span>строк студентов</span></div><div><b>${tot("grades_new")}</b><span>новых оценок</span></div><div><b>${tot("changed")}</b><span>изменится</span></div><div><b>${tot("same")}</b><span>без изменений</span></div>
+        <div><b>${tot("students")}</b><span>студентов</span></div><div><b>${tot("grades_new")}</b><span>новых оценок</span></div><div><b>${tot("changed")}</b><span>изменится</span></div><div><b>${tot("same")}</b><span>без изменений</span></div>
         <div><b>${tot("topics_new")}</b><span>новых тем</span></div><div><b>${tot("lessons")}</b><span>занятий</span></div><div><b>${tot("marks")}</b><span>отметок</span></div>
       </div>
+      ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
+        <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
       ${r.unknown.length ? `<div class="ev"><span class="w medium"></span><div><b>Нет в списке группы (${r.unknown.length}):</b> ${r.unknown.slice(0, 12).map(esc).join(", ")}${r.unknown.length > 12 ? "…" : ""}. Их оценки не загрузятся — или отметьте «добавить в список».</div></div>` : ""}
       ${r.skipped.length ? `<p class="small muted">Не загружаю: ${r.skipped.map((x) => esc(clip(x, 90))).join("; ")}. Блок «несданные — это 2» — копия основных оценок, журнал считает её сам.</p>` : ""}
       <p class="small muted">Столбцы «Средний…», «Долги», «Нарушения», «Итог» и расчётные журнал считает сам — их не загружаю. «Итоговый тест», «Зачёт», «Экзамен» станут итоговой аттестацией. Даты посещаемости без года — текущего учебного года.</p>`;
@@ -6948,13 +6954,14 @@ async function importJournalXlsx() {
     $("#jiAt", el).onchange = (e) => { st.att = e.target.checked; draw(); };
     $("#jiOver", el).onchange = (e) => { st.over = e.target.checked; draw(); };
     $("#jiAdd", el).onchange = (e) => { st.add = e.target.checked; draw(); };
+    $$("[data-jmark]", el).forEach((x) => (x.onchange = () => { st.marks[x.dataset.jmark] = x.value; draw(); }));
   };
   $("#jiOk", el).onclick = async () => {
     try {
       const r = await loadJournal("journal_import_xlsx", { ...payload(), dry: false });
       S.jGroup = st.group; md.close(); renderJournal(); SND.play("done");
       const g = r.imported?.groups?.[0] || {};
-      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}, отметок ${g.marks || 0}`, "ok", { label: "Отменить", run: undoLast });
+      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}`, "ok", { label: "Отменить", run: undoLast });
     } catch (e) { toast(String(e), "err"); }
   };
   draw();

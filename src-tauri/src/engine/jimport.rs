@@ -137,11 +137,57 @@ fn match_student(roster: &[String], name: &str) -> Option<String> {
 
 #[derive(Default, Debug)]
 pub struct Opts {
+    /// что значат пометки у оценок: «•» и «*» → ai | plagiarism | mixed | none
+    /// (пусто — как сказано в пояснении под таблицей, без пояснения — mixed)
+    pub marks: std::collections::BTreeMap<String, String>,
     pub group: String,
     pub add_students: bool,
     pub overwrite: bool,
     pub grades: bool,
     pub attendance: bool,
+}
+
+/// Что значат «•» и «*» по пояснениям в книге («• - «2» за ИИ или списывание»,
+/// «* — „2“ за нарушение (ИИ или списывание)»): ai | plagiarism | mixed.
+pub fn legend_marks(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (_, rows) in super::schedule::xlsx_all(bytes) {
+        for r in rows {
+            for cell in r {
+                if cell.chars().filter(|c| c.is_alphabetic()).count() < 4 {
+                    continue;
+                }
+                for sym in ["•", "*"] {
+                    let Some(i) = cell.find(sym) else { continue };
+                    // пояснение — от знака до «;» или следующего знака
+                    let rest = &cell[i + sym.len()..];
+                    let end = rest.find([';', '•', '*']).unwrap_or(rest.len());
+                    let low = norm(&rest[..end]);
+                    let ai = low.contains("ии") || low.contains("нейросет") || low.contains(" ai");
+                    let cp = low.contains("списыв") || low.contains("списан") || low.contains("плагиат") || low.contains("чуж");
+                    let m = match (ai, cp) {
+                        (true, true) => "mixed",
+                        (true, false) => "ai",
+                        (false, true) => "plagiarism",
+                        _ => continue,
+                    };
+                    out.entry(sym.to_string()).or_insert_with(|| m.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Пометка у оценки: «2•» → «•».
+fn mark_of(s: &str) -> &'static str {
+    if s.contains('•') {
+        "•"
+    } else if s.contains('*') {
+        "*"
+    } else {
+        ""
+    }
 }
 
 /// Разобрать (и при `apply` — записать) книгу. Возвращает сводку по группам.
@@ -150,6 +196,17 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     if bl.is_empty() {
         return Err("В файле не нашлось таблицы со столбцом «Студент» или «ФИО».".into());
     }
+    let legend = legend_marks(bytes);
+    let meaning = |sym: &str| -> String {
+        if sym.is_empty() {
+            return String::new();
+        }
+        let m = o.marks.get(sym).cloned().filter(|x| !x.is_empty()).or_else(|| legend.get(sym).cloned()).unwrap_or_else(|| "mixed".into());
+        if m == "none" { String::new() } else { m }
+    };
+    let mut seen_marks: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    // студенты считаются один раз, хоть они и в нескольких блоках
+    let mut counted: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // первый блок оценок на листе — настоящие оценки; блок «…несданные — это 2» пропускаем
     let mut used_sheets: Vec<String> = Vec::new();
     let mut per: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
@@ -206,7 +263,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                             l.push(s.clone());
                         }
                     }
-                    stat(&mut per, &g, "students_new", 1);
+                    if !counted.contains(&(g.clone(), s.clone())) {
+                        stat(&mut per, &g, "students_new", 1);
+                    }
                     s
                 }
                 None => {
@@ -216,7 +275,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     continue;
                 }
             };
-            stat(&mut per, &g, "students", 1);
+            if counted.insert((g.clone(), student.clone())) {
+                stat(&mut per, &g, "students", 1);
+            }
             if b.kind == "grades" {
                 for (c, h) in b.heads.iter().enumerate() {
                     if c == b.name_col || Some(c) == b.group_col || is_computed_head(h) || c >= r.len() || bad_cols.contains(&c) {
@@ -228,6 +289,12 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         continue;
                     }
                     let Some(v) = cell_grade(&r[c]) else { continue };
+                    // «2•», «2*» — нарушение (ИИ, списывание или то и другое — по пояснению)
+                    let sym = mark_of(&r[c]);
+                    if !sym.is_empty() {
+                        *seen_marks.entry(sym.to_string()).or_insert(0) += 1;
+                    }
+                    let viol = meaning(sym);
                     let exists = j.codes_of(&g).contains(&code);
                     if !exists && !new_topics.iter().any(|(x, _)| x == &code) {
                         new_topics.push((code.clone(), auto_kind(&code, "").to_string()));
@@ -235,7 +302,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     }
                     let old = j.entries.iter().find(|e| e.group == g && e.student == student && e.code == code).cloned();
                     match &old {
-                        Some(e) if e.grade.map(|x| (x - v).abs() < 1e-9).unwrap_or(false) => {
+                        Some(e) if e.grade.map(|x| (x - v).abs() < 1e-9).unwrap_or(false) && (viol.is_empty() || e.violation == viol) => {
                             stat(&mut per, &g, "same", 1);
                             continue;
                         }
@@ -246,6 +313,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         Some(_) => stat(&mut per, &g, "changed", 1),
                         None => stat(&mut per, &g, "grades_new", 1),
                     }
+                    if !viol.is_empty() {
+                        stat(&mut per, &g, "violations", 1);
+                    }
                     if apply {
                         j.ensure_group(&g);
                         if !exists {
@@ -253,6 +323,12 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         }
                         let mut e = old.unwrap_or(Entry { group: g.clone(), student: student.clone(), code: code.clone(), date: now, ..Default::default() });
                         e.grade = Some(v);
+                        if e.file.is_empty() {
+                            e.file = "из Excel".into();
+                        }
+                        if !viol.is_empty() {
+                            e.violation = viol.clone();
+                        }
                         if e.date == 0 {
                             e.date = now;
                         }
@@ -286,7 +362,11 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
         }
     }
     let groups = Json::Arr(per.iter().map(|(g, v)| v.clone().with("group", g.as_str())).collect());
-    Ok(Json::obj().with("groups", groups).with("unknown", unknown).with("skipped", skipped).with("blocks", bl.len()))
+    let mut marks = Json::obj();
+    for (sym, n) in &seen_marks {
+        marks.set(sym, Json::obj().with("count", *n).with("legend", legend.get(sym).cloned().unwrap_or_default()).with("meaning", { let m = meaning(sym); if m.is_empty() { "none".to_string() } else { m } }));
+    }
+    Ok(Json::obj().with("groups", groups).with("unknown", unknown).with("skipped", skipped).with("blocks", bl.len()).with("marks", marks))
 }
 
 #[cfg(test)]
@@ -318,6 +398,7 @@ mod tests {
             blocks: vec![
                 XBlock { title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
                 XBlock { title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
+                XBlock { title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
                 XBlock { title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
             ],
         }]);
@@ -326,14 +407,16 @@ mod tests {
         let mut j = Journal::load(&dir);
         j.ensure_group("Т-1");
         j.rosters.insert("Т-1".into(), vec!["Грушин Олег".into(), "Сливкина Ада".into()]);
-        let o = Opts { group: "Т-1".into(), add_students: false, overwrite: true, grades: true, attendance: true };
+        let o = Opts { group: "Т-1".into(), add_students: false, overwrite: true, grades: true, attendance: true, ..Default::default() };
         let dry = run(&mut j, &book, &o, false, 2026, 1).unwrap();
         let g = &dry.get("groups").as_arr()[0];
         assert_eq!(g.get("grades_new").i64_or(0), 6, "{}", dry.to_string());
         assert_eq!(g.get("topics_new").i64_or(0), 4);
         assert!(j.entries.is_empty());
         run(&mut j, &book, &o, true, 2026, 1).unwrap();
-        assert_eq!(j.entries.iter().filter(|e| e.student == "Сливкина Ада" && e.code == "ПР4.1").next().and_then(|e| e.grade), Some(2.0));
+        let e = j.entries.iter().find(|e| e.student == "Сливкина Ада" && e.code == "ПР4.1").unwrap();
+        assert_eq!((e.grade, e.violation.as_str()), (Some(2.0), "plagiarism"));
+        assert_eq!(dry.get("marks").get("•").get("meaning").str_or(""), "plagiarism");
         // «2» за несданные из второго блока не попали
         assert!(!j.entries.iter().any(|e| e.student == "Сливкина Ада" && e.code == "ПР1"));
         assert_eq!(j.kind_of("Т-1", "Итоговый тест"), "exam");

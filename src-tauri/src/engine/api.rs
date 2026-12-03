@@ -2685,6 +2685,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     super::lessons::remarks_learn(&core.data_dir, &code, &new_c, &old_c, &student);
                 }
                 let custom = j.kind_of(&group, &code) == "custom";
+                // нарушение: как выбрано в окне, иначе — прежнее у этой оценки
+                let violation = match p.get("violation").as_str() {
+                    Some(v) if v == "none" => String::new(),
+                    Some(v) => v.to_string(),
+                    None => j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).map(|e| e.violation.clone()).unwrap_or_default(),
+                };
                 match p.get("grade").as_f64() {
                     Some(g) => j.upsert(Entry {
                         // как вписал преподаватель, до сотых (2,6 из Moodle не превращается в 2,5)
@@ -2692,7 +2698,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         group,
                         student,
                         code,
-                        violation: String::new(),
+                        violation: if custom { String::new() } else { violation },
                         date: super::core::now_s(),
                         file: "вручную".into(),
                         variant: String::new(),
@@ -3406,6 +3412,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 return Err("Нужен файл Excel (.xlsx). Старый .xls сохраните как .xlsx.".into());
             }
             let o = super::jimport::Opts {
+                marks: p.get("marks").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect(),
                 group: p.get("group").str_or(""),
                 add_students: p.get("add_students").bool_or(false),
                 overwrite: p.get("overwrite").bool_or(true),
@@ -4532,7 +4539,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     let eff = if !e.violation.is_empty() { e.violation.clone() } else if has("copy_text") { "plagiarism".to_string() } else if has("ai_text") { "ai".to_string() } else { String::new() };
                     if !eff.is_empty() {
                         viol += 1;
-                        if eff == "ai" { viol_ai += 1 } else { viol_copy += 1 }
+                        // «mixed» — ИИ или списывание без уточнения (из Excel): только в общий счёт
+                        match eff.as_str() { "ai" => viol_ai += 1, "plagiarism" => viol_copy += 1, _ => {} }
                         viol_of.insert(super::calc::norm(c), eff.clone());
                     }
                     if has("ai_text") {

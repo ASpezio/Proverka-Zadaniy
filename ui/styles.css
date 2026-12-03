@@ -1619,3 +1619,7 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .tp-lchips .chip-btn.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 .jt th.k-exam { border-bottom: 2px solid color-mix(in srgb, #c2255c 55%, transparent); }
 .jt th.k-exam .th-kind { background: color-mix(in srgb, #c2255c 16%, transparent); color: #a61e4d; }
+
+.ji-mark { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0; }
+.ji-mark select { width: auto; margin-left: auto; }
+.ji-sym { font-size: 16px; min-width: 32px; }
