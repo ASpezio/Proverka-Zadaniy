@@ -471,30 +471,30 @@ pub fn set_password_in(dir: &Path, new_pw: &str, old: &str, code: &str, rekey: b
     let salt = crypto::random(16);
     let pwk = pw_key(new_pw, &salt, PW_ITER);
     let p = Pw { salt, iter: PW_ITER, sealed: seal_with(&pwk, &k), check: seal_with(&pwk, CHECK) };
-    // старый файл ключа без пароля в «Документах» (его кладёт первый запуск) — убрать:
-    // по нему данные открылись бы без пароля
-    let mut removed = String::new();
+    // файл ключа без пароля в «Документах» (его кладёт первый запуск) — заменить таким же
+    // файлом, но под паролем: старый открыл бы данные без пароля
+    let mut replaced = String::new();
     let auto = documents_dir().join(KEY_FILE_NAME);
     let auto_s = auto.to_string_lossy().to_string();
-    if key_from_file(&auto_s) == Some(old_key) && !cfg!(test) && std::fs::remove_file(&auto).is_ok() {
-        removed = auto_s.clone();
+    if key_from_file(&auto_s) == Some(old_key) && !cfg!(test) && std::fs::write(&auto, key_file_text_pw(&k, &p, &pwk)).is_ok() {
+        replaced = auto_s.clone();
     }
     m.pw = Some(p.clone());
     m.autolock = autolock;
     // файл ключа (флешка) — заново, уже под паролем
-    if !m.key_file.trim().is_empty() && m.key_file != removed {
+    if !m.key_file.trim().is_empty() && m.key_file != replaced {
         if std::fs::write(&m.key_file, key_file_text_pw(&k, &p, &pwk)).is_err() && m.mode == "file" {
             return Err(format!("не удалось перезаписать файл ключа «{}» — вставьте флешку", m.key_file));
         }
-    } else if m.key_file == removed {
-        m.key_file = String::new();
+    } else if m.key_file.trim().is_empty() && !replaced.is_empty() {
+        m.key_file = replaced.clone();
     }
     if !write_meta(dir, &k, &m) {
         return Err("не удалось сохранить пароль".into());
     }
     set_slot(dir, Some(k), false);
     fails_reset();
-    Ok((n, removed))
+    Ok((n, replaced))
 }
 
 /// Убрать пароль входа: ключ снова открывается учётной записью Windows.

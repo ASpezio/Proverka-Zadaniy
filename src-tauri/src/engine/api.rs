@@ -4186,7 +4186,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
             let (n, removed) = super::vault::set_password(&p.get("password").str_or(""), &p.get("old").str_or(""), &p.get("code").str_or(""), p.get("rekey").bool_or(true), p.get("autolock").f64_or(15.0).max(0.0) as u32)?;
             core.log(&format!("Пароль входа установлен{}", if n > 0 { format!(", ключ шифрования сменён (перешифровано файлов: {})", n) } else { String::new() }));
-            Ok(Json::obj().with("rekeyed", n).with("removed_key_file", removed))
+            Ok(Json::obj().with("rekeyed", n).with("replaced_key_file", removed))
         }
         "vault_autolock" => {
             super::vault::set_autolock(p.get("minutes").f64_or(0.0).max(0.0) as u32)?;

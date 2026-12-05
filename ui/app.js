@@ -8468,7 +8468,7 @@ async function openPasswordSetup({ change = false, code = "" } = {}) {
         md.close();
         S.state = await api("state"); applyVaultUi();
         toast(`Пароль входа ${change ? "изменён" : "установлен"}${r.rekeyed ? `, данные перешифрованы (${r.rekeyed})` : ""}`, "ok");
-        if (rekey) await showNewRecovery(a, r.removed_key_file);
+        if (rekey) await showNewRecovery(a, r.replaced_key_file);
         resolve(true);
       } catch (e) { toast(String(e), "err"); btn.disabled = false; btn.textContent = change ? "Сменить пароль" : "Поставить пароль"; }
     };
@@ -8481,8 +8481,8 @@ async function showNewRecovery(pw, removed) {
   try { c = (await api("vault_code", { password: pw })).code; } catch (e) { return; }
   const md = simpleModal("Новый код восстановления", `<p style="margin-top:0">Ключ шифрования сменён — <b>старый код и старые файлы ключа больше не подходят</b>. Запишите новый код и храните отдельно от компьютера: им открываются данные, если забыли пароль.</p>
     <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(c)}</div>
-    ${removed ? `<p class="small muted">Файл ключа без пароля удалён из «Документов»: ${esc(removed)}</p>` : ""}
-    <p class="small muted">Файл ключа теперь сохраняется защищённым паролем: без пароля он данные не открывает.</p>`,
+    ${removed ? `<p class="small">Файл ключа в «Документах» заменён новым, <b>защищённым паролем</b>: ${esc(removed)}. Скопируйте его на флешку — кнопка ниже сохранит ещё одну копию куда скажете.</p>` : `<p class="small"><b>Сохраните новый файл ключа</b> (кнопка ниже) — на флешку или в надёжное место. Он защищён паролем: без пароля данные не открывает.</p>`}
+    <p class="small muted">Старые файлы ключа и старый код больше не подходят — их можно удалить.</p>`,
     { width: 580, foot: `<button class="btn" id="nrCopy">Копировать</button><button class="btn" id="nrSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Записал(а)</button>` });
   $("#nrCopy", md.el).onclick = () => copyText(c);
   $("#nrSave", md.el).onclick = async () => {
