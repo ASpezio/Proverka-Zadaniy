@@ -94,7 +94,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "journal_marks" => Some("отметки посещаемости"),
         "journal_import_xlsx" if !p.get("dry").bool_or(true) => Some("загрузка журнала из Excel"),
         "journal_topics_move" if p.get("move").bool_or(false) => Some("перенос тем в другую группу"),
-        "moodle_ws_dates" if !p.get("dry").bool_or(true) => Some("сроки из Moodle"),
+        "moodle_ws_dates" | "moodle_ics_dates" if !p.get("dry").bool_or(true) => Some("сроки из Moodle"),
         "journal_fill" => Some("«2» несдавшим"),
         "journal_variants" if !p.get("merge").bool_or(true) || p.get("variants").as_obj().len() > 1 => Some("раздача вариантов"),
         _ => None,
@@ -1623,9 +1623,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             handle_inner(core, "moodle_import_grades", &p2)
         }
 
-        "moodle_ws_dates" => {
-            // даты открытия и сроки сдачи заданий и тестов курса → темы журнала групп
-            let (ws, _) = moodle_ws_of(core)?;
+        "moodle_ws_dates" | "moodle_ics_dates" => {
+            // даты открытия и сроки сдачи заданий и тестов курса → темы журнала групп.
+            // moodle_ics_dates — то же из экспорта календаря Moodle (.ics), без ключа веб-служб
+            let ics = method == "moodle_ics_dates";
             let cid = p.get("course").f64_or(0.0) as i64;
             let groups = { let g = p.get("groups").str_list(); if g.is_empty() { vec![p.get("group").str_or("")] } else { g } };
             let groups: Vec<String> = groups.into_iter().filter(|g| !g.is_empty()).collect();
@@ -1645,11 +1646,31 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             };
             // элементы курса: (название, вид, выдано, срок)
             let mut items: Vec<(String, &str, String, String)> = Vec::new();
+            let mut quiz_err = String::new();
+            let mut courses: Vec<String> = Vec::new();
+            if ics {
+                let path = p.get("path").str_or("");
+                let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось прочитать «{}»: {}", path, e))?;
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                if !text.contains("BEGIN:VCALENDAR") {
+                    return Err("Это не файл календаря (.ics). В Moodle: «Календарь» → «Экспорт календаря» → «Экспорт».".into());
+                }
+                let only = p.get("ics_course").str_or("");
+                for it in super::moodle::ics_items(&text, tz) {
+                    if !it.course.is_empty() && !courses.contains(&it.course) {
+                        courses.push(it.course.clone());
+                    }
+                    if !only.is_empty() && it.course != only {
+                        continue;
+                    }
+                    items.push((it.name, it.kind, local(it.opens as f64).get(..10).unwrap_or("").to_string(), local(it.due as f64)));
+                }
+            } else {
+            let (ws, _) = moodle_ws_of(core)?;
             for a in ws.assignments(&*core.http, cid)? {
                 let due = if a.get("duedate").f64_or(0.0) > 0.0 { a.get("duedate").f64_or(0.0) } else { a.get("cutoffdate").f64_or(0.0) };
                 items.push((a.get("name").str_or(""), "work", local(a.get("allowsubmissionsfromdate").f64_or(0.0)).get(..10).unwrap_or("").to_string(), local(due)));
             }
-            let mut quiz_err = String::new();
             if p.get("quizzes").bool_or(true) {
                 match ws.quizzes(&*core.http, cid) {
                     Ok(list) => {
@@ -1659,6 +1680,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                     Err(e) => quiz_err = e,
                 }
+            }
             }
             let norm = |s: &str| s.to_lowercase().replace('ё', "е").split_whitespace().collect::<Vec<_>>().join(" ");
             let mut out = Vec::new();
@@ -1720,71 +1742,220 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             r.set("updated", upd);
             r.set("created", created);
             r.set("quiz_error", quiz_err);
+            r.set("courses", courses);
             Ok(r)
         }
 
         "moodle_ws_push" => {
-            // оценки (и отзывы) журнала группы → задания Moodle
+            // оценки и отзывы журнала группы → задания Moodle. dry — план: что стоит в Moodle сейчас,
+            // что отправится (по каждому студенту); иначе — отправка и проверка, что оценки встали
             let (ws, _) = moodle_ws_of(core)?;
             let cid = p.get("course").f64_or(0.0) as i64;
             let group = p.get("group").str_or("");
             let with_fb = p.get("feedback").bool_or(false);
+            let fb_add = p.get("feedback_add").str_or("").trim().to_string();
+            let release = p.get("release").bool_or(true);
+            let only_changed = p.get("only_changed").bool_or(true);
             let dry = p.get("dry").bool_or(false);
             let assigns = ws.assignments(&*core.http, cid)?;
             let users = ws.users(&*core.http, cid)?;
+            // что сейчас в журнале оценок Moodle: (задание, студент) → (балл, отзыв); число пунктов шкалы задания
+            let book = ws.call(&*core.http, "gradereport_user_get_grade_items", &[("courseid".into(), cid.to_string())]).ok();
+            let mut now_grade: std::collections::HashMap<(i64, i64), (Option<f64>, String)> = std::collections::HashMap::new();
+            let mut scale_n: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+            if let Some(bk) = &book {
+                for u in bk.get("usergrades").as_arr() {
+                    let uid = u.get("userid").f64_or(0.0) as i64;
+                    for it in u.get("gradeitems").as_arr() {
+                        if it.get("itemmodule").str_or("") != "assign" {
+                            continue;
+                        }
+                        // задание: по iteminstance, иначе по названию
+                        let inst = it.get("iteminstance").f64_or(0.0) as i64;
+                        let aid = if inst > 0 { inst } else { assigns.iter().find(|a| a.get("name").str_or("") == it.get("itemname").str_or("")).map(|a| a.get("id").f64_or(0.0) as i64).unwrap_or(0) };
+                        if aid == 0 {
+                            continue;
+                        }
+                        now_grade.insert((aid, uid), (it.get("graderaw").as_f64(), super::moodle::strip_tags(&it.get("feedback").str_or("")).trim().to_string()));
+                        scale_n.insert(aid, it.get("grademax").f64_or(0.0));
+                    }
+                }
+            }
             let j = core.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut codes = p.get("codes").str_list();
             if codes.is_empty() {
-                codes = j.codes_of(&group).into_iter().filter(|c| j.kind_of(&group, c) == "work").collect();
+                codes = j.codes_of(&group).into_iter().filter(|c| matches!(j.kind_of(&group, c).as_str(), "work" | "exam")).collect();
             }
-            // задание Moodle для темы: по заголовку из Moodle, полному названию или шифру
             let norm = |s: &str| s.to_lowercase().replace('ё', "е").split_whitespace().collect::<Vec<_>>().join(" ");
+            let emails = j.emails.get(&group).cloned().unwrap_or_default();
+            let find_user = |student: &str| -> Option<&Json> {
+                let mail = emails.get(student).cloned().unwrap_or_default().to_lowercase();
+                users.iter().find(|u| (!mail.is_empty() && u.get("email").str_or("").to_lowercase() == mail) || super::moodle::same_person(&u.get("fullname").str_or(""), student) || super::moodle::same_person(&format!("{} {}", u.get("lastname").str_or(""), u.get("firstname").str_or("")), student))
+            };
+            // отзыв в Moodle — HTML: абзацы склеиваются без пробелов, поэтому сравнение без пробелов
+            let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
             let mut plan: Vec<Json> = Vec::new();
-            let (mut sent, mut failed, mut no_user) = (0usize, Vec::<String>::new(), Vec::<String>::new());
+            let (mut sent, mut checked, mut failed, mut no_user, mut skipped_same) = (0usize, 0usize, Vec::<String>::new(), Vec::<String>::new(), 0usize);
+            let mut sent_list: Vec<(i64, i64, f64)> = Vec::new();
             for c in &codes {
                 let t = j.topic(&group, c);
                 let mname = t.moodle.splitn(2, ':').nth(1).map(|x| x.trim().to_string()).unwrap_or_default();
                 let manual = p.get("map").get(c).f64_or(0.0) as i64;
                 let a = assigns.iter().find(|a| manual > 0 && a.get("id").f64_or(0.0) as i64 == manual).or_else(|| {
+                    if manual < 0 {
+                        return None;
+                    }
                     assigns.iter().find(|a| {
                         let n = norm(&a.get("name").str_or(""));
                         (!mname.is_empty() && n == norm(&mname)) || (!t.title.is_empty() && n == norm(&t.title)) || n == norm(c) || super::text::find_work_code(&a.get("name").str_or("")).map(|x| x == *c).unwrap_or(false)
                     })
                 });
                 let Some(a) = a else {
-                    plan.push(Json::obj().with("code", c.as_str()).with("assign", Json::Null).with("n", 0));
+                    plan.push(Json::obj().with("code", c.as_str()).with("assign", Json::Null).with("n", 0).with("rows", Json::arr()));
                     continue;
                 };
                 let aid = a.get("id").f64_or(0.0) as i64;
                 let max = a.get("grade").f64_or(0.0);
+                // шкала (grade < 0): сколько в ней пунктов — из журнала оценок Moodle
+                let items = if max < 0.0 { scale_n.get(&aid).copied().unwrap_or(0.0).round() as i64 } else { 0 };
+                let workflow = a.get("markingworkflow").f64_or(0.0) > 0.0;
+                let to_moodle = |g: f64| -> Option<f64> {
+                    if max > 0.0 {
+                        Some(if (max - 5.0).abs() < 1e-9 { g } else { (g / 5.0 * max * 100.0).round() / 100.0 })
+                    } else if items >= 2 {
+                        // номер пункта шкалы: 4 пункта «2–5», 5 пунктов «1–5», 2 пункта — зачёт
+                        let k = match items {
+                            2 => if g >= 3.0 { 2 } else { 1 },
+                            4 => (g.round() as i64 - 1).clamp(1, 4),
+                            5 => (g.round() as i64).clamp(1, 5),
+                            n => (1 + ((g - 2.0) / 3.0 * (n - 1) as f64).round() as i64).clamp(1, n),
+                        };
+                        Some(k as f64)
+                    } else {
+                        None
+                    }
+                };
+                let comments = p.get("comments").get(c);
+                let picked = p.get("only").get(c);
+                let mut rows = Vec::new();
                 let entries: Vec<&super::journal::Entry> = j.entries.iter().filter(|e| e.group == group && &e.code == c && e.grade.is_some()).collect();
-                plan.push(Json::obj().with("code", c.as_str()).with("assign", a.get("name").str_or("").as_str()).with("assign_id", aid).with("n", entries.len()).with("scale", max <= 0.0));
-                if dry || max <= 0.0 {
-                    continue;
-                }
-                let emails = j.emails.get(&group).cloned().unwrap_or_default();
-                for e in entries {
-                    let mail = emails.get(&e.student).cloned().unwrap_or_default().to_lowercase();
-                    let u = users.iter().find(|u| (!mail.is_empty() && u.get("email").str_or("").to_lowercase() == mail) || super::moodle::same_person(&u.get("fullname").str_or(""), &e.student) || super::moodle::same_person(&format!("{} {}", u.get("lastname").str_or(""), u.get("firstname").str_or("")), &e.student));
+                for e in &entries {
+                    let g = e.grade.unwrap_or(0.0);
+                    let comment = if comments.get(&e.student).is_null() { e.comment.trim().to_string() } else { comments.get(&e.student).str_or("").trim().to_string() };
+                    let fb_text = [comment.clone(), fb_add.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
+                    let u = find_user(&e.student);
+                    let val = to_moodle(g);
+                    let (cur, cur_fb) = u.and_then(|u| now_grade.get(&(aid, u.get("id").f64_or(0.0) as i64)).cloned()).unwrap_or((None, String::new()));
+                    let same = match (cur, val) {
+                        (Some(x), Some(v)) => (x - v).abs() < 0.01 && (!with_fb || fb_text.is_empty() || squash(&cur_fb) == squash(&fb_text)),
+                        _ => false,
+                    };
+                    let status = if u.is_none() { "no_user" } else if val.is_none() { "scale" } else if same { "same" } else if cur.is_some() { "change" } else { "new" };
+                    rows.push(
+                        Json::obj()
+                            .with("student", e.student.as_str())
+                            .with("grade", g)
+                            .with("value", val.map(Json::Num).unwrap_or(Json::Null))
+                            .with("moodle_now", cur.map(Json::Num).unwrap_or(Json::Null))
+                            .with("moodle_fb", cur_fb.as_str())
+                            .with("comment", comment.as_str())
+                            .with("violation", e.violation.as_str())
+                            .with("status", status),
+                    );
+                    if dry {
+                        continue;
+                    }
+                    if !picked.is_null() && !picked.str_list().contains(&e.student) {
+                        continue;
+                    }
                     let Some(u) = u else {
                         if !no_user.contains(&e.student) {
                             no_user.push(e.student.clone());
                         }
                         continue;
                     };
-                    let g = e.grade.unwrap_or(0.0);
-                    let val = if (max - 5.0).abs() < 1e-9 { g } else { g / 5.0 * max };
-                    let fb = if with_fb && !e.comment.trim().is_empty() { Some(e.comment.as_str()) } else { None };
-                    match ws.save_grade(&*core.http, aid, u.get("id").f64_or(0.0) as i64, val, fb) {
-                        Ok(()) => sent += 1,
+                    let Some(v) = val else { continue };
+                    if same && only_changed {
+                        skipped_same += 1;
+                        continue;
+                    }
+                    let uid = u.get("id").f64_or(0.0) as i64;
+                    let fb = if with_fb && !fb_text.is_empty() { Some(fb_text.as_str()) } else { None };
+                    match ws.save_grade(&*core.http, aid, uid, v, fb, if workflow && release { "released" } else { "" }) {
+                        Ok(()) => {
+                            sent += 1;
+                            sent_list.push((aid, uid, v));
+                        }
                         Err(er) => failed.push(format!("{} ({}): {}", e.student, c, er)),
+                    }
+                }
+                let scale_note = if max < 0.0 && items < 2 { "оценивается шкалой Moodle, а сколько в ней пунктов, прочитать не удалось — поставьте в задании «Тип: Балл» или дайте ключу право на журнал оценок" } else if max < 0.0 { "шкала Moodle" } else { "" };
+                plan.push(
+                    Json::obj()
+                        .with("code", c.as_str())
+                        .with("assign", a.get("name").str_or("").as_str())
+                        .with("assign_id", aid)
+                        .with("n", entries.len())
+                        .with("max", max)
+                        .with("scale_items", items)
+                        .with("scale", max < 0.0 && items < 2)
+                        .with("scale_note", scale_note)
+                        .with("workflow", workflow)
+                        .with("rows", Json::Arr(rows)),
+                );
+            }
+            // правленные в окне отзывы — обратно в журнал (по просьбе)
+            let mut comments_saved = 0usize;
+            if !dry && p.get("save_comments").bool_or(false) {
+                let mut jm = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                for c in &codes {
+                    let cm = p.get("comments").get(c);
+                    for e in jm.entries.iter_mut().filter(|e| e.group == group && &e.code == c) {
+                        if let Some(t) = cm.get(&e.student).as_str() {
+                            if t.trim() != e.comment.trim() {
+                                e.comment = t.trim().to_string();
+                                e.flag = super::journal::comment_flags(&e.comment);
+                                comments_saved += 1;
+                            }
+                        }
+                    }
+                }
+                if comments_saved > 0 {
+                    jm.save();
+                }
+            }
+            // проверка: перечитать журнал оценок Moodle и сверить отправленное
+            let mut not_landed: Vec<String> = Vec::new();
+            if !dry && !sent_list.is_empty() {
+                if let Ok(bk) = ws.call(&*core.http, "gradereport_user_get_grade_items", &[("courseid".into(), cid.to_string())]) {
+                    for (aid, uid, v) in &sent_list {
+                        let got = bk.get("usergrades").as_arr().iter().find(|u| u.get("userid").f64_or(0.0) as i64 == *uid).and_then(|u| {
+                            u.get("gradeitems").as_arr().iter().find(|it| it.get("itemmodule").str_or("") == "assign" && { let inst = it.get("iteminstance").f64_or(0.0) as i64; inst == *aid || (inst == 0 && assigns.iter().any(|a| a.get("id").f64_or(0.0) as i64 == *aid && a.get("name").str_or("") == it.get("itemname").str_or(""))) }).and_then(|it| it.get("graderaw").as_f64())
+                        });
+                        match got {
+                            Some(x) if (x - v).abs() < 0.01 => checked += 1,
+                            _ => {
+                                let who = users.iter().find(|u| u.get("id").f64_or(0.0) as i64 == *uid).map(|u| u.get("fullname").str_or("")).unwrap_or_default();
+                                not_landed.push(who);
+                            }
+                        }
                     }
                 }
             }
             if !dry {
-                core.log(&format!("Moodle: отправлено оценок {}, ошибок {}", sent, failed.len()));
+                core.log(&format!("Moodle: отправлено оценок {}, подтверждено {}, ошибок {}", sent, checked, failed.len()));
             }
-            Ok(Json::obj().with("plan", Json::Arr(plan)).with("sent", sent).with("failed", failed).with("no_user", no_user).with("assignments", Json::Arr(assigns.iter().map(|a| Json::obj().with("id", a.get("id").f64_or(0.0)).with("name", a.get("name").str_or("").as_str())).collect())))
+            Ok(Json::obj()
+                .with("plan", Json::Arr(plan))
+                .with("sent", sent)
+                .with("checked", checked)
+                .with("not_landed", not_landed)
+                .with("same", skipped_same)
+                .with("comments_saved", comments_saved)
+                .with("failed", failed)
+                .with("no_user", no_user)
+                .with("book", book.is_some())
+                .with("assignments", Json::Arr(assigns.iter().map(|a| Json::obj().with("id", a.get("id").f64_or(0.0)).with("name", a.get("name").str_or("").as_str())).collect())))
         }
 
         "moodle_export_gradebook" => {
@@ -2741,6 +2912,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                             if p.get("topic").get("short").is_null() {
                                 t.short = old.short;
                             }
+                            if p.get("topic").get("no_two").is_null() {
+                                t.no_two = old.no_two;
+                            }
                             j.set_topic(g, &code, t);
                             // тема без даты и без оценок всё равно должна остаться столбцом
                             if j.topic(g, &code).is_empty() && !j.entries.iter().any(|e| &e.group == g && e.code == code) {
@@ -3418,6 +3592,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 overwrite: p.get("overwrite").bool_or(true),
                 grades: p.get("grades").bool_or(true),
                 attendance: p.get("attendance").bool_or(true),
+                only_codes: if p.get("only_codes").is_null() { None } else { Some(p.get("only_codes").str_list()) },
+                only_dates: if p.get("only_dates").is_null() { None } else { Some(p.get("only_dates").str_list()) },
             };
             let dry = p.get("dry").bool_or(true);
             // учебный год — для дат без года («23.10»)
@@ -4447,6 +4623,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         let mut topics = Json::arr();
         let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut due: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        // темы, за несдачу которых «2» не ставится
+        let no_two: Vec<String> = codes_all.iter().filter(|c| j.topic(g, c).no_two).cloned().collect();
         for c in &codes_all {
             let t = j.topic(g, c);
             let kind = j.kind_of(g, c);
@@ -4485,6 +4663,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("short_set", t.short.as_str())
                     .with("moodle", t.moodle.as_str())
                     .with("mscale", t.mscale.as_str())
+                    .with("no_two", t.no_two)
                     .with("graded", graded)
                     .with("due", is_due),
             );
@@ -4525,7 +4704,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 let raw = e.and_then(|e| e.grade);
                 // тесты на 0–1,9 — это «2» (по настройке)
                 let mut val = raw.map(|x| if kind == "test" && tests_min2 && x < 2.0 { 2.0 } else { x });
-                let as_two = miss2 && val.is_none() && kind != "custom" && due.get(c).copied().unwrap_or(false);
+                let as_two = miss2 && val.is_none() && kind != "custom" && due.get(c).copied().unwrap_or(false) && !no_two.contains(c);
                 if as_two {
                     val = Some(2.0);
                     cells.set(c, Json::obj().with("grade", 2.0).with("missing_two", true));

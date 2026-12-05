@@ -46,6 +46,9 @@ pub struct Topic {
     pub moodle: String,
     /// шкала элемента в Moodle («100»), если не 5
     pub mscale: String,
+    /// не ставить «2» за несдачу (необязательная работа): в выгрузке «несданные — это 2»
+    /// и в тепловой карте с двойками клетка остаётся пустой
+    pub no_two: bool,
 }
 
 impl Topic {
@@ -62,10 +65,11 @@ impl Topic {
             .with("short", self.short.as_str())
             .with("moodle", self.moodle.as_str())
             .with("mscale", self.mscale.as_str())
+            .with("no_two", self.no_two)
     }
     pub fn from_json(j: &Json) -> Topic {
         let f = |k: &str| j.get(k).str_or("").trim().to_string();
-        Topic { kind: f("kind"), title: f("title"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale") }
+        Topic { kind: f("kind"), title: f("title"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale"), no_two: j.get("no_two").bool_or(false) }
     }
     pub fn is_empty(&self) -> bool {
         *self == Topic::default()
@@ -600,6 +604,7 @@ impl Journal {
         fill(&mut dst.note, &src.note);
         fill(&mut dst.unit, &src.unit);
         fill(&mut dst.short, &src.short);
+        dst.no_two = dst.no_two || src.no_two;
         if move_it {
             fill(&mut dst.moodle, &src.moodle);
             fill(&mut dst.mscale, &src.mscale);

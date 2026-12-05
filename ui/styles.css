@@ -1623,3 +1623,22 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .ji-mark { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0; }
 .ji-mark select { width: auto; margin-left: auto; }
 .ji-sym { font-size: 16px; min-width: 32px; }
+
+.js-heat td.h-auto { background-image: repeating-linear-gradient(135deg, transparent 0 4px, rgba(255,255,255,.55) 4px 6px); font-style: italic; }
+
+.ji-pick > span { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ji-chips { display: flex; flex-wrap: wrap; gap: 2px 14px; max-height: 170px; overflow: auto; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-s, 8px); }
+
+/* отправка оценок в Moodle */
+.mp-wrap, .mp-opts { display: grid; gap: 10px; min-width: 0; }
+.mp-opts textarea#mpAdd { min-height: 56px; }
+.mp-table tr.sc-skip td { opacity: .5; }
+.mp-table tr.sc-skip td:first-child { opacity: 1; }
+.mp-topic { border: 1px solid var(--line); border-radius: var(--r-s, 8px); padding: 6px 10px; }
+.mp-topic > summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; cursor: pointer; }
+.mp-topic > summary .select { max-width: 280px; }
+.mp-topic .bad-t { color: var(--pen); }
+.mp-scroll { max-height: 360px; overflow: auto; margin-top: 6px; }
+.mp-table td { vertical-align: top; }
+.mp-table textarea.mp-cm { width: 100%; min-width: 200px; min-height: 34px; height: 34px; padding: 6px 8px; resize: vertical; font-size: 12.5px; line-height: 1.35; }
+.tp-table tr.sc-skip td { opacity: .55; }

@@ -750,6 +750,146 @@ pub fn export_gradebook_named(students: &[(String, String)], items: &[(String, S
     write_csv(&rows, sep).trim_start_matches('\u{feff}').to_string()
 }
 
+/// Событие календаря Moodle (экспорт .ics): элемент курса и его даты (секунды UTC, 0 — нет).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IcsItem {
+    pub name: String,
+    pub kind: &'static str,
+    pub opens: i64,
+    pub due: i64,
+    pub course: String,
+}
+
+fn ics_unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') | Some('N') => out.push(' '),
+                Some(x) => out.push(x),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// «20261023T205900Z», «20261023T235900», «20261023» → секунды UTC (без пояса — как местное: минус `tz_sec`).
+fn ics_time(v: &str, tz_sec: i64) -> i64 {
+    let d: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() < 8 {
+        return 0;
+    }
+    let (y, m, dd) = (d[0..4].parse::<i64>().unwrap_or(0), d[4..6].parse::<i64>().unwrap_or(0), d[6..8].parse::<i64>().unwrap_or(0));
+    if y < 1971 || !(1..=12).contains(&m) || !(1..=31).contains(&dd) {
+        return 0;
+    }
+    // дни от 1970-01-01 (алгоритм Хиннанта)
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + dd - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let (h, mi, se) = if d.len() >= 14 { (d[8..10].parse::<i64>().unwrap_or(0), d[10..12].parse::<i64>().unwrap_or(0), d[12..14].parse::<i64>().unwrap_or(0)) } else { (23, 59, 0) };
+    let t = days * 86400 + h * 3600 + mi * 60 + se;
+    if v.trim_end().ends_with('Z') { t } else { t - tz_sec }
+}
+
+/// Что за событие по заголовку: (чистое название, «opens» | «due» | «skip»).
+fn ics_kind_of(summary: &str) -> (String, &'static str) {
+    let low = summary.to_lowercase().replace('ё', "е");
+    // напоминания преподавателю об оценивании — не сроки студентов
+    if low.contains("оценен") || low.contains("grading due") || low.contains("оценить") {
+        return (String::new(), "skip");
+    }
+    const OPENS: [&str; 6] = ["открывается", "открыт", "opens", "начинается", "доступно с", "начало"];
+    const DUE: [&str; 11] = ["должно быть выполнено", "должен быть выполнен", "крайний срок", "срок сдачи", "закрывается", "is due", "closes", "due", "срок", "последний день", "завершается"];
+    let what = if OPENS.iter().any(|w| low.contains(w)) { "opens" } else if DUE.iter().any(|w| low.contains(w)) { "due" } else { "due" };
+    // убрать служебные слова: «(Тест открывается)», «Срок сдачи: …», «… должно быть выполнено»
+    let mut name = summary.to_string();
+    if let (Some(a), Some(b)) = (name.rfind('('), name.rfind(')')) {
+        if b > a {
+            let inner = name[a + 1..b].to_lowercase();
+            if OPENS.iter().chain(DUE.iter()).any(|w| inner.contains(w)) {
+                name = format!("{}{}", &name[..a], &name[b + 1..]);
+            }
+        }
+    }
+    let lname = name.to_lowercase().replace('ё', "е");
+    for w in OPENS.iter().chain(DUE.iter()) {
+        if let Some(i) = lname.find(w) {
+            // байтовые позиции в lname и name совпадают (ё → е — та же длина в UTF-8)
+            let (head, tail) = (name[..i].trim().to_string(), name[i + w.len()..].trim().to_string());
+            let tail = tail.trim_start_matches([':', '-', '—', '–', ' ']).to_string();
+            name = if head.trim_end_matches([':', '-', '—', '–', ' ']).is_empty() { tail } else { head };
+            break;
+        }
+    }
+    let name = name.trim().trim_matches(['«', '»', '"', ':', '-', '—', '–', ' ', '.']).trim().to_string();
+    (name, what)
+}
+
+/// Разбор экспорта календаря Moodle: задания и тесты с датами открытия и сроками.
+pub fn ics_items(text: &str, tz_sec: i64) -> Vec<IcsItem> {
+    // склеить перенесённые строки (начинаются с пробела или табуляции)
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let l = raw.trim_end_matches('\r');
+        if (l.starts_with(' ') || l.starts_with('\t')) && !lines.is_empty() {
+            lines.last_mut().unwrap().push_str(&l[1..]);
+        } else {
+            lines.push(l.to_string());
+        }
+    }
+    let mut out: Vec<IcsItem> = Vec::new();
+    let mut ev: HashMap<String, String> = HashMap::new();
+    let mut inside = false;
+    for l in lines {
+        if l == "BEGIN:VEVENT" {
+            inside = true;
+            ev.clear();
+            continue;
+        }
+        if l == "END:VEVENT" {
+            inside = false;
+            let summary = ics_unescape(ev.get("SUMMARY").map(|s| s.as_str()).unwrap_or(""));
+            let (name, what) = ics_kind_of(&summary);
+            if what == "skip" || name.is_empty() {
+                continue;
+            }
+            let t = ev.get("DTSTART").map(|v| ics_time(v, tz_sec)).unwrap_or(0);
+            if t == 0 {
+                continue;
+            }
+            let course = ics_unescape(ev.get("CATEGORIES").map(|s| s.as_str()).unwrap_or(""));
+            let low = format!("{} {}", summary, ev.get("UID").cloned().unwrap_or_default()).to_lowercase();
+            let kind = if low.contains("тест") || low.contains("quiz") { "test" } else { "work" };
+            let it = match out.iter_mut().find(|x| x.name == name && x.course == course) {
+                Some(x) => x,
+                None => {
+                    out.push(IcsItem { name: name.clone(), kind, opens: 0, due: 0, course: course.clone() });
+                    out.last_mut().unwrap()
+                }
+            };
+            if what == "opens" { it.opens = t; } else { it.due = it.due.max(t); }
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some(i) = l.find(':') {
+            // «DTSTART;VALUE=DATE:20261023» → ключ DTSTART
+            let key = l[..i].split(';').next().unwrap_or("").to_uppercase();
+            ev.entry(key).or_insert_with(|| l[i + 1..].to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +982,21 @@ mod tests {
         assert!(encode_csv("x", "utf8bom").starts_with(&[0xEF, 0xBB, 0xBF]));
         let out = export_gradebook(&[("Громобоева Анна".into(), "anna@example.ru".into())], &["ПР1".into()], &|_, _| Some(4.5));
         assert!(out.starts_with("Адрес электронной почты;Полное имя;ПР1") && out.contains("anna@example.ru;Громобоева Анна;4.5"));
+    }
+
+    #[test]
+    fn ics_calendar() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:15@moodle\r\nSUMMARY:Практическая работа 1 должно быть выполне\r\n но\r\nDTSTART:20261023T205900Z\r\nCATEGORIES:Компьютерные сети\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Практическая работа 1 открывается\r\nDTSTART:20261016T050000Z\r\nCATEGORIES:Компьютерные сети\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Тестирование по разделу 1 (Тест закрывается)\r\nDTSTART:20261101T200000Z\r\nCATEGORIES:Компьютерные сети\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Практическая работа 1 должно быть оценено\r\nDTSTART:20261030T200000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Срок сдачи: ПР2\r\nDTSTART;VALUE=DATE:20261105\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let v = ics_items(ics, 5 * 3600);
+        assert_eq!(v.len(), 3, "{:?}", v);
+        assert_eq!(v[0].name, "Практическая работа 1");
+        assert_eq!(v[0].kind, "work");
+        assert!(v[0].opens > 0 && v[0].due > v[0].opens);
+        assert_eq!(super::super::core::ymd(v[0].due), "2026-10-23");
+        assert_eq!(v[1].name, "Тестирование по разделу 1");
+        assert_eq!(v[1].kind, "test");
+        assert_eq!(v[2].name, "ПР2");
+        // дата без времени — конец дня по местному времени
+        assert_eq!(v[2].due + 5 * 3600, ics_time("20261105T235900Z", 0));
     }
 }

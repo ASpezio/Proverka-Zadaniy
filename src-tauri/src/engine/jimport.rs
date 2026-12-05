@@ -145,6 +145,10 @@ pub struct Opts {
     pub overwrite: bool,
     pub grades: bool,
     pub attendance: bool,
+    /// загрузить только эти темы (None — все)
+    pub only_codes: Option<Vec<String>>,
+    /// загрузить посещаемость только за эти даты «2026-11-20» (None — все)
+    pub only_dates: Option<Vec<String>>,
 }
 
 /// Что значат «•» и «*» по пояснениям в книге («• - «2» за ИИ или списывание»,
@@ -207,6 +211,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     let mut seen_marks: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     // студенты считаются один раз, хоть они и в нескольких блоках
     let mut counted: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // всё, что есть в файле, — для выбора тем и дат в окне: (тема, оценок, новая) и (дата, пометка, отметок)
+    let mut all_codes: Vec<(String, i64, bool, String)> = Vec::new();
+    let mut all_dates: Vec<(String, String, i64)> = Vec::new();
     // первый блок оценок на листе — настоящие оценки; блок «…несданные — это 2» пропускаем
     let mut used_sheets: Vec<String> = Vec::new();
     let mut per: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
@@ -289,6 +296,13 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         continue;
                     }
                     let Some(v) = cell_grade(&r[c]) else { continue };
+                    match all_codes.iter_mut().find(|x| x.0 == code) {
+                        Some(x) => x.1 += 1,
+                        None => all_codes.push((code.clone(), 1, !j.codes_of(&g).contains(&code), auto_kind(&code, "").to_string())),
+                    }
+                    if o.only_codes.as_ref().map(|l| !l.contains(&code)).unwrap_or(false) {
+                        continue;
+                    }
                     // «2•», «2*» — нарушение (ИИ, списывание или то и другое — по пояснению)
                     let sym = mark_of(&r[c]);
                     if !sym.is_empty() {
@@ -342,6 +356,13 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     }
                     let Some((date, note)) = head_date(h, start_year) else { continue };
                     let m = att_norm(r.get(c).map(|x| x.as_str()).unwrap_or(""));
+                    match all_dates.iter_mut().find(|x| x.0 == date) {
+                        Some(x) => x.2 += !m.is_empty() as i64,
+                        None => all_dates.push((date.clone(), note.clone(), !m.is_empty() as i64)),
+                    }
+                    if o.only_dates.as_ref().map(|l| !l.contains(&date)).unwrap_or(false) {
+                        continue;
+                    }
                     if apply {
                         j.add_lessons(&g, &[(date.clone(), note.clone())]);
                     }
@@ -355,7 +376,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         }
                     }
                 }
-                let n = b.heads.iter().skip(b.name_col + 1).filter(|h| head_date(h, start_year).is_some()).count() as i64;
+                let n = b.heads.iter().skip(b.name_col + 1).filter_map(|h| head_date(h, start_year)).filter(|(d, _)| o.only_dates.as_ref().map(|l| l.contains(d)).unwrap_or(true)).count() as i64;
                 let e = per.entry(o.group.clone()).or_insert_with(Json::obj);
                 e.set("lessons", n);
             }
@@ -366,7 +387,10 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     for (sym, n) in &seen_marks {
         marks.set(sym, Json::obj().with("count", *n).with("legend", legend.get(sym).cloned().unwrap_or_default()).with("meaning", { let m = meaning(sym); if m.is_empty() { "none".to_string() } else { m } }));
     }
-    Ok(Json::obj().with("groups", groups).with("unknown", unknown).with("skipped", skipped).with("blocks", bl.len()).with("marks", marks))
+    all_dates.sort();
+    let codes_j = Json::Arr(all_codes.iter().map(|(c, n, new, k)| Json::obj().with("code", c.as_str()).with("n", *n).with("new", *new).with("kind", k.as_str())).collect());
+    let dates_j = Json::Arr(all_dates.iter().map(|(d, note, n)| Json::obj().with("date", d.as_str()).with("note", note.as_str()).with("n", *n)).collect());
+    Ok(Json::obj().with("codes", codes_j).with("dates", dates_j).with("groups", groups).with("unknown", unknown).with("skipped", skipped).with("blocks", bl.len()).with("marks", marks))
 }
 
 #[cfg(test)]
@@ -425,6 +449,15 @@ mod tests {
         assert_eq!(j.lessons_of("Т-1")[1].note, "Д");
         assert_eq!(j.mark("Т-1", "Грушин Олег", "2026-11-27"), "+-");
         assert_eq!(j.mark("Т-1", "Сливкина Ада", "2026-11-27"), "н");
+        // только выбранные темы и даты
+        let mut j2 = Journal::load(&dir.join("b"));
+        j2.ensure_group("Т-1");
+        j2.rosters.insert("Т-1".into(), vec!["Грушин Олег".into(), "Сливкина Ада".into()]);
+        let o2 = Opts { only_codes: Some(vec!["ПР1".into()]), only_dates: Some(vec!["2026-10-23".into()]), ..o };
+        let r = run(&mut j2, &book, &o2, true, 2026, 1).unwrap();
+        assert_eq!(r.get("codes").as_arr().len(), 4);
+        assert_eq!(j2.entries.len(), 1);
+        assert_eq!(j2.lessons_of("Т-1").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

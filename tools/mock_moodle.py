@@ -40,7 +40,9 @@ def fn(name, a):
     if name == "mod_assign_get_assignments":
         return {"courses": [{"id": 7, "assignments": [
             {"id": 1, "cmid": 31, "name": "Практическая работа 1", "duedate": NOW - 86400, "allowsubmissionsfromdate": NOW - 8 * 86400, "grade": 100, "intro": "Рассчитайте адрес сети"},
-            {"id": 2, "cmid": 32, "name": "Практическая работа 2", "duedate": NOW + 7 * 86400, "grade": 5, "intro": ""}]}]}
+            {"id": 2, "cmid": 32, "name": "Практическая работа 2", "duedate": NOW + 7 * 86400, "grade": 5, "intro": ""},
+            # шкала «2–5» (grade < 0 — номер шкалы) и последовательность оценивания
+            {"id": 3, "cmid": 33, "name": "Практическая работа 3", "duedate": NOW + 14 * 86400, "grade": -2, "markingworkflow": 1, "intro": ""}]}]}
     if name == "core_enrol_get_enrolled_users":
         return USERS
     if name == "core_group_get_course_groups":
@@ -62,14 +64,20 @@ def fn(name, a):
             g = GRADES[u["id"]]
             pr1 = SAVED.get((1, u["id"]), (None, None))[0]
             raw_pr1 = pr1 if pr1 is not None else (g["pr1"] * 20 if g["pr1"] is not None else None)
-            out.append({"userid": u["id"], "userfullname": u["fullname"], "gradeitems": [
-                {"id": 1, "itemname": "Практическая работа 1", "itemtype": "mod", "itemmodule": "assign", "graderaw": raw_pr1, "grademax": 100, "feedback": SAVED.get((1, u["id"]), (None, None))[1] or g["fb_pr1"]},
-                {"id": 2, "itemname": "Тестирование по Разделу 1", "itemtype": "mod", "itemmodule": "quiz", "graderaw": g["quiz"], "grademax": 5, "feedback": g["fb_quiz"]},
-                {"id": 3, "itemname": None, "itemtype": "course", "itemmodule": None, "graderaw": 3.5, "grademax": 5, "feedback": ""}]})
+            items = [
+                {"id": 1, "itemname": "Практическая работа 1", "itemtype": "mod", "itemmodule": "assign", "iteminstance": 1, "graderaw": raw_pr1, "grademax": 100, "feedback": SAVED.get((1, u["id"]), (None, None))[1] or g["fb_pr1"]},
+                {"id": 2, "itemname": "Тестирование по Разделу 1", "itemtype": "mod", "itemmodule": "quiz", "iteminstance": 5, "graderaw": g["quiz"], "grademax": 5, "feedback": g["fb_quiz"]}]
+            for aid, mx in ((2, 5), (3, 4)):
+                sv = SAVED.get((aid, u["id"]))
+                # при последовательности оценивания оценка видна только после «released»
+                vis = sv is not None and (aid != 3 or sv[2] == "released")
+                items.append({"id": 10 + aid, "itemname": f"Практическая работа {aid}", "itemtype": "mod", "itemmodule": "assign", "iteminstance": aid, "graderaw": sv[0] if vis else None, "grademax": mx, "feedback": sv[1] if vis else ""})
+            items.append({"id": 3, "itemname": None, "itemtype": "course", "itemmodule": None, "graderaw": 3.5, "grademax": 5, "feedback": ""})
+            out.append({"userid": u["id"], "userfullname": u["fullname"], "gradeitems": items})
         return {"usergrades": out, "warnings": []}
     if name == "mod_assign_save_grade":
         key = (int(a["assignmentid"][0]), int(a["userid"][0]))
-        SAVED[key] = (float(a["grade"][0]), a.get("plugindata[assignfeedbackcomments_editor][text]", [""])[0])
+        SAVED[key] = (float(a["grade"][0]), a.get("plugindata[assignfeedbackcomments_editor][text]", [""])[0], a.get("workflowstate", [""])[0])
         print("SAVED", key, SAVED[key], flush=True)
         return None
     return {"exception": "invalid_parameter_exception", "errorcode": "invalidrecord", "message": "Нет такой функции: " + name}

@@ -138,6 +138,14 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.10.0
+* `Topic.no_two` (journal.rs; `copy_topic` объединяет): в `journal_view` список `no_two` (по `codes_all`) — у этих тем `missing_two` не ставится; `journal_topic set` без поля `no_two` сохраняет прежнее. UI: `#tpNoTwo`, столбец `data-tn2` в `editTopics`, пометка в шапке.
+* `jimport::Opts.only_codes/only_dates` (None — всё); `run` возвращает `codes [{code, n, new, kind}]` и `dates [{date, note, n}]` до фильтра. API `journal_import_xlsx {only_codes, only_dates}`. UI — чипы `data-jc2`/`data-jd2`.
+* Статистика: раздел `heat2` (тепловая карта с «2» за несданные, клетки `h-auto`, столбец «Было»), выгрузки docx/xlsx/html.
+* `moodle_ws_push` переписан: журнал оценок Moodle (`gradereport_user_get_grade_items`, `iteminstance` или имя) — текущие `graderaw`/отзыв и число пунктов шкалы (`grademax`); шкала (grade < 0) → номер пункта (4: g−1, 5: g, 2: зачёт, иначе пропорционально); `markingworkflow` + `release` → `workflowstate=released` (`Ws::save_grade(.., workflow)`); отзыв — HTML по абзацам. Параметры: `map` (−1 — не отправлять), `only {код: [ФИО]}`, `comments {код: {ФИО: текст}}`, `feedback`, `feedback_add`, `only_changed`, `save_comments` (правки отзывов → `Entry.comment`). Ответ: `plan[].rows [{student, grade, value, moodle_now, moodle_fb, comment, violation, status new|change|same|no_user|scale}]`, `sent`, `checked` (подтверждено перечитыванием), `not_landed`, `comments_saved`, `book`. UI `moodlePush` — своё окно.
+* `moodle::ics_items(text, tz_sec)` — экспорт календаря Moodle (VEVENT SUMMARY/DTSTART/CATEGORIES, переносы строк, «открывается»/«должно быть выполнено»/«(Тест закрывается)», напоминания об оценивании пропускаются). API `moodle_ics_dates {path, ics_course, groups, dry, overwrite, create}` — тот же код, что `moodle_ws_dates`, ответ + `courses`. UI: `datesPlanUi`, `openMoodleDates` (кнопка `#jDates`).
+* `tools/mock_moodle.py`: задание 3 со шкалой и последовательностью оценивания, `iteminstance`, `workflowstate`.
+
 ### Версия 1.9.1
 * `jimport`: `legend_marks` (что значат «•»/«*» по пояснениям книги → ai | plagiarism | mixed), `Opts.marks` (выбор в окне), пометка у оценки → `Entry.violation`; в сводке `marks {sym: {count, legend, meaning}}`, `violations`; студенты считаются один раз; новые записи — `file = "из Excel"`.
 * Новое значение нарушения `mixed` («ИИ или списывание»): в `journal_view` идёт в `violations`, но не в `viol_ai`/`viol_copy`. UI `violName`.

@@ -276,18 +276,21 @@ impl Ws {
     }
 
     /// Оценка и отзыв в задание. `grade` — уже в шкале задания.
-    pub fn save_grade(&self, http: &dyn HttpClient, assignid: i64, userid: i64, grade: f64, feedback: Option<&str>) -> Result<(), String> {
+    /// `workflow` — состояние при «последовательности оценивания» («released» — студенты видят оценку), иначе пусто.
+    pub fn save_grade(&self, http: &dyn HttpClient, assignid: i64, userid: i64, grade: f64, feedback: Option<&str>, workflow: &str) -> Result<(), String> {
         let mut p: Vec<(String, String)> = vec![
             ("assignmentid".into(), assignid.to_string()),
             ("userid".into(), userid.to_string()),
             ("grade".into(), format!("{}", (grade * 100.0).round() / 100.0)),
             ("attemptnumber".into(), "-1".into()),
             ("addattempt".into(), "0".into()),
-            ("workflowstate".into(), String::new()),
+            ("workflowstate".into(), workflow.to_string()),
             ("applytoall".into(), "0".into()),
         ];
         if let Some(f) = feedback {
-            p.push(("plugindata[assignfeedbackcomments_editor][text]".into(), f.to_string()));
+            // отзыв — HTML: строки абзацами
+            let html: String = f.lines().map(|l| format!("<p>{}</p>", l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))).collect();
+            p.push(("plugindata[assignfeedbackcomments_editor][text]".into(), html));
             p.push(("plugindata[assignfeedbackcomments_editor][format]".into(), "1".into()));
         }
         self.call(http, "mod_assign_save_grade", &p).map(|_| ())

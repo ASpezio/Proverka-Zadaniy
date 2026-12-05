@@ -4341,6 +4341,176 @@ async function moodleGrades() {
   } catch (e) { toast(String(e), "err"); }
 }
 
+/** Сроки из Moodle → темы журнала: план (что совпало, что обновится) и запись. method — moodle_ws_dates (ключ) или moodle_ics_dates (файл календаря). */
+function datesPlanUi(out, method, base, groups, g0) {
+  const sel = new Set([g0]);
+  let over = true, create = false, course = "";
+  const dt = (v) => (!v ? "—" : v.length > 10 ? fmtWhen(Math.floor(new Date(v).getTime() / 1000)) : fmtDay(v));
+  const drawPlan = async () => {
+    out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю сроки заданий и тестов…</span></div>`;
+    let r;
+    try { r = await api(method, { ...base, ics_course: course, groups: [...sel], dry: true, overwrite: over }); } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    const cs = r.courses || [];
+    out.innerHTML = `<div class="field"><span>Группы журнала</span><div class="snd-ev">${groups.map((n) => `<label class="idea"><input type="checkbox" class="cbx" data-dtg="${esc(n)}" ${sel.has(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}</div></div>
+      ${cs.length > 1 ? `<label class="field"><span>Курс из календаря</span><select class="select input" id="dtCourse"><option value="">все курсы (${cs.length})</option>${cs.map((c) => `<option ${c === course ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>` : ""}
+      <label class="idea"><input type="checkbox" class="cbx" id="mjDtOver" ${over ? "checked" : ""}><span>заменять даты, которые уже есть в журнале</span></label>
+      <label class="idea"><input type="checkbox" class="cbx" id="mjDtNew" ${create ? "checked" : ""}><span>создать темы для заданий, которых нет в журнале</span></label>
+      ${r.quiz_error ? `<p class="small muted">Тесты не прочитаны: ${esc(r.quiz_error)} — ключу не хватает прав на тесты.</p>` : ""}
+      <div class="mp-scroll"><table class="tp-table"><thead><tr><th>Группа</th><th>В Moodle</th><th>Тема журнала</th><th>Открыто</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${r.plan.map((p) => `<tr class="${p.action === "skip" ? "sc-skip" : ""}"><td>${esc(p.group)}</td><td>${esc(p.moodle)}${p.kind === "test" ? ` <span class="chip warn">тест</span>` : ""}</td><td>${p.exists ? `<b>${esc(p.code)}</b>` : `<span class="muted">${esc(p.code)} — нет в журнале</span>`}</td><td class="small">${p.old_issued && p.old_issued !== p.issued ? `<s class="muted">${esc(fmtDay(p.old_issued))}</s> → ` : ""}${esc(dt(p.issued))}</td><td class="small">${p.old_deadline && p.old_deadline !== p.deadline ? `<s class="muted">${esc(dt(p.old_deadline))}</s> → ` : ""}${esc(dt(p.deadline))}</td><td class="small">${p.action === "update" ? "обновится" : p.action === "same" ? "без изменений" : p.action === "create" ? "новая тема" : "пропущу"}</td></tr>`).join("") || `<tr><td colspan="6" class="muted small">${method === "moodle_ics_dates" ? "В файле нет сроков заданий и тестов." : "В курсе нет заданий и тестов со сроками."}</td></tr>`}</tbody></table></div>
+      <div class="section-actions"><button class="btn primary" id="mjDtGo">Записать сроки в журнал</button></div>`;
+    $$("[data-dtg]", out).forEach((c) => (c.onchange = () => { c.checked ? sel.add(c.dataset.dtg) : sel.delete(c.dataset.dtg); if (sel.size) drawPlan(); }));
+    if ($("#dtCourse", out)) $("#dtCourse", out).onchange = (e) => { course = e.target.value; drawPlan(); };
+    $("#mjDtOver", out).onchange = (e) => { over = e.target.checked; drawPlan(); };
+    $("#mjDtNew", out).onchange = (e) => { create = e.target.checked; drawPlan(); };
+    $("#mjDtGo", out).onclick = async () => {
+      try {
+        const r2 = await loadJournal(method, { ...base, ics_course: course, groups: [...sel], dry: false, overwrite: over, create });
+        if (S.view === "journal") renderJournal();
+        out.innerHTML = `<div class="ev"><span class="w ok"></span><div>Сроки записаны: обновлено тем ${r2.updated}${r2.created ? `, новых ${r2.created}` : ""}. Работы, сданные позже срока, получат ограничение по правилу «Сдано позже срока».</div></div>`;
+        toast("Сроки из Moodle — в журнале", "ok", { label: "Отменить", run: undoLast }); SND.play("done");
+      } catch (e) { toast(String(e), "err"); }
+    };
+  };
+  drawPlan();
+}
+
+/** Сроки сдачи из Moodle — из журнала: с сайта (ключ веб-служб) или из экспорта календаря (.ics, без ключа). */
+function openMoodleDates() {
+  const j = S.journal || { groups: [] };
+  const groups = j.groups.map((g) => g.name);
+  if (!groups.length) { toast("Сначала создайте группу в журнале", "err"); return; }
+  const g0 = S.jGroup && groups.includes(S.jGroup) ? S.jGroup : groups[0];
+  const m = document.createElement("div");
+  m.className = "modal-veil";
+  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(820px,100%)">
+    <div class="modal-head"><h2>Сроки сдачи из Moodle</h2></div>
+    <div class="modal-body" style="display:grid;gap:14px">
+      <p class="small muted" style="margin:0">Даты открытия и сроки сдачи заданий (и закрытия тестов) попадут в темы журнала: дата выдачи и срок. Сначала покажу, какое задание Moodle с какой темой совпало.</p>
+      <div class="mp-opts">
+        ${mwsOn() ? `<details class="adv" open><summary>С сайта Moodle (подключён в настройках)</summary><div class="adv-body" style="display:grid;gap:10px"><div id="mdWs"></div><div class="section-actions"><button class="btn primary" id="mdWsGo">Прочитать сроки курса</button></div></div></details>` : ""}
+        <details class="adv" ${mwsOn() ? "" : "open"}><summary>Из файла календаря Moodle (.ics) — без подключения</summary><div class="adv-body" style="display:grid;gap:10px">
+          <p class="small muted" style="margin:0">В Moodle откройте «Календарь» → кнопка «Экспорт календаря» (внизу страницы) → «События курсов» (или «Все»), период «Последние и следующие 60 дней» или «Текущий месяц» → «Экспорт». Скачается файл <b>icalexport.ics</b> — выберите его здесь.</p>
+          <div class="section-actions"><button class="btn" id="mdIcs">Выбрать файл .ics…</button></div></div></details>
+      </div>
+      <div id="mdOut"></div>
+    </div>
+    <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="mdClose">Закрыть</button></div></div>`;
+  document.body.appendChild(m);
+  requestAnimationFrame(() => m.classList.add("on"));
+  const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
+  $("#mdClose", m).onclick = close;
+  const out = $("#mdOut", m);
+  if (mwsOn()) {
+    let pick = null;
+    mwsPicker($("#mdWs", m)).then((f) => (pick = f));
+    $("#mdWsGo", m).onclick = () => { if (pick) datesPlanUi(out, "moodle_ws_dates", { course: pick().course }, groups, g0); };
+  }
+  $("#mdIcs", m).onclick = async () => {
+    const picked = await pickFiles({ multiple: false, title: "Календарь Moodle (.ics)", only: [{ name: "Календарь", extensions: ["ics"] }] });
+    if (!picked.length) return;
+    datesPlanUi(out, "moodle_ics_dates", { path: picked[0] }, groups, g0);
+  };
+}
+
+/** Оценки и отзывы журнала → задания Moodle (веб-службы): по каждой теме — кому что уйдёт, что стоит в Moodle сейчас,
+ *  правка отзывов прямо здесь; после отправки — проверка, что оценки встали. */
+async function moodlePush(out, course, g, fb0) {
+  const st = { map: {}, comments: {}, off: {}, fb: !!fb0, release: true, changed: true, add: "", save: false, plan: null, open: new Set() };
+  try { const o = JSON.parse(localStorage.getItem("mwsPushOpts") || "{}"); Object.assign(st, { release: o.release ?? true, changed: o.changed ?? true, fb: o.fb ?? st.fb, add: o.add || "" }); } catch (e) { /* нет хранилища */ }
+  const keep = () => { try { localStorage.setItem("mwsPushOpts", JSON.stringify({ release: st.release, changed: st.changed, fb: st.fb, add: st.add })); } catch (e) { /* нет хранилища */ } };
+  const STAT = { new: ["новая", "ok"], change: ["изменится", "warn"], same: ["уже стоит", ""], no_user: ["нет в курсе", "bad"], scale: ["шкала?", "bad"] };
+  const vtxt = (r, p) => (r.value == null ? "—" : p.max > 0 ? `${fmtG(r.value)} из ${fmtG(p.max)}` : p.scale_items ? `пункт ${r.value} из ${p.scale_items}` : fmtG(r.value));
+  const nowTxt = (r, p) => (r.moodle_now == null ? "—" : p.max > 0 ? `${fmtG(Math.round(r.moodle_now * 100) / 100)}` : `пункт ${r.moodle_now}`);
+  const load = async () => {
+    out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Сопоставляю темы журнала с заданиями Moodle и читаю, что там уже стоит…</span></div>`;
+    try { st.plan = await api("moodle_ws_push", { course, group: g, dry: true, map: st.map, codes: st.codes || [], feedback: st.fb, feedback_add: st.fb ? st.add : "" }); } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    if (!st.codes) st.codes = st.plan.plan.map((p) => p.code);
+    for (const p of st.plan.plan) if (p.assign_id && !(p.code in st.map)) st.map[p.code] = p.assign_id;
+    draw();
+  };
+  const willSend = (p, r) => !st.off[p.code + "\u0001" + r.student] && r.status !== "no_user" && r.status !== "scale" && (!st.changed || r.status !== "same" || commentChanged(p, r));
+  const commentOf = (p, r) => st.comments[p.code]?.[r.student] ?? r.comment;
+  const commentChanged = (p, r) => st.fb && st.comments[p.code]?.[r.student] != null && st.comments[p.code][r.student] !== r.comment;
+  const draw = () => {
+    const P = st.plan;
+    const opts = (sel) => `<option value="-1">— не отправлять —</option>` + P.assignments.map((a) => `<option value="${a.id}" ${a.id === sel ? "selected" : ""}>${esc(a.name)}</option>`).join("");
+    let total = 0;
+    const blocks = P.plan.map((p) => {
+      const on = (st.map[p.code] ?? 0) !== -1 && p.assign_id;
+      const cnt = {}; p.rows.forEach((r) => { cnt[r.status] = (cnt[r.status] || 0) + 1; });
+      const n = on ? p.rows.filter((r) => willSend(p, r)).length : 0; total += n;
+      const rows = p.rows.map((r) => {
+        const k = p.code + "\u0001" + r.student, [lbl, cls] = STAT[r.status] || [r.status, ""];
+        const dis = r.status === "no_user" || r.status === "scale";
+        return `<tr class="${dis || !willSend(p, r) ? "sc-skip" : ""}"><td><input type="checkbox" class="cbx" data-mpo="${esc(k)}" ${!dis && !st.off[k] ? "checked" : ""} ${dis ? "disabled" : ""}></td>
+          <td>${esc(r.student)}</td><td><b>${fmtG(r.grade)}</b>${r.violation ? ` <span class="chip bad" title="${esc(violName(r.violation))}">${r.violation === "ai" ? "ИИ" : r.violation === "plagiarism" ? "спис." : "•"}</span>` : ""}</td>
+          <td class="small">${esc(nowTxt(r, p))}${r.moodle_fb ? `<div class="muted" title="${esc(r.moodle_fb)}">💬 ${esc(r.moodle_fb.slice(0, 40))}${r.moodle_fb.length > 40 ? "…" : ""}</div>` : ""}</td>
+          <td class="small">${esc(vtxt(r, p))}</td><td><span class="chip ${cls}">${lbl}</span></td>
+          <td>${st.fb ? `<textarea class="input sm mp-cm" rows="1" data-mpc="${esc(k)}" placeholder="отзыв студенту">${esc(commentOf(p, r))}</textarea>` : `<span class="small muted">${esc((r.comment || "").slice(0, 50))}</span>`}</td></tr>`;
+      }).join("");
+      const sum = [["new", "новых"], ["change", "изменится"], ["same", "уже стоит"], ["no_user", "нет в курсе"]].filter(([s]) => cnt[s]).map(([s, t]) => `${t} ${cnt[s]}`).join(" · ");
+      return `<details class="mp-topic" data-mpt="${esc(p.code)}" ${st.open.has(p.code) ? "open" : ""}><summary><b>${esc(p.code)}</b>
+          <select class="select input sm" data-map="${esc(p.code)}">${opts(on ? p.assign_id : -1)}</select>
+          <span class="small muted">${on ? `${p.rows.length ? sum : "нет оценок в журнале"} · <b>уйдёт ${n}</b>` : p.assign_id ? "не отправлять" : "задание не найдено — выберите"}</span></summary>
+        ${p.scale_note ? `<p class="small ${p.scale ? "bad-t" : "muted"}" style="margin:6px 0">${esc(p.scale_note)}${p.scale_items ? ` из ${p.scale_items} пунктов: ${p.scale_items === 4 ? "2 → 1-й … 5 → 4-й" : p.scale_items === 5 ? "оценка = номер пункта" : p.scale_items === 2 ? "3 и выше — «зачтено»" : "пропорционально"}` : ""}</p>` : ""}
+        ${p.workflow ? `<p class="small muted" style="margin:6px 0">В задании включена «последовательность оценивания» — без «Сразу показать студентам» оценка останется черновиком и в журнал оценок не попадёт.</p>` : ""}
+        ${on && p.rows.length ? `<div class="mp-scroll"><table class="tp-table mp-table"><thead><tr><th><input type="checkbox" class="cbx" data-mpall="${esc(p.code)}" checked title="Все"></th><th>Студент</th><th>Журнал</th><th>Сейчас в Moodle</th><th>Отправится</th><th></th><th>Отзыв</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+      </details>`;
+    }).join("");
+    out.innerHTML = `<div class="mp-opts">
+        <label class="switch"><input type="checkbox" id="mpFb" ${st.fb ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Вместе с отзывами</b><small>Комментарий к оценке из журнала — в «Отзыв в виде комментария». Его можно поправить прямо в таблице.</small></span></label>
+        <label class="switch"><input type="checkbox" id="mpRel" ${st.release ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Сразу показать студентам</b><small>Для заданий с «последовательностью оценивания»: состояние «Выпущено».</small></span></label>
+        <label class="switch"><input type="checkbox" id="mpChg" ${st.changed ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Только новые и изменившиеся</b><small>Не трогать оценки, которые в Moodle уже такие же.</small></span></label>
+        ${st.fb ? `<label class="field"><span>Добавить ко всем отзывам (необязательно)</span><textarea class="input" id="mpAdd" rows="2" placeholder="например: Работы с пометкой «ИИ» можно пересдать до 20.12">${esc(st.add)}</textarea></label>
+        <label class="idea"><input type="checkbox" class="cbx" id="mpSave" ${st.save ? "checked" : ""}><span>исправленные здесь отзывы сохранить и в журнале</span></label>` : ""}
+      </div>
+      ${P.book ? "" : `<p class="small muted">Ключу Moodle не хватает права читать журнал оценок (gradereport_user_get_grade_items) — не видно, что стоит сейчас, и не получится проверить, что оценки встали.</p>`}
+      ${blocks || `<p class="muted small">В журнале группы нет работ с оценками.</p>`}
+      <div class="section-actions"><button class="btn primary" id="mjWsSend" ${total ? "" : "disabled"}>Отправить в Moodle: ${total}</button><button class="btn ghost" id="mpReload">Перечитать из Moodle</button></div><div id="mjWsRes"></div>`;
+    const re = () => { keep(); draw(); };
+    $("#mpFb", out).onchange = (e) => { st.fb = e.target.checked; keep(); load(); };
+    $("#mpRel", out).onchange = (e) => { st.release = e.target.checked; keep(); };
+    $("#mpChg", out).onchange = (e) => { st.changed = e.target.checked; re(); };
+    if ($("#mpAdd", out)) { $("#mpAdd", out).oninput = (e) => { st.add = e.target.value; keep(); }; $("#mpAdd", out).onchange = load; }
+    if ($("#mpSave", out)) $("#mpSave", out).onchange = (e) => { st.save = e.target.checked; };
+    $("#mpReload", out).onclick = load;
+    $$("details[data-mpt]", out).forEach((d) => (d.ontoggle = () => { d.open ? st.open.add(d.dataset.mpt) : st.open.delete(d.dataset.mpt); }));
+    $$("[data-map]", out).forEach((el) => { el.onclick = (e) => e.stopPropagation(); el.onchange = () => { st.map[el.dataset.map] = +el.value; st.open.add(el.dataset.map); load(); }; });
+    $$("[data-mpo]", out).forEach((c) => (c.onchange = () => { st.off[c.dataset.mpo] = !c.checked; re(); }));
+    $$("[data-mpall]", out).forEach((c) => (c.onchange = () => { const p = P.plan.find((x) => x.code === c.dataset.mpall); p.rows.forEach((r) => { st.off[p.code + "\u0001" + r.student] = !c.checked; }); re(); }));
+    $$("[data-mpc]", out).forEach((t) => {
+      t.oninput = () => { const [c, s] = t.dataset.mpc.split("\u0001"); (st.comments[c] ||= {})[s] = t.value; t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };
+      t.onchange = () => { const b = $("#mjWsSend", out), n = P.plan.reduce((a, p) => a + ((st.map[p.code] ?? 0) !== -1 && p.assign_id ? p.rows.filter((r) => willSend(p, r)).length : 0), 0); b.textContent = `Отправить в Moodle: ${n}`; b.disabled = !n; };
+    });
+    $("#mjWsSend", out).onclick = send;
+  };
+  const send = async () => {
+    const P = st.plan, codes = [], only = {}, map = {};
+    for (const p of P.plan) {
+      if ((st.map[p.code] ?? 0) === -1 || !p.assign_id) continue;
+      const who = p.rows.filter((r) => willSend(p, r)).map((r) => r.student);
+      if (!who.length) continue;
+      codes.push(p.code); only[p.code] = who; map[p.code] = p.assign_id;
+    }
+    const n = Object.values(only).reduce((a, x) => a + x.length, 0);
+    if (!n) { toast("Отправлять нечего", "err"); return; }
+    if (!(await askConfirm(`Отправить ${n} ${n % 10 === 1 && n % 100 !== 11 ? "оценку" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? "оценки" : "оценок"}${st.fb ? " с отзывами" : ""} (${codes.join(", ")}) группы «${g}» в Moodle? Оценки этих студентов в заданиях заменятся.`))) return;
+    $("#mjWsRes", out).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Отправляю и проверяю…</span></div>`;
+    try {
+      const r = await api("moodle_ws_push", { course, group: g, codes, map, only, comments: st.fb ? st.comments : {}, feedback: st.fb, feedback_add: st.fb ? st.add : "", release: st.release, only_changed: false, save_comments: st.fb && st.save });
+      if (r.comments_saved) { await loadJournal(); if (S.view === "journal") renderJournal(); }
+      const bad = r.failed.length || r.not_landed.length;
+      $("#mjWsRes", out).innerHTML = `<div class="ev"><span class="w ${bad ? "medium" : "ok"}"></span><div>Отправлено: <b>${r.sent}</b>${r.checked ? `, в журнале оценок Moodle подтверждено: <b>${r.checked}</b>` : ""}.${r.comments_saved ? ` Отзывов исправлено в журнале: ${r.comments_saved}.` : ""}
+        ${r.not_landed.length ? `<small>Moodle принял, но в журнале оценок их не видно: ${r.not_landed.slice(0, 6).map(esc).join(", ")}${r.not_landed.length > 6 ? "…" : ""}. Обычно это «последовательность оценивания» без «Сразу показать студентам» или скрытый элемент оценки.</small>` : ""}
+        ${r.no_user.length ? `<small>Не нашлись в курсе Moodle: ${r.no_user.slice(0, 6).map(esc).join(", ")}${r.no_user.length > 6 ? "…" : ""} — проверьте ФИО или почту в списке группы.</small>` : ""}
+        ${r.failed.length ? `<small>Ошибки Moodle: ${r.failed.slice(0, 3).map(esc).join("; ")}</small>` : ""}</div></div>`;
+      SND.play(bad ? "error" : "done");
+      toast(`В Moodle отправлено оценок: ${r.sent}`, bad ? "err" : "ok");
+    } catch (e) { $("#mjWsRes", out).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
+  };
+  load();
+}
+
 /** Оценки Moodle ⇄ журнал группы: загрузка из Moodle, выгрузка в Moodle, настройки журнала. */
 function openMoodleJournal() {
   const j = S.journal || { groups: [], codes: [] };
@@ -4433,54 +4603,21 @@ function openMoodleJournal() {
     $("#mjWsDates", m).onclick = async () => {
       if (!pick) return;
       const g0 = await group(); if (!g0) return;
-      const x = pick();
-      let sel = new Set([g0]);
-      const drawPlan = async () => {
-        out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю сроки заданий и тестов курса…</span></div>`;
-        let r;
-        try { r = await api("moodle_ws_dates", { course: x.course, groups: [...sel], dry: true, overwrite: $("#mjDtOver", m)?.checked ?? true }); } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
-        const dt = (v) => (!v ? "—" : v.length > 10 ? fmtWhen(Math.floor(new Date(v).getTime() / 1000)) : fmtDay(v));
-        out.innerHTML = `<div class="field"><span>Группы журнала</span><div class="snd-ev">${groups.map((n) => `<label class="idea"><input type="checkbox" class="cbx" data-dtg="${esc(n)}" ${sel.has(n) ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}</div></div>
-          <label class="idea"><input type="checkbox" class="cbx" id="mjDtOver" checked><span>заменять даты, которые уже есть в журнале</span></label>
-          <label class="idea"><input type="checkbox" class="cbx" id="mjDtNew"><span>создать темы для заданий, которых нет в журнале</span></label>
-          ${r.quiz_error ? `<p class="small muted">Тесты не прочитаны: ${esc(r.quiz_error)} — ключу не хватает прав на тесты.</p>` : ""}
-          <table class="tp-table"><thead><tr><th>Группа</th><th>В Moodle</th><th>Тема журнала</th><th>Открыто</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${r.plan.map((p) => `<tr class="${p.action === "skip" ? "sc-skip" : ""}"><td>${esc(p.group)}</td><td>${esc(p.moodle)}${p.kind === "test" ? ` <span class="chip warn">тест</span>` : ""}</td><td>${p.exists ? `<b>${esc(p.code)}</b>` : `<span class="muted">${esc(p.code)} — нет в журнале</span>`}</td><td class="small">${p.old_issued && p.old_issued !== p.issued ? `<s class="muted">${esc(fmtDay(p.old_issued))}</s> → ` : ""}${esc(dt(p.issued))}</td><td class="small">${p.old_deadline && p.old_deadline !== p.deadline ? `<s class="muted">${esc(dt(p.old_deadline))}</s> → ` : ""}${esc(dt(p.deadline))}</td><td class="small">${p.action === "update" ? "обновится" : p.action === "same" ? "без изменений" : "пропущу"}</td></tr>`).join("") || `<tr><td colspan="6" class="muted small">В курсе нет заданий и тестов со сроками.</td></tr>`}</tbody></table>
-          <div class="section-actions"><button class="btn primary" id="mjDtGo">Записать сроки в журнал</button></div>`;
-        $$("[data-dtg]", out).forEach((c) => (c.onchange = () => { c.checked ? sel.add(c.dataset.dtg) : sel.delete(c.dataset.dtg); if (sel.size) drawPlan(); }));
-        $("#mjDtGo", m).onclick = async () => {
-          try {
-            const r2 = await loadJournal("moodle_ws_dates", { course: x.course, groups: [...sel], dry: false, overwrite: $("#mjDtOver", m).checked, create: $("#mjDtNew", m).checked });
-            if (S.view === "journal") renderJournal();
-            out.innerHTML = `<div class="ev"><span class="w ok"></span><div>Сроки записаны: обновлено тем ${r2.updated}${r2.created ? `, новых ${r2.created}` : ""}. Работы, сданные позже срока, получат ограничение по правилу «Сдано позже срока».</div></div>`;
-            toast("Сроки из Moodle — в журнале", "ok", { label: "Отменить", run: undoLast }); SND.play("done");
-          } catch (e) { toast(String(e), "err"); }
-        };
-      };
-      drawPlan();
+      datesPlanUi(out, "moodle_ws_dates", { course: pick().course }, groups, g0);
     };
     $("#mjWsPush", m).onclick = async () => {
       if (!pick) return;
       const g = await group(); if (!g) return;
-      const x = pick();
-      out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Сопоставляю темы журнала с заданиями Moodle…</span></div>`;
-      let plan;
-      try { plan = await api("moodle_ws_push", { course: x.course, group: g, dry: true }); } catch (e) { out.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
-      const opts = (sel) => `<option value="0">— не отправлять —</option>` + plan.assignments.map((a) => `<option value="${a.id}" ${a.id === sel ? "selected" : ""}>${esc(a.name)}</option>`).join("");
-      out.innerHTML = `<table class="tp-table"><thead><tr><th>Тема журнала</th><th>Задание Moodle</th><th>Оценок</th></tr></thead><tbody>${plan.plan.map((r) => `<tr><td>${esc(r.code)}</td><td><select class="select input sm" data-map="${esc(r.code)}">${opts(r.assign_id || 0)}</select>${r.scale ? `<small class="muted">оценивается шкалой — пропущу</small>` : ""}</td><td>${r.n}</td></tr>`).join("")}</tbody></table>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="mjWsFb" ${$("#mjFb", m).checked ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Вместе с отзывами (комментарии журнала)</b></span></label>
-        <div class="section-actions"><button class="btn primary" id="mjWsSend">Отправить</button></div><div id="mjWsRes"></div>`;
-      $("#mjWsSend", m).onclick = async () => {
-        const map = {}, codes = [];
-        out.querySelectorAll("[data-map]").forEach((el) => { if (+el.value) { map[el.dataset.map] = +el.value; codes.push(el.dataset.map); } });
-        if (!codes.length) { toast("Не выбрано ни одного задания", "err"); return; }
-        if (!(await askConfirm(`Отправить оценки ${codes.length > 1 ? `тем ${codes.join(", ")}` : `темы ${codes[0]}`} группы «${g}» в Moodle? Оценки, которые уже стоят в этих заданиях, заменятся.`))) return;
-        $("#mjWsRes", m).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Отправляю…</span></div>`;
-        try {
-          const r = await api("moodle_ws_push", { course: x.course, group: g, codes, map, feedback: $("#mjWsFb", m).checked });
-          $("#mjWsRes", m).innerHTML = `<div class="ev"><span class="w ${r.failed.length ? "medium" : "ok"}"></span><div>Отправлено оценок: <b>${r.sent}</b>.${r.no_user.length ? ` Не нашлись в курсе Moodle: ${r.no_user.slice(0, 6).map(esc).join(", ")}${r.no_user.length > 6 ? "…" : ""}.` : ""}${r.failed.length ? `<small>Ошибки: ${r.failed.slice(0, 3).map(esc).join("; ")}</small>` : ""}</div></div>`;
-          SND.play(r.failed.length ? "error" : "done");
-        } catch (e) { $("#mjWsRes", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
-      };
+      const pm = document.createElement("div");
+      pm.className = "modal-veil";
+      pm.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(1120px,100%)">
+        <div class="modal-head"><h2>Оценки группы ${esc(g)} → задания Moodle</h2></div>
+        <div class="modal-body"><div id="mpBox" class="mp-wrap"></div></div>
+        <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="mpClose">Закрыть</button></div></div>`;
+      document.body.appendChild(pm);
+      requestAnimationFrame(() => pm.classList.add("on"));
+      $("#mpClose", pm).onclick = () => { pm.classList.remove("on"); setTimeout(() => pm.remove(), 250); };
+      moodlePush($("#mpBox", pm), pick().course, g, $("#mjFb", m).checked);
     };
   }
   $("#mjImport", m).onclick = async () => {
@@ -4727,6 +4864,7 @@ VIEWS.journal = async (v) => {
       <button class="btn" id="jCal">${ICON.cal || ""}Календарь</button>
       <button class="btn" id="jMoodle" title="Загрузить оценки из Moodle в журнал или выгрузить журнал в Moodle">Moodle ⇄ журнал</button>
       <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel или с фото; создать график; выгрузить график групп">График занятий</button>
+      <button class="btn" id="jDates" title="Даты открытия и сроки сдачи заданий и тестов из Moodle — с сайта или из экспорта календаря (.ics)">Сроки из Moodle</button>
       <button class="btn" id="jAn" title="Средние, успеваемость, качество, СОУ, графики по темам и студентам, группа риска — с выгрузкой в Word, Excel и HTML">Статистика</button>
       <button class="btn" id="jGroups">Группы и направления</button>
       <button class="btn" id="jImp" title="Готовый журнал из Excel — оценки и посещаемость сразу в журнал группы">${ICON.plus}Из Excel…</button>
@@ -4739,6 +4877,7 @@ VIEWS.journal = async (v) => {
   $("#jCal").onclick = () => openCalendar();
   $("#jAn").onclick = () => openJournalStats();
   $("#jSched").onclick = () => openSchedule();
+  $("#jDates").onclick = () => openMoodleDates();
   $("#jImp").onclick = () => importJournalXlsx();
   $("#jAdd").onclick = async () => {
     // проверенные работы нескольких групп — спросить, писать ли только открытую
@@ -4793,7 +4932,7 @@ function renderJournal() {
   const head = (t) => {
     const dates = [t.issued ? `выдано ${fmtDay(t.issued)}` : "", t.deadline ? `до ${fmtDay(t.deadline)}` : ""].filter(Boolean).join(" · ");
     return `<th class="th-topic k-${t.kind} ${t.overdue ? "overdue" : ""}" data-topic="${esc(t.code)}" title="${esc([t.title || t.code, KIND_NAME[t.kind], t.subject, t.semester, t.note].filter(Boolean).join(" • "))}. Щёлкните: вид, даты, «2» несдавшим, переименовать, удалить">
-      <span class="th-code${(t.short || t.code).length > 14 ? " long" : ""}">${esc(t.short || t.code)}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
+      <span class="th-code${(t.short || t.code).length > 14 ? " long" : ""}">${esc(t.short || t.code)}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${t.no_two ? `<span class="th-kind" title="За несдачу «2» не ставится">без «2»</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
   };
   const cell = (s, t) => {
     const x = s.cells[t.code];
@@ -5087,6 +5226,7 @@ function editTopic(group, code, kindNew = "") {
       ${(g?.lessons || []).length ? `<div class="field tp-lessons" style="grid-column:1/-1"><span>По занятию — выдано на занятии, срок — до следующего</span><div class="tp-lchips">${g.lessons.map((l, i) => `<button type="button" class="chip-btn ${l.date === (t.issued_set || t.issued) ? "on" : ""}" data-les="${i}" title="${esc([l.note, (l.topics || []).join(", ")].filter(Boolean).join(" · "))}">${esc(fmtDay(l.date))}${l.note ? ` <span class="muted small">${esc(l.note)}</span>` : ""}</button>`).join("")}</div></div>` : ""}
       <label class="field"><span>Семестр</span><input class="input" id="tpSem" list="tpSems" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester || "по дате выдачи")}"><datalist id="tpSems">${(S.journal.semesters || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
       <label class="field"><span>Заметка</span><input class="input" id="tpNote" value="${esc(t.note)}" placeholder="например: защита на паре"></label>
+      ${t.kind !== "custom" ? `<label class="idea" style="grid-column:1/-1" title="Необязательная работа: в выгрузке «несданные — это 2» и в тепловой карте с двойками клетка остаётся пустой"><input type="checkbox" class="cbx" id="tpNoTwo" ${t.no_two ? "checked" : ""}><span>Не ставить «2» за несдачу этой темы (необязательная работа)</span></label>` : ""}
       <label class="field"><span>Короткое имя в шапке журнала</span><input class="input" id="tpShort" value="${esc(t.short_set || "")}" placeholder="${esc(t.short || "как шифр")}" maxlength="24"></label>
     </div>
     ${t.moodle ? `<p class="small muted">В Moodle: «${esc(t.moodle)}»${t.mscale ? `, шкала ${esc(t.mscale)}` : ""} — под этим именем оценки уходят обратно в Moodle.</p>` : ""}
@@ -5103,7 +5243,7 @@ function editTopic(group, code, kindNew = "") {
     $$("[data-les]").forEach((x) => x.classList.toggle("on", x === b));
   }));
   $("#tpKind").onchange = () => ($(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value));
-  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim() });
+  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim(), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}) });
   $("#tpSave").onclick = async () => {
     const to = $("#tpCode").value.trim();
     if (!to) { toast("Укажите название", "err"); return; }
@@ -5151,17 +5291,18 @@ async function editTopics(group) {
   const semOpts = semesterChoices((full.semesters || []));
   let avgs = (g.averages || []).map((a) => ({ name: a.name, codes: [...a.codes] }));
   openDrawer(`<h2>Темы группы ${esc(group)}</h2>
-    <p class="small muted" style="margin-top:0">Вид определяет, куда идёт оценка: «работа» — в средний по работам, «тест» — в средний по тестам, «свой столбец» — никуда (пропуски, посещения). Тесты узнаются по названию сами («Тестирование по разделу», «Итоговый тест»). Семестр — по дате выдачи (сентябрь–январь — 1-й, февраль–август — 2-й) или какой выберете: по нему журнал фильтруется, средние считаются отдельно за каждый семестр, а выгрузка делится по семестрам. Показаны все темы группы.</p>
+    <p class="small muted" style="margin-top:0">Вид определяет, куда идёт оценка: «работа» — в средний по работам, «тест» — в средний по тестам, «итоговая» — отдельно (итоговый тест, зачёт, экзамен), «свой столбец» — никуда (пропуски, посещения). «Без „2“» — необязательная работа: за её несдачу двойка не ставится ни в выгрузке «несданные — это 2», ни в тепловой карте с двойками. Тесты узнаются по названию сами («Тестирование по разделу», «Итоговый тест»). Семестр — по дате выдачи (сентябрь–январь — 1-й, февраль–август — 2-й) или какой выберете: по нему журнал фильтруется, средние считаются отдельно за каждый семестр, а выгрузка делится по семестрам. Показаны все темы группы.</p>
     <div class="section-actions tp-bulk"><label class="idea"><input type="checkbox" class="cbx" id="tpAll"><span>все</span></label>
       <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
       <button class="btn sm" id="tpBulkGo">Назначить семестр</button>${S.journal.groups.length > 1 ? `<button class="btn sm" id="tpBulkMove" title="Скопировать отмеченные темы в другие группы или перенести с оценками">В другую группу…</button>` : ""}<button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
-    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th></th></tr></thead><tbody>
+    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th></th></tr></thead><tbody>
     ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="exam" ${t.kind_set === "exam" ? "selected" : ""}>итоговая</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
       <td><input class="input sm" data-ts="${esc(t.code)}" list="tpSubjs2" value="${esc(t.subject)}" placeholder="—"></td>
       <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}" style="min-width:150px"></td>
       <td class="small">${esc(fmtDay(t.issued) || "—")}</td>
-      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="7" class="muted small">Тем пока нет.</td></tr>`}
+      <td style="text-align:center">${t.kind !== "custom" ? `<input type="checkbox" class="cbx" data-tn2="${esc(t.code)}" ${t.no_two ? "checked" : ""} title="Не ставить «2» за несдачу">` : ""}</td>
+      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small">Тем пока нет.</td></tr>`}
     </tbody></table><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist><datalist id="tpSems2">${semOpts.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
     <div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="tpsSave">Сохранить виды, предметы и семестры</button><button class="btn sm ghost" id="tpsNew">${ICON.plus}Новая тема</button>${topics.length ? `<span style="flex:1"></span><button class="btn sm ghost danger" id="tpsDelAll" title="Убрать все темы и их оценки. Группа, список студентов, варианты и пары остаются">${ICON.trash}Удалить все темы</button>` : ""}</div>
     <h3 class="sec">Свои средние</h3>
@@ -5190,8 +5331,9 @@ async function editTopics(group) {
       const kind = $(`[data-tk="${CSS.escape(t.code)}"]`).value, subject = $(`[data-ts="${CSS.escape(t.code)}"]`).value.trim();
       const sem = $(`[data-tsem="${CSS.escape(t.code)}"]`).value.trim();
       if (sem !== (t.semester_set || "")) sems[t.code] = sem;
-      if (kind === (t.kind_set || "") && subject === (t.subject || "")) continue;
-      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit } });
+      const n2 = $(`[data-tn2="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_two;
+      if (kind === (t.kind_set || "") && subject === (t.subject || "") && n2 === !!t.no_two) continue;
+      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit, no_two: n2 } });
     }
     if (Object.keys(sems).length) await api("journal_semesters", { group, set: sems });
     await loadJournal(); closeDrawer(); renderJournal(); toast("Сохранено");
@@ -6041,7 +6183,7 @@ function animateCharts(root) {
   items.forEach((x) => io.observe(x));
   nums.forEach((x) => io.observe(x));
 }
-const JS_SECTIONS = [["insights", "Выводы"], ["topics_t", "Таблица по темам"], ["risk", "Группа риска"], ["students_t", "Таблица по студентам"], ["heat", "Тепловая карта"], ["groups_t", "Таблица по группам"], ["how", "Как считается"]];
+const JS_SECTIONS = [["insights", "Выводы"], ["topics_t", "Таблица по темам"], ["risk", "Группа риска"], ["students_t", "Таблица по студентам"], ["heat", "Тепловая карта"], ["heat2", "Тепловая карта с «2» за несданные"], ["groups_t", "Таблица по группам"], ["how", "Как считается"]];
 
 /** Статистика журнала: показатели, графики на выбор, выводы, таблицы и выгрузка (Word с графиками, Excel, HTML, картинки). */
 async function openJournalStats() {
@@ -6233,6 +6375,11 @@ async function openJournalStats() {
     const shown = charts.filter((c) => show.has(c.id));
     const small = shown.filter((c) => ["dist", "kinds", "exam", "dist_kind", "groups", "groups_kinds", "debts"].includes(c.id) && !(c.id === "debts" && per.length > 8));
     const big = shown.filter((c) => !small.includes(c));
+    // «2» за несданные: выданная и просроченная тема без оценки, кроме тем «без „2“»
+    const two = (x, t) => { const v = x.s.cells?.[t.code]?.grade; if (v != null) return [v, false]; const has = (x.s.g.topics || []).some((y) => y.code === t.code); return has && t.due && !t.no_two ? [2, true] : [null, false]; };
+    const avg2 = (x) => { const v = topics.map((t) => two(x, t)[0]).filter((q) => q != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+    const noTwo = topics.filter((t) => t.no_two);
+    const heat2 = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}${t.no_two ? " — без «2» за несдачу" : ""}">${esc(t.code)}${t.no_two ? " ◦" : ""}</th>`).join("")}<th>Средний</th><th>Было</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const [v, auto] = two(x, t); return `<td class="${v != null ? `h${gradeTone(v)}` : ""} ${auto ? "h-auto" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v == null ? (t.no_two ? "не сдано, «2» не ставится" : "нет") : auto ? "не сдано — «2»" : v}`)}">${v != null ? String(v).replace(".", ",") : ""}</td>`; }).join("")}<td><b>${fmtNum(avg2(x))}</b></td><td class="muted">${fmtNum(x.avg)}</td></tr>`).join("")}</tbody></table></div>`;
     const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
     const ins = insights();
     const vAll = stud.reduce((a, x) => a + x.viol, 0);
@@ -6255,6 +6402,7 @@ async function openJournalStats() {
       <table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th>${st.kind === "all" ? "<th>Работы</th><th>Тесты</th>" : ""}<th>Медиана</th><th>СОУ</th><th>Оценок</th><th>5 / 4 / 3 / 2</th><th>Долги</th><th>ИИ / списано</th>${attAvg != null ? "<th>Посещ.</th>" : ""}<th>Динамика</th>${calcs.map((c) => `<th>${esc(c.name)}</th>`).join("")}</tr></thead><tbody>
         ${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b>${fmtNum(x.avg)}</b></td>${st.kind === "all" ? `<td>${fmtNum(x.avgW)}</td><td>${fmtNum(x.avgT)}</td>` : ""}<td>${fmtNum(x.med)}</td><td>${fmtP(x.sou)}</td><td>${x.n}</td><td class="nowrap">${x.d[5]} / ${x.d[4]} / ${x.d[3]} / ${x.d[2]}</td><td>${x.debts || ""}</td><td class="nowrap">${x.viol ? `${x.ai} / ${x.copy}` : ""}</td>${attAvg != null ? `<td>${x.att == null ? "—" : `${Math.round(x.att)} %`}</td>` : ""}<td>${trendTxt(x.trend)}</td>${calcs.map((c) => `<td>${calcCell(x.s.calc?.[c.name], c)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : ""}
       ${secs.has("heat") ? `<h3 class="sec">Тепловая карта оценок <span class="muted small">— «*» нарушение, «—» долг</span></h3>${heat}` : ""}
+      ${secs.has("heat2") ? `<h3 class="sec">С «2» за несданные <span class="muted small">— у выданных и просроченных тем без оценки «2» (штриховка); «Средний» пересчитан, «Было» — без двоек${noTwo.length ? `. Без «2» за несдачу (◦): ${noTwo.map((t) => esc(t.code)).join(", ")}` : ""}</span></h3>${heat2}` : ""}
       ${secs.has("groups_t") && byGroup.length > 1 && model.groups.length > 1 ? `<h3 class="sec">По группам</h3><table class="hist-table an-table"><thead><tr><th>Группа</th><th>Студентов</th><th>Оценок</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th></tr></thead><tbody>${byGroup.map((x) => `<tr><td><b>${esc(x.g.name)}</b></td><td>${x.students}</td><td>${x.n}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.w)}</td><td>${fmtNum(x.tst)}</td><td>${fmtNum(x.med)}</td><td>${fmtP(x.pass)}</td><td>${fmtP(x.quality)}</td><td>${fmtP(x.sou)}</td></tr>`).join("")}</tbody></table>` : ""}
       ${secs.has("how") ? `<h3 class="sec">Как считается</h3><dl class="js-how">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>` : ""}`;
     const ms = $("#jsMetric", m); if (ms) { ms.value = st.metric; ms.onchange = (e) => { st.metric = e.target.value; draw(); }; }
@@ -6301,6 +6449,10 @@ async function openJournalStats() {
       topics: { heads: ["Тема", "Вид", "Выдано", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ", "«5»", "«4»", "«3»", "«2»", "Сдали", "Из", "Долги", "ИИ", "Списано"], rows: per.map((x) => [x.t.code, x.t.kind === "test" ? "тест" : "работа", fmtDay(x.t.issued), f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou), x.d[5], x.d[4], x.d[3], x.d[2], x.n, x.of, x.due, x.ai, x.copy].map(String)) },
       students: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", ...(both ? ["Работы", "Тесты"] : []), "Медиана", "СОУ", "Оценок", "«5»", "«4»", "«3»", "«2»", "Долги", "ИИ", "Списано", ...(model.attAvg != null ? ["Посещаемость"] : []), "Динамика", ...calcs.map((c) => c.name)], rows: stud.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), ...(both ? [f(x.avgW), f(x.avgT)] : []), f(x.med), p(x.sou), x.n, x.d[5], x.d[4], x.d[3], x.d[2], x.debts, x.ai, x.copy, ...(model.attAvg != null ? [p(x.att)] : []), x.trend == null ? "" : (x.trend > 0 ? "+" : "") + f(x.trend), ...calcs.map((c) => { const v = x.s.calc?.[c.name]; return v == null ? "" : String(c.digits < 0 ? Math.round(v) : v.toFixed(Math.max(0, c.digits))).replace(".", ","); })].map(String)) },
       risk: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Долги", "ИИ", "Списано", "Почему в списке"], rows: risk.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), x.debts, x.ai, x.copy, riskWhy(x)].map(String)) },
+      heat2: (() => {
+        const two = (x, t) => { const v = x.s.cells?.[t.code]?.grade; if (v != null) return v; const has = (x.s.g.topics || []).some((y) => y.code === t.code); return has && t.due && !t.no_two ? 2 : null; };
+        return { heads: ["Студент", ...topics.map((t) => t.code + (t.no_two ? " (без «2»)" : "")), "Средний"], rows: stud.map((x) => { const vs = topics.map((t) => two(x, t)); const g = vs.filter((v) => v != null); return [x.s.name, ...vs.map((v) => (v == null ? "" : String(v).replace(".", ","))), g.length ? f(g.reduce((a, b) => a + b, 0) / g.length) : ""]; }) };
+      })(),
       heat: { heads: ["Студент", ...topics.map((t) => t.code), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
       groups: byGroup.length > 1 && g2 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Работы", "Тесты", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.w), f(x.tst), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
     };
@@ -6321,6 +6473,7 @@ async function openJournalStats() {
       { name: "По студентам", title, ...t.students, widths: [34] },
       { name: "Группа риска", title, ...t.risk, widths: [34] },
       { name: "Оценки", title, ...t.heat, fills: heatFills(t), widths: [34] },
+      ...(secs.has("heat2") ? [{ name: "С «2» за несданные", title: `${title}. У выданных и просроченных тем без оценки — «2»`, ...t.heat2, fills: heatFills({ heat: t.heat2 }), widths: [34] }] : []),
       ...(t.groups ? [{ name: "По группам", title, ...t.groups }] : []),
     ];
     await withProgress("Сохраняю статистику в Excel", async () => api("stats_export", { format: "xlsx", path, sheets }), path);
@@ -6347,6 +6500,7 @@ async function openJournalStats() {
         ...(model.heldLs.length && (show.has("att_lessons") || show.has("att_students") || show.has("att_vs_grade")) ? [{ type: "heading", text: "Посещаемость" }, ...img("att_lessons"), ...img("att_students"), ...img("att_vs_grade")] : []),
         ...(secs.has("risk") ? [{ type: "heading", text: "Группа риска" }, ...(t.risk.rows.length ? [{ type: "table", ...t.risk }] : [{ type: "para", text: "Никого." }])] : []),
         ...(secs.has("heat") ? [{ type: "break" }, { type: "heading", text: "Оценки (тепловая карта)" }, { type: "table", ...t.heat, fills: heatFills(t) }] : []),
+        ...(secs.has("heat2") ? [{ type: "heading", text: "С «2» за несданные" }, { type: "para", text: "У выданных и просроченных тем без оценки — «2», средний пересчитан. Темы с пометкой «без „2“» — необязательные, двойка за их несдачу не ставится." }, { type: "table", ...t.heat2, fills: heatFills({ heat: t.heat2 }) }] : []),
         ...(t.groups && secs.has("groups_t") ? [{ type: "heading", text: "По группам" }, { type: "table", ...t.groups }] : []),
         ...(secs.has("how") ? [{ type: "heading", text: "Как считается" }, ...JS_HOW.map(([a, b]) => ({ type: "para", text: `${a} — ${b}` }))] : []),
       ];
@@ -6398,6 +6552,7 @@ function statsHtml(model, t, charts, ins, secs, scope) {
     sec("att", "Посещаемость", byId(["att_lessons", "att_students", "att_vs_grade"]).map(fig).join("")),
     secs.has("risk") ? sec("risk", "Группа риска", t.risk.rows.length ? tbl(t.risk) : `<p class="muted reveal">Никого — все сдают и учатся на «3» и выше.</p>`, "Средний ниже «3», два долга и больше или нарушения — с причиной.") : "",
     secs.has("heat") ? sec("heat", "Оценки по темам", tbl(t.heat, true), "Цветом — оценка, «*» — нарушение (ИИ или списывание).") : "",
+    secs.has("heat2") ? sec("heat2", "С «2» за несданные", tbl(t.heat2, true), "У выданных и просроченных тем без оценки — «2», средний пересчитан. Темы «без „2“» — необязательные, за их несдачу двойка не ставится.") : "",
     t.groups && secs.has("groups_t") ? sec("groups", "По группам", tbl(t.groups)) : "",
     secs.has("how") ? sec("how", "Как считается", `<dl class="how reveal">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>`) : "",
   ].join("");
@@ -6923,12 +7078,12 @@ async function importJournalXlsx() {
   if (!picked[0]) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
-  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {} };
+  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, dates: null };
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
     { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
   $("#jiNo", el).onclick = md.close;
-  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks });
+  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, only_codes: st.codes, only_dates: st.dates });
   const draw = async () => {
     $("#jiBody", el).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю таблицы…</span></div>`;
     let r;
@@ -6943,6 +7098,8 @@ async function importJournalXlsx() {
         <div><b>${tot("students")}</b><span>студентов</span></div><div><b>${tot("grades_new")}</b><span>новых оценок</span></div><div><b>${tot("changed")}</b><span>изменится</span></div><div><b>${tot("same")}</b><span>без изменений</span></div>
         <div><b>${tot("topics_new")}</b><span>новых тем</span></div><div><b>${tot("lessons")}</b><span>занятий</span></div><div><b>${tot("marks")}</b><span>отметок</span></div>
       </div>
+      ${st.grades && r.codes?.length ? `<div class="field ji-pick"><span>Темы <button type="button" class="btn sm ghost" data-jall="codes">все</button><button type="button" class="btn sm ghost" data-jnone="codes">ни одной</button></span><div class="ji-chips">${r.codes.map((c) => `<label class="idea"><input type="checkbox" class="cbx" data-jc2="${esc(c.code)}" ${!st.codes || st.codes.includes(c.code) ? "checked" : ""}><span><b>${esc(c.code)}</b> <span class="muted small">${c.n} оц.${c.new ? ", новая" : ""}${c.kind === "exam" ? ", итоговая" : c.kind === "test" ? ", тест" : ""}</span></span></label>`).join("")}</div></div>` : ""}
+      ${st.att && r.dates?.length ? `<div class="field ji-pick"><span>Даты посещаемости <button type="button" class="btn sm ghost" data-jall="dates">все</button><button type="button" class="btn sm ghost" data-jnone="dates">ни одной</button></span><div class="ji-chips">${r.dates.map((d) => `<label class="idea"><input type="checkbox" class="cbx" data-jd2="${esc(d.date)}" ${!st.dates || st.dates.includes(d.date) ? "checked" : ""}><span><b>${esc(fmtDay(d.date))}</b>${d.note ? ` (${esc(d.note)})` : ""} <span class="muted small">${d.n} отм.</span></span></label>`).join("")}</div></div>` : ""}
       ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
         <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
       ${r.unknown.length ? `<div class="ev"><span class="w medium"></span><div><b>Нет в списке группы (${r.unknown.length}):</b> ${r.unknown.slice(0, 12).map(esc).join(", ")}${r.unknown.length > 12 ? "…" : ""}. Их оценки не загрузятся — или отметьте «добавить в список».</div></div>` : ""}
@@ -6955,6 +7112,11 @@ async function importJournalXlsx() {
     $("#jiOver", el).onchange = (e) => { st.over = e.target.checked; draw(); };
     $("#jiAdd", el).onchange = (e) => { st.add = e.target.checked; draw(); };
     $$("[data-jmark]", el).forEach((x) => (x.onchange = () => { st.marks[x.dataset.jmark] = x.value; draw(); }));
+    const allC = r.codes.map((c) => c.code), allD = r.dates.map((d) => d.date);
+    $$("[data-jc2]", el).forEach((x) => (x.onchange = () => { st.codes = $$("[data-jc2]", el).filter((c) => c.checked).map((c) => c.dataset.jc2); if (st.codes.length === allC.length) st.codes = null; draw(); }));
+    $$("[data-jd2]", el).forEach((x) => (x.onchange = () => { st.dates = $$("[data-jd2]", el).filter((c) => c.checked).map((c) => c.dataset.jd2); if (st.dates.length === allD.length) st.dates = null; draw(); }));
+    $$("[data-jall]", el).forEach((b) => (b.onclick = () => { st[b.dataset.jall] = null; draw(); }));
+    $$("[data-jnone]", el).forEach((b) => (b.onclick = () => { st[b.dataset.jnone] = []; draw(); }));
   };
   $("#jiOk", el).onclick = async () => {
     try {
