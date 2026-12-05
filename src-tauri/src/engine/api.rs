@@ -32,6 +32,8 @@ pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String,
 /// Команды, которые меняют то, что сейчас проверяется. Во время проверки они запрещены.
 const LOCKED_WHILE_RUNNING: &[&str] = &[
     "add_paths",
+    "doc_save",
+    "doc_restore",
     "remove",
     "clear",
     "set_doc_kind",
@@ -4172,6 +4174,60 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(Json::obj().with("encrypted", n))
         }
 
+        "doc_view" => {
+            // документ для просмотра и правки в приложении
+            let path = p.get("path").str_or("");
+            let bytes = super::vault::read(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
+            let mut m = super::docview::model(&path, &bytes)?;
+            let kind = super::docview::kind_of(&path);
+            let ro = std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(true);
+            m.set("name", super::core::file_name(&path));
+            m.set("path", path.as_str());
+            m.set("size", bytes.len());
+            m.set("editable", matches!(kind, "docx" | "xlsx" | "pptx" | "pdf" | "csv" | "code" | "html") && !ro);
+            let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+            m.set("work", ws.works.iter().any(|w| w.path == path));
+            m.set("task", ws.tasks.iter().any(|t| t.path == path));
+            Ok(m)
+        }
+        "doc_save" => {
+            // правки из окна просмотра → файл (или «Сохранить как»); исходник — в резервную копию
+            let path = p.get("path").str_or("");
+            let out = p.get("out").str_or("");
+            let bytes = super::vault::read(&path).map_err(|e| e.to_string())?;
+            // PDF правится в интерфейсе (pdf-lib) и приходит готовым файлом
+            let given = p.get("b64").str_or("");
+            let new = if !given.is_empty() {
+                let b = b64_decode(&given);
+                if b.len() < 8 || &b[..5] != b"%PDF-" {
+                    return Err("Файл после правки повреждён — сохранение отменено".into());
+                }
+                b
+            } else {
+                super::docview::save(&path, &bytes, p.get("edits"))?
+            };
+            if !out.is_empty() {
+                std::fs::write(&out, &new).map_err(|e| format!("Не удалось сохранить «{}»: {}", super::core::file_name(&out), e))?;
+                return Ok(Json::obj().with("path", out.as_str()).with("refreshed", 0));
+            }
+            let dir = core.data_dir.join("backups").join("docs");
+            let _ = std::fs::create_dir_all(&dir);
+            let backup = dir.join(format!("{}_{}", super::core::now_s(), super::core::file_name(&path)));
+            super::vault::write(&backup, &bytes).map_err(|e| e.to_string())?;
+            write_like(&path, &new).map_err(|e| format!("Не удалось записать «{}»: {}. Файл открыт в другой программе? Закройте его или сохраните копию.", super::core::file_name(&path), e))?;
+            let n = core.refresh_file(&path);
+            core.log(&format!("Документ изменён в приложении: {}", super::core::file_name(&path)));
+            Ok(Json::obj().with("path", path.as_str()).with("backup", backup.to_string_lossy().to_string()).with("refreshed", n))
+        }
+        "doc_restore" => {
+            let path = p.get("path").str_or("");
+            let backup = p.get("backup").str_or("");
+            let b = super::vault::read(&backup).map_err(|e| e.to_string())?;
+            write_like(&path, &b).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&backup);
+            core.refresh_file(&path);
+            Ok(Json::obj().with("ok", true))
+        }
         "open_path" => {
             let path = p.get("path").str_or("");
             let select = p.get("select").bool_or(false);
@@ -4182,6 +4238,17 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         _ => Err(format!("неизвестная команда: {}", method)),
+    }
+}
+
+/// Записать файл так же, как он лежал: зашифрованный (папка данных) — зашифрованным,
+/// обычный (работа студента в своей папке) — как есть.
+fn write_like(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let sealed = std::fs::read(path).map(|b| super::vault::is_sealed(&b)).unwrap_or(false);
+    if sealed {
+        super::vault::write(path, data)
+    } else {
+        std::fs::write(path, data)
     }
 }
 

@@ -9,6 +9,7 @@ pub mod assign;
 pub mod core;
 pub mod detect;
 pub mod docx;
+pub mod docview;
 pub mod extras;
 pub mod grader;
 pub mod history;

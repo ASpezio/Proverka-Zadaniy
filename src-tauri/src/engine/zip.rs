@@ -231,6 +231,7 @@ pub struct ZipEntry {
     csize: usize,
     usize_: usize,
     local_off: usize,
+    crc: u32,
     /// время изменения файла в архиве (секунды от 1970, по часам архиватора)
     pub mtime: u64,
 }
@@ -348,7 +349,8 @@ impl<'a> ZipArchive<'a> {
                 let extra = &data[(p + 46 + nlen).min(data.len())..(p + 46 + nlen + elen).min(data.len())];
                 let name = decode_name(raw, flags, extra);
                 let mtime = dos_time(u16le(data, p + 12), u16le(data, p + 14));
-                entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: off, mtime });
+                let crc = u32le(data, p + 16) as u32;
+                entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: off, crc, mtime });
                 p += 46 + nlen + elen + clen;
             }
         }
@@ -369,7 +371,8 @@ impl<'a> ZipArchive<'a> {
                 let extra = &data[(p + 30 + nlen).min(data.len())..(p + 30 + nlen + elen).min(data.len())];
                 let name = decode_name(raw, flags, extra);
                 let mtime = dos_time(u16le(data, p + 10), u16le(data, p + 12));
-                entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: p, mtime });
+                let crc = u32le(data, p + 14) as u32;
+                entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: p, crc, mtime });
                 p += 30 + nlen + elen + csize;
             }
         }
@@ -401,6 +404,24 @@ impl<'a> ZipArchive<'a> {
             8 => inflate(raw, e.usize_).ok(),
             _ => None,
         }
+    }
+
+    /// Сжатые данные части как есть — для переупаковки без пересжатия:
+    /// (метод, CRC, размер без сжатия, данные).
+    pub fn raw(&self, name: &str) -> Option<(u16, u32, usize, &'a [u8])> {
+        let e = self.entries.iter().find(|e| e.name == name)?;
+        let d = self.data;
+        let p = e.local_off;
+        if p + 30 > d.len() || &d[p..p + 4] != b"PK\x03\x04" || u16le(d, p + 6) & 8 != 0 && e.crc == 0 {
+            return None;
+        }
+        let nlen = u16le(d, p + 26);
+        let elen = u16le(d, p + 28);
+        let st = p + 30 + nlen + elen;
+        if st + e.csize > d.len() {
+            return None;
+        }
+        Some((e.method, e.crc, e.usize_, &d[st..st + e.csize]))
     }
 
     pub fn read_string(&self, name: &str) -> Option<String> {
@@ -446,19 +467,35 @@ impl ZipWriter {
         ZipWriter { buf: Vec::new(), central: Vec::new(), count: 0 }
     }
     pub fn add(&mut self, name: &str, data: &[u8]) {
-        let crc = crc32(data);
+        self.add_entry(name, 0, crc32(data), data.len(), data);
+    }
+    /// Часть, сжатая DEFLATE (меньше файл: docx/xlsx после правки в приложении).
+    pub fn add_deflate(&mut self, name: &str, data: &[u8]) {
+        let packed = deflate(data);
+        if packed.len() < data.len() {
+            self.add_entry(name, 8, crc32(data), data.len(), &packed);
+        } else {
+            self.add(name, data);
+        }
+    }
+    /// Уже сжатые данные из другого архива (`ZipArchive::raw`).
+    pub fn add_raw(&mut self, name: &str, method: u16, crc: u32, usize_: usize, raw: &[u8]) {
+        self.add_entry(name, method, crc, usize_, raw);
+    }
+    fn add_entry(&mut self, name: &str, method: u16, crc: u32, usize_: usize, data: &[u8]) {
         let off = self.buf.len() as u32;
         let nb = name.as_bytes();
-        let size = data.len() as u32;
+        let csize = data.len() as u32;
+        let size = usize_ as u32;
         // локальный заголовок; флаг 0x0800 = имена в UTF-8
         self.buf.extend_from_slice(b"PK\x03\x04");
         self.buf.extend_from_slice(&20u16.to_le_bytes());
         self.buf.extend_from_slice(&0x0800u16.to_le_bytes());
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+        self.buf.extend_from_slice(&method.to_le_bytes());
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // time
         self.buf.extend_from_slice(&0x5A21u16.to_le_bytes()); // date (2025-01-01)
         self.buf.extend_from_slice(&crc.to_le_bytes());
-        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf.extend_from_slice(&csize.to_le_bytes());
         self.buf.extend_from_slice(&size.to_le_bytes());
         self.buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(&0u16.to_le_bytes());
@@ -470,11 +507,11 @@ impl ZipWriter {
         c.extend_from_slice(&20u16.to_le_bytes());
         c.extend_from_slice(&20u16.to_le_bytes());
         c.extend_from_slice(&0x0800u16.to_le_bytes());
-        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend_from_slice(&method.to_le_bytes());
         c.extend_from_slice(&0u16.to_le_bytes());
         c.extend_from_slice(&0x5A21u16.to_le_bytes());
         c.extend_from_slice(&crc.to_le_bytes());
-        c.extend_from_slice(&size.to_le_bytes());
+        c.extend_from_slice(&csize.to_le_bytes());
         c.extend_from_slice(&size.to_le_bytes());
         c.extend_from_slice(&(nb.len() as u16).to_le_bytes());
         c.extend_from_slice(&0u16.to_le_bytes());
@@ -502,6 +539,139 @@ impl ZipWriter {
         self.buf.extend_from_slice(&cd_off.to_le_bytes());
         self.buf.extend_from_slice(&0u16.to_le_bytes());
         self.buf
+    }
+}
+
+/// DEFLATE одним блоком с фиксированными кодами Хаффмана и поиском повторов (LZ77,
+/// окно 32 КБ). Сжимает XML офисных файлов в 4–8 раз — для переупаковки после правки.
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    struct Bits {
+        out: Vec<u8>,
+        acc: u64,
+        n: u32,
+    }
+    impl Bits {
+        fn put(&mut self, v: u32, len: u32) {
+            self.acc |= (v as u64) << self.n;
+            self.n += len;
+            while self.n >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.n -= 8;
+            }
+        }
+        /// код Хаффмана — старшим битом вперёд
+        fn code(&mut self, code: u32, len: u32) {
+            let mut r = 0;
+            for i in 0..len {
+                r |= ((code >> i) & 1) << (len - 1 - i);
+            }
+            self.put(r, len);
+        }
+        fn lit(&mut self, v: u32) {
+            match v {
+                0..=143 => self.code(0x30 + v, 8),
+                144..=255 => self.code(0x190 + v - 144, 9),
+                256..=279 => self.code(v - 256, 7),
+                _ => self.code(0xC0 + v - 280, 8),
+            }
+        }
+    }
+    const LBASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const LEXT: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    const WIN: usize = 32768;
+    const HBITS: u32 = 15;
+    let mut b = Bits { out: Vec::with_capacity(data.len() / 3 + 16), acc: 0, n: 0 };
+    b.put(1, 1); // последний блок
+    b.put(1, 2); // фиксированные коды
+    let mut head = vec![usize::MAX; 1 << HBITS];
+    let mut prev = vec![usize::MAX; WIN];
+    let hash = |i: usize| -> usize { ((data[i] as u32) << 10 ^ (data[i + 1] as u32) << 5 ^ data[i + 2] as u32).wrapping_mul(2654435761) as usize >> (32 - HBITS) & ((1 << HBITS) - 1) };
+    let n = data.len();
+    let mut i = 0;
+    let insert = |i: usize, head: &mut Vec<usize>, prev: &mut Vec<usize>| {
+        if i + 2 < n {
+            let h = hash(i);
+            prev[i % WIN] = head[h];
+            head[h] = i;
+        }
+    };
+    while i < n {
+        let (mut best_len, mut best_d) = (0usize, 0usize);
+        if i + 2 < n {
+            let mut cand = head[hash(i)];
+            let mut chain = 48;
+            let maxlen = (n - i).min(258);
+            while cand != usize::MAX && chain > 0 && i - cand <= WIN - 1 && cand < i {
+                if data[cand + best_len.min(maxlen - 1)] == data[i + best_len.min(maxlen - 1)] {
+                    let mut l = 0;
+                    while l < maxlen && data[cand + l] == data[i + l] {
+                        l += 1;
+                    }
+                    if l > best_len {
+                        best_len = l;
+                        best_d = i - cand;
+                        if l == maxlen {
+                            break;
+                        }
+                    }
+                }
+                let nx = prev[cand % WIN];
+                if nx == usize::MAX || nx >= cand {
+                    break;
+                }
+                cand = nx;
+                chain -= 1;
+            }
+        }
+        if best_len >= 3 {
+            let li = LBASE.iter().rposition(|&x| x as usize <= best_len).unwrap();
+            b.lit(257 + li as u32);
+            if LEXT[li] > 0 {
+                b.put(best_len as u32 - LBASE[li], LEXT[li]);
+            }
+            let di = DBASE.iter().rposition(|&x| x as usize <= best_d).unwrap();
+            b.code(di as u32, 5);
+            if DEXT[di] > 0 {
+                b.put(best_d as u32 - DBASE[di], DEXT[di]);
+            }
+            for k in 0..best_len {
+                insert(i + k, &mut head, &mut prev);
+            }
+            i += best_len;
+        } else {
+            b.lit(data[i] as u32);
+            insert(i, &mut head, &mut prev);
+            i += 1;
+        }
+    }
+    b.lit(256);
+    if b.n > 0 {
+        b.out.push(b.acc as u8);
+    }
+    b.out
+}
+
+#[cfg(test)]
+mod deflate_tests {
+    #[test]
+    fn roundtrip() {
+        let mut t = String::new();
+        for i in 0..3000 {
+            t.push_str(&format!("<w:p><w:r><w:t>Строка {} — Громобоев Тихон, вариант {}</w:t></w:r></w:p>", i, i % 7));
+        }
+        let mut samples: Vec<Vec<u8>> = vec![t.into_bytes(), vec![], b"a".to_vec(), b"abcabcabcabcabcabcabcabcabc".to_vec(), vec![0u8; 100000]];
+        let mut x: u32 = 12345;
+        samples.push((0..70000).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16) as u8 }).collect());
+        for s in samples {
+            let d = super::deflate(&s);
+            let back = super::inflate(&d, s.len()).unwrap();
+            assert_eq!(back, s);
+        }
+        let xml = "<a>текст</a>".repeat(5000);
+        assert!(super::deflate(xml.as_bytes()).len() * 10 < xml.len());
     }
 }
 

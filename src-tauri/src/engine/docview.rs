@@ -1,0 +1,2175 @@
+//! Просмотр и правка документов прямо в приложении: Word (docx), Excel (xlsx),
+//! PowerPoint (pptx). Документ превращается в модель для интерфейса (абзацы с
+//! оформлением, таблицы, картинки; листы с ячейками; слайды с фигурами), а правки
+//! вписываются обратно в исходный XML точечно: меняются только исправленные абзацы
+//! и ячейки, всё остальное (стили, колонтитулы, скрытый текст, макросы) остаётся
+//! байт в байт.
+
+use super::docx::{decode_entities, xml_iter, Tag, Tok};
+use super::json::Json;
+use super::office::{ln, rels, resolve};
+use super::zip::{ZipArchive, ZipWriter};
+use std::collections::HashMap;
+
+// ------------------------------------------------------------------ мини-DOM с позициями
+
+#[derive(Clone, Debug)]
+pub struct El {
+    pub name: String,
+    pub attrs: String,
+    /// байтовые границы элемента в исходном XML: от «<» до «>» закрывающего тега
+    pub start: usize,
+    pub end: usize,
+    /// конец открывающего тега (позиция после «>»)
+    pub open_end: usize,
+    pub self_closing: bool,
+    pub kids: Vec<Node>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Node {
+    El(El),
+    Text(String),
+}
+
+pub fn tree(xml: &str) -> El {
+    let base = xml.as_ptr() as usize;
+    let mut stack: Vec<El> = vec![El { name: String::new(), attrs: String::new(), start: 0, end: xml.len(), open_end: 0, self_closing: false, kids: vec![] }];
+    for tok in xml_iter(xml) {
+        match tok {
+            Tok::Text(t) => {
+                if let Some(top) = stack.last_mut() {
+                    top.kids.push(Node::Text(decode_entities(t)));
+                }
+            }
+            Tok::Tag(t) => {
+                let name_off = t.name.as_ptr() as usize - base;
+                let raw_end = t.raw.as_ptr() as usize - base + t.raw.len();
+                let gt = xml[raw_end..].find('>').map(|x| raw_end + x + 1).unwrap_or(xml.len());
+                if t.closing {
+                    if stack.iter().skip(1).any(|e| e.name == t.name) {
+                        loop {
+                            let mut e = stack.pop().unwrap();
+                            e.end = gt;
+                            let done = e.name == t.name;
+                            stack.last_mut().unwrap().kids.push(Node::El(e));
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let e = El { name: t.name.to_string(), attrs: t.raw.to_string(), start: name_off - 1, end: gt, open_end: gt, self_closing: t.self_closing, kids: vec![] };
+                    if t.self_closing {
+                        stack.last_mut().unwrap().kids.push(Node::El(e));
+                    } else {
+                        stack.push(e);
+                    }
+                }
+            }
+        }
+    }
+    while stack.len() > 1 {
+        let mut e = stack.pop().unwrap();
+        e.end = xml.len();
+        stack.last_mut().unwrap().kids.push(Node::El(e));
+    }
+    stack.pop().unwrap()
+}
+
+impl El {
+    pub fn local(&self) -> &str {
+        ln(&self.name)
+    }
+    pub fn attr(&self, key: &str) -> Option<String> {
+        Tag { name: "", raw: &self.attrs, closing: false, self_closing: false }.attr(key)
+    }
+    pub fn els(&self) -> impl Iterator<Item = &El> {
+        self.kids.iter().filter_map(|k| if let Node::El(e) = k { Some(e) } else { None })
+    }
+    pub fn kid(&self, local: &str) -> Option<&El> {
+        self.els().find(|e| e.local() == local)
+    }
+    pub fn kids_named<'a>(&'a self, local: &'a str) -> impl Iterator<Item = &'a El> + 'a {
+        self.els().filter(move |e| e.local() == local)
+    }
+    pub fn path(&self, locals: &[&str]) -> Option<&El> {
+        let mut cur = self;
+        for l in locals {
+            cur = cur.kid(l)?;
+        }
+        Some(cur)
+    }
+    pub fn deep(&self, local: &str) -> Option<&El> {
+        for e in self.els() {
+            if e.local() == local {
+                return Some(e);
+            }
+            if let Some(x) = e.deep(local) {
+                return Some(x);
+            }
+        }
+        None
+    }
+    pub fn all<'a>(&'a self, local: &str, out: &mut Vec<&'a El>) {
+        for e in self.els() {
+            if e.local() == local {
+                out.push(e);
+            }
+            e.all(local, out);
+        }
+    }
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for k in &self.kids {
+            match k {
+                Node::Text(t) => s.push_str(t),
+                Node::El(e) => s.push_str(&e.text()),
+            }
+        }
+        s
+    }
+    /// «w:val» с учётом «нет атрибута — включено» (w:b, w:i).
+    fn on(&self) -> bool {
+        match self.attr("w:val") {
+            Some(v) => !matches!(v.as_str(), "0" | "false" | "off" | "none"),
+            None => true,
+        }
+    }
+    fn num(&self, key: &str) -> f64 {
+        self.attr(key).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)
+    }
+}
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn whiteish(hex: &str) -> bool {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return false;
+    }
+    let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0);
+    p(0) >= 0xF0 && p(2) >= 0xF0 && p(4) >= 0xF0
+}
+
+fn img_mime(path: &str) -> Option<&'static str> {
+    let l = path.to_lowercase();
+    if l.ends_with(".png") {
+        Some("image/png")
+    } else if l.ends_with(".jpg") || l.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if l.ends_with(".gif") {
+        Some("image/gif")
+    } else if l.ends_with(".bmp") {
+        Some("image/bmp")
+    } else if l.ends_with(".webp") {
+        Some("image/webp")
+    } else if l.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else {
+        None
+    }
+}
+
+/// Картинки: data URL (не больше ~30 МБ на документ), иначе пусто — интерфейс рисует заглушку.
+struct Media<'a> {
+    zip: &'a ZipArchive<'a>,
+    budget: usize,
+    cache: HashMap<String, String>,
+}
+
+impl<'a> Media<'a> {
+    fn url(&mut self, path: &str) -> String {
+        if let Some(u) = self.cache.get(path) {
+            return u.clone();
+        }
+        let u = match (img_mime(path), self.zip.read(path)) {
+            (Some(m), Some(b)) if b.len() <= self.budget => {
+                self.budget -= b.len();
+                format!("data:{};base64,{}", m, super::api::b64(&b))
+            }
+            _ => String::new(),
+        };
+        self.cache.insert(path.to_string(), u.clone());
+        u
+    }
+}
+
+/// Абзацы в порядке документа: элементы `local`, не вложенные в такой же
+/// (надписи внутри абзаца Word — часть своего абзаца). Плюс: единственный ли он в своём контейнере.
+fn para_list<'a>(root: &'a El, local: &str, container: &str, out: &mut Vec<(&'a El, bool)>) {
+    for e in root.els() {
+        if e.local() == local {
+            let alone = root.local() == container && root.kids_named(local).count() == 1;
+            out.push((e, alone));
+        } else {
+            para_list(e, local, container, out);
+        }
+    }
+}
+
+/// Замены участков строки (не пересекаются), с конца к началу.
+fn splice(src: &str, mut parts: Vec<(usize, usize, String)>) -> String {
+    parts.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut s = src.to_string();
+    for (a, b, r) in parts {
+        s.replace_range(a..b, &r);
+    }
+    s
+}
+
+/// Новый архив: те же части в том же порядке, изменённые — заменены, `drop` — убраны.
+fn repack(zip: &ZipArchive, changed: &HashMap<String, Vec<u8>>, drop: &[String]) -> Vec<u8> {
+    let mut w = ZipWriter::new();
+    for name in zip.names() {
+        if drop.iter().any(|d| d == name) {
+            continue;
+        }
+        match changed.get(name) {
+            Some(b) => w.add_deflate(name, b),
+            None => match zip.raw(name) {
+                // без изменений — сжатые данные как есть (картинки, стили)
+                Some((m, crc, us, raw)) if m == 0 || m == 8 => w.add_raw(name, m, crc, us, raw),
+                _ => {
+                    if let Some(b) = zip.read(name) {
+                        w.add_deflate(name, &b);
+                    }
+                }
+            },
+        }
+    }
+    w.finish()
+}
+
+// ------------------------------------------------------------------ Word
+
+/// Порядок дочерних элементов w:rPr по схеме — Word строг к нему.
+const RPR_ORDER: &[&str] = &[
+    "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath",
+];
+
+struct DocxCtx<'a> {
+    xml: &'a str,
+    rels: HashMap<String, String>,
+    styles: HashMap<String, (String, bool)>,
+    style_num: HashMap<String, (String, String)>,
+    nums: HashMap<(String, String), (String, String, u32)>,
+    counters: HashMap<(String, String), u32>,
+    pi: HashMap<usize, usize>,
+    media: Media<'a>,
+}
+
+fn heading_of(name: &str) -> &'static str {
+    let n = name.to_lowercase();
+    if n == "title" || n == "название" || n == "заголовок" {
+        return "title";
+    }
+    for (k, v) in [("1", "h1"), ("2", "h2"), ("3", "h3"), ("4", "h4")] {
+        if n == format!("heading {}", k) || n == format!("заголовок {}", k) {
+            return v;
+        }
+    }
+    if n == "subtitle" || n == "подзаголовок" {
+        return "sub";
+    }
+    ""
+}
+
+/// Свойства прогона: (b, i, u, strike, color, sz pt, highlight, hidden, vertAlign).
+fn rpr_json(rpr: Option<&El>, ctx: &DocxCtx) -> Json {
+    let mut j = Json::obj();
+    let Some(r) = rpr else { return j };
+    let mut hidden = false;
+    for e in r.els() {
+        match e.local() {
+            "b" if e.on() => j.set("b", true),
+            "i" if e.on() => j.set("i", true),
+            "u" if e.on() => j.set("u", true),
+            "strike" | "dstrike" if e.on() => j.set("s", true),
+            "vanish" if e.on() => hidden = true,
+            "color" => {
+                let c = e.attr("w:val").unwrap_or_default();
+                if c.len() == 6 && c != "auto" {
+                    if whiteish(&c) {
+                        hidden = true;
+                    }
+                    j.set("color", format!("#{}", c));
+                }
+            }
+            "sz" => {
+                let pt = e.num("w:val") / 2.0;
+                if pt > 0.0 {
+                    if pt <= 2.0 {
+                        hidden = true;
+                    }
+                    j.set("sz", pt);
+                }
+            }
+            "highlight" => j.set("hl", e.attr("w:val").unwrap_or_default()),
+            "shd" => {
+                if let Some(f) = e.attr("w:fill").filter(|f| f.len() == 6 && f != "auto") {
+                    j.set("bg", format!("#{}", f));
+                }
+            }
+            "vertAlign" => j.set("va", e.attr("w:val").unwrap_or_default()),
+            "rStyle" => {
+                if let Some((_, h)) = ctx.styles.get(&e.attr("w:val").unwrap_or_default()) {
+                    if *h {
+                        hidden = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if hidden {
+        j.set("hidden", true);
+    }
+    j
+}
+
+fn docx_image(ctx: &mut DocxCtx, d: &El) -> Option<Json> {
+    let mut id = d.deep("blip").and_then(|b| b.attr("r:embed").or_else(|| b.attr("r:link")));
+    if id.is_none() {
+        id = d.deep("imagedata").and_then(|b| b.attr("r:id"));
+    }
+    let target = ctx.rels.get(&id?)?.clone();
+    let path = resolve("word", &target);
+    let (mut w, mut h) = (0.0, 0.0);
+    if let Some(ext) = d.deep("extent") {
+        w = ext.num("cx") / 9525.0;
+        h = ext.num("cy") / 9525.0;
+    }
+    if w <= 0.0 {
+        // VML: style="width:120pt;height:80pt"
+        if let Some(sh) = d.deep("shape") {
+            let st = sh.attr("style").unwrap_or_default();
+            let get = |k: &str| st.split(';').find_map(|x| x.trim().strip_prefix(k).map(|v| v.trim_start_matches(':').trim().trim_end_matches("pt").parse::<f64>().unwrap_or(0.0) * 1.333));
+            w = get("width").unwrap_or(0.0);
+            h = get("height").unwrap_or(0.0);
+        }
+    }
+    let src = ctx.media.url(&path);
+    Some(Json::obj().with("src", src).with("w", w.round()).with("h", h.round()).with("name", super::core::file_name(&path).as_str()))
+}
+
+fn docx_para(ctx: &mut DocxCtx, p: &El) -> Json {
+    let pi = ctx.pi.get(&p.start).copied().map(|x| x as f64).unwrap_or(-1.0);
+    let mut j = Json::obj().with("t", "p").with("pi", pi);
+    let mut locked = false;
+    let mut para_hidden = false;
+    if let Some(ppr) = p.kid("pPr") {
+        if let Some(st) = ppr.kid("pStyle").and_then(|s| s.attr("w:val")) {
+            let (name, hid) = ctx.styles.get(&st).cloned().unwrap_or((st.clone(), false));
+            let h = heading_of(&name);
+            if !h.is_empty() {
+                j.set("h", h);
+            }
+            para_hidden = hid;
+        }
+        if let Some(jc) = ppr.kid("jc").and_then(|x| x.attr("w:val")) {
+            let a = match jc.as_str() {
+                "center" => "center",
+                "right" | "end" => "right",
+                "both" | "distribute" => "justify",
+                _ => "",
+            };
+            if !a.is_empty() {
+                j.set("align", a);
+            }
+        }
+        if let Some(ind) = ppr.kid("ind") {
+            let left = ind.attr("w:left").or_else(|| ind.attr("w:start")).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let first = ind.attr("w:firstLine").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) - ind.attr("w:hanging").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            if left != 0.0 {
+                j.set("ind", (left / 15.0).round());
+            }
+            if first != 0.0 {
+                j.set("first", (first / 15.0).round());
+            }
+        }
+        let from_style = ppr.kid("pStyle").and_then(|s| s.attr("w:val")).and_then(|st| ctx.style_num.get(&st).cloned());
+        let num = match ppr.kid("numPr") {
+            Some(np) => Some((
+                np.kid("numId").and_then(|x| x.attr("w:val")).or_else(|| from_style.as_ref().map(|x| x.0.clone())).unwrap_or_default(),
+                np.kid("ilvl").and_then(|x| x.attr("w:val")).or_else(|| from_style.as_ref().map(|x| x.1.clone())).unwrap_or_else(|| "0".into()),
+            )),
+            None => from_style,
+        };
+        if let Some((id, lvl)) = num {
+            if id != "0" && !id.is_empty() {
+                let (fmt, text, startv) = ctx.nums.get(&(id.clone(), lvl.clone())).cloned().unwrap_or(("bullet".into(), "•".into(), 1));
+                // счётчики: более глубокие уровни сбрасываются
+                let l: u32 = lvl.parse().unwrap_or(0);
+                let n = {
+                    let c = ctx.counters.entry((id.clone(), lvl.clone())).or_insert(startv - 1);
+                    *c += 1;
+                    *c
+                };
+                for deeper in (l + 1)..9 {
+                    ctx.counters.remove(&(id.clone(), deeper.to_string()));
+                }
+                let label = if fmt == "bullet" {
+                    if text.chars().all(|c| (c as u32) >= 0xF000) || text.is_empty() { "•".to_string() } else { text }
+                } else {
+                    let v = match fmt.as_str() {
+                        "lowerLetter" => ((b'a' + ((n - 1) % 26) as u8) as char).to_string(),
+                        "upperLetter" => ((b'A' + ((n - 1) % 26) as u8) as char).to_string(),
+                        "russianLower" => "абвгдежзиклмнопрстуфхцчшщэюя".chars().nth(((n - 1) % 28) as usize).unwrap_or('а').to_string(),
+                        "russianUpper" => "АБВГДЕЖЗИКЛМНОПРСТУФХЦЧШЩЭЮЯ".chars().nth(((n - 1) % 28) as usize).unwrap_or('А').to_string(),
+                        "lowerRoman" | "upperRoman" => {
+                            let r = roman(n);
+                            if fmt == "lowerRoman" { r.to_lowercase() } else { r }
+                        }
+                        _ => n.to_string(),
+                    };
+                    // «%1.%2.» — подставляем только свой уровень, остальные — их счётчики
+                    let mut t = text.clone();
+                    for k in 0..9u32 {
+                        let key = format!("%{}", k + 1);
+                        if t.contains(&key) {
+                            let val = if k == l { v.clone() } else { ctx.counters.get(&(id.clone(), k.to_string())).copied().unwrap_or(1).to_string() };
+                            t = t.replace(&key, &val);
+                        }
+                    }
+                    t
+                };
+                j.set("list", label);
+                j.set("lvl", l as f64);
+            }
+        }
+    }
+    let mut runs: Vec<Json> = Vec::new();
+    let mut r_index = 0usize;
+    fn walk(ctx: &mut DocxCtx, el: &El, direct: bool, r_index: &mut usize, runs: &mut Vec<Json>, locked: &mut bool) {
+        for k in el.els() {
+            match k.local() {
+                "r" => {
+                    let ri = if direct { let x = *r_index as f64; *r_index += 1; x } else { -1.0 };
+                    let props = rpr_json(k.kid("rPr"), ctx);
+                    let mut text = String::new();
+                    let flush = |text: &mut String, runs: &mut Vec<Json>| {
+                        if !text.is_empty() {
+                            let mut j = props.clone();
+                            j.set("r", ri);
+                            j.set("t", std::mem::take(text));
+                            runs.push(j);
+                        }
+                    };
+                    for c in k.els() {
+                        match c.local() {
+                            "t" => text.push_str(&c.text()),
+                            "tab" | "ptab" => text.push('\t'),
+                            "br" | "cr" => text.push('\n'),
+                            "noBreakHyphen" => text.push('-'),
+                            "sym" => {
+                                text.push('□');
+                                *locked = true;
+                            }
+                            "drawing" | "pict" | "object" => {
+                                *locked = true;
+                                flush(&mut text, runs);
+                                if let Some(img) = docx_image(ctx, c) {
+                                    runs.push(Json::obj().with("img", img).with("r", ri));
+                                }
+                                // надписи (txbxContent) — текстом рядом
+                                let mut ps = Vec::new();
+                                c.all("txbxContent", &mut ps);
+                                for tb in ps {
+                                    let t = tb.text();
+                                    if !t.trim().is_empty() {
+                                        runs.push(Json::obj().with("t", format!("[{}]", t.trim())).with("r", ri).with("box", true));
+                                    }
+                                }
+                            }
+                            "fldChar" | "instrText" | "footnoteReference" | "endnoteReference" | "commentReference" | "delText" => {
+                                *locked = true;
+                                if c.local() == "footnoteReference" || c.local() == "endnoteReference" {
+                                    text.push('*');
+                                }
+                            }
+                            "rPr" | "lastRenderedPageBreak" | "softHyphen" => {}
+                            _ => {}
+                        }
+                    }
+                    flush(&mut text, runs);
+                }
+                "hyperlink" | "ins" | "smartTag" | "fldSimple" | "sdt" | "sdtContent" | "customXml" | "dir" | "bdo" => {
+                    *locked = true;
+                    walk(ctx, k, false, r_index, runs, locked);
+                }
+                "del" | "moveFrom" => *locked = true,
+                "oMath" | "oMathPara" => {
+                    *locked = true;
+                    runs.push(Json::obj().with("t", k.text()).with("r", -1.0).with("math", true));
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(ctx, p, true, &mut r_index, &mut runs, &mut locked);
+    if para_hidden {
+        for r in runs.iter_mut() {
+            r.set("hidden", true);
+        }
+    }
+    j.set("runs", Json::Arr(runs));
+    if locked || pi < 0.0 {
+        j.set("locked", true);
+    }
+    j
+}
+
+fn roman(mut n: u32) -> String {
+    let t = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
+    let mut s = String::new();
+    for (v, r) in t {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}
+
+fn docx_blocks(ctx: &mut DocxCtx, el: &El) -> Vec<Json> {
+    let mut out = Vec::new();
+    for k in el.els() {
+        match k.local() {
+            "p" => out.push(docx_para(ctx, k)),
+            "tbl" => out.push(docx_table(ctx, k)),
+            "sdt" => {
+                if let Some(c) = k.kid("sdtContent") {
+                    out.extend(docx_blocks(ctx, c));
+                }
+            }
+            "customXml" | "ins" => out.extend(docx_blocks(ctx, k)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn docx_table(ctx: &mut DocxCtx, t: &El) -> Json {
+    let cols: Vec<Json> = t.kid("tblGrid").map(|g| g.kids_named("gridCol").map(|c| Json::Num((c.num("w:w") / 15.0).round())).collect()).unwrap_or_default();
+    let mut rows = Vec::new();
+    for tr in t.kids_named("tr") {
+        let mut cells = Vec::new();
+        for tc in tr.kids_named("tc") {
+            let mut c = Json::obj();
+            if let Some(pr) = tc.kid("tcPr") {
+                if let Some(s) = pr.kid("gridSpan") {
+                    c.set("span", s.num("w:val").max(1.0));
+                }
+                if let Some(v) = pr.kid("vMerge") {
+                    c.set("vm", if v.attr("w:val").as_deref() == Some("restart") { "restart" } else { "cont" });
+                }
+                if let Some(f) = pr.kid("shd").and_then(|s| s.attr("w:fill")).filter(|f| f.len() == 6 && f != "auto") {
+                    c.set("bg", format!("#{}", f));
+                }
+            }
+            c.set("blocks", Json::Arr(docx_blocks(ctx, tc)));
+            cells.push(c);
+        }
+        rows.push(Json::Arr(cells));
+    }
+    Json::obj().with("t", "tbl").with("cols", Json::Arr(cols)).with("rows", Json::Arr(rows))
+}
+
+/// Нумерация из стиля абзаца («List Number»): стиль → (numId, ilvl).
+fn docx_style_nums(zip: &ZipArchive) -> HashMap<String, (String, String)> {
+    let mut m = HashMap::new();
+    let Some(xml) = zip.read_string("word/styles.xml") else { return m };
+    let t = tree(&xml);
+    let mut list = Vec::new();
+    t.all("style", &mut list);
+    for s in list {
+        if let Some(np) = s.path(&["pPr", "numPr"]) {
+            let id = np.kid("numId").and_then(|x| x.attr("w:val")).unwrap_or_default();
+            let lvl = np.kid("ilvl").and_then(|x| x.attr("w:val")).unwrap_or_else(|| "0".into());
+            if !id.is_empty() {
+                m.insert(s.attr("w:styleId").unwrap_or_default(), (id, lvl));
+            }
+        }
+    }
+    m
+}
+
+fn docx_styles(zip: &ZipArchive) -> HashMap<String, (String, bool)> {
+    let mut m = HashMap::new();
+    let Some(xml) = zip.read_string("word/styles.xml") else { return m };
+    let t = tree(&xml);
+    let mut list = Vec::new();
+    t.all("style", &mut list);
+    for s in list {
+        let id = s.attr("w:styleId").unwrap_or_default();
+        let name = s.kid("name").and_then(|n| n.attr("w:val")).unwrap_or_default();
+        let hidden = s.path(&["rPr", "vanish"]).map(|v| v.on()).unwrap_or(false);
+        m.insert(id, (name, hidden));
+    }
+    m
+}
+
+fn docx_nums(zip: &ZipArchive) -> HashMap<(String, String), (String, String, u32)> {
+    let mut m = HashMap::new();
+    let Some(xml) = zip.read_string("word/numbering.xml") else { return m };
+    let t = tree(&xml);
+    let root = t.kid("numbering").unwrap_or(&t);
+    let mut abs: HashMap<String, Vec<(String, String, String, u32)>> = HashMap::new();
+    for a in root.kids_named("abstractNum") {
+        let id = a.attr("w:abstractNumId").unwrap_or_default();
+        let lv = a
+            .kids_named("lvl")
+            .map(|l| {
+                (
+                    l.attr("w:ilvl").unwrap_or_default(),
+                    l.kid("numFmt").and_then(|x| x.attr("w:val")).unwrap_or_else(|| "decimal".into()),
+                    l.kid("lvlText").and_then(|x| x.attr("w:val")).unwrap_or_default(),
+                    l.kid("start").map(|x| x.num("w:val") as u32).unwrap_or(1).max(1),
+                )
+            })
+            .collect();
+        abs.insert(id, lv);
+    }
+    for n in root.kids_named("num") {
+        let id = n.attr("w:numId").unwrap_or_default();
+        let aid = n.kid("abstractNumId").and_then(|x| x.attr("w:val")).unwrap_or_default();
+        for (lvl, fmt, text, start) in abs.get(&aid).cloned().unwrap_or_default() {
+            m.insert((id.clone(), lvl), (fmt, text, start));
+        }
+    }
+    m
+}
+
+pub fn docx_model(bytes: &[u8]) -> Result<Json, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let xml = zip.read_string("word/document.xml").ok_or("В файле нет word/document.xml — это не документ Word")?;
+    let t = tree(&xml);
+    let body = t.path(&["document", "body"]).ok_or("Не найдено тело документа")?;
+    let mut paras = Vec::new();
+    para_list(body, "p", "tc", &mut paras);
+    let pi: HashMap<usize, usize> = paras.iter().enumerate().map(|(i, (e, _))| (e.start, i)).collect();
+    let mut ctx = DocxCtx { xml: &xml, rels: rels(&zip, "word/_rels/document.xml.rels"), styles: docx_styles(&zip), style_num: docx_style_nums(&zip), nums: docx_nums(&zip), counters: HashMap::new(), pi, media: Media { zip: &zip, budget: 30 << 20, cache: HashMap::new() } };
+    let blocks = docx_blocks(&mut ctx, body);
+    // страница: ширина и поля последнего раздела (twips → px)
+    let mut page = Json::obj().with("w", 794.0).with("ml", 113.0).with("mr", 57.0);
+    if let Some(sp) = body.kid("sectPr") {
+        if let Some(sz) = sp.kid("pgSz") {
+            page.set("w", (sz.num("w:w") / 15.0).round().max(300.0));
+        }
+        if let Some(m) = sp.kid("pgMar") {
+            page.set("ml", (m.num("w:left") / 15.0).round());
+            page.set("mr", (m.num("w:right") / 15.0).round());
+        }
+    }
+    // шрифт и размер по умолчанию: docDefaults, поверх — стиль «Normal»
+    if let Some(sx) = zip.read_string("word/styles.xml") {
+        let st = tree(&sx);
+        let mut font = String::new();
+        let mut sz = 0.0;
+        let mut take = |r: Option<&El>| {
+            if let Some(r) = r {
+                if let Some(f) = r.kid("rFonts").and_then(|f| f.attr("w:ascii").or_else(|| f.attr("w:hAnsi"))) {
+                    font = f;
+                }
+                if let Some(z) = r.kid("sz") {
+                    sz = z.num("w:val") / 2.0;
+                }
+            }
+        };
+        take(st.path(&["styles", "docDefaults", "rPrDefault", "rPr"]));
+        if let Some(ss) = st.kid("styles") {
+            if let Some(n) = ss.kids_named("style").find(|x| x.attr("w:default").as_deref() == Some("1") && x.attr("w:type").as_deref() == Some("paragraph")) {
+                take(n.kid("rPr"));
+            }
+        }
+        if !font.is_empty() {
+            page.set("font", font);
+        }
+        if sz > 0.0 {
+            page.set("sz", sz);
+        }
+    }
+    Ok(Json::obj().with("kind", "docx").with("page", page).with("blocks", Json::Arr(blocks)).with("paras", paras.len()))
+}
+
+/// Новый w:rPr: прежние свойства, b/i/u/strike — как просили (меняются только отличающиеся).
+fn rpr_with(rpr: &str, want: &Json, had: &Json) -> String {
+    let flags = [("b", "b"), ("i", "i"), ("u", "u"), ("s", "strike")];
+    if flags.iter().all(|(k, _)| want.get(k).bool_or(false) == had.get(k).bool_or(false)) {
+        return rpr.to_string();
+    }
+    let mut items: Vec<(usize, String)> = Vec::new();
+    if !rpr.is_empty() {
+        let t = tree(rpr);
+        if let Some(r) = t.kid("rPr") {
+            for e in r.els() {
+                let l = e.local();
+                let changed = flags.iter().any(|(k, el)| *el == l && want.get(k).bool_or(false) != had.get(k).bool_or(false)) || (l == "dstrike" && want.get("s").bool_or(false) != had.get("s").bool_or(false));
+                if changed {
+                    continue;
+                }
+                let ord = RPR_ORDER.iter().position(|x| *x == l).unwrap_or(RPR_ORDER.len());
+                items.push((ord, rpr[e.start..e.end].to_string()));
+            }
+        }
+    }
+    for (k, el) in flags {
+        let w = want.get(k).bool_or(false);
+        if w != had.get(k).bool_or(false) {
+            let ord = RPR_ORDER.iter().position(|x| *x == el).unwrap();
+            items.push((ord, if el == "u" { if w { "<w:u w:val=\"single\"/>".into() } else { "<w:u w:val=\"none\"/>".into() } } else if w { format!("<w:{}/>", el) } else { format!("<w:{} w:val=\"0\"/>", el) }));
+        }
+    }
+    items.sort_by_key(|x| x.0);
+    if items.is_empty() {
+        return String::new();
+    }
+    format!("<w:rPr>{}</w:rPr>", items.into_iter().map(|x| x.1).collect::<String>())
+}
+
+fn w_text(t: &str) -> String {
+    let mut out = String::new();
+    let mut buf = String::new();
+    let flush = |buf: &mut String, out: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&format!("<w:t xml:space=\"preserve\">{}</w:t>", esc(buf)));
+            buf.clear();
+        }
+    };
+    for c in t.chars() {
+        match c {
+            '\n' => {
+                flush(&mut buf, &mut out);
+                out.push_str("<w:br/>");
+            }
+            '\t' => {
+                flush(&mut buf, &mut out);
+                out.push_str("<w:tab/>");
+            }
+            '\r' => {}
+            c => buf.push(c),
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+fn strip_between(s: &str, open: &str, close: &str) -> String {
+    match (s.find(open), s.find(close)) {
+        (Some(a), Some(b)) if b > a => format!("{}{}", &s[..a], &s[b + close.len()..]),
+        _ => s.to_string(),
+    }
+}
+
+/// Абзац Word заново: `copies` — новые абзацы на его месте (пусто — удалить).
+fn docx_rebuild(xml: &str, p: &El, alone: bool, copies: &[Json], ctx: &DocxCtx) -> String {
+    let open = if p.self_closing { format!("{}>", xml[p.start..p.open_end].trim_end_matches("/>").trim_end_matches('>')) } else { xml[p.start..p.open_end].to_string() };
+    let ppr = p.kid("pPr").map(|e| xml[e.start..e.end].to_string()).unwrap_or_default();
+    let runs: Vec<&El> = p.kids_named("r").collect();
+    let rpr_of = |i: usize| runs.get(i).and_then(|r| r.kid("rPr")).map(|e| xml[e.start..e.end].to_string()).unwrap_or_default();
+    let had_of = |i: usize| runs.get(i).map(|r| rpr_json(r.kid("rPr"), ctx)).unwrap_or_else(Json::obj);
+    let mut out = String::new();
+    let n = copies.len();
+    if n == 0 {
+        // в ячейке таблицы и в надписи хотя бы один абзац обязателен
+        return if alone { format!("<w:p>{}</w:p>", strip_between(&ppr, "<w:rPr", "</w:rPr>")) } else { String::new() };
+    }
+    for (k, c) in copies.iter().enumerate() {
+        let tag = if k == 0 { open.clone() } else { "<w:p>".to_string() };
+        let pp = if k + 1 < n { strip_between(&ppr, "<w:sectPr", "</w:sectPr>") } else { ppr.clone() };
+        out.push_str(&tag);
+        out.push_str(&pp);
+        for r in c.get("runs").as_arr() {
+            let t = r.get("t").str_or("");
+            if t.is_empty() {
+                continue;
+            }
+            let ri = r.get("r").f64_or(-1.0);
+            let base = if ri >= 0.0 { ri as usize } else { 0 };
+            let (rpr, had) = (rpr_of(base), had_of(base));
+            out.push_str(&format!("<w:r>{}{}</w:r>", rpr_with(&rpr, r, &had), w_text(&t)));
+        }
+        out.push_str("</w:p>");
+    }
+    out
+}
+
+pub fn docx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let xml = zip.read_string("word/document.xml").ok_or("В файле нет word/document.xml")?;
+    let t = tree(&xml);
+    let body = t.path(&["document", "body"]).ok_or("Не найдено тело документа")?;
+    let mut paras = Vec::new();
+    para_list(body, "p", "tc", &mut paras);
+    let ctx = DocxCtx { xml: &xml, rels: HashMap::new(), styles: docx_styles(&zip), style_num: HashMap::new(), nums: HashMap::new(), counters: HashMap::new(), pi: HashMap::new(), media: Media { zip: &zip, budget: 0, cache: HashMap::new() } };
+    let mut parts = Vec::new();
+    for e in edits.as_arr() {
+        let i = e.get("pi").f64_or(-1.0);
+        if i < 0.0 || i as usize >= paras.len() {
+            continue;
+        }
+        let (p, alone) = paras[i as usize];
+        parts.push((p.start, p.end, docx_rebuild(&xml, p, alone, &e.get("paras").as_arr(), &ctx)));
+    }
+    if parts.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    let new_xml = splice(&xml, parts);
+    let mut ch = HashMap::new();
+    ch.insert("word/document.xml".to_string(), new_xml.into_bytes());
+    Ok(repack(&zip, &ch, &[]))
+}
+
+// ------------------------------------------------------------------ Excel
+
+#[derive(Clone, Default)]
+struct XStyle {
+    b: bool,
+    i: bool,
+    color: String,
+    bg: String,
+    align: String,
+    wrap: bool,
+    /// date | percent | num | text | ""
+    fmt: String,
+    dec: i32,
+    thousands: bool,
+    time: bool,
+}
+
+pub fn col_letters(mut n: usize) -> String {
+    let mut s = Vec::new();
+    n += 1;
+    while n > 0 {
+        let r = (n - 1) % 26;
+        s.push((b'A' + r as u8) as char);
+        n = (n - 1) / 26;
+    }
+    s.iter().rev().collect()
+}
+
+/// «AB12» → (столбец с 0, строка с 1).
+pub fn cell_pos(r: &str) -> Option<(usize, usize)> {
+    let letters: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let digits: String = r[letters.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    if letters.is_empty() || digits.is_empty() {
+        return None;
+    }
+    let mut c = 0usize;
+    for ch in letters.to_ascii_uppercase().bytes() {
+        c = c * 26 + (ch - b'A' + 1) as usize;
+    }
+    Some((c - 1, digits.parse().ok()?))
+}
+
+fn x_styles(zip: &ZipArchive) -> Vec<XStyle> {
+    let Some(xml) = zip.read_string("xl/styles.xml") else { return vec![] };
+    let t = tree(&xml);
+    let Some(ss) = t.kid("styleSheet") else { return vec![] };
+    let mut fmts: HashMap<u32, String> = HashMap::new();
+    if let Some(nf) = ss.kid("numFmts") {
+        for f in nf.kids_named("numFmt") {
+            fmts.insert(f.num("numFmtId") as u32, f.attr("formatCode").unwrap_or_default());
+        }
+    }
+    let fonts: Vec<(bool, bool, String)> = ss
+        .kid("fonts")
+        .map(|f| f.kids_named("font").map(|x| (x.kid("b").map(|b| b.attr("val").map(|v| v != "0").unwrap_or(true)).unwrap_or(false), x.kid("i").map(|b| b.attr("val").map(|v| v != "0").unwrap_or(true)).unwrap_or(false), x.kid("color").and_then(|c| c.attr("rgb")).unwrap_or_default())).collect())
+        .unwrap_or_default();
+    let fills: Vec<String> = ss.kid("fills").map(|f| f.kids_named("fill").map(|x| x.deep("fgColor").and_then(|c| c.attr("rgb")).unwrap_or_default()).collect()).unwrap_or_default();
+    let mut out = Vec::new();
+    if let Some(xfs) = ss.kid("cellXfs") {
+        for xf in xfs.kids_named("xf") {
+            let mut s = XStyle::default();
+            let font = xf.num("fontId") as usize;
+            if let Some((b, i, c)) = fonts.get(font) {
+                s.b = *b;
+                s.i = *i;
+                if c.len() == 8 && !c.ends_with("000000") {
+                    s.color = format!("#{}", &c[2..]);
+                }
+            }
+            if let Some(f) = fills.get(xf.num("fillId") as usize) {
+                if f.len() == 8 && f != "FFFFFFFF" {
+                    s.bg = format!("#{}", &f[2..]);
+                }
+            }
+            if let Some(a) = xf.kid("alignment") {
+                s.align = a.attr("horizontal").unwrap_or_default();
+                s.wrap = a.attr("wrapText").map(|v| v == "1" || v == "true").unwrap_or(false);
+            }
+            let id = xf.num("numFmtId") as u32;
+            let code = fmts.get(&id).cloned().unwrap_or_default();
+            let lc = code.to_lowercase();
+            // убрать текст в кавычках и [цвета] перед поиском d/m/y
+            let mut bare = String::new();
+            let mut q = false;
+            let mut br = false;
+            for c in lc.chars() {
+                match c {
+                    '"' => q = !q,
+                    '[' if !q => br = true,
+                    ']' if !q => br = false,
+                    _ if !q && !br => bare.push(c),
+                    _ => {}
+                }
+            }
+            if (14..=22).contains(&id) || (45..=47).contains(&id) || (!bare.is_empty() && bare != "general" && (bare.contains('y') || bare.contains('d') || (bare.contains('m') && bare.contains('h')))) {
+                s.fmt = "date".into();
+                s.time = matches!(id, 18..=22 | 45..=47) || bare.contains('h');
+            } else if id == 9 || id == 10 || bare.contains('%') {
+                s.fmt = "percent".into();
+                s.dec = if id == 10 { 2 } else { bare.split('.').nth(1).map(|x| x.chars().take_while(|c| *c == '0').count() as i32).unwrap_or(0) };
+            } else if matches!(id, 1..=4) || bare.contains('0') {
+                s.fmt = "num".into();
+                s.dec = match id {
+                    2 | 4 => 2,
+                    1 | 3 => 0,
+                    _ => bare.split('.').nth(1).map(|x| x.chars().take_while(|c| *c == '0').count() as i32).unwrap_or(0),
+                };
+                s.thousands = matches!(id, 3 | 4) || bare.contains("#,##");
+            } else if id == 49 || bare == "@" {
+                s.fmt = "text".into();
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn fmt_num(v: f64, dec: i32, thousands: bool) -> String {
+    let s = if dec >= 0 && dec <= 10 { format!("{:.*}", dec as usize, v) } else { format!("{}", v) };
+    let (int, frac) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+        None => (s.clone(), None),
+    };
+    let int = if thousands {
+        let neg = int.starts_with('-');
+        let d: Vec<char> = int.trim_start_matches('-').chars().collect();
+        let mut o = String::new();
+        for (i, c) in d.iter().enumerate() {
+            if i > 0 && (d.len() - i) % 3 == 0 {
+                o.push('\u{a0}');
+            }
+            o.push(*c);
+        }
+        if neg { format!("-{}", o) } else { o }
+    } else {
+        int
+    };
+    match frac {
+        Some(f) => format!("{},{}", int, f),
+        None => int,
+    }
+}
+
+/// Число «как в Excel» без формата: до 10 значащих цифр, запятая.
+fn general(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let s = format!("{:.10}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    s.replace('.', ",")
+}
+
+/// Дата Excel (серийное число) → «дд.мм.гггг[ чч:мм]».
+fn serial_date(v: f64, time: bool) -> String {
+    let days = v.floor() as i64;
+    // 25569 — 1970-01-01; Excel считает 1900 високосным, для дат после марта 1900 это не важно
+    let secs = (days - 25569) * 86400;
+    let ymd = super::core::ymd(secs);
+    let mut s = format!("{}.{}.{}", &ymd[8..10], &ymd[5..7], &ymd[..4]);
+    if time {
+        let m = ((v - v.floor()) * 1440.0).round() as i64;
+        s.push_str(&format!(" {:02}:{:02}", m / 60, m % 60));
+    }
+    s
+}
+
+/// «дд.мм.гггг» → серийное число Excel.
+fn date_serial(s: &str) -> Option<f64> {
+    let p: Vec<&str> = s.trim().split(['.', '/', '-']).collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let (d, m, y) = if p[0].len() == 4 { (p[2].parse::<i64>().ok()?, p[1].parse::<i64>().ok()?, p[0].parse::<i64>().ok()?) } else { (p[0].parse::<i64>().ok()?, p[1].parse::<i64>().ok()?, p[2].parse::<i64>().ok()?) };
+    let y = if y < 100 { 2000 + y } else { y };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1901 {
+        return None;
+    }
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days + 25569) as f64)
+}
+
+/// Формула из русского Excel обратно в формат файла: функции по-английски, «;» → «,», «0,5» → «0.5».
+pub fn formula_en(f: &str) -> String {
+    let ch: Vec<char> = f.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < ch.len() {
+        let c = ch[i];
+        if c == '"' || c == '\'' {
+            out.push(c);
+            i += 1;
+            while i < ch.len() {
+                out.push(ch[i]);
+                if ch[i] == c {
+                    if i + 1 < ch.len() && ch[i + 1] == c {
+                        out.push(c);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let st = i;
+            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '.' || ch[i] == '_') {
+                i += 1;
+            }
+            let word: String = ch[st..i].iter().collect();
+            let is_call = i < ch.len() && ch[i] == '(';
+            let up = word.to_uppercase();
+            if is_call || up == "ИСТИНА" || up == "ЛОЖЬ" {
+                if let Some(en) = super::office::func_en(&up) {
+                    out.push_str(&en);
+                    continue;
+                }
+            }
+            out.push_str(&word);
+            continue;
+        }
+        if c == ';' {
+            out.push(',');
+        } else if c == ',' && i > 0 && ch[i - 1].is_ascii_digit() && ch.get(i + 1).map(|x| x.is_ascii_digit()).unwrap_or(false) {
+            out.push('.');
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+const X_MAX_ROWS: usize = 3000;
+const X_MAX_COLS: usize = 150;
+
+struct XBook {
+    sheets: Vec<(String, String, bool)>, // имя, путь части, скрыт
+    shared: Vec<String>,
+    styles: Vec<XStyle>,
+}
+
+fn x_book(zip: &ZipArchive) -> Result<XBook, String> {
+    let wb = zip.read_string("xl/workbook.xml").ok_or("В файле нет xl/workbook.xml — это не книга Excel")?;
+    let r = rels(zip, "xl/_rels/workbook.xml.rels");
+    let t = tree(&wb);
+    let mut list = Vec::new();
+    t.all("sheet", &mut list);
+    let sheets = list
+        .iter()
+        .filter_map(|s| {
+            let id = s.attr("r:id")?;
+            Some((s.attr("name").unwrap_or_default(), resolve("xl", r.get(&id)?), s.attr("state").map(|v| v != "visible").unwrap_or(false)))
+        })
+        .collect();
+    let mut shared = Vec::new();
+    if let Some(ss) = zip.read_string("xl/sharedStrings.xml") {
+        let st = tree(&ss);
+        if let Some(sst) = st.kid("sst") {
+            for si in sst.kids_named("si") {
+                // фонетика (rPh) — не текст ячейки
+                let mut s = String::new();
+                for k in si.els() {
+                    match k.local() {
+                        "t" => s.push_str(&k.text()),
+                        "r" => s.push_str(&k.kid("t").map(|x| x.text()).unwrap_or_default()),
+                        _ => {}
+                    }
+                }
+                shared.push(s);
+            }
+        }
+    }
+    Ok(XBook { sheets, shared, styles: x_styles(zip) })
+}
+
+fn x_display(c: &El, book: &XBook) -> (String, String, bool) {
+    // (видимое значение, значение для правки, общая формула без текста)
+    let t = c.attr("t").unwrap_or_default();
+    let v = c.kid("v").map(|x| x.text()).unwrap_or_default();
+    let st = book.styles.get(c.num("s") as usize).cloned().unwrap_or_default();
+    let f = c.kid("f");
+    let ftext = f.map(|x| x.text()).unwrap_or_default();
+    let shared_dep = f.map(|x| ftext.is_empty() && x.attr("t").as_deref() == Some("shared")).unwrap_or(false);
+    let shown = match t.as_str() {
+        "s" => book.shared.get(v.trim().parse::<usize>().unwrap_or(usize::MAX)).cloned().unwrap_or_default(),
+        "inlineStr" => c.kid("is").map(|x| x.text()).unwrap_or_default(),
+        "b" => if v.trim() == "1" { "ИСТИНА".into() } else { "ЛОЖЬ".into() },
+        "e" | "str" => v.clone(),
+        _ => match v.trim().parse::<f64>() {
+            Ok(n) => match st.fmt.as_str() {
+                "date" => serial_date(n, st.time),
+                "percent" => format!("{}%", fmt_num(n * 100.0, st.dec, false)),
+                "num" => fmt_num(n, st.dec, st.thousands),
+                _ => general(n),
+            },
+            Err(_) => v.clone(),
+        },
+    };
+    let raw = if !ftext.is_empty() {
+        format!("={}", super::office::formula_ru(&ftext))
+    } else if t.is_empty() || t == "n" {
+        match v.trim().parse::<f64>() {
+            Ok(n) if st.fmt == "date" => serial_date(n, st.time),
+            Ok(n) if st.fmt == "percent" => format!("{}%", general(n * 100.0)),
+            Ok(n) => general(n),
+            Err(_) => v,
+        }
+    } else {
+        shown.clone()
+    };
+    (shown, raw, shared_dep)
+}
+
+pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let book = x_book(&zip)?;
+    let mut sheets = Vec::new();
+    for (name, path, hidden) in &book.sheets {
+        let Some(xml) = zip.read_string(path) else { continue };
+        let t = tree(&xml);
+        let Some(ws) = t.kid("worksheet") else { continue };
+        let mut widths: HashMap<usize, f64> = HashMap::new();
+        let def_w = ws.kid("sheetFormatPr").map(|f| f.num("defaultColWidth")).filter(|w| *w > 0.0).unwrap_or(8.43);
+        if let Some(cols) = ws.kid("cols") {
+            for c in cols.kids_named("col") {
+                let (a, b) = (c.num("min") as usize, c.num("max") as usize);
+                let hidden = c.attr("hidden").map(|v| v == "1" || v == "true").unwrap_or(false);
+                let w = if hidden { 0.0 } else { c.num("width") };
+                for k in a.max(1)..=b.min(X_MAX_COLS) {
+                    widths.insert(k - 1, w);
+                }
+            }
+        }
+        let mut cells = Json::obj();
+        let mut heights = Json::obj();
+        let (mut max_r, mut max_c) = (0usize, 0usize);
+        let mut truncated = false;
+        if let Some(sd) = ws.kid("sheetData") {
+            for row in sd.kids_named("row") {
+                let rn = row.num("r") as usize;
+                if rn > X_MAX_ROWS {
+                    truncated = true;
+                    break;
+                }
+                if row.attr("ht").is_some() && row.attr("customHeight").is_some() {
+                    heights.set(&rn.to_string(), (row.num("ht") * 1.333).round());
+                }
+                if row.attr("hidden").map(|v| v == "1" || v == "true").unwrap_or(false) {
+                    heights.set(&rn.to_string(), 0.0);
+                }
+                for c in row.kids_named("c") {
+                    let r = c.attr("r").unwrap_or_default();
+                    let Some((ci, ri)) = cell_pos(&r) else { continue };
+                    if ci >= X_MAX_COLS {
+                        truncated = true;
+                        continue;
+                    }
+                    let (shown, raw, sh) = x_display(c, &book);
+                    let s = c.num("s");
+                    if shown.is_empty() && raw.is_empty() && s == 0.0 {
+                        continue;
+                    }
+                    let mut j = Json::obj().with("v", shown);
+                    j.set("raw", raw);
+                    if s > 0.0 {
+                        j.set("s", s);
+                    }
+                    if sh {
+                        j.set("shared", true);
+                    }
+                    if c.kid("f").is_some() {
+                        j.set("f", true);
+                    }
+                    cells.set(&r, j);
+                    max_r = max_r.max(ri);
+                    max_c = max_c.max(ci + 1);
+                }
+            }
+        }
+        let mut merges = Vec::new();
+        if let Some(m) = ws.kid("mergeCells") {
+            for mc in m.kids_named("mergeCell") {
+                merges.push(Json::Str(mc.attr("ref").unwrap_or_default()));
+            }
+        }
+        let freeze = ws.path(&["sheetViews", "sheetView", "pane"]).map(|p| Json::obj().with("x", p.num("xSplit")).with("y", p.num("ySplit"))).unwrap_or(Json::Null);
+        let ncols = (max_c + 3).max(8).min(X_MAX_COLS);
+        let w: Vec<Json> = (0..ncols).map(|i| Json::Num((widths.get(&i).copied().unwrap_or(def_w) * 7.0 + 5.0).round())).collect();
+        sheets.push(
+            Json::obj()
+                .with("name", name.as_str())
+                .with("hidden", *hidden)
+                .with("rows", (max_r + 10).max(20).min(X_MAX_ROWS))
+                .with("cols", ncols)
+                .with("widths", Json::Arr(w))
+                .with("heights", heights)
+                .with("cells", cells)
+                .with("merges", Json::Arr(merges))
+                .with("freeze", freeze)
+                .with("truncated", truncated),
+        );
+    }
+    let styles: Vec<Json> = book
+        .styles
+        .iter()
+        .map(|s| {
+            let mut j = Json::obj();
+            if s.b {
+                j.set("b", true);
+            }
+            if s.i {
+                j.set("i", true);
+            }
+            if !s.color.is_empty() {
+                j.set("color", s.color.as_str());
+            }
+            if !s.bg.is_empty() {
+                j.set("bg", s.bg.as_str());
+            }
+            if !s.align.is_empty() {
+                j.set("align", s.align.as_str());
+            }
+            if s.wrap {
+                j.set("wrap", true);
+            }
+            if !s.fmt.is_empty() {
+                j.set("fmt", s.fmt.as_str());
+            }
+            j
+        })
+        .collect();
+    Ok(Json::obj().with("kind", "xlsx").with("sheets", Json::Arr(sheets)).with("styles", Json::Arr(styles)))
+}
+
+/// Ячейка заново: значение как ввёл человек («=СУММ(A1:A3)», «12,5», «25%», «01.09.2026», текст).
+fn x_cell(r: &str, s: Option<String>, val: &str, styles: &[XStyle]) -> String {
+    let sa = s.as_ref().map(|x| format!(" s=\"{}\"", x)).unwrap_or_default();
+    let v = val.trim_end_matches(['\r', '\n']);
+    if v.trim().is_empty() {
+        return if s.is_some() { format!("<c r=\"{}\"{}/>", r, sa) } else { String::new() };
+    }
+    if let Some(f) = v.strip_prefix('=') {
+        return format!("<c r=\"{}\"{}><f>{}</f></c>", r, sa, esc(&formula_en(f.trim())));
+    }
+    let st = s.as_ref().and_then(|x| x.parse::<usize>().ok()).and_then(|i| styles.get(i)).cloned().unwrap_or_default();
+    if st.fmt != "text" {
+        let t = v.trim().replace(['\u{a0}', ' '], "");
+        let (num, pct) = match t.strip_suffix('%') {
+            Some(x) => (x.replace(',', "."), true),
+            None => (t.replace(',', "."), false),
+        };
+        if !num.is_empty() && num.parse::<f64>().is_ok() && num.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+') {
+            let n: f64 = num.parse().unwrap();
+            let n = if pct { n / 100.0 } else { n };
+            return format!("<c r=\"{}\"{}><v>{}</v></c>", r, sa, n);
+        }
+        if st.fmt == "date" {
+            if let Some(d) = date_serial(v) {
+                return format!("<c r=\"{}\"{}><v>{}</v></c>", r, sa, d);
+            }
+        }
+    }
+    format!("<c r=\"{}\"{} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", r, sa, esc(v))
+}
+
+fn drop_attr(open: &str, key: &str) -> String {
+    let pat = format!(" {}=\"", key);
+    match open.find(&pat) {
+        Some(a) => {
+            let rest = &open[a + pat.len()..];
+            match rest.find('"') {
+                Some(b) => format!("{}{}", &open[..a], &rest[b + 1..]),
+                None => open.to_string(),
+            }
+        }
+        None => open.to_string(),
+    }
+}
+
+fn xlsx_sheet_save(xml: &str, cells: &Json, styles: &[XStyle]) -> String {
+    let t = tree(xml);
+    let Some(ws) = t.kid("worksheet") else { return xml.to_string() };
+    let Some(sd) = ws.kid("sheetData") else { return xml.to_string() };
+    // правки по строкам: строка → [(столбец, адрес, значение)]
+    let mut by_row: std::collections::BTreeMap<usize, Vec<(usize, String, String)>> = std::collections::BTreeMap::new();
+    if let Json::Obj(m) = cells {
+        for (r, v) in m {
+            if let Some((c, row)) = cell_pos(r) {
+                by_row.entry(row).or_default().push((c, r.to_ascii_uppercase(), v.str_or("")));
+            }
+        }
+    }
+    let rows: Vec<&El> = sd.kids_named("row").collect();
+    let mut parts: Vec<(usize, usize, String)> = Vec::new();
+    let mut new_rows: Vec<(usize, String)> = Vec::new();
+    for (rn, mut edits) in by_row {
+        edits.sort_by_key(|e| e.0);
+        match rows.iter().find(|r| r.num("r") as usize == rn) {
+            Some(row) => {
+                let open = if row.self_closing { format!("{}>", xml[row.start..row.open_end].trim_end_matches("/>").trim_end_matches('>')) } else { xml[row.start..row.open_end].to_string() };
+                let mut body = String::new();
+                let mut ei = 0;
+                for c in row.kids_named("c") {
+                    let col = c.attr("r").and_then(|r| cell_pos(&r)).map(|x| x.0).unwrap_or(usize::MAX);
+                    while ei < edits.len() && edits[ei].0 < col {
+                        body.push_str(&x_cell(&edits[ei].1, None, &edits[ei].2, styles));
+                        ei += 1;
+                    }
+                    if ei < edits.len() && edits[ei].0 == col {
+                        body.push_str(&x_cell(&edits[ei].1, c.attr("s"), &edits[ei].2, styles));
+                        ei += 1;
+                    } else {
+                        body.push_str(&xml[c.start..c.end]);
+                    }
+                }
+                while ei < edits.len() {
+                    body.push_str(&x_cell(&edits[ei].1, row.attr("s").filter(|_| row.attr("customFormat").is_some()), &edits[ei].2, styles));
+                    ei += 1;
+                }
+                parts.push((row.start, row.end, format!("{}{}</row>", drop_attr(&open, "spans"), body)));
+            }
+            None => {
+                let body: String = edits.iter().map(|e| x_cell(&e.1, None, &e.2, styles)).collect();
+                if !body.is_empty() {
+                    new_rows.push((rn, format!("<row r=\"{}\">{}</row>", rn, body)));
+                }
+            }
+        }
+    }
+    // новые строки — перед первой строкой с бо́льшим номером, иначе в конец sheetData
+    let mut inserts: HashMap<usize, String> = HashMap::new();
+    for (rn, s) in new_rows {
+        let at = rows.iter().find(|r| r.num("r") as usize > rn).map(|r| r.start);
+        let pos = match at {
+            Some(p) => p,
+            None => {
+                if sd.self_closing {
+                    usize::MAX
+                } else {
+                    sd.end - "</sheetData>".len().min(sd.end - sd.start)
+                }
+            }
+        };
+        inserts.entry(pos).or_default().push_str(&s);
+    }
+    for (pos, s) in inserts {
+        if pos == usize::MAX {
+            parts.push((sd.start, sd.end, format!("<sheetData>{}</sheetData>", s)));
+        } else {
+            // закрывающий тег sheetData может быть с префиксом — ищем «</» перед концом
+            let p = if pos == sd.end - "</sheetData>".len().min(sd.end - sd.start) { xml[..sd.end].rfind("</").unwrap_or(pos) } else { pos };
+            parts.push((p, p, s));
+        }
+    }
+    splice(xml, parts)
+}
+
+pub fn xlsx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let book = x_book(&zip)?;
+    let mut ch: HashMap<String, Vec<u8>> = HashMap::new();
+    for e in edits.as_arr() {
+        let i = e.get("sheet").f64_or(-1.0);
+        if i < 0.0 {
+            continue;
+        }
+        let Some((_, path, _)) = book.sheets.get(i as usize) else { continue };
+        let Some(xml) = zip.read_string(path) else { continue };
+        ch.insert(path.clone(), xlsx_sheet_save(&xml, &e.get("cells"), &book.styles).into_bytes());
+    }
+    if ch.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    // пересчитать формулы при открытии; цепочка вычислений устарела — убрать
+    if let Some(wb) = zip.read_string("xl/workbook.xml") {
+        let new = if let Some(a) = wb.find("<calcPr") {
+            let end = a + wb[a..].find('>').unwrap_or(0);
+            let tag = &wb[a..end];
+            if tag.contains("fullCalcOnLoad") {
+                wb.clone()
+            } else {
+                let ins = if tag.ends_with('/') { end - 1 } else { end };
+                format!("{} fullCalcOnLoad=\"1\"{}", &wb[..ins], &wb[ins..])
+            }
+        } else if let Some(a) = wb.find("</definedNames>") {
+            let p = a + "</definedNames>".len();
+            format!("{}<calcPr fullCalcOnLoad=\"1\"/>{}", &wb[..p], &wb[p..])
+        } else if let Some(a) = wb.find("</sheets>") {
+            let p = a + "</sheets>".len();
+            format!("{}<calcPr fullCalcOnLoad=\"1\"/>{}", &wb[..p], &wb[p..])
+        } else {
+            wb.clone()
+        };
+        ch.insert("xl/workbook.xml".into(), new.into_bytes());
+    }
+    let mut drop = Vec::new();
+    if zip.names().iter().any(|n| *n == "xl/calcChain.xml") {
+        drop.push("xl/calcChain.xml".to_string());
+        if let Some(r) = zip.read_string("xl/_rels/workbook.xml.rels") {
+            let t = tree(&r);
+            let mut list = Vec::new();
+            t.all("Relationship", &mut list);
+            let parts: Vec<(usize, usize, String)> = list.iter().filter(|e| e.attr("Target").map(|x| x.contains("calcChain")).unwrap_or(false)).map(|e| (e.start, e.end, String::new())).collect();
+            ch.insert("xl/_rels/workbook.xml.rels".into(), splice(&r, parts).into_bytes());
+        }
+        if let Some(ct) = zip.read_string("[Content_Types].xml") {
+            let t = tree(&ct);
+            let mut list = Vec::new();
+            t.all("Override", &mut list);
+            let parts: Vec<(usize, usize, String)> = list.iter().filter(|e| e.attr("PartName").map(|x| x.contains("calcChain")).unwrap_or(false)).map(|e| (e.start, e.end, String::new())).collect();
+            ch.insert("[Content_Types].xml".into(), splice(&ct, parts).into_bytes());
+        }
+    }
+    Ok(repack(&zip, &ch, &drop))
+}
+
+// ------------------------------------------------------------------ PowerPoint
+
+#[derive(Clone, Copy)]
+struct Xf {
+    sx: f64,
+    sy: f64,
+    dx: f64,
+    dy: f64,
+}
+
+fn xfrm_of(e: &El) -> Option<(f64, f64, f64, f64)> {
+    let x = e.kid("xfrm").or_else(|| e.kid("spPr").and_then(|s| s.kid("xfrm"))).or_else(|| e.kid("grpSpPr").and_then(|s| s.kid("xfrm")))?;
+    let off = x.kid("off")?;
+    let ext = x.kid("ext")?;
+    Some((off.num("x"), off.num("y"), ext.num("cx"), ext.num("cy")))
+}
+
+fn ph_of(sp: &El) -> Option<(String, String)> {
+    let nv = sp.els().find(|e| e.local().starts_with("nv"))?;
+    let ph = nv.kid("nvPr")?.kid("ph")?;
+    Some((ph.attr("type").unwrap_or_else(|| "body".into()), ph.attr("idx").unwrap_or_default()))
+}
+
+/// Положения заполнителей макета/образца: (тип, idx) → xfrm.
+fn ph_map(xml: &str) -> Vec<(String, String, (f64, f64, f64, f64))> {
+    let t = tree(xml);
+    let mut sps = Vec::new();
+    t.all("sp", &mut sps);
+    sps.iter().filter_map(|sp| Some((ph_of(sp)?.0, ph_of(sp)?.1, xfrm_of(sp)?))).collect()
+}
+
+fn ph_norm(t: &str) -> &str {
+    match t {
+        "ctrTitle" => "title",
+        "subTitle" | "obj" => "body",
+        x => x,
+    }
+}
+
+struct PCtx<'a> {
+    pi: HashMap<usize, usize>,
+    rels: HashMap<String, String>,
+    dir: String,
+    layout: Vec<(String, String, (f64, f64, f64, f64))>,
+    master: Vec<(String, String, (f64, f64, f64, f64))>,
+    media: Media<'a>,
+    cw: f64,
+    ch: f64,
+}
+
+fn a_color(e: Option<&El>) -> String {
+    e.and_then(|f| f.kid("solidFill")).and_then(|s| s.kid("srgbClr")).and_then(|c| c.attr("val")).map(|v| format!("#{}", v)).unwrap_or_default()
+}
+
+fn a_paras(ctx: &PCtx, body: &El, def_sz: f64) -> Vec<Json> {
+    let scale = body.kid("bodyPr").and_then(|b| b.kid("normAutofit")).and_then(|n| n.attr("fontScale")).and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0).unwrap_or(1.0);
+    let mut out = Vec::new();
+    for p in body.kids_named("p") {
+        let mut j = Json::obj().with("pi", ctx.pi.get(&p.start).copied().map(|x| x as f64).unwrap_or(-1.0));
+        let mut locked = false;
+        if let Some(ppr) = p.kid("pPr") {
+            if let Some(a) = ppr.attr("algn") {
+                j.set("align", match a.as_str() { "ctr" => "center", "r" => "right", "just" | "dist" => "justify", _ => "left" });
+            }
+            j.set("lvl", ppr.num("lvl"));
+            if let Some(b) = ppr.kid("buChar") {
+                j.set("list", b.attr("char").unwrap_or_else(|| "•".into()));
+            } else if ppr.kid("buAutoNum").is_some() {
+                j.set("list", "1.");
+            }
+        }
+        let mut runs = Vec::new();
+        let mut ri = 0usize;
+        for k in p.els() {
+            match k.local() {
+                "r" => {
+                    let rp = k.kid("rPr");
+                    let mut r = Json::obj().with("r", ri as f64).with("t", k.kid("t").map(|t| t.text()).unwrap_or_default());
+                    ri += 1;
+                    if let Some(rp) = rp {
+                        if rp.attr("b").as_deref() == Some("1") {
+                            r.set("b", true);
+                        }
+                        if rp.attr("i").as_deref() == Some("1") {
+                            r.set("i", true);
+                        }
+                        if rp.attr("u").map(|u| u != "none").unwrap_or(false) {
+                            r.set("u", true);
+                        }
+                        if rp.attr("strike").map(|u| u != "noStrike").unwrap_or(false) {
+                            r.set("s", true);
+                        }
+                        let sz = rp.num("sz") / 100.0;
+                        if sz > 0.0 {
+                            r.set("sz", (sz * scale * 10.0).round() / 10.0);
+                        }
+                        let c = a_color(Some(rp));
+                        if !c.is_empty() {
+                            r.set("color", c);
+                        }
+                    }
+                    runs.push(r);
+                }
+                "br" => runs.push(Json::obj().with("r", -1.0).with("t", "\n")),
+                "fld" => {
+                    locked = true;
+                    runs.push(Json::obj().with("r", -1.0).with("t", k.kid("t").map(|t| t.text()).unwrap_or_default()));
+                }
+                _ => {}
+            }
+        }
+        j.set("sz", (def_sz * scale * 10.0).round() / 10.0);
+        j.set("runs", Json::Arr(runs));
+        if locked {
+            j.set("locked", true);
+        }
+        out.push(j);
+    }
+    out
+}
+
+fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
+    let pos = |x: f64, y: f64, w: f64, h: f64, ctx: &PCtx| -> Json {
+        Json::obj()
+            .with("x", ((x * xf.sx + xf.dx) / ctx.cw * 10000.0).round() / 100.0)
+            .with("y", ((y * xf.sy + xf.dy) / ctx.ch * 10000.0).round() / 100.0)
+            .with("w", (w * xf.sx / ctx.cw * 10000.0).round() / 100.0)
+            .with("h", (h * xf.sy / ctx.ch * 10000.0).round() / 100.0)
+    };
+    for e in tree_el.els() {
+        match e.local() {
+            "sp" | "cxnSp" => {
+                let ph = ph_of(e);
+                let geo = xfrm_of(e).or_else(|| {
+                    let (t, idx) = ph.clone()?;
+                    let find = |list: &Vec<(String, String, (f64, f64, f64, f64))>| list.iter().find(|x| !idx.is_empty() && x.1 == idx).or_else(|| list.iter().find(|x| ph_norm(&x.0) == ph_norm(&t))).map(|x| x.2);
+                    find(&ctx.layout).or_else(|| find(&ctx.master))
+                });
+                let Some((x, y, w, h)) = geo else { continue };
+                let mut j = pos(x, y, w, h, ctx).with("t", "sp");
+                let sppr = e.kid("spPr");
+                let fill = a_color(sppr);
+                if !fill.is_empty() {
+                    j.set("fill", fill);
+                }
+                if let Some(ln_) = sppr.and_then(|s| s.kid("ln")) {
+                    let c = a_color(Some(ln_));
+                    if !c.is_empty() {
+                        j.set("line", c);
+                    }
+                }
+                if let Some(g) = sppr.and_then(|s| s.kid("prstGeom")).and_then(|g| g.attr("prst")) {
+                    j.set("geom", g);
+                }
+                let ptype = ph.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                let def = match ptype.as_str() {
+                    "title" => 40.0,
+                    "ctrTitle" => 44.0,
+                    "subTitle" => 24.0,
+                    "body" | "obj" => 20.0,
+                    _ => 18.0,
+                };
+                if !ptype.is_empty() {
+                    j.set("ph", ptype.as_str());
+                }
+                if let Some(tb) = e.kid("txBody") {
+                    let anchor = tb.kid("bodyPr").and_then(|b| b.attr("anchor")).unwrap_or_else(|| if ptype.contains("itle") { "ctr".into() } else { "t".into() });
+                    j.set("anchor", anchor);
+                    j.set("paras", Json::Arr(a_paras(ctx, tb, def)));
+                }
+                out.push(j);
+            }
+            "pic" => {
+                let Some((x, y, w, h)) = xfrm_of(e) else { continue };
+                let id = e.deep("blip").and_then(|b| b.attr("r:embed"));
+                let src = id.and_then(|i| ctx.rels.get(&i).cloned()).map(|t| resolve(&ctx.dir, &t)).map(|p| ctx.media.url(&p)).unwrap_or_default();
+                out.push(pos(x, y, w, h, ctx).with("t", "pic").with("src", src));
+            }
+            "graphicFrame" => {
+                let Some((x, y, w, h)) = xfrm_of(e) else { continue };
+                if let Some(tbl) = e.deep("tbl") {
+                    let cols: Vec<Json> = tbl.kid("tblGrid").map(|g| g.kids_named("gridCol").map(|c| Json::Num(c.num("w"))).collect()).unwrap_or_default();
+                    let mut rows = Vec::new();
+                    for tr in tbl.kids_named("tr") {
+                        let cells: Vec<Json> = tr
+                            .kids_named("tc")
+                            .map(|tc| {
+                                let mut c = Json::obj();
+                                if let Some(s) = tc.attr("gridSpan") {
+                                    c.set("span", s.parse::<f64>().unwrap_or(1.0));
+                                }
+                                if tc.attr("hMerge").is_some() || tc.attr("vMerge").is_some() {
+                                    c.set("merged", true);
+                                }
+                                if let Some(s) = tc.attr("rowSpan") {
+                                    c.set("rspan", s.parse::<f64>().unwrap_or(1.0));
+                                }
+                                let fill = a_color(tc.kid("tcPr"));
+                                if !fill.is_empty() {
+                                    c.set("fill", fill);
+                                }
+                                c.set("paras", Json::Arr(tc.kid("txBody").map(|b| a_paras(ctx, b, 14.0)).unwrap_or_default()));
+                                c
+                            })
+                            .collect();
+                        rows.push(Json::Arr(cells));
+                    }
+                    out.push(pos(x, y, w, h, ctx).with("t", "tbl").with("cols", Json::Arr(cols)).with("rows", Json::Arr(rows)));
+                } else {
+                    out.push(pos(x, y, w, h, ctx).with("t", "obj"));
+                }
+            }
+            "grpSp" => {
+                // координаты детей — в системе группы: chOff/chExt → off/ext
+                let Some(gx) = e.kid("grpSpPr").and_then(|g| g.kid("xfrm")) else { continue };
+                let (off, ext, choff, chext) = (gx.kid("off"), gx.kid("ext"), gx.kid("chOff"), gx.kid("chExt"));
+                let (Some(off), Some(ext)) = (off, ext) else { continue };
+                let (cox, coy) = choff.map(|c| (c.num("x"), c.num("y"))).unwrap_or((off.num("x"), off.num("y")));
+                let (cex, cey) = chext.map(|c| (c.num("cx"), c.num("cy"))).unwrap_or((ext.num("cx"), ext.num("cy")));
+                let sx = if cex > 0.0 { ext.num("cx") / cex } else { 1.0 };
+                let sy = if cey > 0.0 { ext.num("cy") / cey } else { 1.0 };
+                let inner = Xf { sx: xf.sx * sx, sy: xf.sy * sy, dx: xf.dx + xf.sx * (off.num("x") - cox * sx), dy: xf.dy + xf.sy * (off.num("y") - coy * sy) };
+                p_shapes(ctx, e, inner, out);
+            }
+            "AlternateContent" => {
+                if let Some(c) = e.kid("Choice").or_else(|| e.kid("Fallback")) {
+                    p_shapes(ctx, c, xf, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PDeck {
+    slides: Vec<String>,
+    cw: f64,
+    ch: f64,
+}
+
+fn p_deck(zip: &ZipArchive) -> Result<PDeck, String> {
+    let pres = zip.read_string("ppt/presentation.xml").ok_or("В файле нет ppt/presentation.xml — это не презентация")?;
+    let r = rels(zip, "ppt/_rels/presentation.xml.rels");
+    let t = tree(&pres);
+    let p = t.kid("presentation").ok_or("Не найдена презентация")?;
+    let (cw, ch) = p.kid("sldSz").map(|s| (s.num("cx"), s.num("cy"))).unwrap_or((12192000.0, 6858000.0));
+    let mut slides = Vec::new();
+    if let Some(l) = p.kid("sldIdLst") {
+        for s in l.kids_named("sldId") {
+            if let Some(t) = s.attr("r:id").and_then(|id| r.get(&id).cloned()) {
+                slides.push(resolve("ppt", &t));
+            }
+        }
+    }
+    Ok(PDeck { slides, cw: cw.max(1.0), ch: ch.max(1.0) })
+}
+
+fn rels_path(part: &str) -> (String, String) {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    (dir.to_string(), format!("{}/_rels/{}.rels", dir, file))
+}
+
+pub fn pptx_model(bytes: &[u8]) -> Result<Json, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let deck = p_deck(&zip)?;
+    let mut slides = Vec::new();
+    let mut budget = 30usize << 20;
+    for path in &deck.slides {
+        let Some(xml) = zip.read_string(path) else { continue };
+        let (dir, rp) = rels_path(path);
+        let r = rels(&zip, &rp);
+        let layout_path = r.values().find(|t| t.contains("slideLayout")).map(|t| resolve(&dir, t)).unwrap_or_default();
+        let layout_xml = zip.read_string(&layout_path).unwrap_or_default();
+        let (ldir, lrp) = rels_path(&layout_path);
+        let master_path = rels(&zip, &lrp).values().find(|t| t.contains("slideMaster")).map(|t| resolve(&ldir, t)).unwrap_or_default();
+        let master_xml = zip.read_string(&master_path).unwrap_or_default();
+        let t = tree(&xml);
+        let mut ps = Vec::new();
+        t.all("p", &mut ps);
+        let ps: Vec<&El> = ps.into_iter().filter(|e| e.name.starts_with("a:") || e.name == "p").collect();
+        let pi: HashMap<usize, usize> = ps.iter().enumerate().map(|(i, e)| (e.start, i)).collect();
+        let mut ctx = PCtx { pi, rels: r, dir: dir.clone(), layout: ph_map(&layout_xml), master: ph_map(&master_xml), media: Media { zip: &zip, budget, cache: HashMap::new() }, cw: deck.cw, ch: deck.ch };
+        let mut shapes = Vec::new();
+        if let Some(st) = t.path(&["sld", "cSld", "spTree"]) {
+            p_shapes(&mut ctx, st, Xf { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 }, &mut shapes);
+        }
+        budget = ctx.media.budget;
+        let bg = t.path(&["sld", "cSld", "bg", "bgPr"]).map(|b| a_color(Some(b))).unwrap_or_default();
+        let hidden = t.kid("sld").and_then(|s| s.attr("show")).map(|v| v == "0").unwrap_or(false);
+        // заметки докладчика
+        let notes = ctx.rels.values().find(|t| t.contains("notesSlide")).map(|t| resolve(&dir, t)).and_then(|p| zip.read_string(&p)).map(|nx| {
+            let nt = tree(&nx);
+            let mut sps = Vec::new();
+            nt.all("sp", &mut sps);
+            sps.iter().filter(|sp| ph_of(sp).map(|p| p.0 == "body").unwrap_or(false)).map(|sp| sp.kid("txBody").map(|b| b.kids_named("p").map(|p| p.text()).collect::<Vec<_>>().join("\n")).unwrap_or_default()).collect::<Vec<_>>().join("\n")
+        });
+        slides.push(Json::obj().with("shapes", Json::Arr(shapes)).with("bg", bg).with("hidden", hidden).with("notes", notes.unwrap_or_default().trim()));
+    }
+    Ok(Json::obj().with("kind", "pptx").with("ratio", deck.ch / deck.cw).with("wpt", deck.cw / 12700.0).with("slides", Json::Arr(slides)))
+}
+
+fn set_attr(open: &str, key: &str, val: Option<&str>) -> String {
+    let base = drop_attr(open, key);
+    match val {
+        Some(v) => {
+            let end = if base.ends_with("/>") { base.len() - 2 } else { base.len() - 1 };
+            format!("{} {}=\"{}\"{}", &base[..end], key, v, &base[end..])
+        }
+        None => base,
+    }
+}
+
+fn a_rebuild(xml: &str, p: &El, alone: bool, copies: &[Json]) -> String {
+    let open = if p.self_closing { "<a:p>".to_string() } else { xml[p.start..p.open_end].to_string() };
+    let ppr = p.kid("pPr").map(|e| xml[e.start..e.end].to_string()).unwrap_or_default();
+    let endp = p.kid("endParaRPr").map(|e| xml[e.start..e.end].to_string()).unwrap_or_default();
+    let runs: Vec<&El> = p.kids_named("r").collect();
+    let rpr_el = |i: usize| runs.get(i).and_then(|r| r.kid("rPr"));
+    if copies.is_empty() {
+        return if alone { format!("<a:p>{}{}</a:p>", ppr, endp) } else { String::new() };
+    }
+    let mut out = String::new();
+    for (k, c) in copies.iter().enumerate() {
+        out.push_str(if k == 0 { &open } else { "<a:p>" });
+        out.push_str(&ppr);
+        for r in c.get("runs").as_arr() {
+            let t = r.get("t").str_or("");
+            if t.is_empty() {
+                continue;
+            }
+            let ri = r.get("r").f64_or(-1.0);
+            let base = if ri >= 0.0 { ri as usize } else { 0 };
+            let el = rpr_el(base);
+            // свойства: открывающий тег a:rPr с атрибутами b/i/u/strike — как просили
+            let (mut open_r, inner) = match el {
+                Some(e) => {
+                    let o = xml[e.start..e.open_end].to_string();
+                    let inner = if e.self_closing { String::new() } else { xml[e.open_end..e.end].trim_end_matches("</a:rPr>").to_string() };
+                    (o, inner)
+                }
+                None => ("<a:rPr lang=\"ru-RU\" dirty=\"0\"/>".to_string(), String::new()),
+            };
+            let had = |k: &str| match el {
+                Some(e) => match k {
+                    "b" => e.attr("b").as_deref() == Some("1"),
+                    "i" => e.attr("i").as_deref() == Some("1"),
+                    "u" => e.attr("u").map(|u| u != "none").unwrap_or(false),
+                    _ => e.attr("strike").map(|u| u != "noStrike").unwrap_or(false),
+                },
+                None => false,
+            };
+            for (k, key, on) in [("b", "b", "1"), ("i", "i", "1"), ("u", "u", "sng"), ("s", "strike", "sngStrike")] {
+                let w = r.get(k).bool_or(false);
+                if w != had(k) {
+                    open_r = set_attr(&open_r, key, if w { Some(on) } else { None });
+                }
+            }
+            let rpr = if open_r.ends_with("/>") || inner.is_empty() {
+                if inner.is_empty() { if open_r.ends_with("/>") { open_r } else { format!("{}</a:rPr>", open_r) } } else { format!("{}{}</a:rPr>", open_r.trim_end_matches("/>").to_string() + ">", inner) }
+            } else {
+                format!("{}{}</a:rPr>", open_r, inner)
+            };
+            for (n, line) in t.split('\n').enumerate() {
+                if n > 0 {
+                    out.push_str("<a:br>");
+                    out.push_str(&rpr);
+                    out.push_str("</a:br>");
+                }
+                if !line.is_empty() {
+                    out.push_str(&format!("<a:r>{}<a:t>{}</a:t></a:r>", rpr, esc(line)));
+                }
+            }
+        }
+        out.push_str(&endp);
+        out.push_str("</a:p>");
+    }
+    out
+}
+
+pub fn pptx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let deck = p_deck(&zip)?;
+    let mut ch: HashMap<String, Vec<u8>> = HashMap::new();
+    for e in edits.as_arr() {
+        let i = e.get("slide").f64_or(-1.0);
+        if i < 0.0 {
+            continue;
+        }
+        let Some(path) = deck.slides.get(i as usize) else { continue };
+        let Some(xml) = zip.read_string(path) else { continue };
+        let t = tree(&xml);
+        let mut list: Vec<(&El, bool)> = Vec::new();
+        para_list(&t, "p", "txBody", &mut list);
+        let list: Vec<(&El, bool)> = list.into_iter().filter(|(e, _)| e.name.starts_with("a:") || e.name == "p").collect();
+        let mut parts = Vec::new();
+        for pe in e.get("paras").as_arr() {
+            let k = pe.get("pi").f64_or(-1.0);
+            if k < 0.0 || k as usize >= list.len() {
+                continue;
+            }
+            let (p, alone) = list[k as usize];
+            parts.push((p.start, p.end, a_rebuild(&xml, p, alone, &pe.get("paras").as_arr())));
+        }
+        ch.insert(path.clone(), splice(&xml, parts).into_bytes());
+    }
+    if ch.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    Ok(repack(&zip, &ch, &[]))
+}
+
+// ------------------------------------------------------------------ общее
+
+/// Текстовые форматы, которые правятся как текст (код, разметка, конфигурации).
+const TEXT_EXT: &[&str] = &[
+    "txt", "text", "md", "markdown", "log", "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "toml", "properties", "env", "py", "pyw", "ipynb", "js", "mjs", "ts", "jsx", "tsx", "css", "scss", "less", "c", "h", "cpp", "hpp", "cc", "cs", "java", "kt", "swift", "go", "rs", "php", "rb", "pl", "lua", "r", "m", "sql", "sh", "bash", "bat", "cmd", "ps1", "pas", "dpr", "bas", "vb", "vbs", "asm", "s", "tex", "bib", "svg", "dot", "puml", "gitignore", "dockerfile", "makefile", "srt", "vtt",
+];
+
+pub fn kind_of(path: &str) -> &'static str {
+    let e = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    match e.as_str() {
+        "docx" | "docm" | "dotx" => "docx",
+        "xlsx" | "xlsm" | "xltx" => "xlsx",
+        "pptx" | "pptm" | "potx" | "ppsx" => "pptx",
+        "pdf" => "pdf",
+        "csv" | "tsv" => "csv",
+        "html" | "htm" | "xhtml" => "html",
+        _ if super::docx::is_image(path) => "image",
+        x if TEXT_EXT.contains(&x) || !path.contains('.') => "code",
+        _ => "text",
+    }
+}
+
+/// Кодировка текста: (строка, utf8bom | utf8 | cp1251 | utf16le | utf16be, перевод строки).
+pub fn text_decode(b: &[u8]) -> (String, &'static str, &'static str) {
+    let enc = if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        "utf8bom"
+    } else if b.starts_with(&[0xFF, 0xFE]) {
+        "utf16le"
+    } else if b.starts_with(&[0xFE, 0xFF]) {
+        "utf16be"
+    } else if std::str::from_utf8(b).is_ok() {
+        "utf8"
+    } else {
+        "cp1251"
+    };
+    let s = super::text::decode_bytes(b).trim_start_matches('\u{feff}').to_string();
+    let eol = if s.contains("\r\n") { "\r\n" } else { "\n" };
+    (s.replace("\r\n", "\n"), enc, eol)
+}
+
+pub fn text_encode(s: &str, enc: &str, eol: &str) -> Vec<u8> {
+    let s = s.replace("\r\n", "\n");
+    let s = if eol == "\r\n" { s.replace('\n', "\r\n") } else { s };
+    match enc {
+        "utf8bom" => {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice(s.as_bytes());
+            v
+        }
+        "cp1251" => super::text::encode_cp1251(&s),
+        "utf16le" | "utf16be" => {
+            let le = enc == "utf16le";
+            let mut v = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+            for u in s.encode_utf16() {
+                v.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            v
+        }
+        _ => s.into_bytes(),
+    }
+}
+
+fn csv_rows(text: &str, tsv: bool) -> (Vec<Vec<String>>, char) {
+    if tsv {
+        (text.lines().map(|l| l.split('\t').map(|c| c.to_string()).collect()).collect(), '\t')
+    } else {
+        super::moodle::parse_csv(text)
+    }
+}
+
+pub fn csv_model(path: &str, bytes: &[u8]) -> Json {
+    let (text, enc, _) = text_decode(bytes);
+    let (rows, sep) = csv_rows(&text, path.to_lowercase().ends_with(".tsv"));
+    let mut cells = Json::obj();
+    let mut max_c = 0;
+    for (r, row) in rows.iter().enumerate().take(X_MAX_ROWS) {
+        for (c, v) in row.iter().enumerate().take(X_MAX_COLS) {
+            if !v.is_empty() {
+                cells.set(&format!("{}{}", col_letters(c), r + 1), Json::obj().with("v", v.as_str()).with("raw", v.as_str()));
+            }
+            max_c = max_c.max(c + 1);
+        }
+    }
+    // ширина столбца — по самому длинному значению
+    let widths: Vec<Json> = (0..(max_c + 3).max(8).min(X_MAX_COLS))
+        .map(|c| {
+            let w = rows.iter().take(200).filter_map(|r| r.get(c)).map(|v| v.chars().count()).max().unwrap_or(0);
+            Json::Num(((w.clamp(6, 50) as f64) * 7.5 + 12.0).round())
+        })
+        .collect();
+    let ncols = widths.len();
+    let sheet = Json::obj()
+        .with("name", super::core::file_name(path))
+        .with("hidden", false)
+        .with("rows", (rows.len() + 10).max(20).min(X_MAX_ROWS))
+        .with("cols", ncols)
+        .with("widths", Json::Arr(widths))
+        .with("heights", Json::obj())
+        .with("cells", cells)
+        .with("merges", Json::arr())
+        .with("freeze", Json::Null)
+        .with("truncated", rows.len() > X_MAX_ROWS);
+    Json::obj().with("kind", "csv").with("sheets", Json::Arr(vec![sheet])).with("styles", Json::arr()).with("enc", enc).with("sep", sep.to_string())
+}
+
+pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Vec<u8> {
+    let (text, enc, eol) = text_decode(bytes);
+    let tsv = path.to_lowercase().ends_with(".tsv");
+    let (mut rows, sep) = csv_rows(&text, tsv);
+    for e in edits.as_arr() {
+        if let Json::Obj(m) = e.get("cells") {
+            for (r, v) in m {
+                if let Some((c, row)) = cell_pos(r) {
+                    while rows.len() < row {
+                        rows.push(Vec::new());
+                    }
+                    let line = &mut rows[row - 1];
+                    while line.len() <= c {
+                        line.push(String::new());
+                    }
+                    line[c] = v.str_or("");
+                }
+            }
+        }
+    }
+    // хвостовые пустые строки и ячейки — убрать
+    for r in rows.iter_mut() {
+        while r.last().map(|x| x.is_empty()).unwrap_or(false) {
+            r.pop();
+        }
+    }
+    while rows.last().map(|r| r.is_empty()).unwrap_or(false) {
+        rows.pop();
+    }
+    let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for r in &rows {
+        let line: Vec<String> = (0..width)
+            .map(|i| {
+                let c = r.get(i).cloned().unwrap_or_default();
+                if !tsv && (c.contains(sep) || c.contains('"') || c.contains('\n') || c.contains('\r')) {
+                    format!("\"{}\"", c.replace('"', "\"\""))
+                } else {
+                    c
+                }
+            })
+            .collect();
+        out.push_str(&line.join(&sep.to_string()));
+        out.push('\n');
+    }
+    text_encode(&out, enc, eol)
+}
+
+pub fn model(path: &str, bytes: &[u8]) -> Result<Json, String> {
+    match kind_of(path) {
+        "docx" => docx_model(bytes),
+        "xlsx" => xlsx_model(bytes),
+        "pptx" => pptx_model(bytes),
+        "pdf" => Ok(Json::obj().with("kind", "pdf").with("b64", super::api::b64(bytes))),
+        "csv" => Ok(csv_model(path, bytes)),
+        "code" | "html" => {
+            let (text, enc, eol) = text_decode(bytes);
+            let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+            Ok(Json::obj().with("kind", kind_of(path)).with("text", text).with("enc", enc).with("eol", if eol == "\r\n" { "crlf" } else { "lf" }).with("ext", ext))
+        }
+        "image" => Ok(Json::obj().with("kind", "image").with("src", format!("data:{};base64,{}", super::docx::image_mime(path), super::api::b64(bytes)))),
+        _ => {
+            let ex = super::docx::extract(path, bytes);
+            Ok(Json::obj().with("kind", "text").with("text", ex.visible()).with("hidden", ex.hidden()))
+        }
+    }
+}
+
+pub fn save(path: &str, bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
+    match kind_of(path) {
+        "docx" => docx_save(bytes, edits),
+        "xlsx" => xlsx_save(bytes, edits),
+        "pptx" => pptx_save(bytes, edits),
+        "csv" => Ok(csv_save(path, bytes, edits)),
+        "code" | "html" => {
+            let (_, enc, eol) = text_decode(bytes);
+            let t = edits.as_arr().first().map(|e| e.get("text").str_or("")).unwrap_or_default();
+            Ok(text_encode(&t, enc, eol))
+        }
+        _ => Err("Этот вид файла в приложении только просматривается".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn docx_with(body: &str) -> Vec<u8> {
+        let mut w = ZipWriter::new();
+        w.add_str("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+        w.add_str("word/document.xml", &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"x\"><w:body>{}<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>", body));
+        w.finish()
+    }
+
+    #[test]
+    fn docx_roundtrip() {
+        let body = "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Практическая работа 1</w:t></w:r></w:p>\
+            <w:p><w:r><w:t xml:space=\"preserve\">Вариант 3. </w:t></w:r><w:r><w:rPr><w:color w:val=\"FFFFFF\"/><w:sz w:val=\"2\"/></w:rPr><w:t>ловушка</w:t></w:r></w:p>\
+            <w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>ячейка</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+        let b = docx_with(body);
+        let m = docx_model(&b).unwrap();
+        assert_eq!(m.get("paras").f64_or(0.0), 3.0);
+        let blocks = m.get("blocks").as_arr();
+        assert_eq!(blocks[0].get("align").str_or(""), "center");
+        assert!(blocks[0].get("runs").as_arr()[0].get("b").bool_or(false));
+        assert!(blocks[1].get("runs").as_arr()[1].get("hidden").bool_or(false));
+        assert_eq!(blocks[2].get("t").str_or(""), "tbl");
+        // правка: второй абзац — текст изменён, ловушка сохранена; первый — разбит на два; ячейка очищена
+        let edits = super::super::json::parse(
+            r#"[{"pi":1,"paras":[{"runs":[{"r":0,"t":"Вариант 4. "},{"r":1,"t":"ловушка"}]}]},
+                {"pi":0,"paras":[{"runs":[{"r":0,"t":"Практическая","b":false}]},{"runs":[{"r":0,"t":"работа 1","b":true}]}]},
+                {"pi":2,"paras":[]}]"#,
+        )
+        .unwrap();
+        let out = docx_save(&b, &edits).unwrap();
+        let z = ZipArchive::open(&out).unwrap();
+        let x = z.read_string("word/document.xml").unwrap();
+        assert!(x.contains("Вариант 4. "), "{}", x);
+        assert!(x.contains("<w:color w:val=\"FFFFFF\"/><w:sz w:val=\"2\"/></w:rPr><w:t xml:space=\"preserve\">ловушка"));
+        assert!(x.contains("<w:rPr><w:b w:val=\"0\"/></w:rPr><w:t xml:space=\"preserve\">Практическая"), "{}", x);
+        assert!(x.contains("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">работа 1"), "{}", x);
+        // в ячейке остался пустой абзац
+        assert!(x.contains("<w:tc><w:p></w:p></w:tc>"), "{}", x);
+        // модель читается снова
+        let m2 = docx_model(&out).unwrap();
+        assert_eq!(m2.get("paras").f64_or(0.0), 4.0);
+    }
+
+    fn xlsx_book(sheet: &str) -> Vec<u8> {
+        let mut w = ZipWriter::new();
+        w.add_str("xl/workbook.xml", "<workbook xmlns:r=\"r\"><sheets><sheet name=\"Лист1\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr calcId=\"191029\"/></workbook>");
+        w.add_str("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId9\" Target=\"calcChain.xml\"/></Relationships>");
+        w.add_str("xl/sharedStrings.xml", "<sst><si><t>Студент</t></si><si><t>Балл</t></si></sst>");
+        w.add_str("xl/styles.xml", "<styleSheet><fonts><font/><font><b/></font></fonts><fills><fill/></fills><cellXfs><xf numFmtId=\"0\" fontId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\"/><xf numFmtId=\"14\" fontId=\"0\"/><xf numFmtId=\"10\" fontId=\"0\"/></cellXfs></styleSheet>");
+        w.add_str("xl/calcChain.xml", "<calcChain/>");
+        w.add_str("xl/worksheets/sheet1.xml", sheet);
+        w.finish()
+    }
+
+    #[test]
+    fn xlsx_roundtrip() {
+        let sheet = "<worksheet><sheetData><row r=\"1\" spans=\"1:2\"><c r=\"A1\" s=\"1\" t=\"s\"><v>0</v></c><c r=\"B1\" s=\"1\" t=\"s\"><v>1</v></c></row>\
+            <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Громобоев</t></is></c><c r=\"B2\"><v>4.5</v></c><c r=\"C2\" s=\"2\"><v>46280</v></c><c r=\"D2\" s=\"3\"><v>0.256</v></c></row>\
+            <row r=\"4\"><c r=\"B4\"><f>SUM(B2:B3)</f><v>4.5</v></c></row></sheetData></worksheet>";
+        let b = xlsx_book(sheet);
+        let m = xlsx_model(&b).unwrap();
+        let s = &m.get("sheets").as_arr()[0];
+        let cells = s.get("cells");
+        assert_eq!(cells.get("A1").get("v").str_or(""), "Студент");
+        assert_eq!(cells.get("B2").get("v").str_or(""), "4,5");
+        assert_eq!(cells.get("C2").get("v").str_or(""), "15.09.2026");
+        assert_eq!(cells.get("D2").get("v").str_or(""), "25,60%");
+        assert_eq!(cells.get("B4").get("raw").str_or(""), "=СУММ(B2:B3)");
+        let edits = super::super::json::parse(r#"[{"sheet":0,"cells":{"B2":"5","B3":"3,5","A3":"Лесовикова","B4":"=СРЗНАЧ(B2:B3)","C2":"16.09.2026","E7":"итог"}}]"#).unwrap();
+        let out = xlsx_save(&b, &edits).unwrap();
+        let z = ZipArchive::open(&out).unwrap();
+        let x = z.read_string("xl/worksheets/sheet1.xml").unwrap();
+        assert!(x.contains("<c r=\"B2\"><v>5</v></c>"), "{}", x);
+        assert!(x.contains("<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Лесовикова</t></is></c><c r=\"B3\"><v>3.5</v></c></row><row r=\"4\">"), "{}", x);
+        assert!(x.contains("<f>AVERAGE(B2:B3)</f>"), "{}", x);
+        assert!(x.contains("<c r=\"C2\" s=\"2\"><v>46281</v></c>"), "{}", x);
+        assert!(x.contains("<row r=\"7\"><c r=\"E7\""), "{}", x);
+        assert!(!z.names().contains(&"xl/calcChain.xml"));
+        assert!(z.read_string("xl/workbook.xml").unwrap().contains("fullCalcOnLoad=\"1\""));
+        assert!(!z.read_string("xl/_rels/workbook.xml.rels").unwrap().contains("calcChain"));
+        let m2 = xlsx_model(&out).unwrap();
+        assert_eq!(m2.get("sheets").as_arr()[0].get("cells").get("A3").get("v").str_or(""), "Лесовикова");
+    }
+
+    #[test]
+    fn text_and_csv() {
+        let src = super::super::text::encode_cp1251("Студент;Балл\r\nГромобоев Тихон;4\r\n\"Лесовикова; Марфа\";5\r\n");
+        let m = csv_model("оценки.csv", &src);
+        assert_eq!(m.get("enc").str_or(""), "cp1251");
+        let c = m.get("sheets").as_arr()[0].get("cells").clone();
+        assert_eq!(c.get("A3").get("v").str_or(""), "Лесовикова; Марфа");
+        let e = super::super::json::parse(r#"[{"sheet":0,"cells":{"B2":"5","A4":"Медовиков Савва","B4":"3"}}]"#).unwrap();
+        let out = csv_save("оценки.csv", &src, &e);
+        let (t, enc, eol) = text_decode(&out);
+        assert_eq!((enc, eol), ("cp1251", "\r\n"));
+        assert_eq!(t, "Студент;Балл\nГромобоев Тихон;5\n\"Лесовикова; Марфа\";5\nМедовиков Савва;3\n");
+        // текст: кодировка и переводы строк сохраняются
+        let b = text_encode("строка 1\nстрока 2", "utf8bom", "\r\n");
+        assert_eq!(text_decode(&b), ("строка 1\nстрока 2".to_string(), "utf8bom", "\r\n"));
+        let s = save("main.py", "print(1)\n".as_bytes(), &super::super::json::parse(r#"[{"text":"print(2)\n"}]"#).unwrap()).unwrap();
+        assert_eq!(s, b"print(2)\n");
+        assert_eq!(kind_of("a.cpp"), "code");
+        assert_eq!(kind_of("a.odt"), "text");
+    }
+
+    #[test]
+    fn pptx_roundtrip() {
+        let mut w = ZipWriter::new();
+        w.add_str("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/></p:presentation>");
+        w.add_str("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"rId2\" Target=\"slides/slide1.xml\"/></Relationships>");
+        w.add_str("ppt/slides/slide1.xml", "<p:sld xmlns:a=\"a\" xmlns:p=\"p\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1219200\" y=\"685800\"/><a:ext cx=\"6096000\" cy=\"1371600\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang=\"ru-RU\" sz=\"3200\" b=\"1\"/><a:t>Сети</a:t></a:r><a:endParaRPr lang=\"ru-RU\"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>");
+        let b = w.finish();
+        let m = pptx_model(&b).unwrap();
+        let sh = &m.get("slides").as_arr()[0].get("shapes").as_arr()[0];
+        assert_eq!(sh.get("x").f64_or(0.0), 10.0);
+        let p = &sh.get("paras").as_arr()[0];
+        assert_eq!(p.get("runs").as_arr()[0].get("t").str_or(""), "Сети");
+        assert!(p.get("runs").as_arr()[0].get("b").bool_or(false));
+        let edits = super::super::json::parse(r#"[{"slide":0,"paras":[{"pi":0,"paras":[{"runs":[{"r":0,"t":"Компьютерные сети","b":false,"i":true}]}]}]}]"#).unwrap();
+        let out = pptx_save(&b, &edits).unwrap();
+        let x = ZipArchive::open(&out).unwrap().read_string("ppt/slides/slide1.xml").unwrap();
+        assert!(x.contains("<a:r><a:rPr lang=\"ru-RU\" sz=\"3200\" i=\"1\"/><a:t>Компьютерные сети</a:t></a:r><a:endParaRPr"), "{}", x);
+    }
+}

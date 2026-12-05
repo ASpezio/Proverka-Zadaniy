@@ -1238,6 +1238,45 @@ impl Core {
         errors
     }
 
+    /// Файл изменён в приложении (просмотр и правка документов): перечитать текст работ
+    /// и заданий, которые на него ссылаются. Время сдачи работы не меняется. Возвращает,
+    /// сколько работ и заданий обновлено.
+    pub fn refresh_file(&self, path: &str) -> usize {
+        let Ok(bytes) = super::vault::read(path) else { return 0 };
+        let Ok(ex) = extract_safe(path, &bytes) else { return 0 };
+        let mut n = 0;
+        {
+            let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+            for w in ws.works.iter_mut().filter(|w| w.path == path) {
+                w.visible = ex.visible();
+                w.hidden = ex.hidden();
+                w.marked = ex.marked.clone();
+                w.notes = ex.notes.clone();
+                w.images = ex.images;
+                w.hash = fnv(&bytes);
+                w.size = bytes.len() as u64;
+                w.urls = super::links::find_in_file(path, &bytes, "");
+                w.xlsx = super::office::xlsx_facts(&bytes).map(|f| vec![(file_name(path), f)]).unwrap_or_default();
+                n += 1;
+            }
+            let mut tasks = false;
+            for t in ws.tasks.iter_mut().filter(|t| t.path == path) {
+                t.marked = ex.marked.clone();
+                t.notes = ex.notes.clone();
+                t.needs_pdf = ex.needs_pdf;
+                tasks = true;
+                n += 1;
+            }
+            if tasks {
+                self.rebuild_sets(&mut ws);
+            }
+        }
+        if n > 0 {
+            self.save_session();
+        }
+        n
+    }
+
     pub fn rebuild_sets(&self, ws: &mut Workspace) {
         let markers = self.settings().get("custom_markers").str_list();
         ws.sets = assign::build_sets(&ws.tasks, &markers);

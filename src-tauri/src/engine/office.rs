@@ -556,6 +556,12 @@ pub fn func_ru(en: &str) -> String {
     FUNCS_RU.iter().find(|(e, _)| *e == u).map(|(_, r)| r.to_string()).unwrap_or(u)
 }
 
+/// Русское имя функции → английское (для записи формулы в файл).
+pub fn func_en(ru: &str) -> Option<String> {
+    let u = ru.to_uppercase();
+    FUNCS_RU.iter().find(|(_, r)| r.to_uppercase() == u).map(|(e, _)| e.to_string())
+}
+
 /// Формула как в русском Excel: функции по-русски, разделитель аргументов «;»,
 /// десятичная запятая. Текст в кавычках и имена листов в апострофах не меняются.
 pub fn formula_ru(f: &str) -> String {
