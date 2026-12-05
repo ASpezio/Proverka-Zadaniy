@@ -4200,7 +4200,37 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
             super::vault::lock()?;
             core.forget_data();
+            if super::vault::meta().mode == "file" && !super::vault::has_password() {
+                core.log("Данные закрыты; откроются файлом ключа");
+            }
             Ok(core.state_json())
+        }
+        "vault_presence" => {
+            // режим «только файл ключа»: файл ключа на месте? Нет — данные закрываются сразу
+            let m = super::vault::meta();
+            if m.mode != "file" {
+                return Ok(Json::obj().with("watch", false));
+            }
+            let found = super::vault::key_file_present();
+            let locked = super::vault::is_locked();
+            if found.is_empty() && !locked {
+                if core.running.load(Ordering::SeqCst) {
+                    core.cancel.store(true, Ordering::SeqCst);
+                }
+                core.save_session();
+                core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+                super::vault::lock_absent()?;
+                core.forget_data();
+                core.log("Файл ключа пропал (флешку вынули или файл перемещён) — данные закрыты");
+                return Ok(Json::obj().with("watch", true).with("present", "").with("locked_now", true).with("state", core.state_json()));
+            }
+            // без пароля данные открываются, как только файл ключа снова на месте
+            if !found.is_empty() && locked && m.pw.is_none() && super::vault::ABSENT.load(Ordering::SeqCst) && super::vault::unlock("", &found).is_ok() {
+                super::vault::ABSENT.store(false, Ordering::SeqCst);
+                core.reload_after_unlock();
+                return Ok(Json::obj().with("watch", true).with("present", found.as_str()).with("unlocked_now", true).with("state", core.state_json()));
+            }
+            Ok(Json::obj().with("watch", true).with("present", found.as_str()).with("password", m.pw.is_some()))
         }
         "vault_unlock" => {
             let pw = p.get("password").str_or("");

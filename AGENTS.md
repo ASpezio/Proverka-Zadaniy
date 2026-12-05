@@ -139,6 +139,11 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.12.1
+* `vault::key_file_present` (режим file: сохранённый путь, затем корни дисков; файл сверяется с текущим ключом), `vault::lock_absent`, `vault::ABSENT` (закрыто из-за пропажи файла — без пароля откроется само; ставится и в `init`, если флешки нет). `lock_in` разрешён и в режиме file без пароля.
+* API `vault_presence` → `{watch, present, locked_now|unlocked_now, state}`: файла нет — сохранить сессию и журнал, остановить проверку, `lock_absent` + `Core::forget_data`. UI опрашивает каждые 2,5 с при `S.vault.mode == "file"` (`applyVaultUi` читает `vault_status` в `S.vault`).
+* `#lockBtn` виден всегда (у `.set-btn` был `display:flex` — атрибут `hidden` не действовал, кнопка молча ничего не делала); без пароля `lockNow` предлагает поставить пароль. `showLockScreen` без пароля — кнопка «Открыть файлом ключа».
+
 ### Версия 1.12.0 — пароль входа
 * `crypto::hmac_sha256`, `crypto::pbkdf2` (тесты по RFC). `vault::Meta.pw: Option<Pw {salt, iter, sealed, check}>`, `Meta.autolock`; `PW_ITER` = 150 000. С паролем `wrapped` (DPAPI) не пишется, `init` оставляет папку заблокированной до `unlock_password` (режим account — `pw.sealed`, режим file — файл ключа v2 `{v:2, salt, iter, sealed}` + пароль). `check_pw` + `FAILS` (после 5 ошибок — пауза 30 с ×2ⁿ).
 * `set_password_in(dir, new, old, code, rekey, autolock)`: `rekey_dir` — новый ключ, все запечатанные файлы папки данных перешифровываются (`.rekey` + rename, при ошибке откат); файл ключа без пароля из «Документов» удаляется; файл ключа перезаписывается как v2. `remove_password`, `verify_password`, `set_autolock`, `lock_in`, `read_key_file`/`KeyFile`, `key_from_file_pw`. Файл ключа v1 при пароле не принимается (`unlock_in`), код восстановления — принимается.

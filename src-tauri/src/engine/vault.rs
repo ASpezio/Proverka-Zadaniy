@@ -304,7 +304,13 @@ pub fn init(dir: &Path) {
         };
         match key {
             Some(k) if good(&k) => set_slot(dir, Some(k), false),
-            _ => set_slot(dir, None, true),
+            _ => {
+                set_slot(dir, None, true);
+                // флешки с ключом нет — данные откроются сами, когда её вставят
+                if m.get("mode").str_or("") == "file" {
+                    ABSENT.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
         }
         return;
     }
@@ -565,16 +571,71 @@ pub fn unlock_password_in(dir: &Path, pw: &str, key_file: &str) -> Result<(), St
     Ok(())
 }
 
-/// Заблокировать: ключ забывается до ввода пароля. Только при пароле входа.
+/// Режим «только файл ключа»: где сейчас лежит файл ключа к этим данным (сохранённый
+/// путь или корень флешки). Пусто — файла нет (флешку вынули, файл переместили).
+pub fn key_file_present() -> String {
+    let Ok(dir) = cur_dir() else { return String::new() };
+    let m = meta_in(&dir);
+    if m.mode != "file" {
+        return String::new();
+    }
+    let key = slot_state(&dir).0;
+    let mut cands: Vec<String> = Vec::new();
+    if !m.key_file.is_empty() {
+        cands.push(m.key_file.clone());
+    }
+    #[cfg(windows)]
+    for d in b'D'..=b'Z' {
+        cands.push(format!("{}:\\{}", d as char, KEY_FILE_NAME));
+    }
+    for c in cands {
+        if !Path::new(&c).is_file() {
+            continue;
+        }
+        let ok = match (read_key_file(&c), key) {
+            (Some(KeyFile::Plain(k)), Some(cur)) => k == cur,
+            (Some(KeyFile::Plain(k)), None) => read_meta(&dir).map(|j| open_with(&k, &unhex(&j.get("check").str_or(""))).as_deref() == Some(CHECK)).unwrap_or(false),
+            (Some(KeyFile::Locked { check, .. }), Some(cur)) => open_with(&cur, &check).as_deref() == Some(CHECK),
+            // под паролем, а данные закрыты — сверим при вводе пароля
+            (Some(KeyFile::Locked { .. }), None) => true,
+            (None, _) => false,
+        };
+        if ok {
+            return c;
+        }
+    }
+    String::new()
+}
+
+/// Данные закрыты потому, что пропал файл ключа (а не кнопкой «Заблокировать»):
+/// без пароля они откроются сами, когда файл вернётся.
+pub static ABSENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Файла ключа нет на месте — закрыть данные (режим «только файл ключа», с паролем и без).
+pub fn lock_absent() -> Result<(), String> {
+    let dir = cur_dir()?;
+    if meta_in(&dir).mode != "file" {
+        return Err("не тот режим".into());
+    }
+    set_slot(&dir, None, true);
+    clean_temp_in(&dir);
+    ABSENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Заблокировать: ключ забывается до ввода пароля. Только при пароле входа
+/// (или в режиме «только файл ключа» — тогда открывается снова файлом ключа).
 pub fn lock() -> Result<(), String> {
     lock_in(&cur_dir()?)
 }
 
 pub fn lock_in(dir: &Path) -> Result<(), String> {
     let dir = dir.to_path_buf();
-    if meta_in(&dir).pw.is_none() {
-        return Err("сначала поставьте пароль входа — иначе открыть данные можно будет только кодом восстановления".into());
+    let m = meta_in(&dir);
+    if m.pw.is_none() && m.mode != "file" {
+        return Err("сначала поставьте пароль входа — без него блокировка ничего не закрывает: данные открываются сами под вашей учётной записью".into());
     }
+    ABSENT.store(false, std::sync::atomic::Ordering::SeqCst);
     set_slot(&dir, None, true);
     clean_temp_in(&dir);
     Ok(())

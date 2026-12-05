@@ -8348,6 +8348,7 @@ async function renderVault(box) {
   let v;
   try { v = await api("vault_status"); } catch (e) { box.innerHTML = `<h3>Приватность и шифрование</h3><p class="small muted">${esc(String(e))}</p>`; return; }
   const file = v.mode === "file";
+  S.vault = v;
   box.innerHTML = `<h3>Приватность и шифрование</h3>
     ${v.locked ? `<div class="ev"><span class="w strong"></span><div><b>Данные зашифрованы и не открыты.</b> Работы, журнал и результаты не видны, пока вы не откроете их файлом ключа или кодом восстановления.</div></div><button class="btn primary sm" id="vUnlock" style="justify-self:start">Открыть данные…</button>` : `
     <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (ChaCha20-Poly1305): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
@@ -8497,15 +8498,15 @@ async function showLockScreen() {
   if ($("#lockScreen")) return;
   let v = {};
   try { v = await api("vault_status"); } catch (e) { /* покажем без подробностей */ }
-  const file = v.mode === "file";
+  const file = v.mode === "file", nopw = !v.password;
   const el = document.createElement("div");
   el.id = "lockScreen";
   el.innerHTML = `<div class="lk-card" role="dialog" aria-modal="true" aria-labelledby="lkT">
     <div class="lk-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
     <h2 id="lkT">Проверка заданий</h2>
-    <p class="small muted">Данные студентов закрыты. ${file ? "Вставьте флешку с файлом ключа и введите пароль." : "Введите пароль входа."}</p>
-    <form id="lkForm" autocomplete="off"><input class="input" type="password" id="lkPw" placeholder="Пароль" autocomplete="current-password">
-      <button class="btn primary" id="lkGo" type="submit">Открыть</button></form>
+    <p class="small muted">Данные студентов закрыты. ${nopw ? (v.key_file_ok ? "Нажмите «Открыть»." : "Вставьте флешку с файлом ключа — данные откроются сами.") : file ? "Вставьте флешку с файлом ключа и введите пароль." : "Введите пароль входа."}</p>
+    ${nopw ? `<button class="btn primary" id="lkFileGo">Открыть файлом ключа</button>` : `<form id="lkForm" autocomplete="off"><input class="input" type="password" id="lkPw" placeholder="Пароль" autocomplete="current-password">
+      <button class="btn primary" id="lkGo" type="submit">Открыть</button></form>`}
     ${file ? `<div class="small"><span id="lkKf" class="muted">${v.key_file_ok ? "Файл ключа найден" : "Файл ключа не найден"}</span> · <a href="#" id="lkPick">указать файл ключа…</a></div>` : ""}
     <div class="lk-err" id="lkErr"></div>
     <a href="#" class="small" id="lkForgot">Забыли пароль? Код восстановления</a>
@@ -8521,8 +8522,12 @@ async function showLockScreen() {
     applyVaultUi(); updateRail(); go(S.view);
     lockIdleReset();
   };
-  setTimeout(() => $("#lkPw", el).focus(), 80);
-  $("#lkForm", el).onsubmit = async (e) => {
+  setTimeout(() => $("#lkPw", el)?.focus(), 80);
+  $("#lkFileGo", el)?.addEventListener("click", async () => {
+    try { await opened(await api("vault_unlock", { key_file: keyFile || v.key_file })); }
+    catch (x) { err(String(x).replace(/^Error:\s*/, "")); }
+  });
+  if ($("#lkForm", el)) $("#lkForm", el).onsubmit = async (e) => {
     e.preventDefault();
     const pw = $("#lkPw", el).value;
     if (!pw) { $("#lkPw", el).focus(); return; }
@@ -8534,7 +8539,7 @@ async function showLockScreen() {
   $("#lkPick", el)?.addEventListener("click", async (e) => {
     e.preventDefault();
     const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" });
-    if (f[0]) { keyFile = f[0]; $("#lkKf", el).textContent = `Файл ключа: ${f[0].split(/[\\/]/).pop()}`; $("#lkPw", el).focus(); }
+    if (f[0]) { keyFile = f[0]; $("#lkKf", el).textContent = `Файл ключа: ${f[0].split(/[\\/]/).pop()}`; if (nopw) $("#lkFileGo", el).click(); else $("#lkPw", el).focus(); }
   });
   $("#lkForgot", el).onclick = (e) => { e.preventDefault(); $("#lkCodeBox", el).hidden = false; $("#lkCode", el).focus(); };
   $("#lkCodeGo", el).onclick = async () => {
@@ -8551,7 +8556,12 @@ async function showLockScreen() {
 
 /** Заблокировать сейчас (кнопка, Ctrl+L, бездействие). */
 async function lockNow(auto = false) {
-  if (!S.state?.vault_pw || $("#lockScreen")) return;
+  if ($("#lockScreen")) return;
+  if (!S.state?.vault_pw && S.vault?.mode !== "file") {
+    if (auto) return;
+    if (!(await askConfirm("Без пароля входа блокировать нечего: данные открываются сами под вашей учётной записью Windows. Поставить пароль сейчас? После этого «Заблокировать» и автоблокировка закрывают данные до ввода пароля.", { ok: "Поставить пароль" }))) return;
+    if (!(await openPasswordSetup())) return;
+  }
   if (S.run.running) { if (!auto) toast("Идёт проверка — заблокировать можно после неё", "err"); return; }
   try {
     S.state = await api("vault_lock");
@@ -8573,10 +8583,35 @@ setInterval(() => {
 
 /** Кнопка «Заблокировать» и автоблокировка — по состоянию пароля. */
 async function applyVaultUi() {
+  try { S.vault = await api("vault_status"); } catch (e) { S.vault = null; }
+  lockAutoMin = S.state?.vault_pw ? S.vault?.autolock || 0 : 0;
   const b = $("#lockBtn");
-  if (b) b.hidden = !S.state?.vault_pw;
-  if (S.state?.vault_pw) { try { lockAutoMin = (await api("vault_status")).autolock || 0; } catch (e) { /* не важно */ } } else lockAutoMin = 0;
+  if (b) b.title = S.state?.vault_pw ? "Закрыть доступ к данным до ввода пароля (Ctrl+L)" : S.vault?.mode === "file" ? "Закрыть данные до файла ключа" : "Блокировка работает с паролем входа — нажмите, чтобы поставить";
 }
+
+// режим «флешка с ключом»: вынули флешку или переместили файл ключа — данные закрываются сразу;
+// без пароля — открываются сами, когда файл ключа вернётся
+let presenceBusy = false;
+setInterval(async () => {
+  if (presenceBusy || S.vault?.mode !== "file") return;
+  presenceBusy = true;
+  try {
+    const r = await api("vault_presence");
+    if (r.locked_now) {
+      S.state = r.state; S.journal = null;
+      $$(".modal-veil").forEach((x) => x.remove());
+      closeDrawer?.();
+      showLockScreen();
+      go(S.view);
+      showNotice?.({ title: "Данные закрыты", body: "Файла ключа нет на месте: флешку вынули или файл переместили" });
+    } else if (r.unlocked_now) {
+      S.state = r.state; S.journal = null;
+      const ls = $("#lockScreen"); if (ls) { ls.classList.remove("on"); setTimeout(() => ls.remove(), 250); }
+      updateRail(); go(S.view); toast("Файл ключа на месте — данные открыты", "ok");
+    } else if ($("#lockScreen") && r.present && $("#lkKf")) $("#lkKf").textContent = "Файл ключа найден";
+  } catch (e) { /* следующая попытка через пару секунд */ }
+  presenceBusy = false;
+}, 2500);
 
 /** Окно «Открыть данные»: файл ключа или код восстановления. */
 function openVaultUnlock() {
@@ -9587,10 +9622,9 @@ document.addEventListener("click", (e) => {
   extractPdfs();
   // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
   $("#lockBtn")?.addEventListener("click", () => lockNow());
-  document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && S.state?.vault_pw) { e.preventDefault(); lockNow(); } });
+  document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && (S.state?.vault_pw || S.vault?.mode === "file")) { e.preventDefault(); lockNow(); } });
   applyVaultUi();
-  if (st.vault_locked && st.vault_pw) showLockScreen();
-  else if (st.vault_locked) setTimeout(() => openVaultUnlock(), 400);
+  if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
   else if (!st.vault_shown && TAURI) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
   api("app_info").then((info) => {

@@ -1791,3 +1791,5 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .lk-card.shake { animation: lkShake .35s; }
 @keyframes lkShake { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
 @media (prefers-reduced-motion: reduce) { .lk-card.shake { animation: none; } }
+.set-btn[hidden] { display: none; }
+#lockScreen a { color: var(--accent, #4a6cf7); }
