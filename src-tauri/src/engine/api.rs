@@ -4156,6 +4156,27 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 .with("plain", plain)
                 .with("key_file_name", super::vault::KEY_FILE_NAME))
         }
+        "vault_enable" => {
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            let code = super::vault::enable()?;
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.log("Шифрование данных включено");
+            Ok(Json::obj().with("code", code))
+        }
+        "vault_disable" => {
+            if core.running.load(Ordering::SeqCst) {
+                return Err("Идёт проверка — выключить шифрование можно после неё".into());
+            }
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            let n = super::vault::disable(&p.get("password").str_or(""))?;
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.log(&format!("Шифрование данных выключено (расшифровано файлов: {})", n));
+            Ok(Json::obj().with("decrypted", n))
+        }
         "vault_code" => {
             // с паролем входа код показывается только после пароля: им открываются все данные
             super::vault::verify_password(&p.get("password").str_or(""))?;

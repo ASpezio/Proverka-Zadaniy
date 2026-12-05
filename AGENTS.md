@@ -139,6 +139,11 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.13.0 — шифрование по желанию
+* `vault::init` без `vault.json` больше не создаёт ключ: шифрование выключено (`set_slot(None, false)`, файлы пишутся как есть); при переезде из зашифрованной папки ключ переносится. `enable_in` (новый ключ под DPAPI, `migrate`, возвращает код восстановления), `disable_in(dir, pw)` (все запечатанные файлы → обычные через `.plain` + rename, затем удаляется `vault.json`; при ошибке шифрование остаётся — смешанное состояние читается).
+* API `vault_enable` → `{code}`, `vault_disable {password}` → `{decrypted}` (во время проверки — нельзя). `transfer::export`: без шифрования пакет не шифруется кодом.
+* UI: `renderVault` — при выключенном шифровании только «Включить шифрование…» (окно с кодом и сохранением файла ключа), при включённом — «Выключить шифрование…»; `#lockBtn` скрыт, если шифрование выключено.
+
 ### Версия 1.12.2
 * `set_password_in`: файл ключа без пароля в «Документах» не удаляется, а перезаписывается как v2 (под паролем); если `key_file` был пуст — указывает на него. API `vault_password` → `replaced_key_file`.
 

@@ -314,21 +314,87 @@ pub fn init(dir: &Path) {
         }
         return;
     }
-    // ключа нет: тот же, что у прошлой папки данных (переезд), или новый
-    let fresh = prev_key.is_none();
-    let k = prev_key.unwrap_or_else(|| crypto::random(32).try_into().unwrap_or([0u8; 32]));
-    let mut kf = String::new();
-    if fresh && !cfg!(test) {
-        let p = documents_dir().join(KEY_FILE_NAME);
-        if p.exists() || std::fs::write(&p, key_file_text(&k)).is_ok() {
-            if key_from_file(&p.to_string_lossy()) == Some(k) {
-                kf = p.to_string_lossy().to_string();
+    // ключа нет. Переезд из зашифрованной папки данных — тот же ключ (перенесённые
+    // файлы зашифрованы им); иначе шифрование выключено, пока его не включат в настройках
+    match prev_key {
+        Some(k) => {
+            if write_meta(dir, &k, &Meta { mode: "account".into(), key_file: String::new(), shown: true, pw: None, autolock: 0 }) {
+                set_slot(dir, Some(k), false);
+            }
+        }
+        None => set_slot(dir, None, false),
+    }
+}
+
+/// Включить шифрование: новый ключ (защищён учётной записью Windows), все файлы с
+/// персональными данными шифруются. Возвращает код восстановления — его нужно записать.
+pub fn enable_in(dir: &Path) -> Result<String, String> {
+    if read_meta(dir).is_some() {
+        return Err("шифрование уже включено".into());
+    }
+    let k: [u8; 32] = crypto::random(32).try_into().map_err(|_| "нет случайных чисел")?;
+    if !write_meta(dir, &k, &Meta { mode: "account".into(), key_file: String::new(), shown: true, pw: None, autolock: 0 }) {
+        return Err("не удалось сохранить ключ".into());
+    }
+    set_slot(dir, Some(k), false);
+    migrate(dir);
+    Ok(crypto::to_code(&k))
+}
+
+pub fn enable() -> Result<String, String> {
+    enable_in(&cur_dir()?)
+}
+
+/// Выключить шифрование: все зашифрованные файлы папки данных расшифровываются,
+/// ключ удаляется. С паролем входа — только по паролю. Возвращает, сколько файлов
+/// расшифровано. Если файл не удалось записать — шифрование остаётся включённым
+/// (уже расшифрованные файлы читаются и так).
+pub fn disable_in(dir: &Path, pw: &str) -> Result<usize, String> {
+    let k = key_in(dir)?.ok_or("шифрование и так выключено")?;
+    if let Some(p) = meta_in(dir).pw {
+        check_pw(&p, pw)?;
+    }
+    let mut files = Vec::new();
+    fn walk(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth < 10 {
+                    walk(&p, out, depth + 1);
+                }
+            } else {
+                out.push(p);
             }
         }
     }
-    if write_meta(dir, &k, &Meta { mode: "account".into(), key_file: kf, shown: false, pw: None, autolock: 0 }) {
-        set_slot(dir, Some(k), false);
+    walk(dir, &mut files, 0);
+    let mut n = 0;
+    for p in &files {
+        let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        if name == "vault.json" || name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(b) = std::fs::read(p) else { continue };
+        if !is_sealed(&b) {
+            continue;
+        }
+        let Some(plain) = open_with(&k, &b) else { continue };
+        let tmp = p.with_file_name(format!("{}.plain", name));
+        if std::fs::write(&tmp, &plain).is_err() || std::fs::rename(&tmp, p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("не удалось расшифровать «{}» (файл занят?) — шифрование осталось включённым, попробуйте ещё раз", name));
+        }
+        n += 1;
     }
+    std::fs::remove_file(meta_path(dir)).map_err(|e| format!("не удалось удалить ключ: {}", e))?;
+    set_slot(dir, None, false);
+    ABSENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(n)
+}
+
+pub fn disable(pw: &str) -> Result<usize, String> {
+    disable_in(&cur_dir()?, pw)
 }
 
 /// Сохранить файл ключа (на флешку, в надёжное место). С паролем входа файл
@@ -993,6 +1059,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pv-vault-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         init(&dir);
+        // по умолчанию шифрование выключено: файлы пишутся как есть
+        assert!(slot_state(&dir).0.is_none() && !slot_state(&dir).1);
+        write(dir.join("journal.json"), "Громобоев Тихон").unwrap();
+        assert!(!is_sealed(&std::fs::read(dir.join("journal.json")).unwrap()));
+        let code0 = enable_in(&dir).unwrap();
+        assert!(is_sealed(&std::fs::read(dir.join("journal.json")).unwrap()), "включение шифрует старые файлы");
+        assert_eq!(recovery_code_in(&dir).unwrap(), code0);
         assert!(slot_state(&dir).0.is_some() && !slot_state(&dir).1);
         let f = dir.join("session.json");
         write(&f, "{\"works\":[\"Лесовиков Иван\"]}").unwrap();
@@ -1004,7 +1077,7 @@ mod tests {
         std::fs::write(dir.join("results").join("a.json"), "Медовикова Анна").unwrap();
         assert_eq!(migrate(&dir), 1);
         assert_eq!(read_to_string(dir.join("results").join("a.json")).unwrap(), "Медовикова Анна");
-        assert_eq!(stats(&dir), (2, 0));
+        assert_eq!(stats(&dir), (3, 0));
         // расшифрованная копия для Word
         let p = plain_path(&f.to_string_lossy()).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("Лесовиков"));
@@ -1063,6 +1136,14 @@ mod tests {
         init(&dir);
         unlock_password_in(&dir, "Новый-пароль", "").unwrap();
         fails_reset();
+        // выключить шифрование: с паролем — только по паролю; файлы снова обычные
+        assert!(disable_in(&dir, "неверный").is_err());
+        fails_reset();
+        let n = disable_in(&dir, "Новый-пароль").unwrap();
+        assert!(n >= 3, "{}", n);
+        assert!(!is_sealed(&std::fs::read(&f).unwrap()) && std::fs::read_to_string(&f).unwrap().contains("Лесовиков"));
+        init(&dir);
+        assert!(slot_state(&dir).0.is_none() && !slot_state(&dir).1 && !meta_path(&dir).exists());
         // пакет переноса
         let pc = new_pack_code();
         let sealed = seal_pack(&pc, b"zipdata");

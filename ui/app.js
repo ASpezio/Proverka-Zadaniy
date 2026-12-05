@@ -8349,6 +8349,26 @@ async function renderVault(box) {
   try { v = await api("vault_status"); } catch (e) { box.innerHTML = `<h3>Приватность и шифрование</h3><p class="small muted">${esc(String(e))}</p>`; return; }
   const file = v.mode === "file";
   S.vault = v;
+  if (!v.on && !v.locked) {
+    box.innerHTML = `<h3>Приватность и шифрование</h3>
+      <div class="ev"><span class="w weak"></span><div><b>Шифрование выключено.</b> Работы, журнал и результаты проверки лежат в папке приложения обычными файлами — как в любой программе. Включите, если за компьютером работают другие люди или его могут унести: данные будут открываться только под вашей учётной записью Windows (а по желанию — ещё и паролем).</div></div>
+      <div class="section-actions"><button class="btn sm" id="vOn">Включить шифрование…</button></div>`;
+    $("#vOn", box).onclick = async () => {
+      if (!(await askConfirm("Данные студентов в папке приложения будут храниться зашифрованными. Открываться они будут сами — под вашей учётной записью Windows. На другом компьютере (или после переустановки Windows) их откроет только код восстановления: он появится сразу после включения — запишите его.\n\nВыключить шифрование можно в любой момент здесь же.", { ok: "Включить" }))) return;
+      try {
+        const r = await api("vault_enable");
+        S.state = await api("state"); applyVaultUi();
+        const md = simpleModal("Шифрование включено", `<p style="margin-top:0">Запишите <b>код восстановления</b> и храните отдельно от компьютера. Он нужен, только если данные придётся открыть на другом компьютере или после переустановки Windows. На этом компьютере ничего вводить не нужно.</p>
+          <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(r.code)}</div>
+          <p class="small muted">Вместо кода можно хранить файл ключа (например, на флешке) — кнопка ниже. Код и файл ключа всегда можно снова посмотреть и сохранить здесь, в настройках.</p>`,
+          { width: 580, foot: `<button class="btn" id="enCopy">Копировать</button><button class="btn" id="enSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
+        $("#enCopy", md.el).onclick = () => copyText(r.code);
+        $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); } };
+        $("[data-close2]", md.el).onclick = () => { md.close(); renderVault(box); };
+      } catch (e) { toast(String(e), "err"); }
+    };
+    return;
+  }
   box.innerHTML = `<h3>Приватность и шифрование</h3>
     ${v.locked ? `<div class="ev"><span class="w strong"></span><div><b>Данные зашифрованы и не открыты.</b> Работы, журнал и результаты не видны, пока вы не откроете их файлом ключа или кодом восстановления.</div></div><button class="btn primary sm" id="vUnlock" style="justify-self:start">Открыть данные…</button>` : `
     <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (ChaCha20-Poly1305): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
@@ -8362,8 +8382,20 @@ async function renderVault(box) {
       <option value="file" ${file ? "selected" : ""}>${v.password ? "паролем + файлом ключа на флешке (без флешки не открыть)" : "только в файле ключа (например, на флешке): без него ничего не открыть"}</option></select></label>
     <p class="small muted" style="margin:0">${file ? "Приложение ищет файл ключа там, куда вы его сохранили, и в корне каждой флешки. Нет файла — данные не открываются (работы, журнал не видны), пока вы не вставите флешку или не укажете файл." : v.password ? "Ключ хранится в папке данных, зашифрованный паролем. Без пароля его не открыть ни на этом, ни на другом компьютере." : "Ключ открывается сам, только когда вы вошли в Windows под своей учётной записью. Другой пользователь, другой компьютер или переустановленная Windows без файла ключа или кода восстановления данные не откроют."}</p>
     <div class="ev"><span class="w ${v.key_file_ok ? "ok" : "medium"}"></span><div>Файл ключа: ${v.key_file ? `<a href="#" id="vKeyShow">${esc(v.key_file)}</a>${v.key_file_ok ? "" : " — <b>не найден</b>"}` : "<b>ещё не сохранён</b>"}. Им открываются данные на новом компьютере, резервные копии и файлы переноса. Храните его отдельно от компьютера (флешка, сейф) и никому не передавайте.</div></div>
-    <div class="section-actions"><button class="btn sm" id="vSave">${ICON.down}Сохранить файл ключа…</button><button class="btn sm ghost" id="vCode">Показать код восстановления</button></div>`}`;
+    <div class="section-actions"><button class="btn sm" id="vSave">${ICON.down}Сохранить файл ключа…</button><button class="btn sm ghost" id="vCode">Показать код восстановления</button></div>
+    <div class="section-actions"><button class="btn sm ghost danger" id="vOff">Выключить шифрование…</button></div>`}`;
   $("#vUnlock", box)?.addEventListener("click", () => (v.password ? showLockScreen() : openVaultUnlock()));
+  $("#vOff", box)?.addEventListener("click", async () => {
+    if (!(await askConfirm("Все зашифрованные файлы в папке приложения станут обычными, ключ, пароль входа и блокировка отключатся. Прежние файл ключа и код восстановления больше не понадобятся.", { ok: "Выключить шифрование" }))) return;
+    let password = "";
+    if (v.password) { password = await askPassword("Введите пароль входа"); if (password == null) return; }
+    try {
+      const r = await api("vault_disable", { password });
+      S.state = await api("state"); applyVaultUi();
+      toast(`Шифрование выключено. Расшифровано файлов: ${r.decrypted}`, "ok");
+    } catch (e) { toast(String(e), "err"); }
+    renderVault(box);
+  });
   // с паролем входа код, файл ключа и смена режима — только после пароля
   const pw = async (why) => (v.password ? askPassword("Введите пароль входа", why) : "");
   $("#vPwOn", box)?.addEventListener("click", async () => { if (await openPasswordSetup()) renderVault(box); });
@@ -8586,6 +8618,8 @@ async function applyVaultUi() {
   try { S.vault = await api("vault_status"); } catch (e) { S.vault = null; }
   lockAutoMin = S.state?.vault_pw ? S.vault?.autolock || 0 : 0;
   const b = $("#lockBtn");
+  // шифрование выключено — блокировать нечего, кнопки нет
+  if (b) b.hidden = !(S.vault && (S.vault.on || S.vault.locked));
   if (b) b.title = S.state?.vault_pw ? "Закрыть доступ к данным до ввода пароля (Ctrl+L)" : S.vault?.mode === "file" ? "Закрыть данные до файла ключа" : "Блокировка работает с паролем входа — нажмите, чтобы поставить";
 }
 

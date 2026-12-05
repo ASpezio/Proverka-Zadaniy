@@ -310,7 +310,8 @@ pub fn export(core: &Core, dest: &str, parts: &Parts) -> Result<Json, String> {
     let mut bytes = z.finish();
     // работы, журнал, результаты — персональные данные: пакет шифруется кодом,
     // без кода его не открыть (код показывается преподавателю один раз)
-    let pd = parts.session || parts.journal || parts.results;
+    // шифрование выключено — пакет тоже без шифрования
+    let pd = (parts.session || parts.journal || parts.results) && super::vault::is_on();
     // код — ключ этих данных (файл ключа или код восстановления открывает и пакет);
     // шифрование не включено — одноразовый код
     let code = if !pd { String::new() } else { super::vault::recovery_code().unwrap_or_else(|_| super::vault::new_pack_code()) };
