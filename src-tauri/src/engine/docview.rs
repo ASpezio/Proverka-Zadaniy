@@ -575,7 +575,33 @@ fn docx_table(ctx: &mut DocxCtx, t: &El) -> Json {
         }
         rows.push(Json::Arr(cells));
     }
-    Json::obj().with("t", "tbl").with("cols", Json::Arr(cols)).with("rows", Json::Arr(rows))
+    let mut j = Json::obj().with("t", "tbl").with("cols", Json::Arr(cols)).with("rows", Json::Arr(rows));
+    // ширина таблицы: в процентах страницы (pct, пятидесятые доли процента) или в twips
+    if let Some(w) = t.path(&["tblPr", "tblW"]) {
+        match w.attr("w:type").as_deref() {
+            Some("pct") => {
+                let v = w.attr("w:w").unwrap_or_default();
+                let pct = if v.ends_with('%') { v.trim_end_matches('%').parse::<f64>().unwrap_or(0.0) } else { v.parse::<f64>().unwrap_or(0.0) / 50.0 };
+                if pct > 0.0 {
+                    j.set("pct", pct.min(100.0));
+                }
+            }
+            Some("dxa") => {
+                let px = w.num("w:w") / 15.0;
+                if px > 0.0 {
+                    j.set("w", px.round());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(ind) = t.path(&["tblPr", "tblInd"]) {
+        let px = ind.num("w:w") / 15.0;
+        if px != 0.0 {
+            j.set("ind", px.round());
+        }
+    }
+    j
 }
 
 /// Нумерация из стиля абзаца («List Number»): стиль → (numId, ilvl).

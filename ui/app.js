@@ -1381,8 +1381,8 @@ async function openSet(code) {
       ${v.markers.length ? `<h3 class="sec">Слова-маркеры</h3><div style="display:flex;gap:6px;flex-wrap:wrap">${v.markers.map((m) => `<span class="chip uv">«${esc(m)}»</span>`).join("")}</div>
       <p class="small muted">Если такое слово есть в работе, это почти наверняка ответ нейросети.</p>` : ""}
       ${v.ai_row ? `<h3 class="sec">Признаки ИИ из ключа</h3><div class="work-text">${esc(v.ai_row)}</div>` : ""}
-      ${v.key ? `<h3 class="sec">Эталонные ответы</h3><div class="work-text">${esc(v.key)}</div>` : ""}
-      <h3 class="sec">Условие (как видит студент)</h3><div class="work-text">${esc(v.task)}</div>`;
+      ${v.key ? `<h3 class="sec">Эталонные ответы</h3><div class="work-text wt-rich">${richText(v.key)}</div>` : ""}
+      <h3 class="sec">Условие (как видит студент)</h3><div class="work-text wt-rich">${richText(v.task)}</div>`;
   };
   $("#varSel").onchange = (e) => show(e.target.value);
   show(vars[0]?.id);
@@ -2017,23 +2017,118 @@ function itemText(x) {
 const textItems = (a) => (Array.isArray(a) ? a : a ? [a] : []).map(itemText).filter(Boolean);
 
 /** Условие варианта, который решал студент, или ответы к нему. */
+/** Текст с таблицами «а | б | в» (так их отдаёт чтение файлов) → читаемый HTML: таблицы, заголовки «=== … ===», абзацы. */
+function richText(text) {
+  const lines = String(text || "").replace(/\r/g, "").split("\n");
+  const out = [];
+  const isRow = (l) => / \| /.test(l) || /^\s*\|.*\|\s*$/.test(l);
+  for (let i = 0; i < lines.length;) {
+    const L = lines[i];
+    const h = /^\s*===\s*(.+?)\s*===\s*$/.exec(L);
+    if (h) { out.push(`<h4 class="rt-h">${esc(h[1])}</h4>`); i++; continue; }
+    if (isRow(L)) {
+      const rows = [];
+      while (i < lines.length && isRow(lines[i])) { rows.push(lines[i].replace(/^\s*\|/, "").replace(/\|\s*$/, "").split(/\s*\|\s*/)); i++; }
+      const n = Math.max(...rows.map((r) => r.length));
+      const head = rows.length > 1 && rows[0].every((c) => c.length < 60);
+      out.push(`<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => { const tag = head && k === 0 ? "th" : "td"; return `<${tag}>${esc((r[c] || "").trim())}</${tag}>`; }).join("")}</tr>`).join("")}</table></div>`);
+      continue;
+    }
+    if (!L.trim()) { out.push(`<div class="rt-gap"></div>`); i++; continue; }
+    out.push(`<p class="rt-p">${esc(L)}</p>`);
+    i++;
+  }
+  return out.join("");
+}
+
+/** Уже готовый HTML текста работы (с подсветкой <mark>) — строки «а | б | в» в таблицы.
+ *  Если подсветка переходит из ячейки в ячейку, строки остаются как есть. */
+function pipeTablesHtml(html) {
+  const lines = html.split("\n");
+  const isRow = (l) => / \| /.test(l);
+  const balanced = (c) => (c.match(/<mark\b/g) || []).length === (c.match(/<\/mark>/g) || []).length;
+  let out = "";
+  for (let i = 0; i < lines.length;) {
+    if (isRow(lines[i])) {
+      let j = i;
+      while (j < lines.length && isRow(lines[j])) j++;
+      const rows = lines.slice(i, j).map((l) => l.split(/\s\|\s/));
+      if (rows.every((r) => r.every(balanced))) {
+        const n = Math.max(...rows.map((r) => r.length));
+        out += `<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => `<${k === 0 && rows.length > 1 ? "th" : "td"}>${(r[c] || "").trim()}</${k === 0 && rows.length > 1 ? "th" : "td"}>`).join("")}</tr>`).join("")}</table></div>`;
+        i = j;
+        continue;
+      }
+      out += lines.slice(i, j).join("\n") + (j < lines.length ? "\n" : "");
+      i = j;
+      continue;
+    }
+    out += lines[i] + (i + 1 < lines.length ? "\n" : "");
+    i++;
+  }
+  return out;
+}
+
+/** Документ Word → блоки нужного варианта: начало файла (до первого «Вариант N») + раздел варианта.
+ *  Деление — как у приложения при чтении заданий (заголовок «Вариант N» отдельной строкой). */
+function sliceVariantBlocks(blocks, v) {
+  const txt = (b) => (b.t === "p" ? (b.runs || []).filter((r) => !r.hidden).map((r) => r.t || "").join("") : "");
+  const heads = [];
+  blocks.forEach((b, i) => { const m = /^\s*вариант\s*№?\s*0*(\d{1,3})\s*[.:]?\s*$/i.exec(txt(b)); if (m) heads.push([i, m[1] || "0"]); });
+  if (!heads.length || v == null || v === "*" || v === "") return { blocks, whole: true };
+  const k = heads.findIndex((h) => String(+h[1]) === String(+v));
+  const pre = blocks.slice(0, heads[0][0]);
+  if (k < 0) return { blocks: pre, missing: true };
+  return { blocks: [...pre, ...blocks.slice(heads[k][0], k + 1 < heads.length ? heads[k + 1][0] : blocks.length)] };
+}
+
 async function openWorkTask(id, which) {
   let t;
   try { t = await api("work_task", { id }); } catch (e) { toast(String(e), "err"); return; }
   const vtxt = t.variant && t.variant !== "*" ? `вариант ${t.variant}` : t.variants > 1 ? "вариант не определён — показаны все" : "";
-  const files = which === "key" ? t.key_files : t.task_files;
+  const files = (which === "key" ? t.key_files : t.task_files) || [];
   const body = which === "key" ? [t.key, t.general_key && (t.general_key.length > 60 || t.general_key.includes("\n")) ? `=== Общее для всех вариантов ===\n${t.general_key}` : ""].filter(Boolean).join("\n\n") : t.task;
+  const docx = files.filter((f) => /\.(docx|docm|dotx)$/i.test(f.name));
+  let mode = docx.length ? "doc" : "text";
+  try { mode = docx.length ? localStorage.getItem("wtMode") || "doc" : "text"; } catch (e) { /* нет хранилища */ }
+  const empty = `<span class="muted">${which === "key" ? "Ответов к этому варианту нет." : "Текст условия пустой (возможно, задание — скан или фото)."}</span>`;
   const md = simpleModal(`${which === "key" ? "Ответы" : "Условие"}: ${t.code}${vtxt ? ` — ${vtxt}` : ""}`, `
     ${t.title && t.title !== t.code && !(body || "").trim().startsWith(t.title) ? `<div class="small muted" style="margin:-4px 0 8px">${esc(t.title)}</div>` : ""}
-    ${which === "task" && t.hidden ? `<div class="small muted" style="margin-bottom:8px">Скрытых ловушек в этом варианте: ${t.hidden} (в тексте ниже их нет — только то, что видит студент).</div>` : ""}
-    <div class="wt-text">${body ? esc(body) : `<span class="muted">${which === "key" ? "Ответов к этому варианту нет." : "Текст условия пустой (возможно, задание — скан или фото)."}</span>`}</div>
-    ${files?.length ? `<div class="link-list" style="margin-top:10px">${files.map((f) => `<div class="link-row"><a href="#" data-op="${esc(f.path)}" title="Открыть файл в программе">${esc(f.name)}</a> <a href="#" class="small muted" data-op="${esc(f.path)}" data-sel="1">в папке</a></div>`).join("")}</div>` : ""}`,
-    { width: 720, foot: `<span style="flex:1"></span>${which === "task" && (t.key || t.general_key) ? `<button class="btn ghost" id="wtOther">Ответы</button>` : which === "key" ? `<button class="btn ghost" id="wtOther">Условие</button>` : ""}<button class="btn" id="wtCopy">Копировать</button><button class="btn primary" data-close2>Закрыть</button>` });
+    <div class="wt-bar">${docx.length ? `<div class="seg" id="wtMode"><button data-m="doc">Как в файле</button><button data-m="text">Текстом</button></div>` : ""}
+      ${which === "task" && t.hidden ? `<label class="idea" id="wtHidL" title="Белый текст 1 пт и другие ловушки для нейросетей"><input type="checkbox" class="cbx" id="wtHid"><span>показать скрытые ловушки (${t.hidden})</span></label>` : ""}</div>
+    <div id="wtBody" class="wt-body"></div>
+    ${files.length ? `<div class="link-list" style="margin-top:10px">${files.map((f) => `<div class="link-row"><a href="#" data-view-doc="${esc(f.path)}" title="Открыть файл целиком в приложении">${esc(f.name)}</a> <a href="#" class="small muted" data-op="${esc(f.path)}">в программе</a> <a href="#" class="small muted" data-op="${esc(f.path)}" data-sel="1">в папке</a></div>`).join("")}</div>` : ""}`,
+    { width: 980, foot: `<span style="flex:1"></span>${which === "task" && (t.key || t.general_key) ? `<button class="btn ghost" id="wtOther">Ответы</button>` : which === "key" ? `<button class="btn ghost" id="wtOther">Условие</button>` : ""}<button class="btn" id="wtCopy">Копировать</button><button class="btn primary" data-close2>Закрыть</button>` });
+  const box = $("#wtBody", md.el);
+  const models = {};
+  const draw = async () => {
+    $$("#wtMode button", md.el).forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+    if ($("#wtHidL", md.el)) $("#wtHidL", md.el).style.display = mode === "doc" ? "" : "none";
+    if (mode === "text") { box.className = "wt-body wt-rich"; box.innerHTML = body ? richText(body) : empty; return; }
+    box.className = "wt-body";
+    box.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Открываю файл…</span></div>`;
+    const parts = [];
+    for (const f of docx) {
+      try {
+        const M = (models[f.path] ||= await api("doc_view", { path: f.path }));
+        const v = t.variant && t.variant !== "*" ? t.variant : null;
+        const sl = sliceVariantBlocks(M.blocks || [], v);
+        if (!sl.blocks.length) continue;
+        parts.push(`${docx.length > 1 ? `<div class="small muted wt-fname">${esc(f.name)}</div>` : ""}<div class="dv-page wt-doc"${M.page?.font ? ` style="font-family:'${esc(M.page.font)}','Times New Roman',serif"` : ""}>${dvBlocks(sl.blocks)}</div>${sl.missing ? `<p class="small muted">В этом файле нет раздела «Вариант ${esc(v)}».</p>` : ""}`);
+      } catch (e) { parts.push(`<p class="small muted">${esc(f.name)}: ${esc(String(e))}</p>`); }
+    }
+    if (!md.el.isConnected) return;
+    box.innerHTML = parts.join("") || (body ? richText(body) : empty);
+    box.classList.toggle("dv-showhid", !!$("#wtHid", md.el)?.checked);
+  };
+  $$("#wtMode button", md.el).forEach((b) => (b.onclick = () => { mode = b.dataset.m; try { localStorage.setItem("wtMode", mode); } catch (e) { /* нет хранилища */ } draw(); }));
+  $("#wtHid", md.el)?.addEventListener("change", (e) => box.classList.toggle("dv-showhid", e.target.checked));
   $$("[data-op]", md.el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.op, select: a.dataset.sel === "1" }); }));
   $("#wtCopy", md.el).onclick = () => copyText(body);
   $("[data-close2]", md.el).onclick = () => md.close();
   const other = $("#wtOther", md.el);
   if (other) other.onclick = () => { md.close(); openWorkTask(id, which === "key" ? "task" : "key"); };
+  draw();
 }
 
 async function openWork(id) {
@@ -2121,7 +2216,7 @@ async function openWork(id) {
     <div id="oralBox">${oralHtml(o.oral)}</div>
     <h3 class="sec">Отзыв студенту</h3>
     <div id="fbBox"><div class="section-actions"><button class="btn" id="fbOpen">Показать отзыв</button></div></div>
-    <h3 class="sec">Текст работы</h3>${hl.legend}<div class="work-text" id="wdText">${text}</div>`);
+    <h3 class="sec">Текст работы</h3>${hl.legend}<div class="work-text" id="wdText">${pipeTablesHtml(text)}</div>`);
   $$("[data-cmp]").forEach((b) => (b.onclick = () => openCompare(id, b.dataset.cmp)));
   $$(".to-mark, .hl-legend [data-first]").forEach((a) => (a.onclick = (e) => {
     e.preventDefault();
@@ -8628,8 +8723,13 @@ function dvTable(t) {
       col += c.span;
     }
   });
-  const cols = (t.cols || []).map((w) => `<col style="width:${w}px">`).join("");
-  return `<table class="dv-tbl">${cols ? `<colgroup>${cols}</colgroup>` : ""}<tbody>${rows.map((r) => `<tr>${r.filter((c) => !c.skip).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.bg ? ` style="background:${c.bg}"` : ""}>${dvBlocks(c.blocks || []) || "<p class=\"dv-p\" data-pi=\"-1\"><br></p>"}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  // столбцы — долями от суммы: таблица ужимается до ширины страницы, а не вылезает за поля
+  const total = (t.cols || []).reduce((a, b) => a + b, 0);
+  const cols = total ? t.cols.map((w) => `<col style="width:${(w / total * 100).toFixed(3)}%">`).join("") : "";
+  const width = t.pct ? `${t.pct}%` : `${Math.round(t.w || total) || 0}px`;
+  const css = [`width:${width === "0px" ? "100%" : width}`, "max-width:100%"];
+  if (t.ind > 0) css.push(`margin-left:${t.ind}px`, `max-width:calc(100% - ${t.ind}px)`);
+  return `<table class="dv-tbl" style="${css.join(";")}">${cols ? `<colgroup>${cols}</colgroup>` : ""}<tbody>${rows.map((r) => `<tr>${r.filter((c) => !c.skip).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.bg ? ` style="background:${c.bg}"` : ""}>${dvBlocks(c.blocks || []) || "<p class=\"dv-p\" data-pi=\"-1\"><br></p>"}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 }
 
 function dvPptParas(paras, scale) {

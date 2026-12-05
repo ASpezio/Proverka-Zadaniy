@@ -139,6 +139,10 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.11.1
+* UI: `openWorkTask` — режимы «Как в файле» (`doc_view` docx + `sliceVariantBlocks`: преамбула до первого «Вариант N» + раздел варианта, как `assign::split_variants`) и «Текстом» (`richText`: «а | б | в» → таблица, «=== … ===» → заголовок); localStorage `wtMode`. `pipeTablesHtml` — таблицы в подсвеченном тексте работы (только если `<mark>` не переходит между ячейками).
+* `docview::docx_table`: `pct`/`w` (tblW), `ind` (tblInd); `dvTable` — столбцы в процентах от суммы gridCol, `max-width: 100%`, перенос длинных слов.
+
 ### Версия 1.11.0 — просмотр и правка документов
 * `docview.rs` (новый): мини-DOM с позициями в исходном XML (`tree`, `El {start, end, open_end, kids}`), правки — заменой участков (`splice`), переупаковка `repack` (неизменённые части — `ZipArchive::raw` → `ZipWriter::add_raw` без пересжатия, изменённые — `add_deflate`).
   * Word: `docx_model` (блоки: абзацы `{pi, h, align, ind, list, runs[{r, t, b, i, u, s, color, sz, hidden, img}] , locked}`, таблицы с gridSpan/vMerge; нумерация из numbering.xml и из стиля; шрифт по умолчанию), `docx_save` (правки `[{pi, paras: [{runs}]}]`, пусто — удалить; копии абзаца без sectPr; `rpr_with` меняет только b/i/u/strike в порядке схемы `RPR_ORDER`; в ячейке/надписи остаётся пустой абзац). `pi` — номер `w:p` вне других `w:p` в порядке документа (`para_list`). Абзацы с рисунками, полями, ссылками, правками, формулами — `locked`.
