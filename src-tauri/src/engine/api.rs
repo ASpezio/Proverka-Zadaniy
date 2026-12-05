@@ -4140,32 +4140,75 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "vault_status" => {
             let m = super::vault::meta();
             let (enc, plain) = super::vault::stats(&core.data_dir);
+            let kf_ok = !m.key_file.is_empty() && super::vault::read_key_file(&m.key_file).is_some();
+            let kf_plain = !m.key_file.is_empty() && super::vault::key_from_file(&m.key_file).is_some();
             Ok(Json::obj()
                 .with("on", super::vault::is_on())
                 .with("locked", super::vault::is_locked())
                 .with("mode", m.mode.as_str())
                 .with("key_file", m.key_file.as_str())
-                .with("key_file_ok", !m.key_file.is_empty() && super::vault::key_from_file(&m.key_file).is_some())
+                .with("key_file_ok", kf_ok)
+                .with("key_file_plain", kf_plain)
+                .with("password", m.pw.is_some())
+                .with("autolock", m.autolock)
                 .with("shown", m.shown)
                 .with("encrypted", enc)
                 .with("plain", plain)
                 .with("key_file_name", super::vault::KEY_FILE_NAME))
         }
         "vault_code" => {
+            // с паролем входа код показывается только после пароля: им открываются все данные
+            super::vault::verify_password(&p.get("password").str_or(""))?;
             let c = super::vault::recovery_code()?;
             super::vault::mark_shown();
             Ok(Json::obj().with("code", c))
         }
         "vault_save_key" => {
-            super::vault::save_key_file(&p.get("path").str_or(""))?;
+            super::vault::save_key_file(&p.get("path").str_or(""), &p.get("password").str_or(""))?;
             Ok(Json::obj().with("ok", true))
         }
         "vault_mode" => {
-            super::vault::set_mode(&p.get("mode").str_or("account"), &p.get("path").str_or(""))?;
+            super::vault::set_mode(&p.get("mode").str_or("account"), &p.get("path").str_or(""), &p.get("password").str_or(""))?;
             Ok(Json::obj().with("ok", true))
         }
+        "vault_password" => {
+            // поставить / сменить / убрать пароль входа
+            if p.get("remove").bool_or(false) {
+                super::vault::remove_password(&p.get("password").str_or(""))?;
+                core.log("Пароль входа снят");
+                return Ok(Json::obj().with("ok", true));
+            }
+            if core.running.load(Ordering::SeqCst) && p.get("rekey").bool_or(true) {
+                return Err("Идёт проверка — сменить ключ шифрования можно после неё".into());
+            }
+            // перед сменой ключа — записать всё несохранённое старым ключом
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            let (n, removed) = super::vault::set_password(&p.get("password").str_or(""), &p.get("old").str_or(""), &p.get("code").str_or(""), p.get("rekey").bool_or(true), p.get("autolock").f64_or(15.0).max(0.0) as u32)?;
+            core.log(&format!("Пароль входа установлен{}", if n > 0 { format!(", ключ шифрования сменён (перешифровано файлов: {})", n) } else { String::new() }));
+            Ok(Json::obj().with("rekeyed", n).with("removed_key_file", removed))
+        }
+        "vault_autolock" => {
+            super::vault::set_autolock(p.get("minutes").f64_or(0.0).max(0.0) as u32)?;
+            Ok(Json::obj().with("ok", true))
+        }
+        "vault_lock" => {
+            if core.running.load(Ordering::SeqCst) {
+                return Err("Идёт проверка — приложение заблокируется после неё".into());
+            }
+            core.save_session();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            super::vault::lock()?;
+            core.forget_data();
+            Ok(core.state_json())
+        }
         "vault_unlock" => {
-            super::vault::unlock(&p.get("code").str_or(""), &p.get("key_file").str_or(""))?;
+            let pw = p.get("password").str_or("");
+            if !pw.is_empty() {
+                super::vault::unlock_password(&pw, &p.get("key_file").str_or(""))?;
+            } else {
+                super::vault::unlock(&p.get("code").str_or(""), &p.get("key_file").str_or(""))?;
+            }
             core.reload_after_unlock();
             Ok(core.state_json())
         }

@@ -801,6 +801,15 @@ impl Core {
     }
 
     /// Ключ открыт (код восстановления или файл ключа): перечитать работы и журнал.
+    /// Блокировка паролем: работы, журнал и результаты убираются из памяти (на диске
+    /// они остаются зашифрованными); сохранение сессии выключено до ввода пароля —
+    /// иначе пустая сессия затёрла бы настоящую.
+    pub fn forget_data(&self) {
+        self.restoring.store(true, Ordering::SeqCst);
+        *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::default();
+    }
+
     pub fn reload_after_unlock(&self) {
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         self.restoring.store(true, Ordering::SeqCst);
@@ -2812,6 +2821,7 @@ impl Core {
             .with("sets", sets)
             .with("works", works)
             .with("vault_locked", super::vault::is_locked())
+            .with("vault_pw", super::vault::has_password())
             .with("vault_shown", super::vault::recovery_shown())
             .with("plag", plag)
             .with("running", self.running.load(Ordering::SeqCst))

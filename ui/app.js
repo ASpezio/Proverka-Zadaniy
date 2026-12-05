@@ -8351,23 +8351,44 @@ async function renderVault(box) {
   box.innerHTML = `<h3>Приватность и шифрование</h3>
     ${v.locked ? `<div class="ev"><span class="w strong"></span><div><b>Данные зашифрованы и не открыты.</b> Работы, журнал и результаты не видны, пока вы не откроете их файлом ключа или кодом восстановления.</div></div><button class="btn primary sm" id="vUnlock" style="justify-self:start">Открыть данные…</button>` : `
     <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (ChaCha20-Poly1305): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
-    <label class="field"><span>Где хранится ключ</span><select class="select input" id="vMode" style="width:auto">
-      <option value="account" ${!file ? "selected" : ""}>под учётной записью Windows + файл ключа для восстановления</option>
-      <option value="file" ${file ? "selected" : ""}>только в файле ключа (например, на флешке): без него ничего не открыть</option></select></label>
-    <p class="small muted" style="margin:0">${file ? "Приложение ищет файл ключа там, куда вы его сохранили, и в корне каждой флешки. Нет файла — данные не открываются (работы, журнал не видны), пока вы не вставите флешку или не укажете файл." : "Ключ открывается сам, только когда вы вошли в Windows под своей учётной записью. Другой пользователь, другой компьютер или переустановленная Windows без файла ключа или кода восстановления данные не откроют."}</p>
+    ${v.password ? `<div class="ev"><span class="w ok"></span><div><b>Пароль входа включён.</b> Данные открываются только после пароля — при запуске и после блокировки (кнопка «Заблокировать» внизу слева, Ctrl+L).${v.key_file_plain ? ` <b>Внимание:</b> файл ключа «${esc(v.key_file)}» — без пароля; смените ключ шифрования (кнопка «Сменить пароль…» → «Сменить ключ»).` : ""}</div></div>
+      <label class="field"><span>Блокировать, если приложением не пользуются</span><select class="select input" id="vAuto" style="width:auto">${[[5, "через 5 минут"], [15, "через 15 минут"], [30, "через 30 минут"], [60, "через час"], [0, "не блокировать само"]].map(([x, t]) => `<option value="${x}" ${x === (v.autolock || 0) ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+      <div class="section-actions"><button class="btn sm" id="vLock">Заблокировать сейчас</button><button class="btn sm ghost" id="vPwChange">Сменить пароль…</button><button class="btn sm ghost danger" id="vPwOff">Убрать пароль…</button></div>`
+    : `<div class="ev"><span class="w strong"></span><div><b>Пароля входа нет.</b> Данные открываются сами под вашей учётной записью Windows, а файлом ключа — на любом компьютере. Кто сядет за компьютер или найдёт файл ключа (его копия лежит в «Документах»), увидит работы и оценки студентов. Поставьте пароль: тогда без него не откроет ни учётная запись, ни файл ключа.</div></div>
+      <div class="section-actions"><button class="btn primary sm" id="vPwOn">Поставить пароль входа…</button></div>`}
+    <label class="field"><span>${v.password ? "Чем открываются данные" : "Где хранится ключ"}</span><select class="select input" id="vMode" style="width:auto">
+      <option value="account" ${!file ? "selected" : ""}>${v.password ? "паролем" : "под учётной записью Windows + файл ключа для восстановления"}</option>
+      <option value="file" ${file ? "selected" : ""}>${v.password ? "паролем + файлом ключа на флешке (без флешки не открыть)" : "только в файле ключа (например, на флешке): без него ничего не открыть"}</option></select></label>
+    <p class="small muted" style="margin:0">${file ? "Приложение ищет файл ключа там, куда вы его сохранили, и в корне каждой флешки. Нет файла — данные не открываются (работы, журнал не видны), пока вы не вставите флешку или не укажете файл." : v.password ? "Ключ хранится в папке данных, зашифрованный паролем. Без пароля его не открыть ни на этом, ни на другом компьютере." : "Ключ открывается сам, только когда вы вошли в Windows под своей учётной записью. Другой пользователь, другой компьютер или переустановленная Windows без файла ключа или кода восстановления данные не откроют."}</p>
     <div class="ev"><span class="w ${v.key_file_ok ? "ok" : "medium"}"></span><div>Файл ключа: ${v.key_file ? `<a href="#" id="vKeyShow">${esc(v.key_file)}</a>${v.key_file_ok ? "" : " — <b>не найден</b>"}` : "<b>ещё не сохранён</b>"}. Им открываются данные на новом компьютере, резервные копии и файлы переноса. Храните его отдельно от компьютера (флешка, сейф) и никому не передавайте.</div></div>
     <div class="section-actions"><button class="btn sm" id="vSave">${ICON.down}Сохранить файл ключа…</button><button class="btn sm ghost" id="vCode">Показать код восстановления</button></div>`}`;
-  $("#vUnlock", box)?.addEventListener("click", () => openVaultUnlock());
+  $("#vUnlock", box)?.addEventListener("click", () => (v.password ? showLockScreen() : openVaultUnlock()));
+  // с паролем входа код, файл ключа и смена режима — только после пароля
+  const pw = async (why) => (v.password ? askPassword("Введите пароль входа", why) : "");
+  $("#vPwOn", box)?.addEventListener("click", async () => { if (await openPasswordSetup()) renderVault(box); });
+  $("#vPwChange", box)?.addEventListener("click", async () => { if (await openPasswordSetup({ change: true })) renderVault(box); });
+  $("#vPwOff", box)?.addEventListener("click", async () => {
+    const p = await askPassword("Убрать пароль входа", "Данные снова будут открываться сами под вашей учётной записью Windows и файлом ключа без пароля.");
+    if (p == null) return;
+    try { await api("vault_password", { remove: true, password: p }); S.state = await api("state"); applyVaultUi(); toast("Пароль входа убран"); } catch (e) { toast(String(e), "err"); }
+    renderVault(box);
+  });
+  $("#vLock", box)?.addEventListener("click", () => lockNow());
+  $("#vAuto", box)?.addEventListener("change", async (e) => { try { await api("vault_autolock", { minutes: +e.target.value }); applyVaultUi(); toast("Сохранено"); } catch (x) { toast(String(x), "err"); } });
   $("#vNow", box)?.addEventListener("click", async () => { const r = await api("vault_encrypt_now"); toast(`Зашифровано файлов: ${r.encrypted}`, "ok"); renderVault(box); });
   $("#vKeyShow", box)?.addEventListener("click", (e) => { e.preventDefault(); api("open_path", { path: v.key_file, select: true }); });
   $("#vSave", box)?.addEventListener("click", async () => {
+    const password = await pw("Файл ключа сохранится защищённым паролем.");
+    if (password == null) return;
     const path = await pickSave(v.key_file_name, "pvkey");
     if (!path) return;
-    try { await api("vault_save_key", { path }); toast("Файл ключа сохранён. Уберите его в надёжное место (флешка, сейф)", "ok"); renderVault(box); } catch (e) { toast(String(e), "err"); }
+    try { await api("vault_save_key", { path, password }); toast("Файл ключа сохранён. Уберите его в надёжное место (флешка, сейф)", "ok"); renderVault(box); } catch (e) { toast(String(e), "err"); }
   });
   $("#vCode", box)?.addEventListener("click", async () => {
     try {
-      const r = await api("vault_code");
+      const password = await pw("Код восстановления открывает все данные — покажу его только после пароля.");
+      if (password == null) return;
+      const r = await api("vault_code", { password });
       const md = simpleModal("Код восстановления", `<p class="small" style="margin-top:0">Этот код заменяет файл ключа: им открываются данные на новом компьютере. Запишите его и храните отдельно от компьютера. Кто знает код — может прочитать данные.</p><div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(r.code)}</div>`, { width: 560, foot: `<span style="flex:1"></span><button class="btn" id="vcCopy">Копировать</button><button class="btn primary" data-close2>Готово</button>` });
       $("#vcCopy", md.el).onclick = () => copyText(r.code);
       $("[data-close2]", md.el).onclick = () => md.close();
@@ -8378,17 +8399,183 @@ async function renderVault(box) {
     try {
       if (mode === "file") {
         if (!(await askConfirm("Ключ будет храниться только в файле. Без этого файла (или кода восстановления) приложение не откроет работы, журнал и результаты — даже на этом компьютере. Сохраните файл на флешку и держите её при себе.\n\nВыбрать, куда сохранить файл ключа?", { ok: "Выбрать место" }))) { e.target.value = "account"; return; }
+        const password = await pw("");
+        if (password == null) { e.target.value = "account"; return; }
         const path = await pickSave(v.key_file_name, "pvkey");
         if (!path) { e.target.value = "account"; return; }
-        await api("vault_mode", { mode, path });
+        await api("vault_mode", { mode, path, password });
         toast("Теперь данные открываются только файлом ключа", "ok");
       } else {
-        await api("vault_mode", { mode });
-        toast("Ключ снова защищён учётной записью Windows", "ok");
+        const password = await pw("");
+        if (password == null) { e.target.value = "file"; return; }
+        await api("vault_mode", { mode, password });
+        toast(v.password ? "Теперь данные открываются паролем" : "Ключ снова защищён учётной записью Windows", "ok");
       }
     } catch (err) { toast(String(err), "err"); }
     renderVault(box);
   });
+}
+
+/** Пароль: окно с полем ввода (скрытые символы). Возвращает строку или null. */
+function askPassword(title, note = "") {
+  return new Promise((resolve) => {
+    const m = document.createElement("div");
+    m.className = "modal-veil";
+    m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(440px,100%)">
+      <div class="modal-head"><h2>${esc(title)}</h2></div>
+      <div class="modal-body">${note ? `<p class="small muted" style="margin-top:0">${esc(note)}</p>` : ""}<input class="input" type="password" id="apIn" autocomplete="current-password" placeholder="Пароль входа"></div>
+      <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="apNo">Отмена</button><button class="btn primary" id="apOk">Готово</button></div></div>`;
+    document.body.appendChild(m);
+    requestAnimationFrame(() => m.classList.add("on"));
+    const inp = m.querySelector("#apIn");
+    setTimeout(() => inp.focus(), 50);
+    const done = (v) => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); resolve(v); };
+    m.querySelector("#apOk").onclick = () => done(inp.value);
+    m.querySelector("#apNo").onclick = () => done(null);
+    inp.onkeydown = (e) => { if (e.key === "Enter") done(inp.value); if (e.key === "Escape") done(null); };
+  });
+}
+
+/** Поставить / сменить пароль входа (code — код восстановления вместо старого пароля). */
+async function openPasswordSetup({ change = false, code = "" } = {}) {
+  return new Promise((resolve) => {
+    const md = simpleModal(change ? "Новый пароль входа" : "Пароль входа", `
+      <p style="margin-top:0">${change ? "" : "С паролем данные студентов открываются <b>только после ввода пароля</b> — при каждом запуске и после блокировки. Файл ключа и учётная запись Windows без пароля их больше не открывают. "}Забыли пароль — данные откроет код восстановления.</p>
+      ${change && !code ? `<label class="field"><span>Текущий пароль</span><input class="input" type="password" id="pwOld" autocomplete="current-password"></label>` : ""}
+      <label class="field"><span>Новый пароль (не короче 6 символов)</span><input class="input" type="password" id="pwNew" autocomplete="new-password"></label>
+      <label class="field"><span>Ещё раз</span><input class="input" type="password" id="pwNew2" autocomplete="new-password"></label>
+      <div class="small muted" id="pwHint" style="min-height:1.2em"></div>
+      <label class="field"><span>Блокировать, если приложением не пользуются</span><select class="select input" id="pwAuto" style="width:auto">${[[5, "через 5 минут"], [15, "через 15 минут"], [30, "через 30 минут"], [60, "через час"], [0, "не блокировать само"]].map(([v, t]) => `<option value="${v}" ${v === 15 ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+      <label class="switch"><input type="checkbox" id="pwRekey" ${change ? "" : "checked"}><span class="track"></span><span class="lbl"><b>Сменить ключ шифрования</b><small>Все данные перешифруются новым ключом: прежние файлы ключа и прежний код восстановления перестанут их открывать. ${change ? "Нужно, если пароль или файл ключа мог узнать кто-то другой." : "Рекомендуется: старый файл ключа без пароля мог остаться в «Документах» или у кого-то на флешке."}</small></span></label>`,
+      { width: 560, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="pwGo">${change ? "Сменить пароль" : "Поставить пароль"}</button>` });
+    const hint = () => {
+      const a = $("#pwNew", md.el).value, b = $("#pwNew2", md.el).value;
+      const kinds = [/[a-zа-яё]/, /[A-ZА-ЯЁ]/, /\d/, /[^\wа-яё]/i].filter((r) => r.test(a)).length;
+      $("#pwHint", md.el).textContent = !a ? "" : a.length < 6 ? "Слишком короткий" : b && a !== b ? "Пароли не совпадают" : a.length >= 10 && kinds >= 3 ? "Надёжный пароль" : "Подойдёт, но лучше длиннее: буквы разного регистра, цифры, знаки";
+    };
+    $("#pwNew", md.el).oninput = hint; $("#pwNew2", md.el).oninput = hint;
+    setTimeout(() => ($("#pwOld", md.el) || $("#pwNew", md.el)).focus(), 60);
+    $("[data-close2]", md.el).onclick = () => { md.close(); resolve(false); };
+    $("#pwGo", md.el).onclick = async () => {
+      const a = $("#pwNew", md.el).value, b = $("#pwNew2", md.el).value;
+      if (a.length < 6) { toast("Пароль — не короче 6 символов", "err"); return; }
+      if (a !== b) { toast("Пароли не совпадают", "err"); return; }
+      const rekey = $("#pwRekey", md.el).checked;
+      const btn = $("#pwGo", md.el); btn.disabled = true; btn.textContent = rekey ? "Перешифровываю данные…" : "Сохраняю…";
+      try {
+        const r = await api("vault_password", { password: a, old: $("#pwOld", md.el)?.value || "", code, rekey, autolock: +$("#pwAuto", md.el).value });
+        md.close();
+        S.state = await api("state"); applyVaultUi();
+        toast(`Пароль входа ${change ? "изменён" : "установлен"}${r.rekeyed ? `, данные перешифрованы (${r.rekeyed})` : ""}`, "ok");
+        if (rekey) await showNewRecovery(a, r.removed_key_file);
+        resolve(true);
+      } catch (e) { toast(String(e), "err"); btn.disabled = false; btn.textContent = change ? "Сменить пароль" : "Поставить пароль"; }
+    };
+  });
+}
+
+/** После смены ключа: новый код восстановления и файл ключа (под паролем) — сохранить сразу. */
+async function showNewRecovery(pw, removed) {
+  let c = "";
+  try { c = (await api("vault_code", { password: pw })).code; } catch (e) { return; }
+  const md = simpleModal("Новый код восстановления", `<p style="margin-top:0">Ключ шифрования сменён — <b>старый код и старые файлы ключа больше не подходят</b>. Запишите новый код и храните отдельно от компьютера: им открываются данные, если забыли пароль.</p>
+    <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(c)}</div>
+    ${removed ? `<p class="small muted">Файл ключа без пароля удалён из «Документов»: ${esc(removed)}</p>` : ""}
+    <p class="small muted">Файл ключа теперь сохраняется защищённым паролем: без пароля он данные не открывает.</p>`,
+    { width: 580, foot: `<button class="btn" id="nrCopy">Копировать</button><button class="btn" id="nrSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Записал(а)</button>` });
+  $("#nrCopy", md.el).onclick = () => copyText(c);
+  $("#nrSave", md.el).onclick = async () => {
+    const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey");
+    if (!path) return;
+    try { await api("vault_save_key", { path, password: pw }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); }
+  };
+  await new Promise((r) => { $("[data-close2]", md.el).onclick = () => { md.close(); r(); }; });
+}
+
+/** Экран блокировки: данные закрыты до ввода пароля (при запуске и после блокировки). */
+async function showLockScreen() {
+  if ($("#lockScreen")) return;
+  let v = {};
+  try { v = await api("vault_status"); } catch (e) { /* покажем без подробностей */ }
+  const file = v.mode === "file";
+  const el = document.createElement("div");
+  el.id = "lockScreen";
+  el.innerHTML = `<div class="lk-card" role="dialog" aria-modal="true" aria-labelledby="lkT">
+    <div class="lk-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+    <h2 id="lkT">Проверка заданий</h2>
+    <p class="small muted">Данные студентов закрыты. ${file ? "Вставьте флешку с файлом ключа и введите пароль." : "Введите пароль входа."}</p>
+    <form id="lkForm" autocomplete="off"><input class="input" type="password" id="lkPw" placeholder="Пароль" autocomplete="current-password">
+      <button class="btn primary" id="lkGo" type="submit">Открыть</button></form>
+    ${file ? `<div class="small"><span id="lkKf" class="muted">${v.key_file_ok ? "Файл ключа найден" : "Файл ключа не найден"}</span> · <a href="#" id="lkPick">указать файл ключа…</a></div>` : ""}
+    <div class="lk-err" id="lkErr"></div>
+    <a href="#" class="small" id="lkForgot">Забыли пароль? Код восстановления</a>
+    <div id="lkCodeBox" hidden><input class="input" id="lkCode" placeholder="Код восстановления: XXXX-XXXX-…" spellcheck="false"><button class="btn" id="lkCodeGo">Открыть кодом</button></div>
+  </div>`;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("on"));
+  let keyFile = "";
+  const err = (t) => { $("#lkErr", el).textContent = t; el.querySelector(".lk-card").classList.remove("shake"); void el.offsetWidth; el.querySelector(".lk-card").classList.add("shake"); };
+  const opened = async (st) => {
+    S.state = st; S.journal = null;
+    el.classList.remove("on"); setTimeout(() => el.remove(), 250);
+    applyVaultUi(); updateRail(); go(S.view);
+    lockIdleReset();
+  };
+  setTimeout(() => $("#lkPw", el).focus(), 80);
+  $("#lkForm", el).onsubmit = async (e) => {
+    e.preventDefault();
+    const pw = $("#lkPw", el).value;
+    if (!pw) { $("#lkPw", el).focus(); return; }
+    const b = $("#lkGo", el); b.disabled = true; b.textContent = "Проверяю…";
+    try { await opened(await api("vault_unlock", { password: pw, key_file: keyFile })); }
+    catch (x) { err(String(x).replace(/^Error:\s*/, "")); $("#lkPw", el).select(); }
+    b.disabled = false; b.textContent = "Открыть";
+  };
+  $("#lkPick", el)?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" });
+    if (f[0]) { keyFile = f[0]; $("#lkKf", el).textContent = `Файл ключа: ${f[0].split(/[\\/]/).pop()}`; $("#lkPw", el).focus(); }
+  });
+  $("#lkForgot", el).onclick = (e) => { e.preventDefault(); $("#lkCodeBox", el).hidden = false; $("#lkCode", el).focus(); };
+  $("#lkCodeGo", el).onclick = async () => {
+    const c = $("#lkCode", el).value.trim();
+    if (!c) return;
+    try {
+      const st = await api("vault_unlock", { code: c });
+      await opened(st);
+      toast("Данные открыты кодом восстановления. Задайте новый пароль", "ok");
+      openPasswordSetup({ change: true, code: c });
+    } catch (x) { err(String(x).replace(/^Error:\s*/, "")); }
+  };
+}
+
+/** Заблокировать сейчас (кнопка, Ctrl+L, бездействие). */
+async function lockNow(auto = false) {
+  if (!S.state?.vault_pw || $("#lockScreen")) return;
+  if (S.run.running) { if (!auto) toast("Идёт проверка — заблокировать можно после неё", "err"); return; }
+  try {
+    S.state = await api("vault_lock");
+    S.journal = null;
+    $$(".modal-veil, .drawer-veil").forEach((x) => x.remove());
+    closeDrawer?.();
+    showLockScreen();
+    go(S.view);
+  } catch (e) { if (!auto) toast(String(e), "err"); }
+}
+
+// автоблокировка: минуты бездействия берутся из настроек ключа (vault_status.autolock)
+let lockIdleAt = Date.now(), lockAutoMin = 0;
+function lockIdleReset() { lockIdleAt = Date.now(); }
+["mousemove", "mousedown", "keydown", "wheel", "touchstart"].forEach((ev) => document.addEventListener(ev, lockIdleReset, { passive: true, capture: true }));
+setInterval(() => {
+  if (lockAutoMin > 0 && S.state?.vault_pw && !S.state?.vault_locked && !$("#lockScreen") && Date.now() - lockIdleAt > lockAutoMin * 60000) lockNow(true);
+}, 20000);
+
+/** Кнопка «Заблокировать» и автоблокировка — по состоянию пароля. */
+async function applyVaultUi() {
+  const b = $("#lockBtn");
+  if (b) b.hidden = !S.state?.vault_pw;
+  if (S.state?.vault_pw) { try { lockAutoMin = (await api("vault_status")).autolock || 0; } catch (e) { /* не важно */ } } else lockAutoMin = 0;
 }
 
 /** Окно «Открыть данные»: файл ключа или код восстановления. */
@@ -9399,7 +9586,11 @@ document.addEventListener("click", (e) => {
   splashDone();
   extractPdfs();
   // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
-  if (st.vault_locked) setTimeout(() => openVaultUnlock(), 400);
+  $("#lockBtn")?.addEventListener("click", () => lockNow());
+  document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && S.state?.vault_pw) { e.preventDefault(); lockNow(); } });
+  applyVaultUi();
+  if (st.vault_locked && st.vault_pw) showLockScreen();
+  else if (st.vault_locked) setTimeout(() => openVaultUnlock(), 400);
   else if (!st.vault_shown && TAURI) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
   api("app_info").then((info) => {

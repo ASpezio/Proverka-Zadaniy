@@ -100,6 +100,39 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// HMAC-SHA256 (RFC 2104).
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend(k.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(msg);
+    let ih = sha256(&inner);
+    let mut outer = Vec::with_capacity(96);
+    outer.extend(k.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&ih);
+    sha256(&outer)
+}
+
+/// Ключ из пароля: PBKDF2-HMAC-SHA256 (RFC 8018), 32 байта.
+pub fn pbkdf2(password: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
+    let mut s = salt.to_vec();
+    s.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &s);
+    let mut t = u;
+    for _ in 1..iter.max(1) {
+        u = hmac_sha256(password, &u);
+        for (a, b) in t.iter_mut().zip(u.iter()) {
+            *a ^= b;
+        }
+    }
+    t
+}
+
 /// Ключ из кода (пароля): SHA-256, повторённый много раз, с «солью».
 pub fn key_from_code(code: &str, salt: &[u8]) -> [u8; 32] {
     let norm: String = code.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_uppercase()).collect();
@@ -416,6 +449,14 @@ pub fn from_code(code: &str, len: usize) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pbkdf2_vectors() {
+        let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        assert_eq!(h(&super::pbkdf2(b"password", b"salt", 1)), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(h(&super::pbkdf2(b"password", b"salt", 2)), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assert_eq!(h(&super::hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    }
+
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
