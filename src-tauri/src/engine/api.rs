@@ -1376,8 +1376,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 for im in &list {
                     // ФИО из Moodle — к записи в списке группы («Лесовиков Иван» = «Иван Лесовиков»)
                     let roster = j.rosters.get(&group).cloned().unwrap_or_default();
-                    let name = match roster.iter().find(|n| super::moodle::same_person(n, &im.student)) {
-                        Some(n) => n.clone(),
+                    let name = match j.find_student(&group, &im.student).or_else(|| roster.iter().find(|n| super::moodle::same_person(n, &im.student)).cloned()) {
+                        Some(n) => n,
                         None => {
                             if add_roster {
                                 j.rosters.entry(group.clone()).or_default().push(im.student.clone());
@@ -2839,6 +2839,17 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                         j.rename_student(&group, &student, &to);
                     }
+                    "aliases" => {
+                        // другие ФИО: прежняя фамилия, латиница, как записан в Moodle
+                        let list = p.get("aliases").str_list();
+                        let roster = j.rosters.get(&group).cloned().unwrap_or_default();
+                        for a in &list {
+                            if let Some(other) = roster.iter().find(|r| *r != &student && (super::journal::norm_person(r) == super::journal::norm_person(a) || j.aliases_of(&group, r).iter().any(|x| super::journal::norm_person(x) == super::journal::norm_person(a)))) {
+                                return Err(format!("«{}» — это уже {}", a, other));
+                            }
+                        }
+                        j.set_aliases(&group, &student, &list);
+                    }
                     _ => return Err("Неизвестное действие".into()),
                 }
                 j.save();
@@ -3597,6 +3608,18 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 attendance: p.get("attendance").bool_or(true),
                 only_codes: if p.get("only_codes").is_null() { None } else { Some(p.get("only_codes").str_list()) },
                 only_dates: if p.get("only_dates").is_null() { None } else { Some(p.get("only_dates").str_list()) },
+                who: p.get("who").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect(),
+                // свои слова: сохранённые в настройках + выбранные сейчас
+                att_words: {
+                    let mut m: std::collections::BTreeMap<String, String> = core.settings().get("journal_opts").get("att_words").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect();
+                    m.extend(p.get("att_words").as_obj().iter().map(|(k, v)| (super::jimport::word_key(k), v.str_or(""))));
+                    m
+                },
+                grade_words: {
+                    let mut m: std::collections::BTreeMap<String, String> = core.settings().get("journal_opts").get("grade_words").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect();
+                    m.extend(p.get("grade_words").as_obj().iter().map(|(k, v)| (super::jimport::word_key(k), v.str_or(""))));
+                    m
+                },
             };
             let dry = p.get("dry").bool_or(true);
             // учебный год — для дат без года («23.10»)
@@ -4837,6 +4860,12 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
 fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let v = journal_view(core, p);
+    // свои подписи отметок в выгрузке («у» → «Уваж»): из запроса или из настроек
+    let saved = core.settings().get("journal_opts").get("att_labels").clone();
+    let label = |m: &str| -> String {
+        let x = p.get("att_labels").get(m).as_str().map(|s| s.to_string()).or_else(|| saved.get(m).as_str().map(|s| s.to_string())).unwrap_or_default();
+        if x.trim().is_empty() { m.to_string() } else { x.trim().to_string() }
+    };
     let mut out = Vec::new();
     for g in v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)) {
         let lessons = g.get("lessons").as_arr().to_vec();
@@ -4859,7 +4888,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             for l in &lessons {
                 let m = st.get("att").get(&l.get("date").str_or("")).str_or("");
                 f.push(match m.as_str() { "+" => "C6EFCE", "+-" => "FFEB9C", "н" => "F8CBAD", "у" => "DDEBF7", _ => "" }.to_string());
-                r.push(m);
+                r.push(if m.is_empty() { m } else { label(&m) });
             }
             r.push(st.get("att_present").i64_or(0).to_string());
             r.push(st.get("att_missed").i64_or(0).to_string());
@@ -4885,7 +4914,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         }
         out.push(JSheet {
             title: format!("Посещаемость группы {}", gname),
-            legend: format!("Всего занятий {}, проведено на момент выгрузки {}. «+» — был, «+-» — опоздал или ушёл раньше, «н» — не был, «у» — по уважительной причине", lessons.len(), held),
+            legend: format!("Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине", lessons.len(), held, label("+"), label("+-"), label("н"), label("у")),
             heads,
             rows,
             fills,
@@ -5331,6 +5360,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .with("roster", roster)
                 .with("variants", map_json(&j.assigned))
                 .with("teams", map_json(&j.teams))
+                .with("aliases", map_json(&j.aliases))
                 .with("codes", codes)
                 .with("codes_all", codes_all)
                 .with("topics", topics)

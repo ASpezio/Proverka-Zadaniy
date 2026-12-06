@@ -255,6 +255,15 @@ pub fn rename_in_formula(expr: &str, from: &str, to: &str) -> String {
     out
 }
 
+fn split_aliases(v: &str) -> Vec<String> {
+    v.split([';', '\n']).map(|x| x.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|x| !x.is_empty()).collect()
+}
+
+/// ФИО для сравнения: нижний регистр, «ё» → «е», одиночные пробелы.
+pub fn norm_person(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Семестр по дате «2026-10-05»: сентябрь–январь — 1-й, февраль–август — 2-й семестр учебного года.
 pub fn semester_of_date(ymd: &str) -> String {
     let (Some(y), Some(m)) = (ymd.get(0..4).and_then(|x| x.parse::<i64>().ok()), ymd.get(5..7).and_then(|x| x.parse::<i64>().ok())) else { return String::new() };
@@ -320,6 +329,9 @@ pub struct Journal {
     pub teams: BTreeMap<String, BTreeMap<String, String>>,
     /// группа → ФИО → почта из Moodle (для выгрузки оценок обратно в Moodle)
     pub emails: BTreeMap<String, BTreeMap<String, String>>,
+    /// группа → ФИО → другие ФИО студента через «;» (прежняя фамилия, латиница, как в Moodle):
+    /// по ним студент находится при загрузке оценок, посещаемости и работ
+    pub aliases: BTreeMap<String, BTreeMap<String, String>>,
     /// группа → код → тема (вид, предмет, семестр, даты) — это же календарь заданий
     pub topics: BTreeMap<String, BTreeMap<String, Topic>>,
     /// группа → свои средние: (название, коды тем)
@@ -411,7 +423,7 @@ impl Journal {
             }
             j.entries = doc.get("entries").as_arr().iter().map(Entry::from_json).collect();
             j.variant_is_number = doc.get("variant_is_number").bool_or(true);
-            for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails)] {
+            for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails), ("aliases", &mut j.aliases)] {
                 for (g, m) in doc.get(key).as_obj() {
                     let map: BTreeMap<String, String> = m.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
                     if !map.is_empty() {
@@ -531,6 +543,7 @@ impl Journal {
             .with("assigned", to_json(&self.assigned))
             .with("teams", to_json(&self.teams))
             .with("emails", to_json(&self.emails))
+            .with("aliases", to_json(&self.aliases))
             .with("variant_is_number", self.variant_is_number)
             .with("rosters", ro)
             .with(
@@ -782,6 +795,48 @@ impl Journal {
     }
 
     /// Номер пары студента в группе (если пары заданы).
+    /// Другие ФИО студента.
+    pub fn aliases_of(&self, group: &str, student: &str) -> Vec<String> {
+        self.aliases.get(group).and_then(|m| m.get(student)).map(|v| split_aliases(v)).unwrap_or_default()
+    }
+
+    pub fn set_aliases(&mut self, group: &str, student: &str, list: &[String]) {
+        let clean: Vec<String> = list.iter().map(|a| a.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|a| !a.is_empty() && norm_person(a) != norm_person(student)).collect();
+        let m = self.aliases.entry(group.to_string()).or_default();
+        if clean.is_empty() {
+            m.remove(student);
+        } else {
+            m.insert(student.to_string(), clean.join("; "));
+        }
+    }
+
+    /// Студент группы по ФИО из файла, Moodle, Excel: совпадение с ФИО из списка или с одним
+    /// из его других ФИО (порядок слов, регистр и «ё» не важны; хватает фамилии и имени).
+    pub fn find_student(&self, group: &str, name: &str) -> Option<String> {
+        let list = self.rosters.get(group)?;
+        let n = norm_person(name);
+        if n.is_empty() {
+            return None;
+        }
+        let same = |a: &str| super::moodle::same_person(a, name) || norm_person(a) == n;
+        if let Some(x) = list.iter().find(|r| same(r)) {
+            return Some(x.clone());
+        }
+        if let Some(x) = list.iter().find(|r| self.aliases_of(group, r).iter().any(|a| same(a))) {
+            return Some(x.clone());
+        }
+        // фамилия и имя (без отчества) — если такой один
+        let two: Vec<&str> = n.split(' ').take(2).collect();
+        if two.len() == 2 {
+            let hit = |a: &str| norm_person(a).split(' ').take(2).collect::<Vec<_>>() == two;
+            let hits: Vec<&String> = list.iter().filter(|r| hit(r) || self.aliases_of(group, r).iter().any(|a| hit(a))).collect();
+            if hits.len() == 1 {
+                return Some(hits[0].clone());
+            }
+        }
+        None
+    }
+
     pub fn team_of(&self, group: &str, student: &str) -> Option<String> {
         self.teams.get(group).and_then(|m| m.get(student)).filter(|t| !t.is_empty()).cloned()
     }
@@ -791,7 +846,7 @@ impl Journal {
         if let Some(l) = self.rosters.get_mut(group) {
             l.retain(|n| n != student);
         }
-        for m in [&mut self.assigned, &mut self.teams, &mut self.emails] {
+        for m in [&mut self.assigned, &mut self.teams, &mut self.emails, &mut self.aliases] {
             if let Some(x) = m.get_mut(group) {
                 x.remove(student);
             }
@@ -823,6 +878,21 @@ impl Journal {
                     x.entry(to.to_string()).or_insert(v);
                 }
             }
+        }
+        // прежнее ФИО (сменил фамилию) — в другие ФИО: старые файлы и журналы его найдут
+        {
+            let x = self.aliases.entry(group.to_string()).or_default();
+            let mut list = split_aliases(&x.remove(from).unwrap_or_default());
+            list.extend(split_aliases(&x.remove(to).unwrap_or_default()));
+            list.push(from.to_string());
+            list.retain(|a| a != to);
+            let mut seen: Vec<String> = Vec::new();
+            for a in list {
+                if !seen.iter().any(|s| norm_person(s) == norm_person(&a)) {
+                    seen.push(a);
+                }
+            }
+            x.insert(to.to_string(), seen.join("; "));
         }
         if let Some(x) = self.attend.get_mut(group) {
             if let Some(v) = x.remove(from) {
@@ -988,6 +1058,15 @@ impl Journal {
                 let sur = name.split_whitespace().next().unwrap_or("").to_lowercase().replace('ё', "е");
                 if sur.chars().count() >= 3 && low.contains(&sur) {
                     return (name.clone(), true);
+                }
+            }
+            // 1а) прежняя фамилия (другие ФИО студента)
+            for name in list {
+                for a in self.aliases_of(group, name) {
+                    let sur = a.split_whitespace().next().unwrap_or("").to_lowercase().replace('ё', "е");
+                    if sur.chars().count() >= 3 && low.contains(&sur) {
+                        return (name.clone(), true);
+                    }
                 }
             }
             // 1б) список вида «Имя Фамилия»: любое слово ФИО, которое есть только у одного

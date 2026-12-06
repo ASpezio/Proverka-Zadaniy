@@ -1799,3 +1799,6 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .sc-groups { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 280px; }
 .sc-g { border: 1px solid var(--line); background: transparent; color: inherit; border-radius: 999px; padding: 3px 10px; font: 12.5px var(--font-ui); cursor: pointer; }
 .sc-g.on { background: var(--accent, #4a6cf7); border-color: var(--accent, #4a6cf7); color: #fff; }
+.ji-who td { vertical-align: middle; }
+.ji-who td:last-child { width: 46%; }
+.je-labels { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 6px; }

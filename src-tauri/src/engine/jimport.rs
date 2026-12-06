@@ -149,6 +149,35 @@ pub struct Opts {
     pub only_codes: Option<Vec<String>>,
     /// загрузить посещаемость только за эти даты «2026-11-20» (None — все)
     pub only_dates: Option<Vec<String>>,
+    /// студенты, которых нет в списке группы: ФИО из файла → «add» (добавить), «skip»
+    /// (не загружать) или ФИО из списка (это он; файловое ФИО запоминается как другое ФИО)
+    pub who: std::collections::BTreeMap<String, String>,
+    /// свои слова в посещаемости («Уваж», «не был») → «+» | «+-» | «н» | «у» | «» (не учитывать)
+    pub att_words: std::collections::BTreeMap<String, String>,
+    /// свои слова вместо оценок («зачёт», «н/я») → оценка «5» … «2» или «» (не учитывать)
+    pub grade_words: std::collections::BTreeMap<String, String>,
+}
+
+/// Слово из клетки — ключ словаря: нижний регистр, «ё» → «е», без точки и лишних пробелов.
+pub fn word_key(s: &str) -> String {
+    s.trim().trim_end_matches('.').to_lowercase().replace('ё', "е").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Кто из списка, скорее всего, этот студент: то же имя и отчество (сменил фамилию)
+/// или та же фамилия и имя.
+fn suggest(roster: &[String], name: &str) -> String {
+    let n: Vec<String> = norm(name).split(' ').map(|x| x.to_string()).collect();
+    if n.len() < 2 {
+        return String::new();
+    }
+    let hits: Vec<&String> = roster
+        .iter()
+        .filter(|r| {
+            let r: Vec<String> = norm(r).split(' ').map(|x| x.to_string()).collect();
+            r.len() >= 2 && ((n.len() >= 3 && r.len() >= 3 && n[1..3] == r[1..3]) || (n.len() == 2 && r[1] == n[1]) || r[..2] == n[..2])
+        })
+        .collect();
+    if hits.len() == 1 { hits[0].clone() } else { String::new() }
 }
 
 /// Что значат «•» и «*» по пояснениям в книге («• - «2» за ИИ или списывание»,
@@ -219,6 +248,10 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     let mut per: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
+    let mut unknown_seen: Vec<String> = Vec::new();
+    let mut unknown_info: Vec<Json> = Vec::new();
+    let mut att_unknown: std::collections::BTreeMap<String, (String, i64)> = std::collections::BTreeMap::new();
+    let mut grade_unknown: std::collections::BTreeMap<String, (String, i64)> = std::collections::BTreeMap::new();
     let stat = |per: &mut std::collections::BTreeMap<String, Json>, g: &str, k: &str, n: i64| {
         let e = per.entry(g.to_string()).or_insert_with(Json::obj);
         let v = e.get(k).i64_or(0) + n;
@@ -259,9 +292,58 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                 return Err("Выберите группу журнала".into());
             }
             let roster = j.rosters.get(&g).cloned().unwrap_or_default();
-            let student = match match_student(&roster, &name) {
+            let choice = o.who.get(&name).cloned().unwrap_or_default();
+            let found = j.find_student(&g, &name).or_else(|| match_student(&roster, &name));
+            // не нашёлся — как решил преподаватель: это студент из списка, добавить или пропустить
+            let mapped = if found.is_none() && !choice.is_empty() && choice != "add" && choice != "skip" && roster.contains(&choice) {
+                if !unknown_seen.contains(&name) {
+                    unknown_seen.push(name.clone());
+                    unknown_info.push(Json::obj().with("name", name.as_str()).with("group", g.as_str()).with("suggest", suggest(&roster, &name)).with("choice", choice.as_str()));
+                }
+                if apply {
+                    let mut al = j.aliases_of(&g, &choice);
+                    if !al.iter().any(|a| norm(a) == norm(&name)) {
+                        al.push(name.split_whitespace().collect::<Vec<_>>().join(" "));
+                        j.set_aliases(&g, &choice, &al);
+                    }
+                }
+                Some(choice.clone())
+            } else {
+                found
+            };
+            if mapped.is_none() && !unknown_seen.contains(&name) {
+                unknown_seen.push(name.clone());
+                unknown_info.push(Json::obj().with("name", name.as_str()).with("group", g.as_str()).with("suggest", suggest(&roster, &name)).with("choice", choice.as_str()));
+            }
+            let add_it = choice == "add" || (choice.is_empty() && (o.add_students || roster.is_empty()));
+            // строку не загрузим — но непонятные слова в ней всё равно покажем (выбрать, что они значат)
+            if mapped.is_none() && (choice == "skip" || !add_it) {
+                if b.kind == "grades" {
+                    for (c, h) in b.heads.iter().enumerate() {
+                        if c == b.name_col || Some(c) == b.group_col || is_computed_head(h) || c >= r.len() || bad_cols.contains(&c) || cell_grade(&r[c]).is_some() {
+                            continue;
+                        }
+                        let k = word_key(r[c].trim().trim_end_matches(['*', '•']));
+                        if !k.is_empty() && k != "-" && k != "—" {
+                            grade_unknown.entry(k).or_insert_with(|| (r[c].trim().to_string(), 0)).1 += 1;
+                        }
+                    }
+                } else {
+                    for (c, h) in b.heads.iter().enumerate() {
+                        if c <= b.name_col || head_date(h, start_year).is_none() {
+                            continue;
+                        }
+                        let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
+                        if !raw.trim().is_empty() && att_norm(raw).is_empty() {
+                            att_unknown.entry(word_key(raw)).or_insert_with(|| (raw.trim().to_string(), 0)).1 += 1;
+                        }
+                    }
+                }
+            }
+            let student = match mapped {
                 Some(s) => s,
-                None if o.add_students || roster.is_empty() => {
+                None if choice == "skip" => continue,
+                None if add_it => {
                     let s = name.split_whitespace().collect::<Vec<_>>().join(" ");
                     if apply {
                         j.ensure_group(&g);
@@ -295,7 +377,22 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     if j.calcs.get(&g).map(|l| l.iter().any(|x| norm(&x.name) == norm(&code))).unwrap_or(false) {
                         continue;
                     }
-                    let Some(v) = cell_grade(&r[c]) else { continue };
+                    let v = match cell_grade(&r[c]) {
+                        Some(v) => v,
+                        None => {
+                            let raw = r[c].trim();
+                            let k = word_key(raw.trim_end_matches(['*', '•']));
+                            if k.is_empty() || k == "-" || k == "—" {
+                                continue;
+                            }
+                            let e = grade_unknown.entry(k.clone()).or_insert_with(|| (raw.to_string(), 0));
+                            e.1 += 1;
+                            match o.grade_words.get(&k).and_then(|x| x.replace(',', ".").parse::<f64>().ok()) {
+                                Some(v) => v,
+                                None => continue,
+                            }
+                        }
+                    };
                     match all_codes.iter_mut().find(|x| x.0 == code) {
                         Some(x) => x.1 += 1,
                         None => all_codes.push((code.clone(), 1, !j.codes_of(&g).contains(&code), auto_kind(&code, "").to_string())),
@@ -355,7 +452,17 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                         continue;
                     }
                     let Some((date, note)) = head_date(h, start_year) else { continue };
-                    let m = att_norm(r.get(c).map(|x| x.as_str()).unwrap_or(""));
+                    let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
+                    let mut m = att_norm(raw);
+                    if m.is_empty() && !raw.trim().is_empty() {
+                        let k = word_key(raw);
+                        match o.att_words.get(&k) {
+                            Some(v) => m = att_norm(v),
+                            None => {}
+                        }
+                        let e = att_unknown.entry(k).or_insert_with(|| (raw.trim().to_string(), 0));
+                        e.1 += 1;
+                    }
                     match all_dates.iter_mut().find(|x| x.0 == date) {
                         Some(x) => x.2 += !m.is_empty() as i64,
                         None => all_dates.push((date.clone(), note.clone(), !m.is_empty() as i64)),
@@ -383,6 +490,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
         }
     }
     let groups = Json::Arr(per.iter().map(|(g, v)| v.clone().with("group", g.as_str())).collect());
+    let words = |m: &std::collections::BTreeMap<String, (String, i64)>, dict: &std::collections::BTreeMap<String, String>| -> Json {
+        Json::Arr(m.iter().map(|(k, (sample, n))| Json::obj().with("word", k.as_str()).with("sample", sample.as_str()).with("n", *n).with("value", dict.get(k).cloned().map(Json::Str).unwrap_or(Json::Null))).collect())
+    };
     let mut marks = Json::obj();
     for (sym, n) in &seen_marks {
         marks.set(sym, Json::obj().with("count", *n).with("legend", legend.get(sym).cloned().unwrap_or_default()).with("meaning", { let m = meaning(sym); if m.is_empty() { "none".to_string() } else { m } }));
@@ -390,7 +500,17 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     all_dates.sort();
     let codes_j = Json::Arr(all_codes.iter().map(|(c, n, new, k)| Json::obj().with("code", c.as_str()).with("n", *n).with("new", *new).with("kind", k.as_str())).collect());
     let dates_j = Json::Arr(all_dates.iter().map(|(d, note, n)| Json::obj().with("date", d.as_str()).with("note", note.as_str()).with("n", *n)).collect());
-    Ok(Json::obj().with("codes", codes_j).with("dates", dates_j).with("groups", groups).with("unknown", unknown).with("skipped", skipped).with("blocks", bl.len()).with("marks", marks))
+    Ok(Json::obj()
+        .with("codes", codes_j)
+        .with("dates", dates_j)
+        .with("groups", groups)
+        .with("unknown", unknown)
+        .with("unknown_info", Json::Arr(unknown_info))
+        .with("att_words", words(&att_unknown, &o.att_words))
+        .with("grade_words", words(&grade_unknown, &o.grade_words))
+        .with("skipped", skipped)
+        .with("blocks", bl.len())
+        .with("marks", marks))
 }
 
 #[cfg(test)]
@@ -458,6 +578,54 @@ mod tests {
         assert_eq!(r.get("codes").as_arr().len(), 4);
         assert_eq!(j2.entries.len(), 1);
         assert_eq!(j2.lessons_of("Т-1").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_students_and_words() {
+        use super::super::report::{xlsx_pages, XBlock, XPage};
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let book = xlsx_pages(&[XPage {
+            name: "Журнал".into(),
+            widths: vec![5, 30],
+            frozen: 2,
+            blocks: vec![
+                XBlock { title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
+                XBlock { title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
+            ],
+        }]);
+        let dir = std::env::temp_dir().join(format!("pv_jimp2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut j = Journal::load(&dir);
+        j.ensure_group("Т-1");
+        // сменила фамилию: в списке — новая, в файле — прежняя
+        j.rosters.insert("Т-1".into(), vec!["Сливкина Ада Петровна".into(), "Грушин Олег".into()]);
+        let o = Opts { group: "Т-1".into(), overwrite: true, grades: true, attendance: true, ..Default::default() };
+        let dry = run(&mut j, &book, &o, false, 2026, 1).unwrap();
+        let info = dry.get("unknown_info").as_arr();
+        assert_eq!(info.len(), 2);
+        assert_eq!(info[0].get("suggest").str_or(""), "Сливкина Ада Петровна", "то же имя и отчество");
+        let aw: Vec<String> = dry.get("att_words").as_arr().iter().map(|w| w.get("word").str_or("")).collect();
+        assert_eq!(aw, vec!["не был", "уваж"]);
+        let gw: Vec<String> = dry.get("grade_words").as_arr().iter().map(|w| w.get("word").str_or("")).collect();
+        assert_eq!(gw, vec!["зачтено", "н/я"]);
+        let mut o2 = o;
+        o2.who.insert("Морошкина Ада Петровна".into(), "Сливкина Ада Петровна".into());
+        o2.who.insert("Новенький Лев".into(), "skip".into());
+        o2.att_words.insert("уваж".into(), "у".into());
+        o2.att_words.insert("не был".into(), "н".into());
+        o2.grade_words.insert("зачтено".into(), "5".into());
+        run(&mut j, &book, &o2, true, 2026, 1).unwrap();
+        assert_eq!(j.mark("Т-1", "Сливкина Ада Петровна", "2026-10-23"), "у");
+        assert_eq!(j.mark("Т-1", "Сливкина Ада Петровна", "2026-10-30"), "н");
+        assert_eq!(j.entries.iter().find(|e| e.code == "Зачёт").and_then(|e| e.grade), Some(5.0));
+        assert!(!j.rosters["Т-1"].iter().any(|n| n.contains("Новенький")));
+        // прежняя фамилия запомнилась: в следующий раз находится сама
+        assert_eq!(j.find_student("Т-1", "Морошкина Ада"), Some("Сливкина Ада Петровна".into()));
+        assert_eq!(j.student_for("Т-1", "Морошкина_ПР1.docx", None).0, "Сливкина Ада Петровна");
+        // переименование сохраняет прежнее ФИО
+        j.rename_student("Т-1", "Грушин Олег", "Грушин-Лесной Олег");
+        assert_eq!(j.find_student("Т-1", "Олег Грушин"), Some("Грушин-Лесной Олег".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

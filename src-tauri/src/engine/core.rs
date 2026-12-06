@@ -2999,7 +2999,7 @@ impl Core {
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         // без вызова scan: ФИО — из Moodle или по фамилии в имени файла / варианту
         let student = if !w.student.is_empty() {
-            j.rosters.get(&w.group).and_then(|l| l.iter().find(|n| super::moodle::same_person(n, &w.student)).cloned()).unwrap_or_else(|| w.student.clone())
+            j.find_student(&w.group, &w.student).unwrap_or_else(|| w.student.clone())
         } else {
             let v = sc.variant_in_name.clone().or(sc.variant_in_text.clone());
             match j.student_for(&w.group, &w.name, v.as_deref()) {
@@ -3026,7 +3026,7 @@ impl Core {
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let map = j.assigned.get(&w.group).filter(|m| !m.is_empty())?;
         let student = if !w.student.is_empty() {
-            j.rosters.get(&w.group).and_then(|l| l.iter().find(|n| super::moodle::same_person(n, &w.student)).cloned()).unwrap_or_else(|| w.student.clone())
+            j.find_student(&w.group, &w.student).unwrap_or_else(|| w.student.clone())
         } else {
             match j.student_for(&w.group, &w.name, None) {
                 (s, true) => s,
@@ -3103,7 +3103,7 @@ impl Core {
         if !w.student.is_empty() {
             // ФИО известно (Moodle): если студент есть в списке группы — берём запись из списка
             let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = j.rosters.get(&w.group).and_then(|l| l.iter().find(|n| super::moodle::same_person(n, &w.student))) {
+            if let Some(n) = j.find_student(&w.group, &w.student).as_ref() {
                 return (n.clone(), true);
             }
             return (w.student.clone(), true);

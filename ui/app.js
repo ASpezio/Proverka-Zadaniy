@@ -7091,7 +7091,9 @@ function editStudent(group, student) {
       ${viol >= 2 ? `<div class="review" style="margin-top:10px"><b>Повторные нарушения: ${viol}.</b> Стоит поговорить со студентом.</div>` : ""}` : `<p class="muted">Оценок в журнале пока нет.</p>`}
     <h3 class="sec">Изменить</h3>
     <label class="field"><span>Переименовать или объединить</span><input class="input" id="esTo" list="esList" value="${esc(student)}"><datalist id="esList">${(g?.roster || []).filter((x) => x !== student).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
-    <p class="small muted">Если выбрать студента из списка группы, оценки перейдут к нему (так удобно исправлять «Вариант 12» или опечатку в ФИО).</p>
+    <p class="small muted">Если выбрать студента из списка группы, оценки перейдут к нему (так удобно исправлять «Вариант 12» или опечатку в ФИО). Прежнее ФИО запомнится как другое.</p>
+    <label class="field"><span>Другие ФИО — по ним студент тоже находится</span><textarea class="input" id="esAl" rows="2" placeholder="прежняя фамилия, латиницей, как в Moodle — каждое с новой строки">${esc((g?.aliases?.[student] || "").split(/;\s*/).filter(Boolean).join("\n"))}</textarea></label>
+    <p class="small muted">Сменил фамилию, в Moodle записан иначе, в старом журнале или в имени файла — другая фамилия: впишите её здесь. Работы, оценки из Moodle и журналы из Excel с этим ФИО попадут к этому студенту.</p>
     <div class="section-actions"><button class="btn" id="esReport">${ICON.down}Отчёт по студенту (Word)</button></div>
     <div class="section-actions"><button class="btn primary" id="esSave">Сохранить</button><button class="btn ghost danger" id="esDel">${ICON.trash}Удалить студента</button></div>`);
   $("#esReport").onclick = async () => {
@@ -7104,7 +7106,12 @@ function editStudent(group, student) {
   };
   $("#esSave").onclick = async () => {
     const to = $("#esTo").value.trim();
-    if (!to || to === student) { closeDrawer(); return; }
+    const al = $("#esAl").value.split(/[\n;]/).map((x) => x.trim()).filter(Boolean);
+    const was = (g?.aliases?.[student] || "").split(/;\s*/).filter(Boolean);
+    if (al.join("|") !== was.join("|")) {
+      try { await loadJournal("journal_student", { group, student, action: "aliases", aliases: al }); toast("Другие ФИО сохранены", "ok"); } catch (e) { toast(String(e), "err"); return; }
+    }
+    if (!to || to === student) { closeDrawer(); renderJournal(); return; }
     try { await loadJournal("journal_student", { group, student, action: "rename", to }); closeDrawer(); renderJournal(); toast(g.roster.includes(to) ? `Оценки перенесены к «${to}»` : "Студент переименован", "ok", { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
   };
   $("#esDel").onclick = async () => {
@@ -7178,12 +7185,12 @@ async function importJournalXlsx() {
   if (!picked[0]) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
-  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, dates: null };
+  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, dates: null, who: {}, attW: {}, gradeW: {} };
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
     { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
   $("#jiNo", el).onclick = md.close;
-  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, only_codes: st.codes, only_dates: st.dates });
+  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, only_codes: st.codes, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
   const draw = async () => {
     $("#jiBody", el).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю таблицы…</span></div>`;
     let r;
@@ -7193,7 +7200,7 @@ async function importJournalXlsx() {
       <div class="grid2"><label class="field"><span>Группа журнала</span><select class="select input" id="jiGroup">${groups.map((g) => `<option ${g === st.group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></label>
         <div class="field"><span>Загрузить</span><div class="snd-ev"><label class="idea"><input type="checkbox" class="cbx" id="jiGr" ${st.grades ? "checked" : ""}><span>оценки</span></label><label class="idea"><input type="checkbox" class="cbx" id="jiAt" ${st.att ? "checked" : ""}><span>посещаемость</span></label></div></div></div>
       <label class="idea"><input type="checkbox" class="cbx" id="jiOver" ${st.over ? "checked" : ""}><span>заменять оценки, которые уже есть в журнале</span></label>
-      <label class="idea"><input type="checkbox" class="cbx" id="jiAdd" ${st.add ? "checked" : ""}><span>добавить в список группы студентов, которых в нём нет</span></label>
+      <label class="idea"><input type="checkbox" class="cbx" id="jiAdd" ${st.add ? "checked" : ""}><span>всех, кого нет в списке группы, — добавить (каждого можно выбрать ниже)</span></label>
       <div class="hist-sum" style="margin-top:10px">
         <div><b>${tot("students")}</b><span>студентов</span></div><div><b>${tot("grades_new")}</b><span>новых оценок</span></div><div><b>${tot("changed")}</b><span>изменится</span></div><div><b>${tot("same")}</b><span>без изменений</span></div>
         <div><b>${tot("topics_new")}</b><span>новых тем</span></div><div><b>${tot("lessons")}</b><span>занятий</span></div><div><b>${tot("marks")}</b><span>отметок</span></div>
@@ -7202,7 +7209,22 @@ async function importJournalXlsx() {
       ${st.att && r.dates?.length ? `<div class="field ji-pick"><span>Даты посещаемости <button type="button" class="btn sm ghost" data-jall="dates">все</button><button type="button" class="btn sm ghost" data-jnone="dates">ни одной</button></span><div class="ji-chips">${r.dates.map((d) => `<label class="idea"><input type="checkbox" class="cbx" data-jd2="${esc(d.date)}" ${!st.dates || st.dates.includes(d.date) ? "checked" : ""}><span><b>${esc(fmtDay(d.date))}</b>${d.note ? ` (${esc(d.note)})` : ""} <span class="muted small">${d.n} отм.</span></span></label>`).join("")}</div></div>` : ""}
       ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
         <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
-      ${r.unknown.length ? `<div class="ev"><span class="w medium"></span><div><b>Нет в списке группы (${r.unknown.length}):</b> ${r.unknown.slice(0, 12).map(esc).join(", ")}${r.unknown.length > 12 ? "…" : ""}. Их оценки не загрузятся — или отметьте «добавить в список».</div></div>` : ""}
+      ${(r.unknown_info || []).length ? (() => {
+        const roster = (S.journal?.groups || []).find((x) => x.name === st.group)?.roster || [];
+        return `<div class="field"><span>Нет в списке группы (${r.unknown_info.length}) — кто это?</span>
+          <table class="tp-table ji-who"><tbody>${r.unknown_info.map((u) => {
+            const cur = st.who[u.name] ?? (u.suggest ? u.suggest : st.add ? "add" : "skip");
+            if (st.who[u.name] == null) st.who[u.name] = cur;
+            return `<tr><td>${esc(u.name)}${u.suggest ? `<div class="small muted">похоже, это ${esc(u.suggest)} (другая фамилия?)</div>` : ""}</td>
+              <td><select class="select input sm" data-who="${esc(u.name)}"><option value="skip" ${cur === "skip" ? "selected" : ""}>не загружать</option><option value="add" ${cur === "add" ? "selected" : ""}>добавить в группу как нового</option><optgroup label="это студент из списка:">${roster.map((n) => `<option value="${esc(n)}" ${cur === n ? "selected" : ""}>${esc(n)}</option>`).join("")}</optgroup></select></td></tr>`;
+          }).join("")}</tbody></table>
+          <small class="muted">Если выбрать студента из списка, ФИО из файла запомнится как его другое ФИО — в следующий раз найдётся само.</small></div>`;
+      })() : ""}
+      ${(r.att_words || []).length || (r.grade_words || []).length ? `<div class="field"><span>Свои слова в файле — что они значат?</span>
+        <table class="tp-table ji-who"><tbody>
+        ${(r.att_words || []).map((w) => `<tr><td>«${esc(w.sample)}» <span class="small muted">посещаемость, ${w.n} раз</span></td><td><select class="select input sm" data-aw="${esc(w.word)}">${[["", "не учитывать"], ["+", "был"], ["+-", "опоздал / ушёл раньше"], ["н", "не был"], ["у", "уважительная причина"]].map(([v, t]) => `<option value="${v}" ${(st.attW[w.word] ?? w.value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></td></tr>`).join("")}
+        ${(r.grade_words || []).map((w) => `<tr><td>«${esc(w.sample)}» <span class="small muted">вместо оценки, ${w.n} раз</span></td><td><select class="select input sm" data-gw="${esc(w.word)}">${[["", "не учитывать (пусто)"], ["5", "5"], ["4", "4"], ["3", "3"], ["2", "2"]].map(([v, t]) => `<option value="${v}" ${(st.gradeW[w.word] ?? w.value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></td></tr>`).join("")}
+        </tbody></table><small class="muted">Выбор запоминается: в следующих файлах эти слова поймутся сами (поправить — здесь же).</small></div>` : ""}
       ${r.skipped.length ? `<p class="small muted">Не загружаю: ${r.skipped.map((x) => esc(clip(x, 90))).join("; ")}. Блок «несданные — это 2» — копия основных оценок, журнал считает её сам.</p>` : ""}
       <p class="small muted">Столбцы «Средний…», «Долги», «Нарушения», «Итог» и расчётные журнал считает сам — их не загружаю. «Итоговый тест», «Зачёт», «Экзамен» станут итоговой аттестацией. Даты посещаемости без года — текущего учебного года.</p>`;
     $("#jiOk", el).disabled = !(tot("grades_new") + tot("changed") + tot("marks") + tot("lessons"));
@@ -7210,8 +7232,11 @@ async function importJournalXlsx() {
     $("#jiGr", el).onchange = (e) => { st.grades = e.target.checked; draw(); };
     $("#jiAt", el).onchange = (e) => { st.att = e.target.checked; draw(); };
     $("#jiOver", el).onchange = (e) => { st.over = e.target.checked; draw(); };
-    $("#jiAdd", el).onchange = (e) => { st.add = e.target.checked; draw(); };
+    $("#jiAdd", el).onchange = (e) => { st.add = e.target.checked; for (const u of r.unknown_info || []) if (!u.suggest || st.who[u.name] === "add" || st.who[u.name] === "skip") st.who[u.name] = st.add ? "add" : "skip"; draw(); };
     $$("[data-jmark]", el).forEach((x) => (x.onchange = () => { st.marks[x.dataset.jmark] = x.value; draw(); }));
+    $$("[data-who]", el).forEach((x) => (x.onchange = () => { st.who[x.dataset.who] = x.value; draw(); }));
+    $$("[data-aw]", el).forEach((x) => (x.onchange = () => { st.attW[x.dataset.aw] = x.value; draw(); }));
+    $$("[data-gw]", el).forEach((x) => (x.onchange = () => { st.gradeW[x.dataset.gw] = x.value; draw(); }));
     const allC = r.codes.map((c) => c.code), allD = r.dates.map((d) => d.date);
     $$("[data-jc2]", el).forEach((x) => (x.onchange = () => { st.codes = $$("[data-jc2]", el).filter((c) => c.checked).map((c) => c.dataset.jc2); if (st.codes.length === allC.length) st.codes = null; draw(); }));
     $$("[data-jd2]", el).forEach((x) => (x.onchange = () => { st.dates = $$("[data-jd2]", el).filter((c) => c.checked).map((c) => c.dataset.jd2); if (st.dates.length === allD.length) st.dates = null; draw(); }));
@@ -7221,6 +7246,10 @@ async function importJournalXlsx() {
   $("#jiOk", el).onclick = async () => {
     try {
       const r = await loadJournal("journal_import_xlsx", { ...payload(), dry: false });
+      // свои слова — запомнить для следующих файлов
+      if (Object.keys(st.attW).length || Object.keys(st.gradeW).length) {
+        try { await api("set_settings", { settings: { journal_opts: { att_words: st.attW, grade_words: st.gradeW } } }); } catch (e) { /* не страшно: выбор просто не запомнится */ }
+      }
       S.jGroup = st.group; md.close(); renderJournal(); SND.play("done");
       const g = r.imported?.groups?.[0] || {};
       toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}`, "ok", { label: "Отменить", run: undoLast });
@@ -7310,6 +7339,7 @@ async function exportJournal(fmt) {
         <label class="idea"><input type="checkbox" class="cbx" data-jp="grades" ${(cols.__parts || ["grades"]).includes("grades") ? "checked" : ""}><span>Оценки — как в журнале (несданные — пусто)</span></label>
         <label class="idea"><input type="checkbox" class="cbx" data-jp="twos" ${(cols.__parts || []).includes("twos") ? "checked" : ""}><span>Оценки с «2» за несданные — у просроченных работ вместо пустоты «2», средние пересчитаны</span></label>
         <label class="idea"><input type="checkbox" class="cbx" data-jp="attendance" ${(cols.__parts || []).includes("attendance") ? "checked" : ""}><span>Посещаемость — отметки по датам, «был / пропустил» и итог по дням</span></label></div>
+        <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${esc(k)}" style="width:72px"></label>`).join("")}</div>
         ${fmt === "xlsx" ? `<select class="select input sm" id="jeLayout" style="margin-top:6px"><option value="one" ${cols.__layout !== "sheets" ? "selected" : ""}>всё на одном листе, блоками друг под другом</option><option value="sheets" ${cols.__layout === "sheets" ? "selected" : ""}>каждый блок — своим листом</option></select>` : `<small class="muted">В Word — каждый блок своей таблицей.</small>`}</div>
       <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${(cols[k] ?? d !== false) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div></div>
       <div class="field"><span>Пометки у оценок</span><div class="snd-ev">${JEXP_MARKS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jm="${k}" ${(marks[k] ?? d) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
@@ -7321,6 +7351,10 @@ async function exportJournal(fmt) {
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#jeNo", m).onclick = close;
+  const attUi = () => { $("#jeAttL", m).style.display = $('[data-jp="attendance"]', m).checked ? "" : "none"; };
+  $('[data-jp="attendance"]', m).addEventListener("change", attUi);
+  attUi();
+  { const L = S.state?.settings?.journal_opts?.att_labels || {}; $$("[data-al]", m).forEach((i) => { if (L[i.dataset.al]) i.value = L[i.dataset.al]; }); }
   const semUi = () => {
     const v = $("#jeSemMode", m).value;
     $("#jeOne", m).style.display = v === "one" ? "" : "none";
@@ -7359,7 +7393,9 @@ async function exportJournal(fmt) {
       const multi = ["each", "joined", "summary"].includes(sm);
       const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
       if (multi && !semesters.length) { toast("Отметьте хотя бы один семестр", "err"); return; }
-      const payload = { path, format: fmt, group: grp || null, cols, marks, parts, layout, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+      const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, i.value.trim() || i.dataset.al]));
+      try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
+      const payload = { path, format: fmt, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
       close();
       await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
     } catch (e) { toast(String(e), "err"); }
