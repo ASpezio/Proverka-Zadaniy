@@ -139,6 +139,9 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.18.1
+* `statsHtml`: оглавление `nav.toc` переносится (`flex-wrap`), на узком экране — прокрутка с затуханием; подписи — `TOC_SHORT`; `scroll-margin-top` секций — по высоте оглавления; активный пункт прокручивается в видимую часть.
+
 ### Версия 1.18.0 — разбор комментариев, короткие имена тем
 * `journal_opts.comment_ignore` (тексты комментариев; сравнение по `rule_norm`): в `journal_view` для такой записи пометки из текста (`ai_text`, `copy_text`, `no_variant`) снимаются и свои правила не применяются; клетка `comment_ignored`. `journal_opts.comment_seen` — просмотренные (только для UI).
 * `journal::denies` — отзыв отрицает нарушение («не обнаружено», «признаков … нет», «без нейросетей», «совпадений нет»), если нет явного «да» (`strong`); используется в `mentions_ai`/`mentions_copy`. Тест `comment_tests`.
