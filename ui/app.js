@@ -6029,6 +6029,15 @@ function gradeStats(vals) {
 const fmtP = (x) => (x == null ? "—" : `${Math.round(x)} %`);
 const svgEsc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const clip = (t, n) => (String(t).length > n ? String(t).slice(0, n - 1) + "…" : String(t));
+/** Примерная ширина текста в SVG (px) — чтобы длинные ФИО и подписи справа не вылезали за край. */
+const svgTextW = (t, size = 12, bold = false) => [...String(t)].reduce((a, ch) => a + (/[\s.,:;!|'()«»]/.test(ch) ? 0.32 : /[А-ЯЁA-ZМШЩЖЮ%]/.test(ch) ? 0.72 : /[мшщжюыф]/.test(ch) ? 0.7 : 0.56), 0) * size * (bold ? 1.06 : 1);
+/** Поле слева под подписи строк: не шире доли графика; подпись режется по этому полю. */
+function svgLabelPane(labels, w, size = 12, share = 0.42) {
+  const max = Math.max(60, ...labels.map((l) => svgTextW(l, size)));
+  const pl = Math.round(Math.min(w * share, max + 18));
+  const fit = (t) => { t = String(t); if (svgTextW(t, size) <= pl - 14) return t; let k = t.length; while (k > 3 && svgTextW(t.slice(0, k) + "…", size) > pl - 14) k--; return t.slice(0, k) + "…"; };
+  return { pl, fit };
+}
 
 /** Столбчатая диаграмма. items: [{label, value, color, title}], opts: {w, h, max, fmt, ref} */
 function svgBars(items, o = {}) {
@@ -6056,16 +6065,20 @@ function svgBars(items, o = {}) {
 
 /** Горизонтальные столбцы (студенты). rows: [{label, value, color, note}] */
 function svgHBars(rows, o = {}) {
-  const w = o.w || 640, rh = 22, pl = Math.min(260, 16 + Math.max(60, ...rows.map((r) => Math.min(34, String(r.label).length) * 7.6))), pr = 70, pt = 8;
+  const w = o.w || 640, rh = 22, pt = 8;
+  const fmt = o.fmt || ((v) => String(Math.round(v * 100) / 100).replace(".", ","));
+  const { pl, fit } = svgLabelPane(rows.map((r) => r.label), w);
+  // справа — значение и пояснение («84 % пропусков 2»): поле под самое длинное, не больше трети ширины
+  const tail = (r) => svgTextW(r.value != null ? fmt(r.value) : "—", 12, true) + (r.note ? svgTextW(" " + r.note, 12) : 0);
+  const pr = Math.round(Math.min(w * 0.34, Math.max(48, ...rows.map(tail)) + 14));
   const h = pt * 2 + rows.length * rh;
   const max = o.max ?? Math.max(1, ...rows.map((r) => r.value || 0));
   const x = (v) => pl + (w - pl - pr) * (v / max);
-  const fmt = o.fmt || ((v) => String(Math.round(v * 100) / 100).replace(".", ","));
   let g = "";
   if (o.ref != null) g += `<line x1="${x(o.ref)}" x2="${x(o.ref)}" y1="${pt}" y2="${h - pt}" stroke="#e03131" stroke-dasharray="4 4" stroke-opacity=".7"/>`;
   rows.forEach((r, i) => {
     const yy = pt + i * rh;
-    g += `<text x="${pl - 8}" y="${yy + 15}" text-anchor="end" font-size="12" fill="currentColor">${svgEsc(clip(r.label, 34))}</text>`;
+    g += `<text x="${pl - 8}" y="${yy + 15}" text-anchor="end" font-size="12" fill="currentColor"><title>${svgEsc(r.label)}</title>${svgEsc(fit(r.label))}</text>`;
     if (r.value != null) g += `<rect x="${pl}" y="${yy + 4}" width="${Math.max(2, x(r.value) - pl)}" height="${rh - 8}" rx="3" fill="${r.color || "#5b6ee1"}"><title>${svgEsc(`${r.label}: ${fmt(r.value)}${r.note ? " — " + r.note : ""}`)}</title></rect>`;
     g += `<text x="${r.value != null ? x(r.value) + 6 : pl + 4}" y="${yy + 15}" font-size="12" font-weight="600" fill="currentColor">${r.value != null ? svgEsc(fmt(r.value)) : "—"}${r.note ? `<tspan font-weight="400" fill-opacity=".6"> ${svgEsc(r.note)}</tspan>` : ""}</text>`;
   });
@@ -6074,13 +6087,14 @@ function svgHBars(rows, o = {}) {
 
 /** Полосы из частей (оценки 5/4/3/2/нет по темам). rows: [{label, parts:[[value, color, name]]}] */
 function svgStacks(rows, o = {}) {
-  const w = o.w || 640, rh = 26, pl = Math.min(190, 16 + Math.max(50, ...rows.map((r) => Math.min(24, String(r.label).length) * 7.6))), pr = 10, pt = 8, legend = o.legend || [];
+  const w = o.w || 640, rh = 26, pr = 10, pt = 8, legend = o.legend || [];
+  const { pl, fit } = svgLabelPane(rows.map((r) => r.label), w, 12, 0.36);
   const h = pt * 2 + rows.length * rh + (legend.length ? 24 : 0);
   let g = "";
   rows.forEach((r, i) => {
     const yy = pt + i * rh, tot = r.parts.reduce((a, p) => a + p[0], 0) || 1;
     let x0 = pl;
-    g += `<text x="${pl - 8}" y="${yy + 17}" text-anchor="end" font-size="12" fill="currentColor">${svgEsc(clip(r.label, 24))}</text>`;
+    g += `<text x="${pl - 8}" y="${yy + 17}" text-anchor="end" font-size="12" fill="currentColor"><title>${svgEsc(r.label)}</title>${svgEsc(fit(r.label))}</text>`;
     r.parts.forEach(([v, c, name]) => {
       if (!v) return;
       const ww = (w - pl - pr) * (v / tot);
@@ -6169,7 +6183,8 @@ function svgGroupBars(cats, series, o = {}) {
 
 /** Горизонтальные столбцы по нескольким рядам (студент: работы, тесты, общий). */
 function svgHMulti(rows, series, o = {}) {
-  const w = o.w || 640, bh = 7, gap = 8, pl = Math.min(260, 16 + Math.max(60, ...rows.map((r) => Math.min(34, String(r.label).length) * 7.6))), pr = 50, pt = 8;
+  const w = o.w || 640, bh = 7, gap = 8, pr = 50, pt = 8;
+  const { pl, fit } = svgLabelPane(rows.map((r) => r.label), w);
   const rh = bh * series.length + gap;
   const h = pt * 2 + rows.length * rh + 22;
   const max = o.max ?? 5;
@@ -6179,7 +6194,7 @@ function svgHMulti(rows, series, o = {}) {
   if (o.ref != null) g += `<line x1="${x(o.ref)}" x2="${x(o.ref)}" y1="${pt}" y2="${h - 26}" stroke="#e03131" stroke-dasharray="4 4" stroke-opacity=".7"/>`;
   rows.forEach((r, i) => {
     const yy = pt + i * rh;
-    g += `<text x="${pl - 8}" y="${yy + (bh * series.length) / 2 + 4}" text-anchor="end" font-size="12" fill="currentColor">${svgEsc(clip(r.label, 34))}</text>`;
+    g += `<text x="${pl - 8}" y="${yy + (bh * series.length) / 2 + 4}" text-anchor="end" font-size="12" fill="currentColor"><title>${svgEsc(r.label)}</title>${svgEsc(fit(r.label))}</text>`;
     series.forEach((s, k) => {
       const v = r.values[k];
       if (v == null) return;
@@ -6284,7 +6299,98 @@ function animateCharts(root) {
   items.forEach((x) => io.observe(x));
   nums.forEach((x) => io.observe(x));
 }
-const JS_SECTIONS = [["insights", "Выводы"], ["topics_t", "Таблица по темам"], ["risk", "Группа риска"], ["students_t", "Таблица по студентам"], ["heat", "Тепловая карта"], ["heat2", "Тепловая карта с «2» за несданные"], ["groups_t", "Таблица по группам"], ["how", "Как считается"]];
+const JS_SECTIONS = [["insights", "Выводы"], ["students_d", "Подробно по студентам: кто, что, почему"], ["topics_d", "Подробно по темам: кто сдал, кто должен"], ["lessons_d", "Посещаемость по занятиям: кого не было"], ["topics_t", "Таблица по темам"], ["risk", "Группа риска"], ["students_t", "Таблица по студентам"], ["heat", "Тепловая карта"], ["heat2", "Тепловая карта с «2» за несданные"], ["groups_t", "Таблица по группам"], ["how", "Как считается"]];
+
+/** Почему у студента долг по теме (или null): не сдано после срока, ИИ/списывание или своё правило журнала. */
+function debtWhy(s, t) {
+  const c = s.cells?.[t.code];
+  if (c?.viol_debt) return { code: t.code, t, why: `${violName(c.violation)} — не зачтено`, kind: "viol" };
+  if (c?.rule_debt && c.grade != null) return { code: t.code, t, why: `в комментарии «${(c.rules || []).join("», «")}»`, kind: "rule" };
+  if (c?.grade == null && (t.due || c?.rule_debt) && (s.g?.topics || []).some((x) => x.code === t.code)) {
+    const dl = t.deadline ? `срок ${fmtDay(String(t.deadline).slice(0, 10))} прошёл` : t.issued ? `выдано ${fmtDay(t.issued)}, другие уже сдали` : "другие уже сдали";
+    return { code: t.code, t, why: c?.rule_debt ? `в комментарии «${(c.rules || []).join("», «")}»` : `не сдано: ${dl}`, kind: "missing" };
+  }
+  return null;
+}
+
+/** Склонение: plural(3, "занятие", "занятия", "занятий"). */
+const plural = (n, a, b, c) => { const m = Math.abs(n) % 100, k = m % 10; return m > 10 && m < 20 ? c : k === 1 ? a : k >= 2 && k <= 4 ? b : c; };
+
+/** Подробности статистики: по каждому студенту, теме и занятию — кто, что, где и почему. */
+function statsDetails({ topics, stud, per }) {
+  const f = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
+  const students = stud.map((x) => {
+    const s = x.s;
+    const mine = topics.filter((t) => (s.g?.topics || []).some((y) => y.code === t.code));
+    const grades = mine.map((t) => { const c = s.cells?.[t.code] || {}; return { code: t.code, title: t.title || "", kind: t.kind, grade: c.grade, viol: c.violation || "", debt: !!(c.viol_debt || c.rule_debt), auto: !!c.missing_two, comment: c.comment || "", due: !!t.due }; });
+    const viols = grades.filter((g) => g.viol).map((g) => ({ code: g.code, why: violName(g.viol) + (g.comment ? ` — «${clip(g.comment, 80)}»` : "") }));
+    // посещаемость по проведённым занятиям группы студента
+    const ls = (s.g?.lessons || []).filter((l) => l.held);
+    const by = (m) => ls.filter((l) => (s.att?.[l.date] || "") === m).map((l) => fmtDay(l.date));
+    const absent = ls.filter((l) => !["+", "+-", "у"].includes(s.att?.[l.date] || "")).map((l) => fmtDay(l.date));
+    const att = ls.length ? { held: s.att_held ?? ls.length, present: s.att_present || 0, pct: s.att_pct, absent, excused: by("у"), late: by("+-"), mode: s.g?.att_excused_mode || "missed" } : null;
+    const sub = grades.filter((g) => g.grade != null).length;
+    // одна фраза «итого»: что сдано, где долги, почему
+    const parts = [];
+    if (x.avg != null) parts.push(`Средний ${f(x.avg)}${x.rank ? ` — ${x.rank}-е место из ${x.rankOf}` : ""}${x.avgW != null && x.avgT != null ? ` (работы ${f(x.avgW)}, тесты ${f(x.avgT)})` : ""}.`);
+    else parts.push("Оценок пока нет.");
+    parts.push(`Сдано ${sub} из ${grades.length} ${plural(grades.length, "темы", "тем", "тем")}.`);
+    if (x.debtList.length) parts.push(`${x.debtList.length === 1 ? "Долг" : `Долгов ${x.debtList.length}`}: ${x.debtList.map((d) => `${d.code} (${d.why})`).join("; ")}.`);
+    if (viols.length) parts.push(`Нарушения: ${viols.map((v) => `${v.code} — ${v.why}`).join("; ")}.`);
+    if (att) parts.push(`На занятиях ${att.present} из ${att.held}${att.pct != null ? ` (${Math.round(att.pct)} %)` : ""}${att.absent.length ? `, не был ${att.absent.length}: ${att.absent.join(", ")}` : ""}${att.excused.length ? `; по уважительной ${att.excused.length}${att.mode === "skip" ? " — не в счёт" : att.mode === "present" ? " — как «был»" : ""}` : ""}.`);
+    if (x.trend != null && Math.abs(x.trend) >= 0.25) parts.push(x.trend > 0 ? `Стал сдавать лучше (▲ ${f(x.trend)}).` : `Стал сдавать хуже (▼ ${f(-x.trend)}).`);
+    const why = [x.avg != null && x.avg < 3 ? `средний ${f(x.avg)} ниже «3»` : "", x.debts >= 2 ? `долгов ${x.debts}` : "", x.viol ? `нарушений ${x.viol}` : "", att && att.pct != null && att.pct < 50 ? `посещаемость ${Math.round(att.pct)} %` : ""].filter(Boolean);
+    return { x, name: s.name, group: x.group, grades, debts: x.debtList, viols, att, summary: parts.join(" "), risk: why, calc: (s.g?.calcs || []).map((c) => [c.name, s.calc?.[c.name], c]) };
+  });
+  const topicsD = per.map((p) => {
+    const t = p.t;
+    const who = (fn) => stud.filter((x) => (x.s.g?.topics || []).some((y) => y.code === t.code) && fn(x.s.cells?.[t.code] || {}, x)).map((x) => x.s.name);
+    const byG = { 5: [], 4: [], 3: [], 2: [] };
+    stud.forEach((x) => { const v = x.s.cells?.[t.code]?.grade; if (v != null) byG[gradeTone(v)].push(`${x.s.name}${Math.abs(v - gradeTone(v)) > 1e-9 ? ` (${f(v)})` : ""}`); });
+    const debtors = stud.map((x) => [x, debtWhy(x.s, t)]).filter(([, d]) => d).map(([x, d]) => `${x.s.name} — ${d.why}`);
+    const waiting = t.due ? [] : who((c) => c.grade == null);
+    const viol = who((c) => !!c.violation).map((n) => { const x = stud.find((y) => y.s.name === n); return `${n} — ${violName(x.s.cells?.[t.code]?.violation)}`; });
+    const lesson = (stud[0]?.s.g?.lessons || []).find((l) => (l.topics || []).includes(t.code));
+    const sum = [`${p.n} из ${p.of} сдали${p.avg != null ? `, средний ${f(p.avg)}, качество ${fmtP(p.quality)}` : ""}.`, debtors.length ? `Долг у ${debtors.length}.` : "", viol.length ? `Нарушений ${viol.length}.` : "", p.d[2] ? `«2» — ${p.d[2]}.` : ""].filter(Boolean).join(" ");
+    return { t, p, byG, debtors, waiting, viol, lesson, summary: sum };
+  });
+  const lessons = [];
+  const g0 = stud[0]?.s.g;
+  if (g0 && stud.every((x) => x.s.g === g0)) {
+    (g0.lessons || []).filter((l) => l.held).forEach((l) => {
+      const m = (x) => x.s.att?.[l.date] || "";
+      lessons.push({ l, absent: stud.filter((x) => !["+", "+-", "у"].includes(m(x))).map((x) => x.s.name), excused: stud.filter((x) => m(x) === "у").map((x) => x.s.name), late: stud.filter((x) => m(x) === "+-").map((x) => x.s.name), present: l.present, of: stud.length });
+    });
+  }
+  return { students, topics: topicsD, lessons };
+}
+
+/** Подробные разделы статистики (карточки) — в окне приложения и в HTML-отчёте. */
+function statsDetailHtml(det, which, multi = false) {
+  const f = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
+  const list = (a, empty = "—") => (a.length ? a.map(esc).join(", ") : `<span class="sd-none">${empty}</span>`);
+  if (which === "students") return `<div class="sd-grid">${det.students.map((d) => `<article class="sd-card${d.risk.length ? " risk" : ""}">
+    <header><div class="sd-who"><b class="sd-name" title="${esc(d.name)}">${esc(d.name)}</b><small>${multi ? `${esc(d.group)} · ` : ""}${d.x.rank ? `${d.x.rank}-е место из ${d.x.rankOf}` : "без оценок"}${d.risk.length ? ` · <span class="sd-bad">группа риска</span>` : ""}</small></div><span class="sd-avg${d.x.avg != null ? ` g${gradeTone(d.x.avg)}` : ""}">${f(d.x.avg)}</span></header>
+    <div class="sd-chips">${d.grades.map((g) => `<span class="sd-chip ${g.grade != null ? `g${gradeTone(g.grade)}` : g.due ? "miss" : "wait"}${g.viol ? " v" : ""}${g.debt ? " d" : ""}" title="${esc(`${g.code}${g.title ? ` — ${g.title}` : ""}: ${g.grade != null ? f(g.grade) : g.due ? "не сдано — долг" : "ещё не сдано"}${g.viol ? ` · ${violName(g.viol)}` : ""}${g.debt ? " · считается долгом" : ""}${g.comment ? ` · ${g.comment}` : ""}`)}">${esc(g.code)} <b>${g.grade != null ? f(g.grade) : "—"}</b></span>`).join("")}</div>
+    <p class="sd-sum">${esc(d.summary)}</p>
+    <dl class="sd-facts">
+      <dt>Долги</dt><dd>${d.debts.length ? d.debts.map((x) => `<span class="sd-line"><b>${esc(x.code)}</b> — ${esc(x.why)}</span>`).join("") : `<span class="sd-none">нет</span>`}</dd>
+      <dt>Нарушения</dt><dd>${d.viols.length ? d.viols.map((x) => `<span class="sd-line"><b>${esc(x.code)}</b> — ${esc(x.why)}</span>`).join("") : `<span class="sd-none">нет</span>`}</dd>
+      ${d.att ? `<dt>Посещаемость</dt><dd>${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}${d.att.absent.length ? `<span class="sd-line">не был: ${list(d.att.absent)}</span>` : ""}${d.att.excused.length ? `<span class="sd-line">уважительная: ${list(d.att.excused)}${d.att.mode === "skip" ? " (не в счёт)" : d.att.mode === "present" ? " (как «был»)" : ""}</span>` : ""}${d.att.late.length ? `<span class="sd-line">опоздал или ушёл раньше: ${list(d.att.late)}</span>` : ""}</dd>` : ""}
+      ${d.risk.length ? `<dt>Почему в группе риска</dt><dd class="sd-bad">${esc(d.risk.join("; "))}</dd>` : ""}
+      ${d.calc.length ? `<dt>Расчётные</dt><dd>${d.calc.map(([n, v, c]) => `<span class="sd-line">${esc(n)}: <b>${v == null ? "—" : esc(String(c.digits < 0 ? Math.round(v) : (+v).toFixed(Math.max(0, Math.min(4, c.digits)))).replace(".", ","))}</b></span>`).join("")}</dd>` : ""}
+    </dl></article>`).join("")}</div>`;
+  if (which === "topics") return `<div class="sd-grid">${det.topics.map((d) => `<article class="sd-card">
+    <header><div class="sd-who"><b class="sd-name">${esc(d.t.code)}${d.t.title ? ` <span class="sd-title">${esc(d.t.title)}</span>` : ""}</b><small>${d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа"}${d.t.issued ? ` · выдано ${esc(fmtDay(d.t.issued))}` : ""}${d.t.deadline ? ` · срок ${esc(fmtDay(String(d.t.deadline).slice(0, 10)))}` : ""}${d.lesson ? ` · на занятии ${esc(fmtDay(d.lesson.date))}` : ""}</small></div><span class="sd-avg${d.p.avg != null ? ` g${gradeTone(d.p.avg)}` : ""}">${f(d.p.avg)}</span></header>
+    <p class="sd-sum">${esc(d.summary)}</p>
+    <dl class="sd-facts">${[5, 4, 3, 2].map((k) => d.byG[k].length ? `<dt><span class="sd-dot g${k}"></span>«${k}» — ${d.byG[k].length}</dt><dd>${list(d.byG[k])}</dd>` : "").join("")}
+      ${d.debtors.length ? `<dt>Долг</dt><dd>${d.debtors.map((x) => `<span class="sd-line">${esc(x)}</span>`).join("")}</dd>` : ""}
+      ${d.waiting.length ? `<dt>Ещё не сдали</dt><dd>${list(d.waiting)} <span class="sd-none">(срок не прошёл)</span></dd>` : ""}
+      ${d.viol.length ? `<dt>Нарушения</dt><dd>${d.viol.map((x) => `<span class="sd-line">${esc(x)}</span>`).join("")}</dd>` : ""}
+    </dl></article>`).join("")}</div>`;
+  if (which === "lessons") return det.lessons.length ? `<div class="sd-tw"><table class="sd-table"><thead><tr><th>Занятие</th><th>Было</th><th>Не было</th><th>Уважительная</th><th>Опоздали</th><th>Выдано</th></tr></thead><tbody>${det.lessons.map((d) => `<tr><td class="nowrap"><b>${esc(fmtDay(d.l.date))}</b>${d.l.note ? ` <span class="sd-none">${esc(d.l.note)}</span>` : ""}</td><td class="nowrap">${d.present} из ${d.of}</td><td>${list(d.absent, "все были")}</td><td>${list(d.excused, "")}</td><td>${list(d.late, "")}</td><td>${list(d.l.topics || [], "")}</td></tr>`).join("")}</tbody></table></div>` : "";
+  return "";
+}
 
 /** Статистика журнала: показатели, графики на выбор, выводы, таблицы и выгрузка (Word с графиками, Excel, HTML, картинки). */
 async function openJournalStats() {
@@ -6292,7 +6398,13 @@ async function openJournalStats() {
   if (!j0?.groups.length) { toast("Журнал пуст"); return; }
   const st = { group: S.jGroup || j0.groups[0].name, kind: "all", semester: S.jFilter.semester || "", subject: S.jFilter.subject || "", metric: "avg" };
   let show = new Set(JS_DEFAULT), secs = new Set(JS_SECTIONS.map((x) => x[0]));
-  try { const a = JSON.parse(localStorage.getItem("jsCharts") || "null"); if (Array.isArray(a)) show = new Set(a); const b = JSON.parse(localStorage.getItem("jsSecs") || "null"); if (Array.isArray(b)) secs = new Set(b); } catch (e) { /* нет хранилища */ }
+  try {
+    const a = JSON.parse(localStorage.getItem("jsCharts") || "null"); if (Array.isArray(a)) show = new Set(a);
+    const b = JSON.parse(localStorage.getItem("jsSecs") || "null"); if (Array.isArray(b)) secs = new Set(b);
+    // подробные разделы появились позже — у тех, кто уже выбирал разделы, включаем их один раз
+    if (Array.isArray(b) && localStorage.getItem("jsSecsV") !== "2") { ["students_d", "topics_d", "lessons_d"].forEach((x) => secs.add(x)); }
+    localStorage.setItem("jsSecsV", "2");
+  } catch (e) { /* нет хранилища */ }
   const keep = () => { try { localStorage.setItem("jsCharts", JSON.stringify([...show])); localStorage.setItem("jsSecs", JSON.stringify([...secs])); } catch (e) { /* нет хранилища */ } };
   let j = j0;
   const m = document.createElement("div");
@@ -6332,7 +6444,7 @@ async function openJournalStats() {
     const per = topics.map((t) => {
       const sts = students.filter((s) => hasT(s, t.code));
       const vals = sts.map((s) => val(s, t.code));
-      return { t, ...gradeStats(vals), of: sts.length, viol: sts.filter((s) => vk(s, t.code)).length, ai: sts.filter((s) => vk(s, t.code) === "ai").length, copy: sts.filter((s) => vk(s, t.code) === "plagiarism").length, due: sts.filter((s) => t.due && val(s, t.code) == null).length };
+      return { t, ...gradeStats(vals), of: sts.length, viol: sts.filter((s) => vk(s, t.code)).length, ai: sts.filter((s) => vk(s, t.code) === "ai").length, copy: sts.filter((s) => vk(s, t.code) === "plagiarism").length, due: sts.filter((s) => debtWhy(s, t)).length };
     });
     const stud = students.map((s) => {
       const mine = topics.filter((t) => hasT(s, t.code));
@@ -6341,9 +6453,11 @@ async function openJournalStats() {
       const got = vs.filter((x) => x != null);
       const half = Math.floor(got.length / 2);
       const trend = got.length >= 4 ? got.slice(half).reduce((a, b) => a + b, 0) / (got.length - half) - got.slice(0, half).reduce((a, b) => a + b, 0) / half : null;
-      const debts = mine.filter((t) => t.due && val(s, t.code) == null).length;
+      // долги с причиной: не сдано после срока, ИИ/списывание или своё правило «долг» (настройки журнала)
+      const debtList = mine.map((t) => debtWhy(s, t)).filter(Boolean);
+      const debts = debtList.length;
       const avgK = (k) => gradeStats(mine.filter((t) => t.kind === k).map((t) => val(s, t.code))).avg;
-      return { s, group: s.group, ...gs, debts, trend, avgW: avgK("work"), avgT: avgK("test"), ai: mine.filter((t) => vk(s, t.code) === "ai").length, copy: mine.filter((t) => vk(s, t.code) === "plagiarism").length, viol: mine.filter((t) => vk(s, t.code)).length };
+      return { s, group: s.group, ...gs, debts, debtList, trend, avgW: avgK("work"), avgT: avgK("test"), ai: mine.filter((t) => vk(s, t.code) === "ai").length, copy: mine.filter((t) => vk(s, t.code) === "plagiarism").length, viol: mine.filter((t) => vk(s, t.code)).length };
     });
     const total = gradeStats(all), totW = gradeStats(ofK("work")), totT = gradeStats(ofK("test"));
     // итоговая аттестация — отдельно (в средний не входит)
@@ -6354,7 +6468,7 @@ async function openJournalStats() {
     const lessons = groups.length === 1 ? (groups[0].lessons || []) : [];
     const heldLs = lessons.filter((l) => l.held);
     const attAvg = (() => { const v = students.map((s) => s.att_pct).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; })();
-    const missing = per.reduce((a, p) => a + p.due, 0);
+    const missing = stud.reduce((a, x) => a + x.debts, 0);
     const risk = stud.filter((x) => (x.avg != null && x.avg < 3) || x.debts >= 2 || x.viol > 0).sort((a, b) => (a.avg ?? 0) - (b.avg ?? 0));
     const byGroup = j.groups.map((g) => {
       const ts = (g.topics || []).filter(ofKind);
@@ -6372,7 +6486,12 @@ async function openJournalStats() {
     });
     const calcs = groups.length === 1 ? groups[0].calcs || [] : [];
     stud.forEach((x) => { x.att = x.s.att_pct; x.attMissed = x.s.att_missed || 0; });
-    return { groups, topics, students, per, stud, total, totW, totT, totE, examTopics, lessons, heldLs, attAvg, missing, risk, byGroup, byMonth, calcs };
+    // место в группе по среднему (одинаковый средний — одно место)
+    // место: 1 + сколько студентов со средним выше (у равных — одно место); «из N» — у кого есть оценки
+    const avgs = stud.filter((x) => x.avg != null).map((x) => Math.round(x.avg * 100));
+    stud.forEach((x) => { x.rank = x.avg == null ? null : 1 + avgs.filter((v) => v > Math.round(x.avg * 100)).length; x.rankOf = avgs.length; });
+    const det = statsDetails({ topics, stud, per, groups, lessonsOne: lessons });
+    return { groups, topics, students, per, stud, total, totW, totT, totE, examTopics, lessons, heldLs, attAvg, missing, risk, byGroup, byMonth, calcs, det };
   };
 
   /** Выводы простыми словами: что хорошо, что плохо и почему. */
@@ -6493,10 +6612,13 @@ async function openJournalStats() {
       <p class="small muted" style="margin:-4px 0 12px">${esc(model.groups.length > 1 ? "Все группы" : model.groups[0].name)} — ${kindName}${st.semester ? `, ${esc(st.semester)}` : ""}${st.subject ? `, ${esc(st.subject)}` : ""}. Под каждым графиком — что он показывает и как считается. Наведите на столбец или точку — подсказка; стрелка в углу — сохранить картинкой. Какие графики показывать — «Графики и разделы…».</p>
       ${secs.has("insights") && ins.length ? `<section class="js-ins"><h3 class="sec">Выводы</h3><ul>${ins.map(([c, t]) => `<li class="${c}" data-reveal>${t}</li>`).join("")}</ul></section>` : ""}
       ${small.length ? `<div class="js-grid">${small.map(chartBox).join("")}</div>` : ""}
+      ${secs.has("students_d") ? `<details class="js-det" open><summary><h3 class="sec">Подробно по студентам <span class="muted small">— оценки по темам, долги и нарушения с причиной, пропуски по датам</span></h3></summary>${statsDetailHtml(model.det, "students", model.groups.length > 1)}</details>` : ""}
       ${big.map((c) => (c.id === "students" ? `<div class="js-metric small">Студенты по: <select class="select input sm" id="jsMetric" style="width:auto"><option value="avg">среднему баллу</option>${st.kind === "all" ? `<option value="avgW">среднему по работам</option><option value="avgT">среднему по тестам</option>` : ""}<option value="sou">СОУ</option><option value="debts">долгам</option><option value="viol">нарушениям</option>${calcs.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (расчётный)</option>`).join("")}</select></div>` : "") + chartBox(c)).join("")}
       ${secs.has("topics_t") ? `<h3 class="sec">По темам</h3>
       <table class="hist-table an-table"><thead><tr><th>Тема</th><th>Вид</th><th>Выдано</th><th>Средний</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th><th>5 / 4 / 3 / 2</th><th>Сдали</th><th>Долги</th><th>ИИ / списано</th></tr></thead><tbody>
         ${per.map((p) => `<tr><td><b>${esc(p.t.code)}</b>${p.t.title ? `<div class="small muted">${esc(p.t.title)}</div>` : ""}</td><td class="small">${p.t.kind === "test" ? "тест" : "работа"}</td><td class="small nowrap">${esc(fmtDay(p.t.issued) || "—")}</td><td><b>${fmtNum(p.avg)}</b></td><td>${fmtNum(p.med)}</td><td>${fmtP(p.pass)}</td><td>${fmtP(p.quality)}</td><td>${fmtP(p.sou)}</td><td class="nowrap">${p.d[5]} / ${p.d[4]} / ${p.d[3]} / ${p.d[2]}</td><td class="nowrap">${p.n} из ${p.of}</td><td>${p.due || ""}</td><td class="nowrap">${p.viol ? `${p.ai} / ${p.copy}` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
+      ${secs.has("topics_d") ? `<details class="js-det"><summary><h3 class="sec">Подробно по темам <span class="muted small">— кто на что сдал, кто должен и почему</span></h3></summary>${statsDetailHtml(model.det, "topics")}</details>` : ""}
+      ${secs.has("lessons_d") && model.det.lessons.length ? `<details class="js-det"><summary><h3 class="sec">Посещаемость по занятиям <span class="muted small">— кого не было, кто по уважительной, кто опоздал</span></h3></summary>${statsDetailHtml(model.det, "lessons")}</details>` : ""}
       ${secs.has("risk") ? `<h3 class="sec">Группа риска <span class="muted small">— средний ниже «3», два долга и больше или нарушения</span></h3>
       ${risk.length ? `<table class="hist-table an-table"><thead><tr><th>Студент</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Долги</th><th>ИИ / списано</th><th>Динамика</th><th>Почему в списке</th></tr></thead><tbody>${risk.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td><td><b class="${x.avg != null && x.avg < 3 ? "bad" : ""}">${fmtNum(x.avg)}</b></td><td>${fmtNum(x.avgW)}</td><td>${fmtNum(x.avgT)}</td><td>${x.debts || ""}</td><td>${x.viol ? `${x.ai} / ${x.copy}` : ""}</td><td>${trendTxt(x.trend)}</td><td class="small">${riskWhy(x)}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted">Никого — все сдают и учатся на «3» и выше.</p>`}` : ""}
       ${secs.has("students_t") ? `<h3 class="sec">По студентам</h3>
@@ -6555,6 +6677,9 @@ async function openJournalStats() {
         return { heads: ["Студент", ...topics.map((t) => t.code + (t.no_two ? " (без «2»)" : "")), "Средний"], rows: stud.map((x) => { const vs = topics.map((t) => two(x, t)); const g = vs.filter((v) => v != null); return [x.s.name, ...vs.map((v) => (v == null ? "" : String(v).replace(".", ","))), g.length ? f(g.reduce((a, b) => a + b, 0) / g.length) : ""]; }) };
       })(),
       heat: { heads: ["Студент", ...topics.map((t) => t.code), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
+      detStud: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Место", "Сдано", "Оценки по темам", "Долги — почему", "Нарушения", ...(model.det.students.some((d) => d.att) ? ["Посещаемость", "Не был", "Уважительная", "Опоздал"] : []), "Группа риска — почему", "Итого"], rows: model.det.students.map((d) => [d.name, ...(g2 ? [d.group] : []), f(d.x.avg), d.x.rank ? `${d.x.rank} из ${d.x.rankOf}` : "", `${d.grades.filter((g) => g.grade != null).length} из ${d.grades.length}`, d.grades.map((g) => `${g.code}: ${g.grade != null ? f(g.grade) : "—"}${g.viol ? "*" : ""}`).join("; "), d.debts.map((x) => `${x.code} — ${x.why}`).join("\n"), d.viols.map((x) => `${x.code} — ${x.why}`).join("\n"), ...(model.det.students.some((q) => q.att) ? (d.att ? [`${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}`, d.att.absent.join(", "), d.att.excused.join(", "), d.att.late.join(", ")] : ["", "", "", ""]) : []), d.risk.join("; "), d.summary].map(String)) },
+      detTopics: { heads: ["Тема", "Вид", "Выдано", "Срок", "Средний", "Сдали", "«5»", "«4»", "«3»", "«2»", "Долг — почему", "Ещё не сдали", "Нарушения"], rows: model.det.topics.map((d) => [d.t.code + (d.t.title ? ` — ${d.t.title}` : ""), d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа", fmtDay(d.t.issued), d.t.deadline ? fmtDay(String(d.t.deadline).slice(0, 10)) : "", f(d.p.avg), `${d.p.n} из ${d.p.of}`, d.byG[5].join(", "), d.byG[4].join(", "), d.byG[3].join(", "), d.byG[2].join(", "), d.debtors.join("\n"), d.waiting.join(", "), d.viol.join("\n")].map(String)) },
+      detLessons: model.det.lessons.length ? { heads: ["Занятие", "Пометка", "Было", "Не было", "Уважительная", "Опоздали", "Выдано"], rows: model.det.lessons.map((d) => [fmtDay(d.l.date), d.l.note || "", `${d.present} из ${d.of}`, d.absent.join(", "), d.excused.join(", "), d.late.join(", "), (d.l.topics || []).join(", ")]) } : null,
       groups: byGroup.length > 1 && g2 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Работы", "Тесты", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.w), f(x.tst), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
     };
   };
@@ -6570,6 +6695,9 @@ async function openJournalStats() {
     const sheets = [
       { name: "Сводка", title, ...t.kpi, widths: [36, 18] },
       ...(secs.has("insights") ? [{ name: "Выводы", title, heads: ["Вывод"], rows: insights().map(([, x]) => [plain(x)]), widths: [140] }] : []),
+      ...(secs.has("students_d") ? [{ name: "Подробно — студенты", title: `${title}. Кто, что сдал, где долги и почему`, ...t.detStud, widths: [34, ...(model.groups.length > 1 ? [10] : []), 9, 9, 9, 40, 44, 36, ...(t.detStud.heads.includes("Посещаемость") ? [14, 30, 22, 22] : []), 34, 70] }] : []),
+      ...(secs.has("topics_d") ? [{ name: "Подробно — темы", title: `${title}. Кто на что сдал и кто должен`, ...t.detTopics, widths: [34, 9, 9, 9, 9, 10, 36, 36, 36, 36, 44, 30, 36] }] : []),
+      ...(secs.has("lessons_d") && t.detLessons ? [{ name: "Занятия", title: `${title}. Кого не было на занятиях`, ...t.detLessons, widths: [10, 18, 10, 50, 36, 36, 20] }] : []),
       { name: "По темам", title, ...t.topics },
       { name: "По студентам", title, ...t.students, widths: [34] },
       { name: "Группа риска", title, ...t.risk, widths: [34] },
@@ -6599,6 +6727,9 @@ async function openJournalStats() {
         { type: "heading", text: "По темам" }, ...img("topics"), ...img("stacks"), ...img("months"), ...img("debts"), ...img("viol"), ...(secs.has("topics_t") ? [{ type: "table", ...t.topics }] : []), { type: "break" },
         { type: "heading", text: "По студентам" }, ...img("students"), ...img("students_kinds"), ...img("viol_students"), ...(secs.has("students_t") ? [{ type: "table", ...t.students }] : []),
         ...(model.heldLs.length && (show.has("att_lessons") || show.has("att_students") || show.has("att_vs_grade")) ? [{ type: "heading", text: "Посещаемость" }, ...img("att_lessons"), ...img("att_students"), ...img("att_vs_grade")] : []),
+        ...(secs.has("students_d") ? [{ type: "break" }, { type: "heading", text: "Подробно по студентам" }, ...model.det.students.flatMap((d) => [{ type: "bold", text: `${d.name}${model.groups.length > 1 ? ` (${d.group})` : ""} — средний ${fmtNum(d.x.avg)}${d.x.rank ? `, ${d.x.rank}-е место из ${d.x.rankOf}` : ""}` }, { type: "para", text: d.summary }, { type: "para", text: `Оценки: ${d.grades.map((g) => `${g.code} ${g.grade != null ? fmtNum(g.grade) : "—"}${g.viol ? "*" : ""}`).join(", ") || "нет"}` }, ...(d.risk.length ? [{ type: "para", text: `Группа риска: ${d.risk.join("; ")}.` }] : [])])] : []),
+        ...(secs.has("topics_d") ? [{ type: "break" }, { type: "heading", text: "Подробно по темам" }, { type: "table", ...t.detTopics }] : []),
+        ...(secs.has("lessons_d") && t.detLessons ? [{ type: "heading", text: "Посещаемость по занятиям" }, { type: "table", ...t.detLessons }] : []),
         ...(secs.has("risk") ? [{ type: "heading", text: "Группа риска" }, ...(t.risk.rows.length ? [{ type: "table", ...t.risk }] : [{ type: "para", text: "Никого." }])] : []),
         ...(secs.has("heat") ? [{ type: "break" }, { type: "heading", text: "Оценки (тепловая карта)" }, { type: "table", ...t.heat, fills: heatFills(t) }] : []),
         ...(secs.has("heat2") ? [{ type: "heading", text: "С «2» за несданные" }, { type: "para", text: "У выданных и просроченных тем без оценки — «2», средний пересчитан. Темы с пометкой «без „2“» — необязательные, двойка за их несдачу не ставится." }, { type: "table", ...t.heat2, fills: heatFills({ heat: t.heat2 }) }] : []),
@@ -6610,9 +6741,38 @@ async function openJournalStats() {
   };
   $("#jsHtml", m).onclick = async () => {
     if (!model?.topics.length) return;
-    const path = await pickSave(`${fileBase()}.html`, "html");
-    if (!path) return;
-    await withProgress("Собираю HTML-отчёт", async () => api("save_text", { path, text: statsHtml(model, tables(), picked(), secs.has("insights") ? insights() : [], secs, scopeTitle()) }), path);
+    const lk = shLook();
+    const opt = (list, cur) => list.map(([v, n]) => `<option value="${v}" ${v === cur ? "selected" : ""}>${esc(n)}</option>`).join("");
+    const md = simpleModal("HTML-отчёт: оформление", `
+      <p class="small muted" style="margin-top:0">Отчёт открывается в любом браузере, его можно отправить или распечатать в PDF. Оформление можно поменять и потом — кнопкой «Аа Оформление» в самом отчёте.</p>
+      <div class="sh-look">
+        <label class="field"><span>Тема</span><select class="select input" data-lk="theme">${opt(SH_THEMES, lk.theme)}</select></label>
+        <label class="field"><span>Стиль</span><select class="select input" data-lk="look">${opt(SH_LOOKS, lk.look)}</select></label>
+        <label class="field"><span>Шрифт текста</span><select class="select input" data-lk="font">${opt(SH_FONTS, lk.font)}</select></label>
+        <label class="field"><span>Шрифт заголовков</span><select class="select input" data-lk="head">${opt(SH_HEADS, lk.head)}</select></label>
+        <label class="field"><span>Размер текста</span><select class="select input" data-lk="size">${opt(SH_SIZES, lk.size)}</select></label>
+      </div>
+      <div class="sh-prev" id="shPrev"></div>
+      <label class="switch" style="margin-top:10px"><input type="checkbox" id="shPanel" ${lk.panel !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Кнопка «Оформление» в отчёте</b><small>Тот, кто откроет отчёт, сможет сам выбрать тему, шрифт и размер. Выбор запоминается в его браузере.</small></span></label>`,
+      { width: 760, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="shSave">${ICON.down}Сохранить HTML…</button>` });
+    const cur = () => { const o = { panel: $("#shPanel", md.el).checked }; $$("[data-lk]", md.el).forEach((x) => (o[x.dataset.lk] = x.value)); return o; };
+    // живое превью: маленький кусок отчёта с выбранным оформлением
+    const prev = () => {
+      const o = cur();
+      const html = statsHtml({ ...model, det: { ...model.det, students: model.det.students.slice(0, 2), topics: [], lessons: [] } }, { ...tables(), topics: { heads: [], rows: [] }, students: { heads: [], rows: [] } }, picked().slice(0, 1), (secs.has("insights") ? insights() : []).slice(0, 2), new Set(["students_d"]), scopeTitle(), { ...o, panel: false });
+      $("#shPrev", md.el).innerHTML = `<iframe title="Превью отчёта" sandbox="allow-scripts" srcdoc="${esc(html)}"></iframe>`;
+    };
+    $$("[data-lk]", md.el).forEach((x) => (x.onchange = prev));
+    prev();
+    $("[data-close2]", md.el).onclick = md.close;
+    $("#shSave", md.el).onclick = async () => {
+      const o = cur();
+      try { localStorage.setItem("jsHtmlLook", JSON.stringify(o)); } catch (e) { /* нет хранилища */ }
+      const path = await pickSave(`${fileBase()}.html`, "html");
+      if (!path) return;
+      md.close();
+      await withProgress("Собираю HTML-отчёт", async () => api("save_text", { path, text: statsHtml(model, tables(), picked(), secs.has("insights") ? insights() : [], secs, scopeTitle(), o) }), path);
+    };
   };
   draw();
 }
@@ -6624,33 +6784,50 @@ const JS_HOW = [
   ["Успеваемость", "доля оценок «3», «4» и «5» среди всех поставленных."],
   ["Качество", "доля оценок «4» и «5» среди всех поставленных."],
   ["СОУ", "степень обученности учащихся: «5» = 100 %, «4» = 64 %, «3» = 36 %, «2» = 16 %, среднее по всем оценкам."],
-  ["Долг", "тема выдана (есть дата выдачи или срок, и он прошёл), а оценки у студента нет."],
+  ["Долг", "тема выдана (прошёл срок или другие уже сдали), а оценки у студента нет. По настройкам журнала («Как считать…») долгом считается и работа с ИИ или списыванием, и оценка с комментарием из своих правил («не та работа»). У каждого долга в подробностях написано почему."],
   ["Нарушение", "оценка с пометкой ИИ или списывание — по решению проверки или по словам в отзыве преподавателя («ИИ», «нейросеть», «списано», «чужая работа»)."],
   ["Динамика", "средний второй половины оценок студента минус средний первой половины (нужно хотя бы 4 оценки). ▲ — стал сдавать лучше, ▼ — хуже."],
   ["Группа риска", "средний ниже «3», два долга и больше или хотя бы одно нарушение."],
   ["Итоговая аттестация", "итоговый тест, зачёт или экзамен: в средний по работам и тестам не входит, считается отдельно; в формулах — «итоговая»."],
-  ["Посещаемость", "доля проведённых занятий (по сегодня), на которых студент был: «+» и «+-» — был, «н», «у» и пусто — не был."],
+  ["Посещаемость", "доля проведённых занятий (по сегодня), на которых студент был: «+» и «+-» — был, «н» и пусто — не был; «у» — по настройке журнала: пропуск, не в счёт (занятие студенту не считается) или как «был»."],
+  ["Место", "1 + сколько студентов со средним выше; у одинакового среднего — одно место. «Из N» — сколько студентов с оценками."],
 ];
 
 /** Красивый HTML-отчёт статистики: шапка, показатели, выводы, графики с пояснениями, таблицы. */
-function statsHtml(model, t, charts, ins, secs, scope) {
+/** Оформление HTML-отчёта: темы, стили, шрифты, размер (выбор при сохранении и в самом отчёте). */
+const SH_THEMES = [["auto", "Как в системе"], ["paper", "Тетрадь"], ["night", "Ночь"], ["sepia", "Сепия"], ["mint", "Мята"], ["slate", "Графит"], ["ocean", "Океан"], ["contrast", "Контраст"]];
+const SH_LOOKS = [["cards", "Карточки"], ["flat", "Плоский"], ["classic", "Строгий (как документ)"], ["compact", "Компактный"]];
+const SH_FONTS = [["system", "Системный (Segoe UI)"], ["verdana", "Verdana — крупный и чёткий"], ["trebuchet", "Trebuchet MS"], ["calibri", "Calibri"], ["serif", "С засечками (Georgia)"], ["times", "Times New Roman"]];
+const SH_HEADS = [["serif", "С засечками (Georgia)"], ["sans", "Как основной"], ["slab", "Брусковый (Rockwell)"], ["cambria", "Cambria"]];
+const SH_SIZES = [["s", "Мелкий"], ["m", "Обычный"], ["l", "Крупный"]];
+function shLook() {
+  const d = { theme: "auto", look: "cards", font: "system", head: "serif", size: "m", panel: true };
+  try { return { ...d, ...(JSON.parse(localStorage.getItem("jsHtmlLook") || "null") || {}) }; } catch (e) { return d; }
+}
+
+/** Красивый HTML-отчёт статистики: шапка, показатели, выводы, подробности по студентам и темам, графики, таблицы; оформление на выбор. */
+function statsHtml(model, t, charts, ins, secs, scope, look = shLook()) {
   const { total, totW, totT, totE, attAvg, missing, stud } = model;
   const f = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
   const vAll = stud.reduce((a, x) => a + x.viol, 0);
   const tone = (v) => { const g = gradeTone(+String(v).replace("*", "").replace(",", ".")); return g ? ` class="g${g}"` : ""; };
-  const tbl = (x, heat = false) => `<div class="tw reveal"><table><thead><tr>${x.heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${x.rows.map((r) => `<tr>${r.map((c, i) => `<td${heat && i > 0 && i < r.length - 1 && c ? tone(c) : ""}>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const tbl = (x, heat = false) => `<div class="tw reveal"><table><thead><tr>${x.heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${x.rows.map((r) => `<tr>${r.map((c, i) => `<td${heat && i > 0 && i < r.length - 1 && c ? tone(c) : ""}${i === 0 ? ` title="${esc(c)}"` : ""}>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
   const fig = (c) => `<figure class="card" data-anim="${JS_ANIM[c.id] || "v"}"><figcaption>${esc(c.title)}</figcaption><div class="svg">${c.svg}</div><p class="desc">${esc(c.desc)}${c.note ? ` <b>${esc(c.note)}</b>` : ""}</p></figure>`;
   const byId = (ids) => charts.filter((c) => ids.includes(c.id));
   const toc = [];
   const sec = (id, title, html, lead = "") => { if (!html) return ""; toc.push([id, title]); return `<section id="${id}"><h2 class="reveal">${esc(title)}</h2>${lead ? `<p class="lead reveal">${lead}</p>` : ""}${html}</section>`; };
-  const kpi = (v, l, cls = "") => `<div class="kpi ${cls}"><b data-count>${v}</b><span>${l}</span></div>`;
+  const kpi = (v, l, cls = "", tip = "") => `<div class="kpi ${cls}"${tip ? ` title="${esc(tip)}"` : ""}><b data-count>${v}</b><span>${l}</span></div>`;
   const grid = (ids) => { const h = byId(ids).map(fig).join(""); return h ? `<div class="grid">${h}</div>` : ""; };
+  const multi = model.groups.length > 1;
+  const det = model.det || { students: [], topics: [], lessons: [] };
   const sections = [
     sec("ins", "Выводы", ins.length ? `<ol class="ins">${ins.map(([c, x], i) => `<li class="${c || "info"}" data-reveal><span class="n">${i + 1}</span><span>${x}</span></li>`).join("")}</ol>` : "", "Коротко о главном — что хорошо, на что обратить внимание и почему."),
     sec("overview", "Общая картина", grid(["dist", "kinds", "exam", "dist_kind", "groups", "groups_kinds"])),
+    secs.has("students_d") ? sec("who", "Подробно по студентам", `<div class="sd-tools reveal"><input type="search" id="sdFind" placeholder="Найти студента…" aria-label="Найти студента"><label><input type="checkbox" id="sdRisk"> только группа риска</label><label><input type="checkbox" id="sdDebt"> только с долгами</label></div>${statsDetailHtml(det, "students", multi)}`, "Каждый студент: оценки по темам (наведите — тема и комментарий), долги и нарушения с причиной, пропуски по датам и итог одной фразой.") : "",
     sec("topics", "По темам", byId(["topics", "stacks", "months", "debts", "viol"]).map(fig).join("") + (secs.has("topics_t") ? tbl(t.topics) : "")),
-    sec("students", "По студентам", byId(["students", "students_kinds", "viol_students"]).map(fig).join("") + (secs.has("students_t") ? tbl(t.students) : "")),
-    sec("att", "Посещаемость", byId(["att_lessons", "att_students", "att_vs_grade"]).map(fig).join("")),
+    secs.has("topics_d") ? sec("topics_d", "Подробно по темам", statsDetailHtml(det, "topics"), "Кто на какую оценку сдал, кто должен и почему, кто списал или сдал работу нейросети.") : "",
+    sec("students", "Студенты на графиках", byId(["students", "students_kinds", "viol_students"]).map(fig).join("") + (secs.has("students_t") ? tbl(t.students) : "")),
+    sec("att", "Посещаемость", byId(["att_lessons", "att_students", "att_vs_grade"]).map(fig).join("") + (secs.has("lessons_d") && det.lessons.length ? `<div class="reveal">${statsDetailHtml(det, "lessons")}</div>` : "")),
     secs.has("risk") ? sec("risk", "Группа риска", t.risk.rows.length ? tbl(t.risk) : `<p class="muted reveal">Никого — все сдают и учатся на «3» и выше.</p>`, "Средний ниже «3», два долга и больше или нарушения — с причиной.") : "",
     secs.has("heat") ? sec("heat", "Оценки по темам", tbl(t.heat, true), "Цветом — оценка, «*» — нарушение (ИИ или списывание).") : "",
     secs.has("heat2") ? sec("heat2", "С «2» за несданные", tbl(t.heat2, true), "У выданных и просроченных тем без оценки — «2», средний пересчитан. Темы «без „2“» — необязательные, за их несдачу двойка не ставится.") : "",
@@ -6658,65 +6835,138 @@ function statsHtml(model, t, charts, ins, secs, scope) {
     secs.has("how") ? sec("how", "Как считается", `<dl class="how reveal">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>`) : "",
   ].join("");
   const date = new Date().toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Статистика — ${esc(scope)}</title>
+  const opt = (list, cur) => list.map(([v, n]) => `<option value="${v}"${v === cur ? " selected" : ""}>${esc(n)}</option>`).join("");
+  const panel = look.panel !== false ? `<button class="look-btn" id="lookBtn" type="button" aria-expanded="false" aria-controls="lookPanel">Аа <span>Оформление</span></button>
+<div class="look-panel" id="lookPanel" hidden><b>Оформление отчёта</b>
+<label>Тема<select data-k="theme">${opt(SH_THEMES, look.theme)}</select></label>
+<label>Стиль<select data-k="look">${opt(SH_LOOKS, look.look)}</select></label>
+<label>Шрифт текста<select data-k="font">${opt(SH_FONTS, look.font)}</select></label>
+<label>Шрифт заголовков<select data-k="head">${opt(SH_HEADS, look.head)}</select></label>
+<label>Размер<select data-k="size">${opt(SH_SIZES, look.size)}</select></label>
+<button type="button" id="lookReset">Как было при сохранении</button></div>` : "";
+  const attrs = `data-theme="${esc(look.theme)}" data-look="${esc(look.look)}" data-font="${esc(look.font)}" data-head="${esc(look.head)}" data-size="${esc(look.size)}"`;
+  // темы: опорные цвета; тёмные — с тёмными клетками оценок
+  const light = (o) => `--ink:${o.ink};--ink2:${o.ink2};--ink3:${o.ink3};--line:${o.line};--paper:${o.paper};--card:${o.card};--hero:${o.hero};--hero2:${o.hero2};--hero-ink:${o.heroInk || "#eef0ff"};--hero-sub:${o.heroSub || "#c7ccf3"};--acc:${o.acc};--th:${o.th};--row2:${o.row2};--h5:#d3f9d8;--h5t:#14532d;--h4:#dbe7ff;--h4t:#1e3a8a;--h3:#fff3bf;--h3t:#713f12;--h2:#ffd8d8;--h2t:#7f1d1d;--shadow:0 1px 2px rgba(20,25,60,.06),0 12px 32px -18px rgba(20,25,60,.35)`;
+  const dark = (o) => `--ink:${o.ink};--ink2:${o.ink2};--ink3:${o.ink3};--line:${o.line};--paper:${o.paper};--card:${o.card};--hero:${o.hero};--hero2:${o.hero2};--hero-ink:${o.ink};--hero-sub:${o.ink2};--acc:${o.acc};--th:${o.th};--row2:${o.row2};--h5:#163d22;--h5t:#b6f0c3;--h4:#152c55;--h4t:#c3d8ff;--h3:#433611;--h3t:#ffe5a0;--h2:#4a1a1d;--h2t:#ffc4c4;--shadow:0 12px 32px -18px rgba(0,0,0,.7)`;
+  const TH = {
+    paper: light({ ink: "#1b2250", ink2: "#4a5379", ink3: "#8a92b2", line: "#e1e6f2", paper: "#f5f7fc", card: "#fff", hero: "#1b2250", hero2: "#2c2a78", acc: "#7a3cf0", th: "#eef1f9", row2: "#fafbff" }),
+    night: dark({ ink: "#e7e9fb", ink2: "#b3b8d8", ink3: "#7f86ab", line: "#2a2f52", paper: "#0f1226", card: "#161a36", hero: "#0b0d1f", hero2: "#241e5c", acc: "#9b7bff", th: "#1d2244", row2: "#131733" }),
+    sepia: light({ ink: "#3a2e22", ink2: "#6b5a47", ink3: "#9c8b76", line: "#e6dccb", paper: "#f6f0e4", card: "#fffbf3", hero: "#4a3424", hero2: "#7a4e2c", acc: "#a0522d", th: "#efe6d4", row2: "#fbf6ec", heroInk: "#fff6e8", heroSub: "#ead9c2" }),
+    mint: light({ ink: "#163a32", ink2: "#43665d", ink3: "#7f9c94", line: "#d6e9e2", paper: "#eef7f3", card: "#fff", hero: "#0f4c3f", hero2: "#13806a", acc: "#0ca678", th: "#e3f2ec", row2: "#f6fbf9", heroInk: "#ecfff8", heroSub: "#bfe8da" }),
+    slate: dark({ ink: "#e6e8eb", ink2: "#b0b6bf", ink3: "#7d848f", line: "#30353d", paper: "#16191d", card: "#1e2228", hero: "#101215", hero2: "#2d3440", acc: "#74c0fc", th: "#262b33", row2: "#1a1d22" }),
+    ocean: dark({ ink: "#e3f2fd", ink2: "#a9c7de", ink3: "#6f90a9", line: "#1f3a52", paper: "#0a1b2b", card: "#0f2438", hero: "#061321", hero2: "#0b4a7a", acc: "#4dabf7", th: "#14304a", row2: "#0c2033" }),
+    contrast: light({ ink: "#000", ink2: "#1a1a1a", ink3: "#444", line: "#000", paper: "#fff", card: "#fff", hero: "#000", hero2: "#000", acc: "#0033cc", th: "#e6e6e6", row2: "#f4f4f4", heroInk: "#fff", heroSub: "#fff" }),
+  };
+  return `<!doctype html><html lang="ru" ${attrs}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Статистика — ${esc(scope)}</title>
 <style>
-:root{--ink:#1b2250;--ink2:#4a5379;--ink3:#8a92b2;--line:#e1e6f2;--paper:#f5f7fc;--card:#fff;--hero:#1b2250;--hero2:#2c2a78;--acc:#7a3cf0;--g5:#2f9e44;--g4:#1c7ed6;--g3:#f59f00;--g2:#e03131;--shadow:0 1px 2px rgba(27,34,80,.06),0 12px 32px -18px rgba(27,34,80,.35)}
-@media (prefers-color-scheme:dark){:root{--ink:#e7e9fb;--ink2:#b3b8d8;--ink3:#7f86ab;--line:#2a2f52;--paper:#0f1226;--card:#161a36;--hero:#0b0d1f;--hero2:#241e5c;--shadow:0 12px 32px -18px rgba(0,0,0,.7)}td.g5{background:#163d22!important;color:#b6f0c3!important}td.g4{background:#152c55!important;color:#c3d8ff!important}td.g3{background:#433611!important;color:#ffe5a0!important}td.g2{background:#4a1a1d!important;color:#ffc4c4!important}th{background:#1d2244!important}tbody tr:nth-child(even){background:#131733!important}tbody tr{background:#161a36!important}}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:15.5px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Arial,sans-serif;color:var(--ink);background:var(--paper);-webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
-header.hero{position:relative;overflow:hidden;color:#eef0ff;background:radial-gradient(1200px 400px at 85% -10%,var(--hero2),transparent 60%),var(--hero);padding:56px 0 64px}
+:root,[data-theme="paper"]{${TH.paper}}
+[data-theme="night"]{${TH.night}}[data-theme="sepia"]{${TH.sepia}}[data-theme="mint"]{${TH.mint}}[data-theme="slate"]{${TH.slate}}[data-theme="ocean"]{${TH.ocean}}[data-theme="contrast"]{${TH.contrast}}
+@media (prefers-color-scheme:dark){[data-theme="auto"]{${TH.night}}}
+:root{--fb:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Arial,sans-serif;--fh:Georgia,"Times New Roman",serif;--fs:15.5px;--r:16px;--pad:18px 20px}
+[data-font="verdana"]{--fb:Verdana,Tahoma,"DejaVu Sans",sans-serif}[data-font="trebuchet"]{--fb:"Trebuchet MS","Segoe UI",sans-serif}[data-font="calibri"]{--fb:Calibri,Carlito,"Segoe UI",sans-serif}[data-font="serif"]{--fb:Georgia,"Times New Roman",serif}[data-font="times"]{--fb:"Times New Roman",Times,serif}
+[data-head="sans"]{--fh:var(--fb)}[data-head="slab"]{--fh:Rockwell,"Roboto Slab","Courier New",serif}[data-head="cambria"]{--fh:Cambria,Caladea,Georgia,serif}
+[data-size="s"]{--fs:14px}[data-size="l"]{--fs:17.5px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:var(--fs)/1.6 var(--fb);color:var(--ink);background:var(--paper);-webkit-font-smoothing:antialiased;transition:background .3s,color .3s}
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px}
+header.hero{position:relative;overflow:hidden;color:var(--hero-ink);background:radial-gradient(1200px 400px at 85% -10%,var(--hero2),transparent 60%),var(--hero);padding:56px 0 64px}
 header.hero::before{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.055) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);background-size:28px 28px;mask-image:linear-gradient(180deg,#000 30%,transparent);animation:drift 24s linear infinite}
 header.hero::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:linear-gradient(90deg,var(--acc),#e8590c,#2f9e44);transform-origin:left;animation:bar 1.4s .2s cubic-bezier(.2,.8,.2,1) both}
 @keyframes drift{to{background-position:0 28px,28px 0}}@keyframes bar{from{transform:scaleX(0)}}
-.eyebrow{font-size:13px;letter-spacing:.02em;color:#b9bff0;margin:0 0 10px}
-header h1{margin:0;font:700 clamp(30px,4.4vw,46px)/1.08 Georgia,"Times New Roman",serif;letter-spacing:-.015em;animation:rise .8s cubic-bezier(.2,.8,.2,1) both}
-header p.sub{margin:12px 0 0;color:#c7ccf3;font-size:16px;animation:rise .8s .12s cubic-bezier(.2,.8,.2,1) both}
+.eyebrow{font-size:.84em;color:var(--hero-sub);margin:0 0 10px;opacity:.9}
+header h1{margin:0;font:700 clamp(28px,4.4vw,46px)/1.08 var(--fh);letter-spacing:-.015em;animation:rise .8s cubic-bezier(.2,.8,.2,1) both;overflow-wrap:anywhere}
+header p.sub{margin:12px 0 0;color:var(--hero-sub);font-size:1.03em;animation:rise .8s .12s cubic-bezier(.2,.8,.2,1) both}
 @keyframes rise{from{opacity:0;transform:translateY(14px)}}
-.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:12px;margin:-34px 0 6px;position:relative;z-index:2}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:var(--shadow);animation:rise .7s cubic-bezier(.2,.8,.2,1) both}
-.kpi:nth-child(2){animation-delay:.05s}.kpi:nth-child(3){animation-delay:.1s}.kpi:nth-child(4){animation-delay:.15s}.kpi:nth-child(5){animation-delay:.2s}.kpi:nth-child(6){animation-delay:.25s}.kpi:nth-child(7){animation-delay:.3s}.kpi:nth-child(8){animation-delay:.35s}.kpi:nth-child(n+9){animation-delay:.4s}
-.kpi b{display:block;font:700 28px/1.1 Georgia,serif;font-variant-numeric:tabular-nums}.kpi span{font-size:12.5px;color:var(--ink2)}.kpi.bad b{color:var(--g2)}.kpi.ok b{color:var(--g5)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(124px,1fr));gap:12px;margin:-34px 0 6px;position:relative;z-index:2}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:var(--shadow);animation:rise .7s cubic-bezier(.2,.8,.2,1) both;min-width:0}
+.kpi:nth-child(2){animation-delay:.05s}.kpi:nth-child(3){animation-delay:.1s}.kpi:nth-child(4){animation-delay:.15s}.kpi:nth-child(5){animation-delay:.2s}.kpi:nth-child(6){animation-delay:.25s}.kpi:nth-child(7){animation-delay:.3s}.kpi:nth-child(n+8){animation-delay:.35s}
+.kpi b{display:block;font:700 1.8em/1.1 var(--fh);font-variant-numeric:tabular-nums;white-space:nowrap}.kpi span{font-size:.8em;color:var(--ink2)}.kpi.bad b{color:#e03131}.kpi.ok b{color:#2f9e44}
 nav.toc{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);margin-top:18px}
 nav.toc .wrap{display:flex;gap:4px;overflow-x:auto;padding-top:8px;padding-bottom:8px;scrollbar-width:none}
-nav.toc a{flex:none;color:var(--ink2);text-decoration:none;font-size:13.5px;padding:6px 12px;border-radius:999px;transition:background .2s,color .2s}
-nav.toc a:hover{background:color-mix(in srgb,var(--acc) 10%,transparent);color:var(--ink)}nav.toc a.on{background:var(--ink);color:var(--paper)}
+nav.toc a{flex:none;color:var(--ink2);text-decoration:none;font-size:.87em;padding:6px 12px;border-radius:999px;transition:background .2s,color .2s}
+nav.toc a:hover{background:color-mix(in srgb,var(--acc) 12%,transparent);color:var(--ink)}nav.toc a.on{background:var(--ink);color:var(--paper)}nav.toc a:focus-visible,.look-btn:focus-visible,select:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 section{margin:42px 0;scroll-margin-top:64px}
-h2{font:700 27px/1.2 Georgia,serif;margin:0 0 6px;letter-spacing:-.01em}
-p.lead{margin:0 0 16px;color:var(--ink2)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(470px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:14px 0;box-shadow:var(--shadow);break-inside:avoid;transition:transform .25s,box-shadow .25s}
-.grid .card{margin:0}.card:hover{transform:translateY(-2px);box-shadow:0 18px 40px -20px rgba(27,34,80,.45)}
-figcaption{font-weight:650;font-size:16px;margin-bottom:10px}.svg{overflow-x:auto;color:var(--ink)}.svg svg{max-width:100%;height:auto;display:block}
-.desc{margin:12px 0 0;color:var(--ink2);font-size:13.5px;border-top:1px dashed var(--line);padding-top:10px}
+h2{font:700 1.75em/1.2 var(--fh);margin:0 0 6px;letter-spacing:-.01em}
+p.lead{margin:0 0 16px;color:var(--ink2);max-width:75ch}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(470px,100%),1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:var(--pad);margin:14px 0;box-shadow:var(--shadow);break-inside:avoid;transition:transform .25s,box-shadow .25s;min-width:0}
+.grid .card{margin:0}.card:hover{transform:translateY(-2px)}
+figcaption{font-weight:650;font-size:1.03em;margin-bottom:10px}.svg{overflow-x:auto;color:var(--ink)}.svg svg{max-width:100%;height:auto;display:block}
+.desc{margin:12px 0 0;color:var(--ink2);font-size:.87em;border-top:1px dashed var(--line);padding-top:10px}
 .ins{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:10px}
 .ins li{display:flex;gap:14px;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 16px;box-shadow:var(--shadow)}
-.ins .n{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font:700 13px/1 system-ui;color:#fff;background:var(--g4)}
-.ins li.ok .n{background:var(--g5)}.ins li.warn .n{background:var(--g3)}.ins li.bad .n{background:var(--g2)}
-.tw{overflow:auto;max-height:640px;background:var(--card);border:1px solid var(--line);border-radius:14px;margin:14px 0;box-shadow:var(--shadow)}
-table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;font-variant-numeric:tabular-nums}th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:center;white-space:nowrap}
-th{background:#eef1f9;color:var(--ink2);font-weight:600;position:sticky;top:0;z-index:1}td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:inherit;z-index:2}
-tbody tr{background:#fff}tbody tr:nth-child(even){background:#fafbff}tbody tr:hover td{box-shadow:inset 0 0 0 999px color-mix(in srgb,var(--acc) 5%,transparent)}
-td.g5{background:#d3f9d8;color:#14532d}td.g4{background:#dbe7ff;color:#1e3a8a}td.g3{background:#fff3bf;color:#713f12}td.g2{background:#ffd8d8;color:#7f1d1d}
+.ins .n{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font:700 13px/1 system-ui;color:#fff;background:#1c7ed6}
+.ins li.ok .n{background:#2f9e44}.ins li.warn .n{background:#e8a200}.ins li.bad .n{background:#e03131}
+.tw,.sd-tw{overflow:auto;max-height:640px;background:var(--card);border:1px solid var(--line);border-radius:14px;margin:14px 0;box-shadow:var(--shadow)}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:.84em;font-variant-numeric:tabular-nums}th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:center;white-space:nowrap}
+th{background:var(--th);color:var(--ink2);font-weight:600;position:sticky;top:0;z-index:1}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:2;max-width:320px;overflow:hidden;text-overflow:ellipsis}td:first-child{background:var(--card)}th:first-child{z-index:3}
+tbody tr{background:var(--card)}tbody tr:nth-child(even),tbody tr:nth-child(even) td:first-child{background:var(--row2)}tbody tr:hover td{box-shadow:inset 0 0 0 999px color-mix(in srgb,var(--acc) 6%,transparent)}
+td.g5{background:var(--h5);color:var(--h5t)}td.g4{background:var(--h4);color:var(--h4t)}td.g3{background:var(--h3);color:var(--h3t)}td.g2{background:var(--h2);color:var(--h2t)}
+.sd-table td{white-space:normal;text-align:left;min-width:110px}.sd-table td:first-child{min-width:0}
 .how{display:grid;grid-template-columns:max-content 1fr;gap:8px 20px;margin:14px 0 0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px}.how dt{font-weight:650}.how dd{margin:0;color:var(--ink2)}.muted{color:var(--ink3)}
+.sd-tools{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:6px 0 14px;font-size:.9em;color:var(--ink2)}.sd-tools input[type=search]{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:7px 12px;min-width:min(280px,100%)}
+.sd-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr));gap:14px}
+.sd-card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px 18px;box-shadow:var(--shadow);min-width:0;break-inside:avoid}
+.sd-card.risk{border-left:4px solid #e03131}
+.sd-card header{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}
+.sd-who{min-width:0}.sd-name{display:block;font:650 1.05em/1.3 var(--fb);overflow-wrap:anywhere}.sd-title{font-weight:400;color:var(--ink2)}.sd-who small{color:var(--ink3);font-size:.8em}
+.sd-avg{flex:none;font:700 1.5em/1 var(--fh);padding:6px 10px;border-radius:10px;background:var(--th);min-width:58px;text-align:center}
+.sd-avg.g5{background:var(--h5);color:var(--h5t)}.sd-avg.g4{background:var(--h4);color:var(--h4t)}.sd-avg.g3{background:var(--h3);color:var(--h3t)}.sd-avg.g2{background:var(--h2);color:var(--h2t)}
+.sd-chips{display:flex;flex-wrap:wrap;gap:5px;margin:12px 0 8px}
+.sd-chip{font-size:.78em;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--ink2);white-space:nowrap}.sd-chip b{color:var(--ink)}
+.sd-chip.g5{background:var(--h5);border-color:transparent}.sd-chip.g5 b{color:var(--h5t)}.sd-chip.g4{background:var(--h4);border-color:transparent}.sd-chip.g4 b{color:var(--h4t)}.sd-chip.g3{background:var(--h3);border-color:transparent}.sd-chip.g3 b{color:var(--h3t)}.sd-chip.g2{background:var(--h2);border-color:transparent}.sd-chip.g2 b{color:var(--h2t)}
+.sd-chip.miss{border-style:dashed;border-color:#e03131}.sd-chip.wait{opacity:.6;border-style:dotted}.sd-chip.v{box-shadow:0 0 0 2px #7a3cf0}.sd-chip.d::after{content:" долг";font-size:.85em;color:#c2410c;font-weight:600}
+.sd-sum{margin:6px 0 10px;font-size:.92em}
+.sd-facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;margin:0;font-size:.86em}.sd-facts dt{color:var(--ink3);font-weight:600}.sd-facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.sd-line{display:block}.sd-none{color:var(--ink3)}.sd-bad{color:#e03131}
+.sd-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:1px}.sd-dot.g5{background:#2f9e44}.sd-dot.g4{background:#1c7ed6}.sd-dot.g3{background:#f59f00}.sd-dot.g2{background:#e03131}
 .reveal{opacity:0;transform:translateY(12px);transition:opacity .6s,transform .6s cubic-bezier(.2,.8,.2,1)}.reveal.in{opacity:1;transform:none}
 .card[data-anim]{opacity:0;transform:translateY(16px);transition:opacity .6s,transform .6s cubic-bezier(.2,.8,.2,1)}.card[data-anim].in{opacity:1;transform:none}
-footer{height:48px}
-@media (max-width:640px){.grid{grid-template-columns:1fr}.how{grid-template-columns:1fr}.wrap{padding:0 16px}.kpis{margin-top:-26px}}
+footer{height:60px}
+/* стили */
+[data-look="flat"] .card,[data-look="flat"] .kpi,[data-look="flat"] .ins li,[data-look="flat"] .tw,[data-look="flat"] .sd-tw,[data-look="flat"] .sd-card,[data-look="flat"] .how{box-shadow:none;border-radius:8px}
+[data-look="flat"] header.hero{background:var(--hero)}[data-look="flat"] header.hero::before{display:none}[data-look="flat"] .card:hover{transform:none}
+[data-look="classic"] header.hero{background:var(--paper);color:var(--ink);padding:40px 0 18px;border-bottom:3px double var(--ink)}[data-look="classic"] header.hero::before,[data-look="classic"] header.hero::after{display:none}[data-look="classic"] .eyebrow,[data-look="classic"] header p.sub{color:var(--ink2)}
+[data-look="classic"] .kpis{margin-top:18px}[data-look="classic"] .card,[data-look="classic"] .kpi,[data-look="classic"] .ins li,[data-look="classic"] .tw,[data-look="classic"] .sd-tw,[data-look="classic"] .sd-card,[data-look="classic"] .how{box-shadow:none;border-radius:0;border-color:var(--ink3)}
+[data-look="classic"] h2{border-bottom:1px solid var(--ink3);padding-bottom:6px}[data-look="classic"] .card:hover{transform:none}[data-look="classic"] .sd-chip{border-radius:3px}
+[data-look="compact"]{--r:10px;--pad:12px 14px}[data-look="compact"] body{line-height:1.45}[data-look="compact"] section{margin:26px 0}[data-look="compact"] header.hero{padding:34px 0 46px}[data-look="compact"] .grid{gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr))}[data-look="compact"] .sd-card{padding:11px 13px}[data-look="compact"] .sd-grid{gap:9px}[data-look="compact"] th,[data-look="compact"] td{padding:4px 8px}
+[data-theme="contrast"] .card,[data-theme="contrast"] .sd-card,[data-theme="contrast"] .kpi{border-width:2px}
+/* панель оформления */
+.look-btn{position:fixed;right:18px;bottom:18px;z-index:20;font:600 14px/1 var(--fb);color:var(--paper);background:var(--ink);border:0;border-radius:999px;padding:11px 16px;box-shadow:0 8px 24px -8px rgba(0,0,0,.45);cursor:pointer}
+.look-panel{position:fixed;right:18px;bottom:66px;z-index:20;width:min(300px,calc(100vw - 36px));background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 20px 50px -20px rgba(0,0,0,.5);display:grid;gap:9px;font-size:14px}
+.look-panel[hidden]{display:none}.look-panel label{display:grid;gap:3px;color:var(--ink2);font-size:12.5px}.look-panel select,.look-panel button{font:14px var(--fb);color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 8px}.look-panel button{cursor:pointer}
+@media (max-width:640px){.grid{grid-template-columns:1fr}.how{grid-template-columns:1fr}.wrap{padding:0 16px}.kpis{margin-top:-26px}.sd-facts{grid-template-columns:1fr}.look-btn span{display:none}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal,.card[data-anim]{opacity:1;transform:none}}
-@media print{body{background:#fff;color:#000}header.hero{background:#fff;color:#000;padding:0 0 12px;border-bottom:3px solid #1b2250}header.hero::before,header.hero::after{display:none}header p.sub,.eyebrow{color:#444}nav.toc{display:none}.kpis{margin:14px 0}.card,.kpi,.ins li,.tw{box-shadow:none}.tw{max-height:none;overflow:visible}.reveal,.card[data-anim]{opacity:1!important;transform:none!important}h2{break-after:avoid}}
+@media print{body{background:#fff;color:#000}header.hero{background:#fff!important;color:#000;padding:0 0 12px;border-bottom:3px solid #000}header.hero::before,header.hero::after,.look-btn,.look-panel,.sd-tools{display:none!important}header p.sub,.eyebrow{color:#444}nav.toc{display:none}.kpis{margin:14px 0}.card,.kpi,.ins li,.tw,.sd-card{box-shadow:none}.tw,.sd-tw{max-height:none;overflow:visible}.reveal,.card[data-anim]{opacity:1!important;transform:none!important}h2{break-after:avoid}.sd-card{break-inside:avoid}}
 </style></head><body>
 <header class="hero"><div class="wrap"><p class="eyebrow">Статистика журнала · ${esc(date)}</p><h1>${esc(scope)}</h1><p class="sub">Средний балл ${f(total.avg)}${totW.n && totT.n ? ` · работы ${f(totW.avg)} · тесты ${f(totT.avg)}` : ""}${totE && totE.n ? ` · итоговая ${f(totE.avg)}` : ""}${attAvg != null ? ` · посещаемость ${Math.round(attAvg)} %` : ""}</p></div></header>
-<div class="wrap"><div class="kpis">${kpi(model.students.length, "студентов")}${kpi(model.topics.length, "тем")}${kpi(total.n, "оценок")}${kpi(f(total.avg), "средний балл")}${totW.n && totT.n ? kpi(f(totW.avg), "по работам") + kpi(f(totT.avg), "по тестам") : ""}${totE && totE.n ? kpi(f(totE.avg), "итоговая") : ""}${kpi(fmtP(total.pass), "успеваемость")}${kpi(fmtP(total.quality), "качество")}${kpi(fmtP(total.sou), "СОУ")}${attAvg != null ? kpi(`${Math.round(attAvg)} %`, "посещаемость", attAvg < 60 ? "bad" : "") : ""}${kpi(missing, "долгов", missing ? "bad" : "ok")}${kpi(vAll, "нарушений", vAll ? "bad" : "ok")}</div></div>
-<nav class="toc"><div class="wrap">${toc.map(([id, tt]) => `<a href="#${id}">${esc(tt)}</a>`).join("")}</div></nav>
+<div class="wrap"><div class="kpis">${kpi(model.students.length, "студентов")}${kpi(model.topics.length, "тем")}${kpi(total.n, "оценок")}${kpi(f(total.avg), "средний балл")}${totW.n && totT.n ? kpi(f(totW.avg), "по работам") + kpi(f(totT.avg), "по тестам") : ""}${totE && totE.n ? kpi(f(totE.avg), "итоговая") : ""}${kpi(fmtP(total.pass), "успеваемость", "", "доля оценок 3–5")}${kpi(fmtP(total.quality), "качество", "", "доля оценок 4–5")}${kpi(fmtP(total.sou), "СОУ", "", "5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %")}${attAvg != null ? kpi(`${Math.round(attAvg)} %`, "посещаемость", attAvg < 60 ? "bad" : "") : ""}${kpi(missing, "долгов", missing ? "bad" : "ok")}${kpi(vAll, "нарушений", vAll ? "bad" : "ok")}${kpi(model.risk.length, "в группе риска", model.risk.length ? "bad" : "ok")}</div></div>
+<nav class="toc" aria-label="Разделы"><div class="wrap">${toc.map(([id, tt]) => `<a href="#${id}">${esc(tt)}</a>`).join("")}</div></nav>
 <main class="wrap">${sections}</main><footer></footer>
+${panel}
 <script>
 ${animateCharts.toString()}
 (function () {
+  var root = document.documentElement, saved = { theme: root.dataset.theme, look: root.dataset.look, font: root.dataset.font, head: root.dataset.head, size: root.dataset.size };
+  var KEY = "proverka-stats-look:" + location.pathname;
+  function apply(o) { Object.keys(o).forEach(function (k) { if (o[k]) root.setAttribute("data-" + k, o[k]); }); [].slice.call(document.querySelectorAll(".look-panel select")).forEach(function (s) { s.value = root.getAttribute("data-" + s.dataset.k); }); }
+  try { var mine = JSON.parse(localStorage.getItem(KEY) || "null"); if (mine) apply(mine); } catch (e) { /* без хранилища — как сохранено */ }
+  var btn = document.getElementById("lookBtn"), pan = document.getElementById("lookPanel");
+  if (btn && pan) {
+    btn.onclick = function () { pan.hidden = !pan.hidden; btn.setAttribute("aria-expanded", String(!pan.hidden)); };
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !pan.hidden) { pan.hidden = true; btn.setAttribute("aria-expanded", "false"); btn.focus(); } });
+    [].slice.call(pan.querySelectorAll("select")).forEach(function (s) { s.onchange = function () { root.setAttribute("data-" + s.dataset.k, s.value); var o = {}; ["theme", "look", "font", "head", "size"].forEach(function (k) { o[k] = root.getAttribute("data-" + k); }); try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) { /* без хранилища */ } }; });
+    document.getElementById("lookReset").onclick = function () { apply(saved); try { localStorage.removeItem(KEY); } catch (e) { /* без хранилища */ } };
+  }
+  // поиск и фильтры в «Подробно по студентам»
+  var q = document.getElementById("sdFind"), fr = document.getElementById("sdRisk"), fd = document.getElementById("sdDebt");
+  function filt() { var t = (q && q.value || "").trim().toLowerCase(); [].slice.call(document.querySelectorAll("#who .sd-card")).forEach(function (c) { var n = (c.querySelector(".sd-name") || {}).textContent || ""; var ok = (!t || n.toLowerCase().indexOf(t) >= 0) && (!fr || !fr.checked || c.classList.contains("risk")) && (!fd || !fd.checked || c.querySelector(".sd-chip.miss, .sd-chip.d")); c.style.display = ok ? "" : "none"; }); }
+  [q, fr, fd].forEach(function (e) { if (e) e.addEventListener("input", filt); if (e) e.addEventListener("change", filt); });
   animateCharts(document.body);
   var rm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   var els = [].slice.call(document.querySelectorAll(".reveal, .card[data-anim]"));
   if (rm || !("IntersectionObserver" in window)) { els.forEach(function (e) { e.classList.add("in"); }); }
-  else { var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }); }, { threshold: 0.12 }); els.forEach(function (e) { io.observe(e); }); }
+  else { var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }); }, { threshold: 0.08 }); els.forEach(function (e) { io.observe(e); }); }
   var links = [].slice.call(document.querySelectorAll("nav.toc a"));
   var secs = links.map(function (a) { return document.querySelector(a.getAttribute("href")); });
   function spy() { var y = window.scrollY + 90, k = 0; secs.forEach(function (s, i) { if (s && s.offsetTop <= y) k = i; }); links.forEach(function (a, i) { a.classList.toggle("on", i === k); }); }

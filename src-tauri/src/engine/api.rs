@@ -4081,7 +4081,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     .map(|sh| {
                         let heads = sh.get("heads").str_list();
                         let rows: Vec<Vec<String>> = sh.get("rows").as_arr().iter().map(|r| r.as_arr().iter().map(|c| c.as_str().map(|x| x.to_string()).unwrap_or_else(|| c.to_string())).collect()).collect();
-                        let fills: Vec<Vec<String>> = sh.get("fills").as_arr().iter().map(|r| r.str_list()).collect();
+                        // пустые клетки сохраняют место (str_list пустые выбрасывает — заливка съезжала влево)
+                        let fills: Vec<Vec<String>> = sh.get("fills").as_arr().iter().map(|r| r.as_arr().iter().map(|x| x.str_or("")).collect()).collect();
                         let widths: Vec<u32> = if sh.get("widths").as_arr().is_empty() { heads.iter().enumerate().map(|(i, h)| if i == 0 { 30 } else { (h.chars().count() as u32 + 2).clamp(9, 24) }).collect() } else { sh.get("widths").as_arr().iter().map(|x| x.i64_or(12) as u32).collect() };
                         super::report::XSheet { name: sh.get("name").str_or("Лист"), title: sh.get("title").str_or(""), heads, rows, widths, fills, frozen: sh.get("frozen").i64_or(1) as usize }
                     })
