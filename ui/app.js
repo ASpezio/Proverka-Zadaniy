@@ -5035,15 +5035,15 @@ function renderJournal() {
   };
   const cell = (s, t) => {
     const x = s.cells[t.code];
-    const tip = x ? [x.file, x.violation ? `нарушение: ${violName(x.violation)}` : "", x.raw != null && x.raw !== x.grade ? `в Moodle ${fmtG(x.raw)}` : "", x.comment, hasFlag(x, "ai_text") ? "в отзыве упоминается ИИ" : "", hasFlag(x, "copy_text") ? "в отзыве говорится о списывании" : "", hasFlag(x, "no_variant") ? "в работе не указан вариант" : ""].filter(Boolean).join(" — ") : t.kind === "custom" ? "пусто — щёлкните, чтобы вписать" : t.due ? "нет оценки — долг" : "нет оценки";
+    const tip = x ? [x.file, x.violation ? `нарушение: ${violName(x.violation)}${x.viol_debt ? " — считается долгом" : ""}` : "", (x.rules || []).length ? `правило: «${x.rules.join("», «")}»${x.rule_debt ? " — долг" : ""}` : "", x.raw != null && x.raw !== x.grade ? `в Moodle ${fmtG(x.raw)}` : "", x.comment, hasFlag(x, "ai_text") ? "в отзыве упоминается ИИ" : "", hasFlag(x, "copy_text") ? "в отзыве говорится о списывании" : "", hasFlag(x, "no_variant") ? "в работе не указан вариант" : ""].filter(Boolean).join(" — ") : t.kind === "custom" ? "пусто — щёлкните, чтобы вписать" : t.due ? "нет оценки — долг" : "нет оценки";
     if (t.kind === "custom") return `<td class="cell custom" data-s="${esc(s.name)}" data-c="${esc(t.code)}" title="${esc(tip)}">${x && x.grade != null ? `<span class="cv">${fmtNum(x.grade)}</span>` : `<span class="miss">·</span>`}</td>`;
     const gr = x?.grade;
-    return `<td class="cell" data-s="${esc(s.name)}" data-c="${esc(t.code)}" title="${esc(tip)}">${gr != null ? `<span class="gm g${gradeTone(gr)} ${fmtG(gr).length > 3 ? "long" : ""} ${x.violation ? "v" : ""} ${hasFlag(x, "ai_text") ? "f" : ""} ${hasFlag(x, "copy_text") ? "cp" : ""}">${fmtG(gr)}</span>${hasFlag(x, "no_variant") ? `<sup class="nv" title="в работе не указан вариант">в?</sup>` : ""}${x.comment ? `<i class="cm" aria-label="есть комментарий"></i>` : ""}` : `<span class="miss ${t.due ? "due" : ""}">—</span>`}</td>`;
+    return `<td class="cell" data-s="${esc(s.name)}" data-c="${esc(t.code)}" title="${esc(tip)}">${gr != null ? `<span class="gm g${gradeTone(gr)} ${fmtG(gr).length > 3 ? "long" : ""} ${x.violation ? "v" : ""} ${hasFlag(x, "ai_text") ? "f" : ""} ${hasFlag(x, "copy_text") ? "cp" : ""}">${fmtG(gr)}</span>${hasFlag(x, "no_variant") ? `<sup class="nv" title="в работе не указан вариант">в?</sup>` : ""}${x.comment ? `<i class="cm" aria-label="есть комментарий"></i>` : ""}${x.viol_debt || x.rule_debt ? `<sup class="vdebt" title="${esc(x.rule_debt && !x.viol_debt ? `долг по правилу: «${(x.rules || []).join("», «")}»` : "не зачтено — долг")}">долг</sup>` : ""}` : `<span class="miss ${t.due ? "due" : ""}">—</span>`}</td>`;
   };
   body.innerHTML = `${filterBar}
     <div class="group-tabs">${j.groups.map((x) => `<button data-g="${esc(x.name)}" class="${x.name === S.jGroup ? "on" : ""}">${esc(x.name || "без группы")}${x.program ? ` <span class="tab-prog">${esc(x.program)}</span>` : ""} <span class="muted small">${x.students.length}</span></button>`).join("")}
       <button data-g="__new" title="Добавить группу">${ICON.plus}</button></div>
-    <div class="j-modebar"><div class="seg" id="jMode" role="tablist"><button data-m="grades" class="${S.jMode !== "att" ? "on" : ""}">Оценки</button><button data-m="att" class="${S.jMode === "att" ? "on" : ""}">Посещаемость${(g.lessons || []).length ? ` <span class="muted small">${g.lessons.length}</span>` : ""}</button></div></div>
+    <div class="j-modebar"><div class="seg" id="jMode" role="tablist"><button data-m="grades" class="${S.jMode !== "att" ? "on" : ""}">Оценки</button><button data-m="att" class="${S.jMode === "att" ? "on" : ""}">Посещаемость${(g.lessons || []).length ? ` <span class="muted small">${g.lessons.length}</span>` : ""}</button></div><button class="btn ghost sm" id="jRules" title="Долг за работы с ИИ или списыванием, свои правила по комментарию («не та работа» — долг), уважительная причина в посещаемости, тесты на 0–1,9">Как считать…</button></div>
     ${(() => { const r = (S.reminders || []).filter((x) => x.group === g.name); return r.length ? `<div class="j-remind">${r.map((x) => `<div class="ev"><span class="w medium"></span><div><b>Скоро срок ${esc(x.code)}</b> — ${x.hours_left < 24 ? `через ${Math.max(1, x.hours_left)} ч` : `через ${Math.round(x.hours_left / 24)} дн.`} (${esc(x.deadline.replace("T", " "))}): не сдали ${x.missing} из ${x.of}.</div></div>`).join("")}</div>` : ""; })()}
     ${S.jMode === "att" ? attHtml(g) : `<div class="section-actions j-actions">
       <button class="btn sm" id="jRoster">Список и варианты${g.roster.length ? ` (${g.roster.length})` : ""}</button>
@@ -5074,7 +5074,7 @@ function renderJournal() {
         ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad" title="ИИ: ${s.viol_ai || 0}, списано: ${s.viol_copy || 0}">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
         ${hid.missing ? "" : `<td>${s.missing ? `<span class="chip warn">${s.missing}</span>` : `<span class="muted">0</span>`}</td>`}
       </tr>`).join("")}</tbody></table></div>
-      <p class="small muted j-legend"><span class="gm g2 v mini">2</span> «2» за ИИ или списывание · <span class="gm g4 f mini">4</span> в отзыве (например, из Moodle) упоминается ИИ · <span class="gm g4 cp mini">4</span> в отзыве говорится о списывании или чужой работе · «2» без заливки — работа оценена на «2» или не сдана · <span class="nv-l">в?</span> по отзыву не указан вариант · <i class="cm-l"></i> есть комментарий (наведите на оценку) · <span class="miss due">—</span> долг: работа уже оценивалась у других или срок прошёл${j.opts?.tests_min2 ? " · тесты на 0–1,9 показаны как «2»" : ""}. Щёлкните по заголовку темы, чтобы задать даты, вид, удалить её или поставить «2» несдавшим.</p>`
+      <p class="small muted j-legend"><span class="gm g2 v mini">2</span> «2» за ИИ или списывание · <span class="gm g4 f mini">4</span> в отзыве (например, из Moodle) упоминается ИИ · <span class="gm g4 cp mini">4</span> в отзыве говорится о списывании или чужой работе · «2» без заливки — работа оценена на «2» или не сдана · <span class="nv-l">в?</span> по отзыву не указан вариант · <i class="cm-l"></i> есть комментарий (наведите на оценку) · <span class="miss due">—</span> долг: работа уже оценивалась у других или срок прошёл${j.opts?.tests_min2 ? " · тесты на 0–1,9 показаны как «2»" : ""}${vdLegend()}. Щёлкните по заголовку темы, чтобы задать даты, вид, удалить её или поставить «2» несдавшим.</p>`
       : emptyArt("В группе пока никого", "Добавьте список группы, запишите проверку или загрузите оценки из Moodle.")}`}`;
   const refilter = async () => {
     S.jFilter = { semester: $("#jfSem").value, subject: $("#jfSub").value };
@@ -5088,6 +5088,7 @@ function renderJournal() {
   $("#jfReset")?.addEventListener("click", () => { $("#jfSem").value = ""; $("#jfSub").value = ""; refilter(); });
   $$(".group-tabs [data-g]").forEach((b) => (b.onclick = () => { if (b.dataset.g === "__new") editRoster(""); else { S.jGroup = b.dataset.g; renderJournal(); } }));
   $$("#jMode button").forEach((b) => (b.onclick = () => { S.jMode = b.dataset.m; try { localStorage.setItem("jMode", S.jMode); } catch (e) { /* нет хранилища */ } renderJournal(); }));
+  $("#jRules")?.addEventListener("click", () => openJournalRules());
   if (S.jMode === "att") { bindAttendance(g); return; }
   $("#jRoster").onclick = () => editRoster(S.jGroup);
   $("#jVariants")?.addEventListener("click", () => openVariants(S.jGroup));
@@ -5156,7 +5157,7 @@ function attHtml(g) {
         ${ls.map((l, k) => { const m = s.att?.[l.date] || ""; return `<td class="acell ${attCls(m)} ${l.held ? "" : "future"}" tabindex="0" data-s="${esc(s.name)}" data-d="${l.date}" data-r="${i}" data-k="${k}" title="${esc(`${s.name} — ${fmtDay(l.date)}: ${ATT_TIP[m]}`)}">${esc(m)}</td>`; }).join("")}
         <td class="avg" data-t="p">${s.att_present || 0}</td><td class="avg sub" data-t="m">${s.att_missed || 0}</td><td class="avg" data-t="pc"><span class="a-pct ${s.att_pct == null ? "" : s.att_pct >= 80 ? "hi" : s.att_pct >= 50 ? "mid" : "lo"}">${pct(s)}</span></td></tr>`).join("")}</tbody>
       <tfoot><tr><td></td><td class="name small muted">Было на занятии</td>${ls.map((l) => `<td class="small" data-foot="${l.date}">${l.held ? l.present : ""}</td>`).join("")}<td colspan="3"></td></tr></tfoot></table></div>
-      <p class="small muted j-legend">Занятий ${ls.length}, проведено ${g.lessons_held || 0}. Пропуск считается по проведённым занятиям (по сегодня): «+» и «+-» — был, «н», «у» и пусто — не был. Задания, выданные на занятии, показаны под датой. В формулах: <code>посещено</code>, <code>пропущено</code>, <code>посещаемость</code> (%). В выгрузку журнала — галочка «Посещаемость».</p>`}`;
+      <p class="small muted j-legend">Занятий ${ls.length}, проведено ${g.lessons_held || 0}. Пропуск считается по проведённым занятиям (по сегодня): «+» и «+-» — был, «н» и пусто — не был, «у» — ${{ skip: "не пропуск, занятие студенту не считается", present: "как «был»" }[g.att_excused_mode] || "пропуск"} (меняется в «Как считать…»). Задания, выданные на занятии, показаны под датой. В формулах: <code>посещено</code>, <code>пропущено</code>, <code>посещаемость</code> (%). В выгрузку журнала — галочка «Посещаемость».</p>`}`;
 }
 
 function bindAttendance(g) {
@@ -7259,6 +7260,52 @@ async function importJournalXlsx() {
 }
 
 /** Календарь семестров: когда начинается и заканчивается каждый семестр (общий или для групп). */
+/** Пояснение в легенде журнала: какие нарушения считаются долгом. */
+function vdLegend() {
+  const o = settings().journal_opts || {};
+  const m = { all: "ИИ и списывание", ai: "ИИ", plagiarism: "списывание" }[o.viol_debt];
+  return m ? ` · <sup class="vdebt">долг</sup> ${m} — долг${o.viol_debt_grade === "drop" ? ", оценка в средний не идёт" : ""}` : "";
+}
+
+/** «Как считать…»: долг за нарушения, уважительная причина, тесты на 0–1,9 (settings.journal_opts). */
+function openJournalRules() {
+  const o = settings().journal_opts || {};
+  const opt = (list, cur) => list.map(([v, t]) => `<option value="${v}" ${cur === v ? "selected" : ""}>${t}</option>`).join("");
+  const md = simpleModal("Как считать в журнале", `
+    <div style="display:grid;gap:14px">
+      <label class="field"><span><b>Работы с ИИ или списыванием</b></span><select class="select input" id="jrVd">${opt([["off", "не долг — оценка как есть"], ["all", "ИИ и списывание — долг"], ["ai", "только ИИ — долг"], ["plagiarism", "только списывание — долг"]], o.viol_debt || "off")}</select>
+        <small class="muted">Работа с нарушением (по проверке, пометке в журнале или отзыву Moodle) не зачитывается: попадает в «Долги», к должникам для куратора, а при итоге «н/а при долгах» — в н/а.</small></label>
+      <label class="field" id="jrVdgF"><span>Оценка за такую работу</span><select class="select input" id="jrVdg">${opt([["keep", "остаётся в среднем и формулах"], ["drop", "не идёт в средний — вместо неё долг"]], o.viol_debt_grade || "keep")}</select></label>
+      <label class="field"><span><b>Уважительная причина «у» в посещаемости</b></span><select class="select input" id="jrExc">${opt([["missed", "считать пропуском"], ["skip", "не считать пропуском — занятие студенту не учитывается"], ["present", "считать как «был»"]], o.att_excused || "missed")}</select>
+        <small class="muted">«Не считать пропуском»: из 10 занятий 2 по уважительной и 8 «+» — пропусков 0, посещаемость 100 % (8 из 8). «Как был» — 10 из 10.</small></label>
+      <div class="field"><span><b>Свои правила по комментарию</b></span>
+        <small class="muted">Если в комментарии к оценке (ваш, из Moodle или из проверки) есть эти слова — оценка считается так, как выбрано. Регистр и «ё» не важны.</small>
+        <div id="jrTr" class="jr-rules"></div>
+        <div><button class="btn sm" id="jrTrAdd" type="button">+ Правило</button></div></div>
+      <label class="switch"><input type="checkbox" id="jrMin2" ${o.tests_min2 ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Тесты на 0–1,9 считать «2»</b><small>Исходная оценка Moodle остаётся в подсказке клетки.</small></span></label>
+    </div>`, { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="jrSave">Сохранить</button>` });
+  const TR_AS = [["debt", "долг (оценка остаётся)"], ["debt_drop", "долг вместо оценки"], ["ai", "ИИ"], ["plagiarism", "списывание"], ["mixed", "ИИ или списывание"]];
+  let rules = (o.text_rules || []).map((r) => ({ text: r.text || "", as: r.as || "debt" }));
+  const drawTr = () => {
+    $("#jrTr", md.el).innerHTML = rules.map((r, i) => `<div class="jr-rule"><input class="input sm" data-trt="${i}" value="${esc(r.text)}" placeholder="например: не та работа, чужая работа, переделать"><select class="select input sm" data-tra="${i}">${opt(TR_AS, r.as)}</select><button class="btn ghost sm" data-trd="${i}" title="Убрать правило" type="button">${ICON.x}</button></div>`).join("") || `<span class="small muted">Правил нет. Например: «не та работа» — долг вместо оценки, «чужая работа» — списывание, «сгенерировано» — ИИ.</span>`;
+    $$("[data-trt]", md.el).forEach((x) => (x.oninput = () => (rules[+x.dataset.trt].text = x.value)));
+    $$("[data-tra]", md.el).forEach((x) => (x.onchange = () => (rules[+x.dataset.tra].as = x.value)));
+    $$("[data-trd]", md.el).forEach((x) => (x.onclick = () => { rules.splice(+x.dataset.trd, 1); drawTr(); }));
+  };
+  drawTr();
+  $("#jrTrAdd", md.el).onclick = () => { rules.push({ text: "", as: "debt" }); drawTr(); $(`[data-trt="${rules.length - 1}"]`, md.el)?.focus(); };
+  const vdUi = () => { $("#jrVdgF", md.el).style.display = $("#jrVd", md.el).value === "off" ? "none" : ""; };
+  $("#jrVd", md.el).onchange = vdUi; vdUi();
+  $("[data-close2]", md.el).onclick = md.close;
+  $("#jrSave", md.el).onclick = async () => {
+    await saveSettings({ journal_opts: { ...(settings().journal_opts || {}), viol_debt: $("#jrVd", md.el).value, viol_debt_grade: $("#jrVdg", md.el).value, att_excused: $("#jrExc", md.el).value, tests_min2: $("#jrMin2", md.el).checked, text_rules: rules.map((r) => ({ text: r.text.trim(), as: r.as })).filter((r) => r.text) } });
+    md.close();
+    await loadJournal();
+    if (S.view === "journal") renderJournal();
+    toast("Журнал пересчитан");
+  };
+}
+
 function openSemesterCalendar() {
   const j = S.journal || {};
   const groups = (j.groups || []).map((g) => g.name);

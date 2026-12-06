@@ -1599,6 +1599,10 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 
 /* посещаемость */
 .j-modebar { display: flex; gap: 10px; align-items: center; margin: 2px 0 10px; }
+.jr-rules { display: grid; gap: 6px; margin: 6px 0; }
+.jr-rule { display: grid; grid-template-columns: 1fr 210px auto; gap: 6px; align-items: center; }
+.jt sup.vdebt, .j-legend sup.vdebt { font-size: 9px; font-weight: 600; color: #b35c00; margin-left: 2px; letter-spacing: 0; }
+[data-dark] .jt sup.vdebt, [data-dark] .j-legend sup.vdebt { color: #ffb466; }
 .jt.att td.acell { cursor: pointer; text-align: center; font-weight: 700; min-width: 44px; user-select: none; transition: background .15s; }
 .jt.att td.acell:focus { outline: 2px solid var(--uv); outline-offset: -2px; }
 .jt.att td.acell.future { background: repeating-linear-gradient(135deg, transparent 0 6px, color-mix(in srgb, var(--line) 45%, transparent) 6px 7px); }

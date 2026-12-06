@@ -3260,6 +3260,17 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         let code = t.get("code").str_or("");
                         let label = { let sh = t.get("short").str_or(""); if sh.is_empty() { code.clone() } else { sh } };
                         let c = s.get("cells").get(&code);
+                        if c.get("viol_debt").bool_or(false) {
+                            // ИИ или списывание — долг по настройке журнала
+                            debts.push(format!("{} ({})", label, match c.get("violation").str_or("").as_str() { "ai" => "ИИ", "plagiarism" => "списано", _ => "ИИ или списано" }));
+                            continue;
+                        }
+                        if c.get("rule_debt").bool_or(false) && c.get("grade").as_f64().is_some() {
+                            // своё правило по комментарию («не та работа»)
+                            let why: Vec<String> = c.get("rules").as_arr().iter().map(|x| x.str_or("")).collect();
+                            debts.push(format!("{} («{}»)", label, why.join("», «")));
+                            continue;
+                        }
                         match c.get("grade").as_f64() {
                             None if t.get("due").bool_or(false) => debts.push(label),
                             Some(x) if twos && x < 2.5 => low.push(format!("{} («{}»)", label, super::core::fmt_grade(x))),
@@ -3286,7 +3297,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 })
                 .collect();
             let filt = [p.get("f_semester").str_or(""), p.get("f_subject").str_or("")].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(", ");
-            let sub = format!("Сформировано {}{}. Долг — работа, которую уже сдавали другие или у которой прошёл срок.", super::report::today_str(), if filt.is_empty() { String::new() } else { format!(" ({})", filt) });
+            let sub = format!("Сформировано {}{}. Долг — работа, которую уже сдавали другие или у которой прошёл срок{}.", super::report::today_str(), if filt.is_empty() { String::new() } else { format!(" ({})", filt) }, match core.settings().get("journal_opts").get("viol_debt").str_or("").as_str() {
+                "all" => ", а также работа с ИИ или списыванием",
+                "ai" => ", а также работа с ИИ",
+                "plagiarism" => ", а также списанная работа",
+                _ => "",
+            }) + if core.settings().get("journal_opts").get("text_rules").as_arr().iter().any(|r| r.get("as").str_or("").starts_with("debt")) { " В скобках — пометка из комментария, по которой работа не зачтена." } else { "" };
             let bytes = if path.to_lowercase().ends_with(".xlsx") {
                 let widths: Vec<u32> = heads.iter().map(|h| match h.as_str() { "№" => 5, "Группа" => 12, "Студент" => 30, "Всего" => 8, _ => 40 }).collect();
                 let fills: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|_| String::new()).collect()).collect();
@@ -4426,7 +4442,7 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
                 }
                 let n = graded.iter().filter(|c| st.get("cells").get(c.as_str()).get("grade").as_f64().is_some()).count();
                 let e = per.entry(key).or_insert_with(|| vec![SemStat::default(); sems.len()]);
-                e[k] = SemStat { avg: st.get("avg").as_f64(), n, debts: st.get("missing").i64_or(0), viol: st.get("violations").i64_or(0), present: st.get("att_present").i64_or(0), held, exam: st.get("avg_exam").as_f64(), seen: true };
+                e[k] = SemStat { avg: st.get("avg").as_f64(), n, debts: st.get("missing").i64_or(0), viol: st.get("violations").i64_or(0), present: st.get("att_present").i64_or(0), held: st.get("att_held").as_f64().map(|x| x as i64).unwrap_or(held), exam: st.get("avg_exam").as_f64(), seen: true };
             }
         }
     }
@@ -4914,7 +4930,20 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         }
         out.push(JSheet {
             title: format!("Посещаемость группы {}", gname),
-            legend: format!("Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине", lessons.len(), held, label("+"), label("+-"), label("н"), label("у")),
+            legend: format!(
+                "Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине ({})",
+                lessons.len(),
+                held,
+                label("+"),
+                label("+-"),
+                label("н"),
+                label("у"),
+                match g.get("att_excused_mode").str_or("").as_str() {
+                    "skip" => "не считается пропуском, занятие студенту не учитывается",
+                    "present" => "считается присутствием",
+                    _ => "считается пропуском",
+                }
+            ),
             heads,
             rows,
             fills,
@@ -5034,12 +5063,46 @@ fn sched_of(s: &Json) -> super::schedule::Schedule {
     }
 }
 
+/// Текст для своих правил журнала: строчные, «ё» → «е», пробелы схлопнуты.
+pub fn rule_norm(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Как считать уважительную причину «у»: `missed` — пропуск, `skip` — занятие студенту не считается,
+/// `present` — как «был». Настройка `journal_opts.att_excused`.
+pub fn excused_mode(opts: &Json) -> &'static str {
+    match opts.get("att_excused").str_or("").as_str() {
+        "skip" => "skip",
+        "present" => "present",
+        _ => "missed",
+    }
+}
+
 pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
     use super::journal::parse_local;
     let j = core.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let st = core.settings();
     let opts = st.get("journal_opts").clone();
     let tests_min2 = opts.get("tests_min2").bool_or(false);
+    // уважительная причина «у»: missed — пропуск (как раньше), skip — занятие не считается, present — как «был»
+    let exc = excused_mode(&opts);
+    // работа с ИИ или списыванием — долг: `viol_debt` off|all|ai|plagiarism, `viol_debt_grade` keep (оценка остаётся
+    // в средних) | drop (долг вместо оценки)
+    let vd_mode = opts.get("viol_debt").str_or("off");
+    let vd_drop = opts.get("viol_debt_grade").str_or("") == "drop";
+    // свои правила по тексту комментария: [{text, as: debt|debt_drop|ai|plagiarism|mixed}]
+    let text_rules: Vec<(String, String, String)> = opts
+        .get("text_rules")
+        .as_arr()
+        .iter()
+        .map(|r| (rule_norm(&r.get("text").str_or("")), r.get("as").str_or(""), r.get("text").str_or("").trim().to_string()))
+        .filter(|(t, a, _)| !t.is_empty() && matches!(a.as_str(), "debt" | "debt_drop" | "ai" | "plagiarism" | "mixed"))
+        .collect();
+    let viol_is_debt = |v: &str| match (vd_mode.as_str(), v) {
+        (_, "") | ("off", _) | ("", _) => false,
+        ("all", _) | (_, "mixed") => true,
+        (m, v) => m == v,
+    };
     // выгрузка «несданные — это 2»: у выданных и просроченных тем без оценки — «2»
     let miss2 = p.get("missing_two").bool_or(false);
     // фильтр журнала (f_*: «subject» в запросах занят предметом импорта и темы)
@@ -5167,17 +5230,38 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     cells.set(c, Json::obj().with("grade", 2.0).with("missing_two", true));
                 }
                 tv.push((c.clone(), val, kind.to_string()));
+                let mut vdebt = false;
+                // долг по своему правилу: None — нет, Some(true) — вместо оценки
+                let mut rdebt: Option<bool> = None;
                 if let Some(e) = e {
                     // пометки по отзыву — и для оценок, загруженных старой версией
                     let flag = { let mut f: Vec<String> = e.flag.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(); for x in super::journal::comment_flags(&e.comment).split(',').filter(|x| !x.is_empty()) { if !f.iter().any(|y| y == x) { f.push(x.to_string()); } } f.join(",") };
                     // нарушение: по проверке или по отзыву («ИИ», «списано» в комментарии, оценки из Moodle)
                     let has = |x: &str| flag.split(',').any(|y| y == x);
-                    let eff = if !e.violation.is_empty() { e.violation.clone() } else if has("copy_text") { "plagiarism".to_string() } else if has("ai_text") { "ai".to_string() } else { String::new() };
+                    let mut eff = if !e.violation.is_empty() { e.violation.clone() } else if has("copy_text") { "plagiarism".to_string() } else if has("ai_text") { "ai".to_string() } else { String::new() };
+                    // свои правила по тексту комментария («не та работа» → долг и т. п.)
+                    let cn = if text_rules.is_empty() { String::new() } else { rule_norm(&e.comment) };
+                    let mut rules_hit: Vec<String> = Vec::new();
+                    for (t, a, orig) in &text_rules {
+                        if cn.contains(t.as_str()) {
+                            rules_hit.push(orig.clone());
+                            match a.as_str() {
+                                "debt" => rdebt = Some(rdebt.unwrap_or(false)),
+                                "debt_drop" => rdebt = Some(true),
+                                v if eff.is_empty() => eff = v.to_string(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if kind == "custom" {
+                        rdebt = None;
+                    }
                     if !eff.is_empty() {
                         viol += 1;
                         // «mixed» — ИИ или списывание без уточнения (из Excel): только в общий счёт
                         match eff.as_str() { "ai" => viol_ai += 1, "plagiarism" => viol_copy += 1, _ => {} }
                         viol_of.insert(super::calc::norm(c), eff.clone());
+                        vdebt = kind != "custom" && raw.is_some() && viol_is_debt(&eff);
                     }
                     if has("ai_text") {
                         flags += 1;
@@ -5193,8 +5277,28 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                             .with("date", e.date)
                             .with("file", e.file.as_str())
                             .with("comment", e.comment.as_str())
-                            .with("variant", e.variant.as_str()),
+                            .with("variant", e.variant.as_str())
+                            .with("viol_debt", vdebt)
+                            .with("rule_debt", rdebt.is_some())
+                            .with("rules", rules_hit),
                     );
+                }
+                if rdebt.is_some() && raw.is_none() {
+                    // правило без оценки: долг, если тема ещё не считается долгом сама
+                    if !due.get(c).copied().unwrap_or(false) && !as_two {
+                        missing += 1;
+                    }
+                    rdebt = None;
+                }
+                if vdebt || rdebt.is_some() {
+                    // работа не зачтена: долг; при «долг вместо оценки» оценка не идёт в средние и формулы
+                    missing += 1;
+                    if (vdebt && vd_drop) || rdebt == Some(true) {
+                        if let Some(t) = tv.last_mut() {
+                            t.1 = None;
+                        }
+                        continue;
+                    }
                 }
                 match (kind, val) {
                     ("custom", _) => {}
@@ -5233,7 +5337,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
             }
             let avg = |s: f64, n: i32| if n > 0 { Json::Num(r2(s / n as f64)) } else { Json::Null };
             // расчётные столбцы: формулы над оценками, средними и прошлыми столбцами
-            // посещаемость: «+» и «+-» — был; «н», «у» и пусто на проведённом занятии — не был
+            // посещаемость: «+» и «+-» — был; «н» и пусто на проведённом занятии — не был;
+            // «у» — по настройке `journal_opts.att_excused` (пропуск, не считается или «был»)
             let marks = j.attend.get(g).and_then(|m| m.get(stu)).cloned().unwrap_or_default();
             let mut att = Json::obj();
             let (mut present, mut late, mut excused) = (0usize, 0usize, 0usize);
@@ -5246,11 +5351,18 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     match m.as_str() {
                         "+" => present += 1,
                         "+-" => { present += 1; late += 1 }
-                        "у" => excused += 1,
+                        "у" => {
+                            excused += 1;
+                            if exc == "present" {
+                                present += 1
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
+            // занятий, которые считаются этому студенту (без уважительных при `skip`)
+            let s_held = if exc == "skip" { held.saturating_sub(excused) } else { held };
             let mut calc_o = Json::obj();
             if !calcs.is_empty() {
                 let af = |s: f64, n: i32| if n > 0 { Some(s / n as f64) } else { None };
@@ -5274,9 +5386,10 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     ("экзамен", af(sex, nex)),
                     ("аттестация", af(sex, nex)),
                     ("посещено", Some(present as f64)),
-                    ("пропущено", Some(held.saturating_sub(present) as f64)),
-                    ("занятий", Some(held as f64)),
-                    ("посещаемость", if held > 0 { Some(present as f64 * 100.0 / held as f64) } else { None }),
+                    ("пропущено", Some(s_held.saturating_sub(present) as f64)),
+                    ("занятий", Some(s_held as f64)),
+                    ("уважительных", Some(excused as f64)),
+                    ("посещаемость", if s_held > 0 { Some(present as f64 * 100.0 / s_held as f64) } else { None }),
                     ("пятерки", cnt(5.0)),
                     ("четверки", cnt(4.0)),
                     ("тройки", cnt(3.0)),
@@ -5318,8 +5431,9 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("att_present", present)
                     .with("att_late", late)
                     .with("att_excused", excused)
-                    .with("att_missed", held.saturating_sub(present))
-                    .with("att_pct", if held > 0 { Json::Num(r2(present as f64 * 100.0 / held as f64)) } else { Json::Null })
+                    .with("att_missed", s_held.saturating_sub(present))
+                    .with("att_held", s_held)
+                    .with("att_pct", if s_held > 0 { Json::Num(r2(present as f64 * 100.0 / s_held as f64)) } else { Json::Null })
                     .with("avg_own", own)
                     .with("calc", calc_o)
                     .with("violations", viol)
@@ -5347,7 +5461,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .iter()
                 .map(|l| {
                     let issued: Vec<String> = codes.iter().filter(|c| topics.as_arr().iter().any(|t| t.get("code").str_or("") == **c && t.get("issued").str_or("") == l.date)).cloned().collect();
-                    let came = students.iter().filter(|s| matches!(j.mark(g, s, &l.date).as_str(), "+" | "+-")).count();
+                    let came = students.iter().filter(|s| { let m = j.mark(g, s, &l.date); m == "+" || m == "+-" || (m == "у" && exc == "present") }).count();
                     Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came)
                 })
                 .collect(),
@@ -5369,6 +5483,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .with("has_exam", has_exam)
                 .with("lessons", lessons_json)
                 .with("lessons_held", held)
+                .with("att_excused_mode", exc)
                 .with("averages", Json::Arr(avgs.iter().map(|(n, c)| Json::obj().with("name", n.as_str()).with("codes", c.clone())).collect()))
                 .with("calcs", Json::Arr(calcs.iter().zip(&calc_err).map(|(c, e)| c.to_json().with("error", e.as_str())).collect()))
                 .with("students", rows),
