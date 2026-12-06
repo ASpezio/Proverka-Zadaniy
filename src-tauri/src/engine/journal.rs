@@ -113,7 +113,41 @@ pub fn auto_short(code: &str, title: &str) -> String {
         } else {
             ""
         };
-        return pre.to_string();
+        if !pre.is_empty() {
+            return pre.to_string();
+        }
+    }
+    // работы: «1.3. Задание 2. …» → «1.3.2», «1.4. Практическая работа …» → «1.4»
+    let lead: String = low.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let lead = lead.trim_end_matches('.').to_string();
+    let num_word = |words: &[&str]| -> Option<String> {
+        for w in words {
+            if let Some(i) = low.find(w) {
+                let rest: String = low[i + w.len()..].chars().skip_while(|c| *c == ' ' || *c == '№' || *c == '#').take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let rest = rest.trim_end_matches('.').to_string();
+                return Some(rest);
+            }
+        }
+        None
+    };
+    if !lead.is_empty() && lead.chars().any(|c| c.is_ascii_digit()) {
+        return match num_word(&["задание", "задача", "упражнение"]) {
+            Some(n) if !n.is_empty() => format!("{}.{}", lead, n),
+            _ => lead,
+        };
+    }
+    for (words, ab) in [(&["практическая работа", "практическое занятие", "практическ"][..], "ПР"), (&["лабораторная работа", "лабораторн"][..], "ЛР"), (&["контрольная работа"][..], "КР"), (&["самостоятельная работа"][..], "СР"), (&["курсовая работа", "курсовой проект"][..], "Курс."), (&["задание"][..], "Зад.")] {
+        if let Some(n) = num_word(words) {
+            return if n.is_empty() { ab.to_string() } else { format!("{}{}", ab, n) };
+        }
+    }
+    // тест без номера: «Тест по разделу "Базы данных и запросы"» → «Тест: Базы данных»
+    if is_test {
+        let q: String = src.chars().skip_while(|c| !matches!(c, '"' | '«' | '“')).skip(1).take_while(|c| !matches!(c, '"' | '»' | '”')).collect();
+        let words: Vec<&str> = q.split_whitespace().take(2).collect();
+        if !words.is_empty() {
+            return format!("Тест: {}", words.join(" ")).chars().take(24).collect();
+        }
     }
     String::new()
 }
@@ -159,7 +193,16 @@ pub struct Lesson {
 pub fn mentions_ai(text: &str) -> bool {
     let low = format!(" {} ", text.to_lowercase().replace('ё', "е"));
     let words = [" ии ", " ии,", " ии.", "(ии", " ии)", " ии!", "нейросет", "нейронн", "chatgpt", "chat gpt", "gpt", "искусственн", "сгенерир", "генерац", "deepseek", "gigachat", "гигачат", "yandexgpt", "алиса", " ai ", "claude", "gemini", "copilot", "чат-бот", "чатбот", "чат бот"];
-    words.iter().any(|w| low.contains(w))
+    words.iter().any(|w| low.contains(w)) && !denies(&low, &["сгенерир", "chatgpt", "сделано нейросет", "сделана нейросет", "написано нейросет", "написана нейросет"])
+}
+
+/// В отзыве сказано, что нарушения НЕТ («ИИ не обнаружено», «без нейросетей», «совпадений нет»), и нет явного «да» (`strong`).
+fn denies(low: &str, strong: &[&str]) -> bool {
+    let low: String = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    let no = ["не обнаруж", "не выявл", "не найден", "не замечен", "не подтверд", "нет признаков", "нет следов", "признаков нет", "следов нет", "без ии", "без нейросет", "без использования", "не списан", "не списыв", "без списыван", "совпадений нет", "нет совпадений", "не плагиат", "плагиата нет", "оригинальн"];
+    let padded = format!(" {} ", low.replace([',', '.', '!', ';', ':'], " "));
+    let sign_no = (padded.contains("признак") || padded.contains(" следов")) && padded.contains(" нет ");
+    (sign_no || no.iter().any(|w| low.contains(w))) && !strong.iter().any(|w| low.contains(w))
 }
 
 /// Отзыв говорит, что в работе не указан вариант: «Вариант?», «Какой вариант?», «вариант не указан».
@@ -183,6 +226,7 @@ pub fn mentions_copy(text: &str) -> bool {
     ]
     .iter()
     .any(|w| low.contains(w))
+        && !denies(&low, &["списал", "списала", "скопировал", "чужая работа", "чужую работу", "сдал чужую", "сдала чужую", "копия работы"])
 }
 
 /// Пометки оценки по отзыву: «ai_text» (упоминается ИИ), «copy_text» (говорится о списывании),
@@ -1252,5 +1296,28 @@ mod copy_flag_tests {
         assert!(super::mentions_copy("Скопировано из интернета"));
         assert!(!super::mentions_copy("Работа выполнена хорошо, вариант указан"));
         assert_eq!(super::comment_flags("Списал, и вариант?"), "copy_text,no_variant");
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    #[test]
+    fn negated_comments() {
+        use super::{mentions_ai, mentions_copy};
+        assert!(mentions_ai("Похоже, сгенерировано нейросетью"));
+        assert!(mentions_ai("ИИ"));
+        assert!(!mentions_ai("Проверено: ИИ не обнаружено"));
+        assert!(!mentions_ai("признаков нейросети нет, молодец"));
+        assert!(mentions_ai("сгенерировано, хотя пишет что без ИИ"));
+        assert!(mentions_copy("Списано у соседа"));
+        assert!(!mentions_copy("Плагиата нет, работа оригинальная"));
+        assert!(!mentions_copy("антиплагиат: совпадений нет"));
+        assert!(mentions_copy("списала, хотя совпадений нет в антиплагиате"));
+        use super::auto_short;
+        assert_eq!(auto_short("2.4. Задание 3. Построение диаграмм по данным опроса", ""), "2.4.3");
+        assert_eq!(auto_short("3.1. Задание. Работа с файлами и папками", ""), "3.1");
+        assert_eq!(auto_short("Практическая работа №7. Сетевые протоколы и адресация", ""), "ПР7");
+        assert_eq!(auto_short("Тест по разделу \"Базы данных и запросы\"", ""), "Тест: Базы данных");
+        assert_eq!(auto_short("Тестирование по Разделу 1. Системы", ""), "Тест Р1");
     }
 }

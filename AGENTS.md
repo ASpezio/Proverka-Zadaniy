@@ -139,6 +139,13 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.18.0 — разбор комментариев, короткие имена тем
+* `journal_opts.comment_ignore` (тексты комментариев; сравнение по `rule_norm`): в `journal_view` для такой записи пометки из текста (`ai_text`, `copy_text`, `no_variant`) снимаются и свои правила не применяются; клетка `comment_ignored`. `journal_opts.comment_seen` — просмотренные (только для UI).
+* `journal::denies` — отзыв отрицает нарушение («не обнаружено», «признаков … нет», «без нейросетей», «совпадений нет»), если нет явного «да» (`strong`); используется в `mentions_ai`/`mentions_copy`. Тест `comment_tests`.
+* API `comments_classify {comments[]}` → `{items: [{comment, as, phrase, why}]}` — `grader::ask_once` с `SYSTEM_COMMENTS` (до 80 комментариев).
+* `journal::auto_short`: нумерация «1.3. Задание 2» → «1.3.2», «Практическая работа №1» → «ПР1», ЛР/КР/СР, тест без номера → «Тест: два слова из кавычек»; в `journal_view` автоимя, совпавшее с шифром другой темы группы, не используется.
+* UI: `CM_HINTS` (регулярки → as/почему), `cmHint`, `cmCollect(j)` (комментарии с `status` ignored|rule|auto|none, `pending`), `cmPendingCount`, `openCommentReview()` (`#jComments`, вкладки, `comments_classify`, сохранение в `text_rules`/`comment_ignore`/`comment_seen`). Статистика: `tLabel(t, n)`, `tLabelsUnique(topics)` (`t._label`), чипы `.sd-cl` с многоточием.
+
 ### Версия 1.17.0 — подробная статистика, оформление HTML-отчёта
 * `stats_export` (xlsx): `fills` читаются с пустыми клетками (`Json::str_list` пустые выбрасывает — заливка съезжала влево). Не использовать `str_list` для позиционных списков.
 * UI: `debtWhy(s, t)` (долг с причиной: `viol_debt`, `rule_debt`, нет оценки при `due`), `statsDetails({topics, stud, per})` → `model.det {students, topics, lessons}`, `statsDetailHtml(det, "students"|"topics"|"lessons", multi)` — общая разметка `sd-*` для окна и HTML; в `build()` у студента `debtList`, `rank`/`rankOf`, `per.due` и `missing` — через `debtWhy`. Разделы `students_d`, `topics_d`, `lessons_d` в `JS_SECTIONS` (localStorage `jsSecsV = 2` — включить у тех, кто уже выбирал разделы); таблицы `detStud`/`detTopics`/`detLessons` в `tables()` → листы Excel и Word.

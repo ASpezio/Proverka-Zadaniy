@@ -5043,7 +5043,7 @@ function renderJournal() {
   body.innerHTML = `${filterBar}
     <div class="group-tabs">${j.groups.map((x) => `<button data-g="${esc(x.name)}" class="${x.name === S.jGroup ? "on" : ""}">${esc(x.name || "без группы")}${x.program ? ` <span class="tab-prog">${esc(x.program)}</span>` : ""} <span class="muted small">${x.students.length}</span></button>`).join("")}
       <button data-g="__new" title="Добавить группу">${ICON.plus}</button></div>
-    <div class="j-modebar"><div class="seg" id="jMode" role="tablist"><button data-m="grades" class="${S.jMode !== "att" ? "on" : ""}">Оценки</button><button data-m="att" class="${S.jMode === "att" ? "on" : ""}">Посещаемость${(g.lessons || []).length ? ` <span class="muted small">${g.lessons.length}</span>` : ""}</button></div><button class="btn ghost sm" id="jRules" title="Долг за работы с ИИ или списыванием, свои правила по комментарию («не та работа» — долг), уважительная причина в посещаемости, тесты на 0–1,9">Как считать…</button></div>
+    <div class="j-modebar"><div class="seg" id="jMode" role="tablist"><button data-m="grades" class="${S.jMode !== "att" ? "on" : ""}">Оценки</button><button data-m="att" class="${S.jMode === "att" ? "on" : ""}">Посещаемость${(g.lessons || []).length ? ` <span class="muted small">${g.lessons.length}</span>` : ""}</button></div><button class="btn ghost sm${(() => { const n = cmPendingCount(j); return n ? " cm-new" : ""; })()}" id="jComments" title="Что написано в комментариях к оценкам и как это учитывать: долг, ИИ, списывание или не учитывать">Комментарии${(() => { const n = cmPendingCount(j); return n ? ` <span class="badge-n">${n}</span>` : ""; })()}</button><button class="btn ghost sm" id="jRules" title="Долг за работы с ИИ или списыванием, свои правила по комментарию («не та работа» — долг), уважительная причина в посещаемости, тесты на 0–1,9">Как считать…</button></div>
     ${(() => { const r = (S.reminders || []).filter((x) => x.group === g.name); return r.length ? `<div class="j-remind">${r.map((x) => `<div class="ev"><span class="w medium"></span><div><b>Скоро срок ${esc(x.code)}</b> — ${x.hours_left < 24 ? `через ${Math.max(1, x.hours_left)} ч` : `через ${Math.round(x.hours_left / 24)} дн.`} (${esc(x.deadline.replace("T", " "))}): не сдали ${x.missing} из ${x.of}.</div></div>`).join("")}</div>` : ""; })()}
     ${S.jMode === "att" ? attHtml(g) : `<div class="section-actions j-actions">
       <button class="btn sm" id="jRoster">Список и варианты${g.roster.length ? ` (${g.roster.length})` : ""}</button>
@@ -5089,6 +5089,7 @@ function renderJournal() {
   $$(".group-tabs [data-g]").forEach((b) => (b.onclick = () => { if (b.dataset.g === "__new") editRoster(""); else { S.jGroup = b.dataset.g; renderJournal(); } }));
   $$("#jMode button").forEach((b) => (b.onclick = () => { S.jMode = b.dataset.m; try { localStorage.setItem("jMode", S.jMode); } catch (e) { /* нет хранилища */ } renderJournal(); }));
   $("#jRules")?.addEventListener("click", () => openJournalRules());
+  $("#jComments")?.addEventListener("click", () => openCommentReview());
   if (S.jMode === "att") { bindAttendance(g); return; }
   $("#jRoster").onclick = () => editRoster(S.jGroup);
   $("#jVariants")?.addEventListener("click", () => openVariants(S.jGroup));
@@ -6304,13 +6305,27 @@ const JS_SECTIONS = [["insights", "Выводы"], ["students_d", "Подроб�
 /** Почему у студента долг по теме (или null): не сдано после срока, ИИ/списывание или своё правило журнала. */
 function debtWhy(s, t) {
   const c = s.cells?.[t.code];
-  if (c?.viol_debt) return { code: t.code, t, why: `${violName(c.violation)} — не зачтено`, kind: "viol" };
-  if (c?.rule_debt && c.grade != null) return { code: t.code, t, why: `в комментарии «${(c.rules || []).join("», «")}»`, kind: "rule" };
+  if (c?.viol_debt) return { code: tLabel(t, 26), t, why: `${violName(c.violation)} — не зачтено`, kind: "viol" };
+  if (c?.rule_debt && c.grade != null) return { code: tLabel(t, 26), t, why: `в комментарии «${(c.rules || []).join("», «")}»`, kind: "rule" };
   if (c?.grade == null && (t.due || c?.rule_debt) && (s.g?.topics || []).some((x) => x.code === t.code)) {
     const dl = t.deadline ? `срок ${fmtDay(String(t.deadline).slice(0, 10))} прошёл` : t.issued ? `выдано ${fmtDay(t.issued)}, другие уже сдали` : "другие уже сдали";
-    return { code: t.code, t, why: c?.rule_debt ? `в комментарии «${(c.rules || []).join("», «")}»` : `не сдано: ${dl}`, kind: "missing" };
+    return { code: tLabel(t, 26), t, why: c?.rule_debt ? `в комментарии «${(c.rules || []).join("», «")}»` : `не сдано: ${dl}`, kind: "missing" };
   }
   return null;
+}
+
+/** Короткая подпись темы для графиков, чипов и шапок: своё короткое имя («ПР1.1», «Тест Р2») или шифр, не длиннее n знаков. */
+const tLabel = (t, n = 22) => clip(t?._label || t?.short || t?.code || "", n);
+/** Короткие подписи без повторов: если короткое имя совпало с шифром другой темы («ПР1»), берётся начало полного шифра. */
+function tLabelsUnique(list) {
+  const taken = new Map();
+  list.forEach((t) => { if (!t.short) taken.set(t.code, t.code); });
+  list.forEach((t) => {
+    if (!t.short) { t._label = t.code; return; }
+    const own = taken.get(t.short);
+    t._label = own && own !== t.code ? t.code : t.short;
+    taken.set(t._label, t.code);
+  });
 }
 
 /** Склонение: plural(3, "занятие", "занятия", "занятий"). */
@@ -6322,8 +6337,8 @@ function statsDetails({ topics, stud, per }) {
   const students = stud.map((x) => {
     const s = x.s;
     const mine = topics.filter((t) => (s.g?.topics || []).some((y) => y.code === t.code));
-    const grades = mine.map((t) => { const c = s.cells?.[t.code] || {}; return { code: t.code, title: t.title || "", kind: t.kind, grade: c.grade, viol: c.violation || "", debt: !!(c.viol_debt || c.rule_debt), auto: !!c.missing_two, comment: c.comment || "", due: !!t.due }; });
-    const viols = grades.filter((g) => g.viol).map((g) => ({ code: g.code, why: violName(g.viol) + (g.comment ? ` — «${clip(g.comment, 80)}»` : "") }));
+    const grades = mine.map((t) => { const c = s.cells?.[t.code] || {}; return { code: t.code, label: tLabel(t), title: t.title || "", kind: t.kind, grade: c.grade, viol: c.violation || "", debt: !!(c.viol_debt || c.rule_debt), auto: !!c.missing_two, comment: c.comment || "", due: !!t.due }; });
+    const viols = grades.filter((g) => g.viol).map((g) => ({ code: g.label, why: violName(g.viol) + (g.comment ? ` — «${clip(g.comment, 80)}»` : "") }));
     // посещаемость по проведённым занятиям группы студента
     const ls = (s.g?.lessons || []).filter((l) => l.held);
     const by = (m) => ls.filter((l) => (s.att?.[l.date] || "") === m).map((l) => fmtDay(l.date));
@@ -6371,7 +6386,7 @@ function statsDetailHtml(det, which, multi = false) {
   const list = (a, empty = "—") => (a.length ? a.map(esc).join(", ") : `<span class="sd-none">${empty}</span>`);
   if (which === "students") return `<div class="sd-grid">${det.students.map((d) => `<article class="sd-card${d.risk.length ? " risk" : ""}">
     <header><div class="sd-who"><b class="sd-name" title="${esc(d.name)}">${esc(d.name)}</b><small>${multi ? `${esc(d.group)} · ` : ""}${d.x.rank ? `${d.x.rank}-е место из ${d.x.rankOf}` : "без оценок"}${d.risk.length ? ` · <span class="sd-bad">группа риска</span>` : ""}</small></div><span class="sd-avg${d.x.avg != null ? ` g${gradeTone(d.x.avg)}` : ""}">${f(d.x.avg)}</span></header>
-    <div class="sd-chips">${d.grades.map((g) => `<span class="sd-chip ${g.grade != null ? `g${gradeTone(g.grade)}` : g.due ? "miss" : "wait"}${g.viol ? " v" : ""}${g.debt ? " d" : ""}" title="${esc(`${g.code}${g.title ? ` — ${g.title}` : ""}: ${g.grade != null ? f(g.grade) : g.due ? "не сдано — долг" : "ещё не сдано"}${g.viol ? ` · ${violName(g.viol)}` : ""}${g.debt ? " · считается долгом" : ""}${g.comment ? ` · ${g.comment}` : ""}`)}">${esc(g.code)} <b>${g.grade != null ? f(g.grade) : "—"}</b></span>`).join("")}</div>
+    <div class="sd-chips">${d.grades.map((g) => `<span class="sd-chip ${g.grade != null ? `g${gradeTone(g.grade)}` : g.due ? "miss" : "wait"}${g.viol ? " v" : ""}${g.debt ? " d" : ""}" title="${esc(`${g.code}${g.title && g.title !== g.code ? ` — ${g.title}` : ""}: ${g.grade != null ? f(g.grade) : g.due ? "не сдано — долг" : "ещё не сдано"}${g.viol ? ` · ${violName(g.viol)}` : ""}${g.debt ? " · считается долгом" : ""}${g.comment ? ` · ${g.comment}` : ""}`)}"><span class="sd-cl">${esc(g.label)}</span> <b>${g.grade != null ? f(g.grade) : "—"}</b></span>`).join("")}</div>
     <p class="sd-sum">${esc(d.summary)}</p>
     <dl class="sd-facts">
       <dt>Долги</dt><dd>${d.debts.length ? d.debts.map((x) => `<span class="sd-line"><b>${esc(x.code)}</b> — ${esc(x.why)}</span>`).join("") : `<span class="sd-none">нет</span>`}</dd>
@@ -6381,7 +6396,7 @@ function statsDetailHtml(det, which, multi = false) {
       ${d.calc.length ? `<dt>Расчётные</dt><dd>${d.calc.map(([n, v, c]) => `<span class="sd-line">${esc(n)}: <b>${v == null ? "—" : esc(String(c.digits < 0 ? Math.round(v) : (+v).toFixed(Math.max(0, Math.min(4, c.digits)))).replace(".", ","))}</b></span>`).join("")}</dd>` : ""}
     </dl></article>`).join("")}</div>`;
   if (which === "topics") return `<div class="sd-grid">${det.topics.map((d) => `<article class="sd-card">
-    <header><div class="sd-who"><b class="sd-name">${esc(d.t.code)}${d.t.title ? ` <span class="sd-title">${esc(d.t.title)}</span>` : ""}</b><small>${d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа"}${d.t.issued ? ` · выдано ${esc(fmtDay(d.t.issued))}` : ""}${d.t.deadline ? ` · срок ${esc(fmtDay(String(d.t.deadline).slice(0, 10)))}` : ""}${d.lesson ? ` · на занятии ${esc(fmtDay(d.lesson.date))}` : ""}</small></div><span class="sd-avg${d.p.avg != null ? ` g${gradeTone(d.p.avg)}` : ""}">${f(d.p.avg)}</span></header>
+    <header><div class="sd-who"><b class="sd-name" title="${esc(d.t.code)}">${esc(d.t.short ? d.t.short : d.t.code)}${d.t.short ? ` <span class="sd-title">${esc(d.t.code)}</span>` : ""}${d.t.title && d.t.title !== d.t.code ? ` <span class="sd-title">${esc(d.t.title)}</span>` : ""}</b><small>${d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа"}${d.t.issued ? ` · выдано ${esc(fmtDay(d.t.issued))}` : ""}${d.t.deadline ? ` · срок ${esc(fmtDay(String(d.t.deadline).slice(0, 10)))}` : ""}${d.lesson ? ` · на занятии ${esc(fmtDay(d.lesson.date))}` : ""}</small></div><span class="sd-avg${d.p.avg != null ? ` g${gradeTone(d.p.avg)}` : ""}">${f(d.p.avg)}</span></header>
     <p class="sd-sum">${esc(d.summary)}</p>
     <dl class="sd-facts">${[5, 4, 3, 2].map((k) => d.byG[k].length ? `<dt><span class="sd-dot g${k}"></span>«${k}» — ${d.byG[k].length}</dt><dd>${list(d.byG[k])}</dd>` : "").join("")}
       ${d.debtors.length ? `<dt>Долг</dt><dd>${d.debtors.map((x) => `<span class="sd-line">${esc(x)}</span>`).join("")}</dd>` : ""}
@@ -6435,6 +6450,7 @@ async function openJournalStats() {
     const topics = [];
     groups.forEach((g) => (g.topics || []).filter(ofKind).forEach((t) => { if (!topics.find((x) => x.code === t.code)) topics.push(t); }));
     topics.sort((a, b) => String(a.issued || "9999").localeCompare(String(b.issued || "9999")) || a.code.localeCompare(b.code, "ru", { numeric: true }));
+    groups.forEach((g) => tLabelsUnique(g.topics || []));
     const students = groups.flatMap((g) => g.students.map((s) => ({ ...s, group: g.name, g })));
     const val = (s, code) => s.cells?.[code]?.grade;
     const hasT = (s, code) => (s.g.topics || []).some((x) => x.code === code);
@@ -6561,12 +6577,12 @@ async function openJournalStats() {
       const pts = stud.filter((x) => x.att != null && x.avg != null).map((x) => ({ x: x.att, y: x.avg, label: x.s.name, color: ST_COL[gradeTone(x.avg)] }));
       if (pts.length >= 3) add("att_vs_grade", svgScatter(pts, { xmax: 100, xunit: " %", ymin: 2, ymax: 5, ref: 3, xlabel: "посещаемость", ylabel: "средний балл" }));
     }
-    add("topics", svgLines(per.map((p) => p.t.code), [
+    add("topics", svgLines(per.map((p) => tLabel(p.t, 16)), [
       { name: "средний балл", color: "#5b6ee1", values: per.map((p) => p.avg), axis: "grade" },
       { name: "качество, %", color: "#2f9e44", values: per.map((p) => p.quality), axis: "pct", dash: true },
       { name: "успеваемость, %", color: "#f59f00", values: per.map((p) => p.pass), axis: "pct", dash: true },
     ], { w: wide, h: 300 }));
-    add("stacks", svgStacks(per.map((p) => ({ label: p.t.code, parts: [[p.d[5], ST_COL[5], "«5»"], [p.d[4], ST_COL[4], "«4»"], [p.d[3], ST_COL[3], "«3»"], [p.d[2], ST_COL[2], "«2»"], [p.of - p.n, ST_COL[0], "нет оценки"]] })), { legend: [[ST_COL[5], "5"], [ST_COL[4], "4"], [ST_COL[3], "3"], [ST_COL[2], "2"], [ST_COL[0], "нет"]] }));
+    add("stacks", svgStacks(per.map((p) => ({ label: tLabel(p.t, 40), parts: [[p.d[5], ST_COL[5], "«5»"], [p.d[4], ST_COL[4], "«4»"], [p.d[3], ST_COL[3], "«3»"], [p.d[2], ST_COL[2], "«2»"], [p.of - p.n, ST_COL[0], "нет оценки"]] })), { legend: [[ST_COL[5], "5"], [ST_COL[4], "4"], [ST_COL[3], "3"], [ST_COL[2], "2"], [ST_COL[0], "нет"]] }));
     if (byMonth.length) add("months", svgLines(byMonth.map((x) => x.label), [
       ...(st.kind !== "test" ? [{ name: "работы", color: KIND_COL.work, values: byMonth.map((x) => x.w) }] : []),
       ...(st.kind !== "work" ? [{ name: "тесты", color: KIND_COL.test, values: byMonth.map((x) => x.t) }] : []),
@@ -6580,9 +6596,9 @@ async function openJournalStats() {
     charts.push({ id: "students", title: `Студенты — ${metricName}`, desc: JS_CHARTS.find((x) => x[0] === "students")[2], note: "", svg: svgHBars(sorted.map((x) => { const v = metricOf(x); return { label: lbl(x), value: v, color: isCount ? (v ? ST_COL[2] : ST_COL[5]) : st.metric === "sou" ? "#5b6ee1" : v != null ? ST_COL[gradeTone(v)] : ST_COL[0], note: st.metric === "avg" && x.debts ? `долгов ${x.debts}` : "" }; }), { max: isCount ? undefined : st.metric === "sou" ? 100 : 5, ref: isCount || st.metric === "sou" ? undefined : 3, fmt: st.metric === "sou" ? (v) => `${Math.round(v)} %` : isCount ? (v) => String(Math.round(v)) : undefined }) });
     if (st.kind === "all" && totW.n && totT.n) add("students_kinds", svgHMulti([...stud].sort((a, b) => (b.avg ?? -1) - (a.avg ?? -1)).map((x) => ({ label: lbl(x), values: [x.avgW, x.avgT, x.avg] })), [{ name: "работы", color: KIND_COL.work }, { name: "тесты", color: KIND_COL.test }, { name: "общий", color: KIND_COL.all }], { max: 5, ref: 3 }));
     const dueP = per.filter((p) => p.t.due);
-    if (dueP.length) add("debts", svgBars(dueP.map((p) => ({ label: p.t.code, value: p.due, color: p.due ? ST_COL[2] : ST_COL[5], sub: `из ${p.of}` })), { fmt: (v) => String(Math.round(v)), w: Math.max(640, dueP.length * 70), h: 240 }), missing ? `Всего долгов: ${missing}.` : "Долгов нет.");
+    if (dueP.length) add("debts", svgBars(dueP.map((p) => ({ label: tLabel(p.t, 16), value: p.due, color: p.due ? ST_COL[2] : ST_COL[5], sub: `из ${p.of}` })), { fmt: (v) => String(Math.round(v)), w: Math.max(640, dueP.length * 70), h: 240 }), missing ? `Всего долгов: ${missing}.` : "Долгов нет.");
     if (per.some((p) => p.viol)) {
-      add("viol", svgGroupBars(per.map((p) => p.t.code), [{ name: "ИИ", color: "#7a3cf0", values: per.map((p) => p.ai) }, { name: "списывание", color: "#e03131", values: per.map((p) => p.copy) }], { fmt: (v) => String(Math.round(v)), w: wide, h: 240 }));
+      add("viol", svgGroupBars(per.map((p) => tLabel(p.t, 16)), [{ name: "ИИ", color: "#7a3cf0", values: per.map((p) => p.ai) }, { name: "списывание", color: "#e03131", values: per.map((p) => p.copy) }], { fmt: (v) => String(Math.round(v)), w: wide, h: 240 }));
       const vs = stud.filter((x) => x.viol).sort((a, b) => b.viol - a.viol);
       add("viol_students", svgStacks(vs.map((x) => ({ label: x.s.name, parts: [[x.ai, "#7a3cf0", "ИИ"], [x.copy, "#e03131", "списывание"]] })), { legend: [["#7a3cf0", "ИИ"], ["#e03131", "списывание"]] }));
     }
@@ -6599,8 +6615,8 @@ async function openJournalStats() {
     const two = (x, t) => { const v = x.s.cells?.[t.code]?.grade; if (v != null) return [v, false]; const has = (x.s.g.topics || []).some((y) => y.code === t.code); return has && t.due && !t.no_two ? [2, true] : [null, false]; };
     const avg2 = (x) => { const v = topics.map((t) => two(x, t)[0]).filter((q) => q != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
     const noTwo = topics.filter((t) => t.no_two);
-    const heat2 = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}${t.no_two ? " — без «2» за несдачу" : ""}">${esc(t.code)}${t.no_two ? " ◦" : ""}</th>`).join("")}<th>Средний</th><th>Было</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const [v, auto] = two(x, t); return `<td class="${v != null ? `h${gradeTone(v)}` : ""} ${auto ? "h-auto" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v == null ? (t.no_two ? "не сдано, «2» не ставится" : "нет") : auto ? "не сдано — «2»" : v}`)}">${v != null ? String(v).replace(".", ",") : ""}</td>`; }).join("")}<td><b>${fmtNum(avg2(x))}</b></td><td class="muted">${fmtNum(x.avg)}</td></tr>`).join("")}</tbody></table></div>`;
-    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.title || "")}">${esc(t.code)}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
+    const heat2 = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.code)}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}${t.no_two ? " — без «2» за несдачу" : ""}">${esc(tLabel(t, 18))}${t.no_two ? " ◦" : ""}</th>`).join("")}<th>Средний</th><th>Было</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const [v, auto] = two(x, t); return `<td class="${v != null ? `h${gradeTone(v)}` : ""} ${auto ? "h-auto" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v == null ? (t.no_two ? "не сдано, «2» не ставится" : "нет") : auto ? "не сдано — «2»" : v}`)}">${v != null ? String(v).replace(".", ",") : ""}</td>`; }).join("")}<td><b>${fmtNum(avg2(x))}</b></td><td class="muted">${fmtNum(x.avg)}</td></tr>`).join("")}</tbody></table></div>`;
+    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.code)}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}">${esc(tLabel(t, 18))}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && t.due ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
     const ins = insights();
     const vAll = stud.reduce((a, x) => a + x.viol, 0);
     $("#jsBody", m).innerHTML = `
@@ -6674,10 +6690,10 @@ async function openJournalStats() {
       risk: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Долги", "ИИ", "Списано", "Почему в списке"], rows: risk.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), x.debts, x.ai, x.copy, riskWhy(x)].map(String)) },
       heat2: (() => {
         const two = (x, t) => { const v = x.s.cells?.[t.code]?.grade; if (v != null) return v; const has = (x.s.g.topics || []).some((y) => y.code === t.code); return has && t.due && !t.no_two ? 2 : null; };
-        return { heads: ["Студент", ...topics.map((t) => t.code + (t.no_two ? " (без «2»)" : "")), "Средний"], rows: stud.map((x) => { const vs = topics.map((t) => two(x, t)); const g = vs.filter((v) => v != null); return [x.s.name, ...vs.map((v) => (v == null ? "" : String(v).replace(".", ","))), g.length ? f(g.reduce((a, b) => a + b, 0) / g.length) : ""]; }) };
+        return { heads: ["Студент", ...topics.map((t) => tLabel(t, 24) + (t.no_two ? " (без «2»)" : "")), "Средний"], rows: stud.map((x) => { const vs = topics.map((t) => two(x, t)); const g = vs.filter((v) => v != null); return [x.s.name, ...vs.map((v) => (v == null ? "" : String(v).replace(".", ","))), g.length ? f(g.reduce((a, b) => a + b, 0) / g.length) : ""]; }) };
       })(),
-      heat: { heads: ["Студент", ...topics.map((t) => t.code), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
-      detStud: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Место", "Сдано", "Оценки по темам", "Долги — почему", "Нарушения", ...(model.det.students.some((d) => d.att) ? ["Посещаемость", "Не был", "Уважительная", "Опоздал"] : []), "Группа риска — почему", "Итого"], rows: model.det.students.map((d) => [d.name, ...(g2 ? [d.group] : []), f(d.x.avg), d.x.rank ? `${d.x.rank} из ${d.x.rankOf}` : "", `${d.grades.filter((g) => g.grade != null).length} из ${d.grades.length}`, d.grades.map((g) => `${g.code}: ${g.grade != null ? f(g.grade) : "—"}${g.viol ? "*" : ""}`).join("; "), d.debts.map((x) => `${x.code} — ${x.why}`).join("\n"), d.viols.map((x) => `${x.code} — ${x.why}`).join("\n"), ...(model.det.students.some((q) => q.att) ? (d.att ? [`${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}`, d.att.absent.join(", "), d.att.excused.join(", "), d.att.late.join(", ")] : ["", "", "", ""]) : []), d.risk.join("; "), d.summary].map(String)) },
+      heat: { heads: ["Студент", ...topics.map((t) => tLabel(t, 24)), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
+      detStud: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Место", "Сдано", "Оценки по темам", "Долги — почему", "Нарушения", ...(model.det.students.some((d) => d.att) ? ["Посещаемость", "Не был", "Уважительная", "Опоздал"] : []), "Группа риска — почему", "Итого"], rows: model.det.students.map((d) => [d.name, ...(g2 ? [d.group] : []), f(d.x.avg), d.x.rank ? `${d.x.rank} из ${d.x.rankOf}` : "", `${d.grades.filter((g) => g.grade != null).length} из ${d.grades.length}`, d.grades.map((g) => `${g.label}: ${g.grade != null ? f(g.grade) : "—"}${g.viol ? "*" : ""}`).join("; "), d.debts.map((x) => `${x.code} — ${x.why}`).join("\n"), d.viols.map((x) => `${x.code} — ${x.why}`).join("\n"), ...(model.det.students.some((q) => q.att) ? (d.att ? [`${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}`, d.att.absent.join(", "), d.att.excused.join(", "), d.att.late.join(", ")] : ["", "", "", ""]) : []), d.risk.join("; "), d.summary].map(String)) },
       detTopics: { heads: ["Тема", "Вид", "Выдано", "Срок", "Средний", "Сдали", "«5»", "«4»", "«3»", "«2»", "Долг — почему", "Ещё не сдали", "Нарушения"], rows: model.det.topics.map((d) => [d.t.code + (d.t.title ? ` — ${d.t.title}` : ""), d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа", fmtDay(d.t.issued), d.t.deadline ? fmtDay(String(d.t.deadline).slice(0, 10)) : "", f(d.p.avg), `${d.p.n} из ${d.p.of}`, d.byG[5].join(", "), d.byG[4].join(", "), d.byG[3].join(", "), d.byG[2].join(", "), d.debtors.join("\n"), d.waiting.join(", "), d.viol.join("\n")].map(String)) },
       detLessons: model.det.lessons.length ? { heads: ["Занятие", "Пометка", "Было", "Не было", "Уважительная", "Опоздали", "Выдано"], rows: model.det.lessons.map((d) => [fmtDay(d.l.date), d.l.note || "", `${d.present} из ${d.of}`, d.absent.join(", "), d.excused.join(", "), d.late.join(", "), (d.l.topics || []).join(", ")]) } : null,
       groups: byGroup.length > 1 && g2 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Работы", "Тесты", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.w), f(x.tst), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
@@ -6727,7 +6743,7 @@ async function openJournalStats() {
         { type: "heading", text: "По темам" }, ...img("topics"), ...img("stacks"), ...img("months"), ...img("debts"), ...img("viol"), ...(secs.has("topics_t") ? [{ type: "table", ...t.topics }] : []), { type: "break" },
         { type: "heading", text: "По студентам" }, ...img("students"), ...img("students_kinds"), ...img("viol_students"), ...(secs.has("students_t") ? [{ type: "table", ...t.students }] : []),
         ...(model.heldLs.length && (show.has("att_lessons") || show.has("att_students") || show.has("att_vs_grade")) ? [{ type: "heading", text: "Посещаемость" }, ...img("att_lessons"), ...img("att_students"), ...img("att_vs_grade")] : []),
-        ...(secs.has("students_d") ? [{ type: "break" }, { type: "heading", text: "Подробно по студентам" }, ...model.det.students.flatMap((d) => [{ type: "bold", text: `${d.name}${model.groups.length > 1 ? ` (${d.group})` : ""} — средний ${fmtNum(d.x.avg)}${d.x.rank ? `, ${d.x.rank}-е место из ${d.x.rankOf}` : ""}` }, { type: "para", text: d.summary }, { type: "para", text: `Оценки: ${d.grades.map((g) => `${g.code} ${g.grade != null ? fmtNum(g.grade) : "—"}${g.viol ? "*" : ""}`).join(", ") || "нет"}` }, ...(d.risk.length ? [{ type: "para", text: `Группа риска: ${d.risk.join("; ")}.` }] : [])])] : []),
+        ...(secs.has("students_d") ? [{ type: "break" }, { type: "heading", text: "Подробно по студентам" }, ...model.det.students.flatMap((d) => [{ type: "bold", text: `${d.name}${model.groups.length > 1 ? ` (${d.group})` : ""} — средний ${fmtNum(d.x.avg)}${d.x.rank ? `, ${d.x.rank}-е место из ${d.x.rankOf}` : ""}` }, { type: "para", text: d.summary }, { type: "para", text: `Оценки: ${d.grades.map((g) => `${g.label} ${g.grade != null ? fmtNum(g.grade) : "—"}${g.viol ? "*" : ""}`).join(", ") || "нет"}` }, ...(d.risk.length ? [{ type: "para", text: `Группа риска: ${d.risk.join("; ")}.` }] : [])])] : []),
         ...(secs.has("topics_d") ? [{ type: "break" }, { type: "heading", text: "Подробно по темам" }, { type: "table", ...t.detTopics }] : []),
         ...(secs.has("lessons_d") && t.detLessons ? [{ type: "heading", text: "Посещаемость по занятиям" }, { type: "table", ...t.detLessons }] : []),
         ...(secs.has("risk") ? [{ type: "heading", text: "Группа риска" }, ...(t.risk.rows.length ? [{ type: "table", ...t.risk }] : [{ type: "para", text: "Никого." }])] : []),
@@ -6913,7 +6929,7 @@ td.g5{background:var(--h5);color:var(--h5t)}td.g4{background:var(--h4);color:var
 .sd-avg{flex:none;font:700 1.5em/1 var(--fh);padding:6px 10px;border-radius:10px;background:var(--th);min-width:58px;text-align:center}
 .sd-avg.g5{background:var(--h5);color:var(--h5t)}.sd-avg.g4{background:var(--h4);color:var(--h4t)}.sd-avg.g3{background:var(--h3);color:var(--h3t)}.sd-avg.g2{background:var(--h2);color:var(--h2t)}
 .sd-chips{display:flex;flex-wrap:wrap;gap:5px;margin:12px 0 8px}
-.sd-chip{font-size:.78em;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--ink2);white-space:nowrap}.sd-chip b{color:var(--ink)}
+.sd-chip{font-size:.78em;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--ink2);white-space:nowrap;max-width:100%;display:inline-flex;gap:4px;align-items:baseline;min-width:0}.sd-chip .sd-cl{overflow:hidden;text-overflow:ellipsis;min-width:0}.sd-chip b{color:var(--ink);flex:none}.sd-card>*{min-width:0;max-width:100%}
 .sd-chip.g5{background:var(--h5);border-color:transparent}.sd-chip.g5 b{color:var(--h5t)}.sd-chip.g4{background:var(--h4);border-color:transparent}.sd-chip.g4 b{color:var(--h4t)}.sd-chip.g3{background:var(--h3);border-color:transparent}.sd-chip.g3 b{color:var(--h3t)}.sd-chip.g2{background:var(--h2);border-color:transparent}.sd-chip.g2 b{color:var(--h2t)}
 .sd-chip.miss{border-style:dashed;border-color:#e03131}.sd-chip.wait{opacity:.6;border-style:dotted}.sd-chip.v{box-shadow:0 0 0 2px #7a3cf0}.sd-chip.d::after{content:" долг";font-size:.85em;color:#c2410c;font-weight:600}
 .sd-sum{margin:6px 0 10px;font-size:.92em}
@@ -7510,6 +7526,137 @@ async function importJournalXlsx() {
 }
 
 /** Календарь семестров: когда начинается и заканчивается каждый семестр (общий или для групп). */
+/** Подсказки к комментариям: [регулярка, что предложить, почему]. Первое совпадение — главное. */
+const CM_HINTS = [
+  [/(нет|без)\s+(следов\s+|признаков\s+)?(ии|нейросет\S*|списыван\S*|плагиат\S*)|(ии|нейросет\S*|списыван\S*|плагиат\S*)\s+не\s+(обнаруж|найден|выявл|замечен)\S*|не\s+(обнаруж|выявл)\S*\s+(ии|нейросет\S*|списыван\S*)|сам(а|остоятельно)?\s+(сделал|выполнил)\S*/, "none", "сказано, что ИИ или списывания нет — встроенную пометку лучше снять"],
+  [/не\s*(т(а|у|ой|ого)|сво(й|ю|его))\s+(работ\S*|вариант\S*|задани\S*)|чуж(ой|ого)\s+вариант\S*|не\s+по\s+(заданию|варианту|теме)|другой\s+вариант|не\s+то\s+задани\S*/, "debt_drop", "сдана не та работа или не тот вариант"],
+  [/пуст(ой|ая|ое)\s+(файл|работ\S*|документ)|файл\s+не\s+открыва\S*|не\s+открыва\S*\s+файл|нет\s+файла|не\s+прикрепл\S*|битый\s+файл|файл\s+поврежд\S*/, "debt_drop", "файла нет или он не открывается"],
+  [/не\s*засчита\S*|не\s*зачт\S*|не\s*принят\S*|отклонен\S*|переделать|переделайте|переделай|пересда\S*|сдать\s+заново|на\s+переделку/, "debt_drop", "работа не засчитана — её нужно сдать заново"],
+  [/доработ\S*|доделат\S*|доделайте|исправ(ить|ьте|ь)|дослать|досда\S*|не\s+до\s*конца|не\s*полностью|не\s+все\s+задани\S*|нет\s+(вывод\S*|отчет\S*|скриншот\S*)\s*[,.!]?\s*(доработ|исправ|досда)/, "debt", "работу надо доделать — оценка остаётся, но это долг"],
+  [/не\s*самостоят\S*|несамостоят\S*|не\s+сам(а|и)?(?=\s|$|[,.!?)])|с\s+чужой\s+помощ\S*|под\s+диктовк\S*/, "mixed", "сделано не самостоятельно"],
+  [/сгенерир\S*|нейросет\S*|chat\s*gpt|\bgpt\b|(^|\s)ии(\s|$|[,.!?)])|искусственн\S*\s+интеллект\S*|deepseek|гигачат|gigachat/, "ai", "работа сделана нейросетью"],
+  [/списа\S*|списыв\S*|плагиат\S*|скопиров\S*|копия\s+работы|одинаков\S*\s+работ\S*|чуж(ая|ую)\s+работ\S*|как\s+у\s+\S+/, "plagiarism", "работа списана"],
+];
+const CM_AS = [["", "оставить как есть"], ["ignore", "не учитывать вообще"], ["debt", "долг (оценка остаётся)"], ["debt_drop", "долг вместо оценки"], ["ai", "ИИ"], ["plagiarism", "списывание"], ["mixed", "ИИ или списывание"]];
+const cmNorm = (t) => String(t || "").toLowerCase().replace(/ё/g, "е").split(/\s+/).filter(Boolean).join(" ");
+/** Подсказка по тексту: {as, phrase, why} или null. */
+function cmHint(text) {
+  const n = cmNorm(text);
+  for (const [re, as, why] of CM_HINTS) { const m = n.match(re); if (m) return { as, phrase: as === "none" ? "" : m[0].trim().replace(/[,.!?):;]+$/, ""), why }; }
+  return null;
+}
+
+/** Все комментарии журнала одним списком: текст, сколько раз, у кого, что с ним сейчас и что предлагается. */
+function cmCollect(j) {
+  const o = settings().journal_opts || {};
+  const seen = new Set((o.comment_seen || []).map(cmNorm)), ign = new Set((o.comment_ignore || []).map(cmNorm));
+  const map = new Map();
+  for (const g of j.groups || []) for (const s of g.students || []) for (const [code, c] of Object.entries(s.cells || {})) {
+    if (!c?.comment || !String(c.comment).trim()) continue;
+    const k = cmNorm(c.comment);
+    if (!map.has(k)) map.set(k, { key: k, text: String(c.comment).trim(), uses: [], rules: new Set(), auto: new Set() });
+    const it = map.get(k);
+    it.uses.push({ group: g.name, student: s.name, code, grade: c.grade });
+    (c.rules || []).forEach((r) => it.rules.add(r));
+    String(c.flag || "").split(",").forEach((f) => { if (f === "ai_text") it.auto.add("ИИ"); if (f === "copy_text") it.auto.add("списывание"); if (f === "no_variant") it.auto.add("нет варианта"); });
+  }
+  const rules = o.text_rules || [];
+  const asName = (a) => (CM_AS.find((x) => x[0] === a) || ["", a])[1];
+  return [...map.values()].map((it) => {
+    const ignored = ign.has(it.key);
+    const ruled = [...it.rules].map((r) => { const x = rules.find((y) => cmNorm(y.text) === cmNorm(r)); return x ? `«${r}» → ${asName(x.as)}` : `«${r}»`; });
+    const status = ignored ? "ignored" : ruled.length ? "rule" : it.auto.size ? "auto" : "none";
+    const hint = cmHint(it.text);
+    // «требует решения»: есть подсказка, которая что-то меняет, и комментарий ещё не разбирали
+    const pending = !ignored && !seen.has(it.key) && !!hint && (status === "none" ? hint.as !== "none" : status === "auto" ? hint.as === "none" : false);
+    return { ...it, status, ruled, hint, pending, seen: seen.has(it.key) };
+  }).sort((a, b) => (b.pending - a.pending) || (b.uses.length - a.uses.length) || a.text.localeCompare(b.text, "ru"));
+}
+
+/** Сколько комментариев ждут решения (для пометки на кнопке). */
+function cmPendingCount(j) { try { return cmCollect(j).filter((x) => x.pending).length; } catch (e) { return 0; } }
+
+/** «Комментарии»: что написано в отзывах к оценкам и как это учитывать — с подсказками и разбором нейросетью. */
+async function openCommentReview() {
+  let j;
+  try { j = await api("journal", {}); } catch (e) { toast(String(e), "err"); return; }
+  let items = cmCollect(j);
+  if (!items.length) { toast("В журнале нет комментариев к оценкам"); return; }
+  let view = items.some((x) => x.pending) ? "pending" : "all";
+  const choice = new Map(); // key → {as, phrase}
+  items.forEach((x) => { if (x.pending) choice.set(x.key, { as: x.hint.as === "none" ? "ignore" : x.hint.as, phrase: x.hint.phrase || x.text }); });
+  const md = simpleModal("Комментарии к оценкам", `
+    <p class="small muted" style="margin-top:0">Все отзывы и комментарии из журнала: ваши, из Moodle, из проверки. Приложение подсказывает, что они могут значить; решение — за вами. «Долг», «ИИ», «списывание» сохраняются правилом по ключевым словам — оно сработает и на новых комментариях с этими словами. «Не учитывать вообще» снимает и встроенные пометки (например, «ИИ не обнаружено» больше не будет считаться нарушением).</p>
+    <div class="cm-bar"><div class="seg" id="cmView"><button data-v="pending">Требуют решения <span class="muted" id="cmNP"></span></button><button data-v="all">Все <span class="muted">${items.length}</span></button><button data-v="used">Уже учитываются</button><button data-v="ignored">Не учитываются</button></div>
+      <input class="input sm" id="cmFind" placeholder="Найти в тексте или по ФИО…"><button class="btn sm" id="cmAi" title="Нейросеть прочитает комментарии без подсказки и предложит, что они значат">Спросить нейросеть</button></div>
+    <div id="cmList" class="cm-list"></div>`,
+    { width: 1040, foot: `<button class="btn sm ghost" id="cmTake" title="Для всех комментариев с подсказкой выбрать то, что предложено">Принять все подсказки</button><span style="flex:1"></span><span class="small muted" id="cmCnt"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="cmSave">Сохранить</button>` });
+  const stName = { ignored: "не учитывается", rule: "по вашему правилу", auto: "учитывается автоматически", none: "на учёт не влияет" };
+  const draw = () => {
+    const q = cmNorm($("#cmFind", md.el).value);
+    const list = items.filter((x) => (view === "pending" ? x.pending : view === "used" ? x.status === "rule" || x.status === "auto" : view === "ignored" ? x.status === "ignored" : true) && (!q || x.key.includes(q) || x.uses.some((u) => cmNorm(u.student).includes(q))));
+    $("#cmNP", md.el).textContent = items.filter((x) => x.pending).length;
+    $$("#cmView button", md.el).forEach((b) => b.classList.toggle("on", b.dataset.v === view));
+    $("#cmList", md.el).innerHTML = list.length ? list.slice(0, 400).map((x) => { const ch = choice.get(x.key) || { as: "", phrase: x.hint?.phrase || x.text }; const i = items.indexOf(x); return `<div class="cm-row${x.pending ? " pend" : ""}">
+      <div class="cm-text"><q>${esc(x.text)}</q>
+        <div class="small muted" title="${esc(x.uses.map((u) => `${u.student} — ${u.code}${u.grade != null ? `: ${fmtNum(u.grade)}` : ""} (${u.group})`).join("\n"))}">${x.uses.length > 1 ? `${x.uses.length} раз: ` : ""}${esc(x.uses.slice(0, 3).map((u) => `${u.student}, ${u.code}`).join("; "))}${x.uses.length > 3 ? "…" : ""}</div>
+        <div class="cm-st"><span class="chip ${x.status === "none" ? "" : x.status === "ignored" ? "" : "warn"}">${stName[x.status]}${x.status === "auto" ? `: ${esc([...x.auto].join(", "))}` : x.status === "rule" ? `: ${esc(x.ruled.join(", "))}` : ""}</span>${x.hint && (x.pending || view !== "pending") ? `<span class="cm-hint">${x.ai ? "нейросеть" : "подсказка"}: ${esc(x.hint.why)}</span>` : ""}</div></div>
+      <div class="cm-act"><select class="select input sm" data-ca="${i}">${CM_AS.map(([v, t]) => `<option value="${v}" ${ch.as === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+        <input class="input sm" data-cp="${i}" value="${esc(ch.phrase)}" title="Ключевые слова правила: оно сработает на всех комментариях, где они есть" placeholder="ключевые слова" ${["", "ignore"].includes(ch.as) ? "hidden" : ""}></div></div>`; }).join("") : `<p class="muted small">${view === "pending" ? "Всё разобрано — комментариев, которые требуют решения, нет." : "Ничего не найдено."}</p>`;
+    $$("[data-ca]", md.el).forEach((sel) => (sel.onchange = () => { const x = items[+sel.dataset.ca]; const ph = $(`[data-cp="${sel.dataset.ca}"]`, md.el); choice.set(x.key, { as: sel.value, phrase: ph.value }); ph.hidden = ["", "ignore"].includes(sel.value); cnt(); }));
+    $$("[data-cp]", md.el).forEach((inp) => (inp.oninput = () => { const x = items[+inp.dataset.cp]; const c = choice.get(x.key) || { as: "" }; choice.set(x.key, { ...c, phrase: inp.value }); }));
+    cnt();
+  };
+  const cnt = () => { const n = [...choice.values()].filter((c) => c.as).length; $("#cmCnt", md.el).textContent = n ? `решений: ${n}` : ""; };
+  $$("#cmView button", md.el).forEach((b) => (b.onclick = () => { view = b.dataset.v; draw(); }));
+  $("#cmFind", md.el).oninput = draw;
+  $("#cmTake", md.el).onclick = () => { items.forEach((x) => { if (x.hint && x.status !== "ignored" && (x.status === "none" ? x.hint.as !== "none" : x.status === "auto" && x.hint.as === "none")) choice.set(x.key, { as: x.hint.as === "none" ? "ignore" : x.hint.as, phrase: x.hint.phrase || x.text }); }); draw(); };
+  $("#cmAi", md.el).onclick = async () => {
+    const todo = items.filter((x) => x.status === "none" && !x.hint).slice(0, 80);
+    if (!todo.length) { toast("Все комментарии уже с подсказками"); return; }
+    const b = $("#cmAi", md.el); b.disabled = true; b.textContent = `Нейросеть читает ${todo.length}…`;
+    try {
+      const r = await api("comments_classify", { comments: todo.map((x) => x.text) });
+      let n = 0;
+      for (const it of r.items || []) {
+        const x = todo.find((y) => y.text === it.comment);
+        if (!x || it.as === "none") continue;
+        // ключевые слова — только если они есть в самом комментарии, иначе правило по всему тексту
+        const ph = it.phrase && cmNorm(x.text).includes(cmNorm(it.phrase)) ? it.phrase : x.text;
+        x.hint = { as: it.as, phrase: ph, why: it.why || "так решила нейросеть" }; x.ai = true; x.pending = true; n++;
+        choice.set(x.key, { as: it.as, phrase: ph });
+      }
+      toast(n ? `Нейросеть предложила решения для ${n} комментариев — проверьте их` : "Нейросеть не нашла в них ничего, что влияет на учёт", "ok");
+      if (n) view = "pending";
+      draw();
+    } catch (e) { toast(String(e), "err"); } finally { b.disabled = false; b.textContent = "Спросить нейросеть"; }
+  };
+  $("[data-close2]", md.el).onclick = md.close;
+  $("#cmSave", md.el).onclick = async () => {
+    const o = settings().journal_opts || {};
+    const rules = [...(o.text_rules || [])], ignore = [...(o.comment_ignore || [])], seenL = [...(o.comment_seen || [])];
+    let nr = 0, ni = 0;
+    for (const x of items) {
+      const c = choice.get(x.key);
+      if (x.pending || c) if (!seenL.map(cmNorm).includes(x.key)) seenL.push(x.text);
+      if (!c || !c.as) continue;
+      if (c.as === "ignore") { if (!ignore.map(cmNorm).includes(x.key)) { ignore.push(x.text); ni++; } continue; }
+      const ph = (c.phrase || x.text).trim();
+      const i = rules.findIndex((r) => cmNorm(r.text) === cmNorm(ph));
+      if (i >= 0) rules[i] = { text: rules[i].text, as: c.as }; else rules.push({ text: ph, as: c.as });
+      nr++;
+      // правило важнее «не учитывать», если раньше комментарий был скрыт
+      const k = ignore.findIndex((t) => cmNorm(t) === x.key); if (k >= 0) ignore.splice(k, 1);
+    }
+    await saveSettings({ journal_opts: { ...o, text_rules: rules, comment_ignore: ignore, comment_seen: seenL.slice(-3000) } });
+    md.close();
+    await loadJournal();
+    if (S.view === "journal") renderJournal();
+    toast(nr || ni ? `Сохранено: правил ${nr}, не учитывать — ${ni}. Журнал пересчитан` : "Комментарии отмечены как просмотренные", "ok");
+  };
+  draw();
+}
+
 /** Пояснение в легенде журнала: какие нарушения считаются долгом. */
 function vdLegend() {
   const o = settings().journal_opts || {};
@@ -7531,7 +7678,7 @@ function openJournalRules() {
       <div class="field"><span><b>Свои правила по комментарию</b></span>
         <small class="muted">Если в комментарии к оценке (ваш, из Moodle или из проверки) есть эти слова — оценка считается так, как выбрано. Регистр и «ё» не важны.</small>
         <div id="jrTr" class="jr-rules"></div>
-        <div><button class="btn sm" id="jrTrAdd" type="button">+ Правило</button></div></div>
+        <div class="section-actions" style="margin:0"><button class="btn sm" id="jrTrAdd" type="button">+ Правило</button><button class="btn sm ghost" id="jrCm" type="button" title="Все комментарии журнала с подсказками, что они значат">Разобрать комментарии журнала…</button></div></div>
       <label class="switch"><input type="checkbox" id="jrMin2" ${o.tests_min2 ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Тесты на 0–1,9 считать «2»</b><small>Исходная оценка Moodle остаётся в подсказке клетки.</small></span></label>
     </div>`, { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="jrSave">Сохранить</button>` });
   const TR_AS = [["debt", "долг (оценка остаётся)"], ["debt_drop", "долг вместо оценки"], ["ai", "ИИ"], ["plagiarism", "списывание"], ["mixed", "ИИ или списывание"]];
@@ -7543,6 +7690,7 @@ function openJournalRules() {
     $$("[data-trd]", md.el).forEach((x) => (x.onclick = () => { rules.splice(+x.dataset.trd, 1); drawTr(); }));
   };
   drawTr();
+  $("#jrCm", md.el).onclick = () => { md.close(); openCommentReview(); };
   $("#jrTrAdd", md.el).onclick = () => { rules.push({ text: "", as: "debt" }); drawTr(); $(`[data-trt="${rules.length - 1}"]`, md.el)?.focus(); };
   const vdUi = () => { $("#jrVdgF", md.el).style.display = $("#jrVd", md.el).value === "off" ? "none" : ""; };
   $("#jrVd", md.el).onchange = vdUi; vdUi();
