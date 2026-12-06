@@ -330,6 +330,29 @@ pub struct Journal {
     pub lessons: BTreeMap<String, Vec<Lesson>>,
     /// группа → ФИО → дата → отметка («+», «+-», «н», «у»)
     pub attend: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+    /// календарь семестров: название, начало, конец (включительно), для каких групп (пусто — для всех)
+    pub sem_periods: Vec<SemPeriod>,
+}
+
+/// Семестр по календарю преподавателя: «1 семестр 2026/27» с 01.09.2026 по 31.01.2027.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SemPeriod {
+    pub name: String,
+    pub start: String,
+    pub end: String,
+    pub groups: Vec<String>,
+}
+
+impl SemPeriod {
+    pub fn from_json(j: &Json) -> SemPeriod {
+        SemPeriod { name: j.get("name").str_or("").trim().to_string(), start: j.get("start").str_or(""), end: j.get("end").str_or(""), groups: j.get("groups").str_list().into_iter().filter(|g| !g.trim().is_empty()).collect() }
+    }
+    pub fn to_json(&self) -> Json {
+        Json::obj().with("name", self.name.as_str()).with("start", self.start.as_str()).with("end", self.end.as_str()).with("groups", self.groups.clone())
+    }
+    fn has(&self, ymd: &str) -> bool {
+        self.start.len() == 10 && self.end.len() == 10 && ymd >= self.start.as_str() && ymd <= self.end.as_str()
+    }
 }
 
 /// Расчётный столбец: название, формула (`calc.rs`), точность (-1 — оценкой 2–5).
@@ -352,6 +375,33 @@ impl Calc {
 }
 
 impl Journal {
+    /// Семестр даты для группы: сначала календарь этой группы, потом общий,
+    /// иначе — по месяцу (сентябрь–январь — 1-й, февраль–август — 2-й).
+    pub fn semester_for(&self, group: &str, ymd: &str) -> String {
+        if ymd.len() < 10 {
+            return String::new();
+        }
+        let d = &ymd[..10];
+        self.sem_periods
+            .iter()
+            .find(|p| p.groups.iter().any(|g| g == group) && p.has(d))
+            .or_else(|| self.sem_periods.iter().find(|p| p.groups.is_empty() && p.has(d)))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| semester_of_date(d))
+    }
+
+    /// Порядок семестров: по началу из календаря, остальные — по названию
+    /// («1 семестр 2026/27» → учебный год и номер).
+    pub fn semester_order(&self, name: &str) -> String {
+        if let Some(p) = self.sem_periods.iter().filter(|p| p.name == name).map(|p| p.start.clone()).min() {
+            return p;
+        }
+        let digits: Vec<i64> = name.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+        let year = digits.iter().find(|x| **x > 1900).copied().unwrap_or(0);
+        let n = digits.iter().find(|x| **x < 100).copied().unwrap_or(0);
+        format!("{:04}-{:02}~{}", year, n, name)
+    }
+
     pub fn load(dir: &Path) -> Journal {
         let path = dir.join("journal.json");
         let mut j = Journal { path: path.clone(), variant_is_number: true, ..Default::default() };
@@ -387,6 +437,7 @@ impl Journal {
                     j.calcs.insert(g.clone(), v);
                 }
             }
+            j.sem_periods = doc.get("semester_periods").as_arr().iter().map(SemPeriod::from_json).filter(|x| !x.name.is_empty() && x.start.len() == 10 && x.end.len() == 10).collect();
             for (g, list) in doc.get("lessons").as_obj() {
                 let mut v: Vec<Lesson> = list.as_arr().iter().map(|l| Lesson { date: l.get("date").str_or(""), note: l.get("note").str_or("") }).filter(|l| l.date.len() == 10).collect();
                 v.sort_by(|a, b| a.date.cmp(&b.date));
@@ -476,6 +527,7 @@ impl Journal {
             .with("topics", topics)
             .with("averages", avgs)
             .with("calcs", calcs)
+            .with("semester_periods", Json::Arr(self.sem_periods.iter().map(|x| x.to_json()).collect()))
             .with("assigned", to_json(&self.assigned))
             .with("teams", to_json(&self.teams))
             .with("emails", to_json(&self.emails))
@@ -826,6 +878,13 @@ impl Journal {
         if let Some(a) = self.calcs.remove(old) {
             self.calcs.insert(new.to_string(), a);
         }
+        for sp in self.sem_periods.iter_mut() {
+            for g in sp.groups.iter_mut() {
+                if g == old {
+                    *g = new.to_string();
+                }
+            }
+        }
         if let Some(a) = self.lessons.remove(old) {
             self.lessons.insert(new.to_string(), a);
         }
@@ -1055,6 +1114,20 @@ mod tests {
         assert_eq!(semester_of_date("2026-10-05"), "1 семестр 2026/27");
         assert_eq!(semester_of_date("2027-01-20"), "1 семестр 2026/27");
         assert_eq!(semester_of_date("2027-03-01"), "2 семестр 2026/27");
+        // свой календарь: общий и для группы
+        let mut j = Journal::default();
+        j.sem_periods = vec![
+            SemPeriod { name: "Осень 2026".into(), start: "2026-09-01".into(), end: "2026-12-28".into(), groups: vec![] },
+            SemPeriod { name: "Весна 2027".into(), start: "2027-01-12".into(), end: "2027-06-30".into(), groups: vec![] },
+            SemPeriod { name: "Семестр 1 (СПО)".into(), start: "2026-09-01".into(), end: "2027-01-10".into(), groups: vec!["ИС-21".into()] },
+        ];
+        assert_eq!(j.semester_for("ИТ-22", "2026-12-20"), "Осень 2026");
+        assert_eq!(j.semester_for("ИТ-22", "2027-01-05"), "1 семестр 2026/27", "между семестрами — по месяцу");
+        assert_eq!(j.semester_for("ИС-21", "2027-01-05"), "Семестр 1 (СПО)");
+        assert_eq!(j.semester_for("ИС-21", "2027-02-01"), "Весна 2027");
+        assert!(j.semester_order("Осень 2026") < j.semester_order("Весна 2027"));
+        assert!(j.semester_order("1 семестр 2026/27") < j.semester_order("2 семестр 2026/27"));
+        assert!(j.semester_order("2 семестр 2025/26") < j.semester_order("1 семестр 2026/27"));
         assert_eq!(super::super::core::ymd(parse_local("2026-09-20T10:30").unwrap()), "2026-09-20");
         assert_eq!(parse_local("2026-09-20T10:30").unwrap() % 86400, 10 * 3600 + 30 * 60);
         let mut j = Journal::default();

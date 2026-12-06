@@ -948,7 +948,7 @@ pub fn apply(j: &mut Journal, group: &str, items: &[Json], semester: &str) -> (u
                 t.title = title;
             }
         }
-        if !semester.is_empty() && t.semester.is_empty() && super::journal::semester_of_date(&t.issued) != semester {
+        if !semester.is_empty() && t.semester.is_empty() && j.semester_for(group, &t.issued) != semester {
             t.semester = semester.to_string();
         }
         if t != before || !exists {
@@ -986,7 +986,7 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
                     None => continue,
                 }
             };
-            let sem = super::journal::semester_of_date(&date);
+            let sem = j.semester_for(g, &date);
             if !sems.contains(&sem) {
                 sems.push(sem);
             }

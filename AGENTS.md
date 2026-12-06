@@ -139,6 +139,11 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 * Провайдер: `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `reasoning_effort`, `system_extra`, `keep_alive`, `num_gpu`, `num_thread`, `retries`; у проверяющей модели — `checker.opts` поверх провайдера.
 * Во время проверки разрешено менять только «безопасные» ключи настроек (см. `handle()` в `api.rs`).
 
+### Версия 1.14.0 — семестры
+* `journal::SemPeriod {name, start, end, groups}`, `Journal.sem_periods` (`semester_periods` в journal.json, переименование группы учитывается), `Journal::semester_for(group, ymd)` (календарь группы → общий → `semester_of_date`), `semester_order` (сортировка семестров). `journal_view`: семестр темы — `t.semester` или по `issued`, иначе по `deadline`; занятия — по календарю; `semesters` включает календарь, в ответе `semester_periods`. `schedule.rs` — тоже через `semester_for`. API `journal_semester_periods {periods}` (проверка дат и пересечений в одних группах; с отменой).
+* `journal_export {sem_mode: filter|each|joined|summary, semesters, summary, final_round: 0.5|0.6|0.7|none, final_na, year_mode: grades|finals}`; `semester_summary` (→ лист + `SemStat` по студентам), `joined_sheet` (листы `journal_sheet` по семестрам склеиваются по (группа, студент), заголовки «1 сем. 2026/27: …», в конце итог за всё), `final_grade`, `final_thr`, `grade_fill`, `semester_short`. Столбец `cols.final` — «Итог по среднему».
+* UI: `openSemesterCalendar` (#jfSemCal, ссылка в выгрузке), блок «Семестры и итоги» в `exportJournal` (настройки — в `jexpCols.__sem/__sum/__round/__year/__na`).
+
 ### Версия 1.13.0 — шифрование по желанию
 * `vault::init` без `vault.json` больше не создаёт ключ: шифрование выключено (`set_slot(None, false)`, файлы пишутся как есть); при переезде из зашифрованной папки ключ переносится. `enable_in` (новый ключ под DPAPI, `migrate`, возвращает код восстановления), `disable_in(dir, pw)` (все запечатанные файлы → обычные через `.plain` + rename, затем удаляется `vault.json`; при ошибке шифрование остаётся — смешанное состояние читается).
 * API `vault_enable` → `{code}`, `vault_disable {password}` → `{decrypted}` (во время проверки — нельзя). `transfer::export`: без шифрования пакет не шифруется кодом.
