@@ -2193,6 +2193,7 @@ async function openWorkTask(id, which) {
     if (!md.el.isConnected) return;
     box.innerHTML = parts.join("") || (body ? richText(body) : empty);
     box.classList.toggle("dv-showhid", !!$("#wtHid", md.el)?.checked);
+    requestAnimationFrame(() => $$(".dv-page.wt-doc", box).forEach((pg) => dvPlaceFloats(pg)));
   };
   $$("#wtMode button", md.el).forEach((b) => (b.onclick = () => { mode = b.dataset.m; try { localStorage.setItem("wtMode", mode); } catch (e) { /* нет хранилища */ } draw(); }));
   $("#wtHid", md.el)?.addEventListener("change", (e) => box.classList.toggle("dv-showhid", e.target.checked));
@@ -5208,6 +5209,18 @@ const ATT_TIP = { "+": "был", "+-": "опоздал или ушёл рань�
 const attCls = (m) => ({ "+": "a-in", "+-": "a-late", "н": "a-out", "у": "a-exc" }[m] || "");
 const wdShort = (d) => ["вс", "пн", "вт", "ср", "чт", "пт", "сб"][new Date(d + "T12:00:00").getDay()];
 
+/** Клетка посещаемости: на отработке — за какой пропуск, на закрытом пропуске — «отработано». */
+function attCell(s, l, i, k) {
+  const m = s.att?.[l.date] || "";
+  const closedBy = s.att_closed?.[l.date];
+  const forDate = l.makeup ? Object.keys(s.att_closed || {}).find((d) => s.att_closed[d] === l.date) : null;
+  const noCredit = l.makeup && !forDate && ((s.att_nocredit || []).includes(l.date) || l.no_credit);
+  const tip = l.makeup
+    ? `${s.name} — отработка ${fmtDay(l.date)}: ${m === "+" || m === "+-" ? (forDate ? `закрыт пропуск ${fmtDay(forDate)}` : noCredit ? "был, за пару не засчитано" : "пропусков для закрытия нет") : "не был (не пропуск)"}`
+    : `${s.name} — ${fmtDay(l.date)}: ${ATT_TIP[m]}${closedBy ? ` — отработано ${fmtDay(closedBy)}` : ""}`;
+  return `<td class="acell ${attCls(m)} ${l.held ? "" : "future"}${l.makeup ? " mk" : ""}${closedBy ? " a-done" : ""}" tabindex="0" data-s="${esc(s.name)}" data-d="${l.date}" data-r="${i}" data-k="${k}"${l.makeup ? " data-mk" : ""} title="${esc(tip)}">${esc(m)}${closedBy ? `<span class="a-ok">✓</span>` : ""}${l.makeup && (m === "+" || m === "+-") ? `<span class="a-for" data-for="${esc(s.name)}" title="За какой пропуск отработка — щёлкните, чтобы выбрать">${forDate ? `за ${esc(fmtDay(forDate).slice(0, 5))}` : noCredit ? "не в счёт" : "—"}</span>` : ""}</td>`;
+}
+
 /** Посещаемость группы: занятия по датам, отметки, итоги. */
 function attHtml(g) {
   const ls = g.lessons || [];
@@ -5225,14 +5238,14 @@ function attHtml(g) {
     ${!ls.length ? emptyArt("Занятий пока нет", "Добавьте занятие, создайте занятия по дням недели или возьмите даты из графика занятий и дат выдачи тем. На занятии можно выдать задания — их дата выдачи станет датой занятия.")
       : !studs.length ? emptyArt("В группе пока никого", "Добавьте список группы — тогда можно отмечать посещаемость.")
       : `<div class="journal-wrap"><table class="jt att">
-      <thead><tr><th class="num">№</th><th class="name">Студент</th>${ls.map((l, i) => `<th class="th-les ${l.held ? "" : "future"}" data-lesson="${i}" title="${esc([`${fmtDay(l.date)} (${wdShort(l.date)})`, l.note, (l.topics || []).length ? `выдано: ${l.topics.join(", ")}` : "", l.held ? `было ${l.present}` : "ещё не проведено"].filter(Boolean).join(" · "))}. Щёлкните: отметить всех, выдать задания, изменить">
-          <span class="th-code">${esc(fmtDay(l.date))}</span><span class="th-date">${wdShort(l.date)}${l.note ? ` · ${esc(l.note)}` : ""}</span>${(l.topics || []).length ? `<span class="th-tp">${l.topics.slice(0, 3).map((c) => esc(c)).join(" ")}${l.topics.length > 3 ? "…" : ""}</span>` : ""}</th>`).join("")}
+      <thead><tr><th class="num">№</th><th class="name">Студент</th>${ls.map((l, i) => `<th class="th-les ${l.held ? "" : "future"}${l.makeup ? " th-mk" : ""}" data-lesson="${i}" title="${esc([`${fmtDay(l.date)} (${wdShort(l.date)})`, l.makeup ? `отработка${l.for ? ` за ${fmtDay(l.for)}` : ""} — отсутствие не пропуск, приход закрывает пропуск` : "", l.note, (l.topics || []).length ? `выдано: ${l.topics.join(", ")}` : "", l.held ? `было ${l.present}` : "ещё не проведено"].filter(Boolean).join(" · "))}. Щёлкните: отметить всех, выдать задания, изменить">
+          <span class="th-code">${esc(fmtDay(l.date))}</span><span class="th-date">${l.makeup ? "отработка" : wdShort(l.date)}${l.note ? ` · ${esc(l.note)}` : ""}</span>${(l.topics || []).length ? `<span class="th-tp">${l.topics.slice(0, 3).map((c) => esc(c)).join(" ")}${l.topics.length > 3 ? "…" : ""}</span>` : ""}</th>`).join("")}
         <th class="sum">Был</th><th class="sum">Пропустил</th><th class="sum">%</th></tr></thead>
       <tbody>${studs.map((s, i) => `<tr data-row="${esc(s.name)}"><td class="num">${i + 1}</td><td class="name" data-stud="${esc(s.name)}">${esc(s.name)}</td>
-        ${ls.map((l, k) => { const m = s.att?.[l.date] || ""; return `<td class="acell ${attCls(m)} ${l.held ? "" : "future"}" tabindex="0" data-s="${esc(s.name)}" data-d="${l.date}" data-r="${i}" data-k="${k}" title="${esc(`${s.name} — ${fmtDay(l.date)}: ${ATT_TIP[m]}`)}">${esc(m)}</td>`; }).join("")}
+        ${ls.map((l, k) => attCell(s, l, i, k)).join("")}
         <td class="avg" data-t="p">${s.att_present || 0}</td><td class="avg sub" data-t="m">${s.att_missed || 0}</td><td class="avg" data-t="pc"><span class="a-pct ${s.att_pct == null ? "" : s.att_pct >= 80 ? "hi" : s.att_pct >= 50 ? "mid" : "lo"}">${pct(s)}</span></td></tr>`).join("")}</tbody>
       <tfoot><tr><td></td><td class="name small muted">Было на занятии</td>${ls.map((l) => `<td class="small" data-foot="${l.date}">${l.held ? l.present : ""}</td>`).join("")}<td colspan="3"></td></tr></tfoot></table></div>
-      <p class="small muted j-legend">Занятий ${ls.length}, проведено ${g.lessons_held || 0}. Пропуск считается по проведённым занятиям (по сегодня): «+» и «+-» — был, «н» и пусто — не был, «у» — ${{ skip: "не пропуск, занятие студенту не считается", present: "как «был»" }[g.att_excused_mode] || "пропуск"} (меняется в «Как считать…»). Задания, выданные на занятии, показаны под датой. В формулах: <code>посещено</code>, <code>пропущено</code>, <code>посещаемость</code> (%). В выгрузку журнала — галочка «Посещаемость».</p>`}`;
+      <p class="small muted j-legend">Занятий ${ls.filter((l) => !l.makeup).length}, проведено ${g.lessons_held || 0}${ls.some((l) => l.makeup) ? `, отработок ${ls.filter((l) => l.makeup).length} — кто на неё не пришёл, пропуском это не считается; кто пришёл, тому закрывается пропуск (самый ранний или выбранный: щёлкните «за …» в клетке), он отмечен <span class="am a-done">н✓</span>; там же — «не засчитывать за пару», если отработка только отмечается` : ""}. Пропуск считается по проведённым занятиям (по сегодня): «+» и «+-» — был, «н» и пусто — не был, «у» — ${{ skip: "не пропуск, занятие студенту не считается", present: "как «был»" }[g.att_excused_mode] || "пропуск"} (меняется в «Как считать…»). Задания, выданные на занятии, показаны под датой. В формулах: <code>посещено</code>, <code>пропущено</code>, <code>посещаемость</code> (%). В выгрузку журнала — галочка «Посещаемость».</p>`}`;
 }
 
 /** Удалить посещаемость: группы на выбор, только отметки или отметки вместе с занятиями. */
@@ -5274,30 +5287,65 @@ function bindAttendance(g) {
   $$(".jt.att th[data-lesson]").forEach((th) => (th.onclick = () => editLesson(group, +th.dataset.lesson)));
   $$(".jt.att td[data-stud]").forEach((td) => (td.onclick = () => editStudent(group, td.dataset.stud)));
   const setMark = async (td, m) => {
-    const prev = td.textContent;
-    td.textContent = m; td.className = `acell ${attCls(m)} ${td.classList.contains("future") ? "future" : ""}`;
+    const prev = td.dataset.m ?? td.textContent;
+    td.textContent = m; td.className = `acell ${attCls(m)} ${td.classList.contains("future") ? "future" : ""}${td.dataset.mk != null ? " mk" : ""}`;
     td.title = `${td.dataset.s} — ${fmtDay(td.dataset.d)}: ${ATT_TIP[m]}`;
     try {
       const r = await api("journal_marks", { group, marks: [{ student: td.dataset.s, date: td.dataset.d, mark: m }], f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
       S.journal = r;
-      const g2 = r.groups.find((x) => x.name === group);
-      const st = g2?.students.find((x) => x.name === td.dataset.s);
-      const tr = td.closest("tr");
-      if (st && tr) {
+      redrawRow(td.dataset.s);
+    } catch (e) { td.textContent = prev; toast(String(e), "err"); }
+  };
+  // строка студента целиком: отработка закрывает пропуск в другой клетке
+  const redrawRow = (name) => {
+    const g2 = S.journal.groups.find((x) => x.name === group);
+    const st = g2?.students.find((x) => x.name === name);
+    const tr = $$(".jt.att tr[data-row]").find((x) => x.dataset.row === name);
+    if (st && tr) {
+      $$("td.acell", tr).forEach((c) => {
+        const k = +c.dataset.k, l = g2.lessons[k];
+        if (!l || l.date !== c.dataset.d) return;
+        const tmp = document.createElement("tr");
+        tmp.innerHTML = attCell(st, l, +c.dataset.r, k);
+        const n = tmp.firstElementChild;
+        c.className = n.className; c.innerHTML = n.innerHTML; c.title = n.title;
+      });
+    }
+    for (const l of g2?.lessons || []) { const f = $(`[data-foot="${l.date}"]`); if (f) f.textContent = l.held ? l.present : ""; }
+    if (st && tr) {
         tr.querySelector('[data-t="p"]').textContent = st.att_present || 0;
         tr.querySelector('[data-t="m"]').textContent = st.att_missed || 0;
         const pc = st.att_pct;
         tr.querySelector('[data-t="pc"]').innerHTML = `<span class="a-pct ${pc == null ? "" : pc >= 80 ? "hi" : pc >= 50 ? "mid" : "lo"}">${pc == null ? "—" : Math.round(pc) + " %"}</span>`;
-      }
-      const l = g2?.lessons.find((x) => x.date === td.dataset.d);
-      const f = $(`[data-foot="${td.dataset.d}"]`);
-      if (l && f) f.textContent = l.held ? l.present : "";
-    } catch (e) { td.textContent = prev; toast(String(e), "err"); }
+    }
+  };
+  // отработка: за какой пропуск
+  const pickFor = async (td) => {
+    const g2 = S.journal.groups.find((x) => x.name === group);
+    const st = g2?.students.find((x) => x.name === td.dataset.s);
+    if (!st) return;
+    const mine = Object.keys(st.att_closed || {}).filter((d) => st.att_closed[d] === td.dataset.d);
+    const opts = [...new Set([...mine, ...(st.att_open || [])])].sort();
+    const les = g2.lessons.find((x) => x.date === td.dataset.d) || {};
+    const none = (st.att_nocredit || []).includes(td.dataset.d);
+    const v = await askChoice(`Отработка ${fmtDay(td.dataset.d)} — за какое занятие?`, [
+      ["auto", les.no_credit ? "Как у отработки — не засчитывать за пару" : les.for ? `Как у отработки — за ${fmtDay(les.for)}, иначе самый ранний пропуск` : "Автоматически — самый ранний незакрытый пропуск"],
+      ...opts.map((d) => [d, `За пару ${fmtDay(d)} (${wdShort(d)})${mine.includes(d) ? " — сейчас" : ""}`]),
+      ["none", `Не засчитывать за пару — только отметка, что был на отработке${none ? " — сейчас" : ""}`],
+    ]);
+    if (!v) return;
+    try { await loadJournal("journal_makeup", { group, student: td.dataset.s, date: td.dataset.d, for: v === "auto" ? "" : v }); redrawRow(td.dataset.s); } catch (e) { toast(String(e), "err"); }
   };
   const cells = $$(".jt.att td.acell");
   const at = (r, k) => $(`.jt.att td.acell[data-r="${r}"][data-k="${k}"]`);
   cells.forEach((td) => {
-    td.onclick = () => { const i = ATT_CYCLE.indexOf(td.textContent); setMark(td, ATT_CYCLE[(i + 1) % ATT_CYCLE.length]); };
+    td.onclick = (e) => {
+      if (e.target.closest(".a-for")) { pickFor(td); return; }
+      const cur = td.firstChild?.nodeType === 3 ? td.firstChild.textContent : "";
+      // на отработке — только «был» / пусто
+      const cyc = td.dataset.mk != null ? ["", "+"] : ATT_CYCLE;
+      const i = cyc.indexOf(cur); setMark(td, cyc[(i + 1) % cyc.length]);
+    };
     td.oncontextmenu = (e) => { e.preventDefault(); setMark(td, ""); };
     td.onkeydown = (e) => {
       const r = +td.dataset.r, k = +td.dataset.k;
@@ -5322,17 +5370,29 @@ function editLesson(group, idx) {
   const md = simpleModal(idx >= 0 ? `Занятие ${fmtDay(l.date)} (${wdShort(l.date)})` : "Новое занятие", `
     <div class="grid2"><label class="field"><span>Дата</span><input class="input" type="date" id="leDate" value="${esc(l.date)}"></label>
       <label class="field"><span>Пометка</span><input class="input" id="leNote" list="leNotes" value="${esc(l.note || "")}" placeholder="например, Д — дистанционно"><datalist id="leNotes">${notes.filter(Boolean).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label></div>
+    <label class="switch" style="margin:4px 0 8px"><input type="checkbox" id="leMk" ${l.makeup ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Отработка</b><small>Не пришёл — это не пропуск. Пришёл — закрывается его пропуск основного занятия: самый ранний незакрытый или выбранный (в клетке студента — «за …»).</small></span></label>
+    <div class="field" id="leCrF" ${l.makeup ? "" : "hidden"}><span>Приход на отработку</span>
+      <label class="radio-row"><input type="radio" name="leCr" value="yes" ${l.no_credit ? "" : "checked"}> <span><b>Засчитывать за пару</b> — пропуск основного занятия закрывается</span></label>
+      <label class="radio-row"><input type="radio" name="leCr" value="no" ${l.no_credit ? "checked" : ""}> <span><b>Не засчитывать</b> — только отметка, что студент был на отработке; пропуски остаются (у отдельного студента можно засчитать в клетке «не в счёт»)</span></label></div>
+    <label class="field" id="leForF" ${l.makeup && !l.no_credit ? "" : "hidden"}><span>За какое занятие <span class="muted small">— для всех, кто пришёл; можно поменять у отдельного студента</span></span><select class="select input" id="leFor"><option value="">самый ранний незакрытый пропуск студента</option>${(g.lessons || []).filter((x) => !x.makeup && x.date !== l.date).map((x) => `<option value="${x.date}" ${l.for === x.date ? "selected" : ""}>${fmtDay(x.date)} (${wdShort(x.date)})${x.note ? ` · ${esc(x.note)}` : ""}</option>`).join("")}</select></label>
     ${topics.length ? `<div class="field"><span>Выдано на этом занятии <span class="muted small">— дата выдачи темы станет датой занятия</span></span><div class="le-topics">${topics.map((t) => `<label class="idea"><input type="checkbox" class="cbx" data-lt="${esc(t.code)}" ${(t.issued_set || t.issued) === l.date ? "checked" : ""}><span><b>${esc(t.short || t.code)}</b>${t.title ? ` <span class="muted small">${esc(clip(t.title, 50))}</span>` : ""}${t.issued && t.issued !== l.date ? ` <span class="muted small">· выдано ${esc(fmtDay(t.issued))}</span>` : ""}</span></label>`).join("")}</div>
       <label class="idea"><input type="checkbox" class="cbx" id="leDl" checked><span>срок сдачи отмеченных — до конца дня следующего занятия</span></label></div>` : ""}
     ${idx >= 0 ? `<div class="section-actions"><span class="small muted">Отметить всех:</span><button class="btn sm" data-all="+">все были «+»</button><button class="btn sm ghost" data-all-empty="н">пустым — «н»</button><button class="btn sm ghost" data-all="">снять все отметки</button></div>` : ""}`,
     { width: 640, foot: `${idx >= 0 ? `<button class="btn ghost danger" id="leDel">${ICON.trash}Удалить занятие</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="leNo">Отмена</button><button class="btn primary" id="leOk">Сохранить</button>` });
   const el = md.el;
   $("#leNo", el).onclick = md.close;
+  const syncMk = () => {
+    const on = $("#leMk", el).checked, cr = $('input[name="leCr"]:checked', el)?.value !== "no";
+    $("#leCrF", el).hidden = !on; $("#leForF", el).hidden = !on || !cr;
+  };
+  $("#leMk", el).onchange = syncMk;
+  $$('input[name="leCr"]', el).forEach((x) => (x.onchange = syncMk));
   const save = async () => {
     const date = $("#leDate", el).value;
     if (!date) { toast("Укажите дату", "err"); return false; }
     const issue = $$("[data-lt]", el).filter((c) => c.checked).map((c) => c.dataset.lt);
-    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: $("#leNote", el).value.trim(), issue: topics.length ? issue : null });
+    const makeup = $("#leMk", el).checked;
+    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: $("#leNote", el).value.trim(), issue: topics.length ? issue : null, makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
     // срок сдачи — следующее занятие
     if (issue.length && $("#leDl", el)?.checked) {
       const g2 = S.journal.groups.find((x) => x.name === group);
@@ -6444,10 +6504,13 @@ function statsDetails({ topics, stud, per }) {
     const grades = mine.map((t) => { const c = s.cells?.[t.code] || {}; return { code: t.code, label: tLabel(t), title: t.title || "", kind: t.kind, grade: c.grade, viol: c.violation || "", debt: !!(c.viol_debt || c.rule_debt), auto: !!c.missing_two, comment: c.comment || "", due: !!t.due }; });
     const viols = grades.filter((g) => g.viol).map((g) => ({ code: g.label, why: violName(g.viol) + (g.comment ? ` — «${clip(g.comment, 80)}»` : "") }));
     // посещаемость по проведённым занятиям группы студента
-    const ls = (s.g?.lessons || []).filter((l) => l.held);
-    const by = (m) => ls.filter((l) => (s.att?.[l.date] || "") === m).map((l) => fmtDay(l.date));
-    const absent = ls.filter((l) => !["+", "+-", "у"].includes(s.att?.[l.date] || "")).map((l) => fmtDay(l.date));
-    const att = ls.length ? { held: s.att_held ?? ls.length, present: s.att_present || 0, pct: s.att_pct, absent, excused: by("у"), late: by("+-"), mode: s.g?.att_excused_mode || "missed" } : null;
+    // отработки — не занятия по расписанию; закрытый отработкой пропуск — не пропуск
+    const ls = (s.g?.lessons || []).filter((l) => l.held && !l.makeup);
+    const done = s.att_closed || {};
+    const by = (m) => ls.filter((l) => (s.att?.[l.date] || "") === m && !done[l.date]).map((l) => fmtDay(l.date));
+    const absent = ls.filter((l) => !["+", "+-", "у"].includes(s.att?.[l.date] || "") && !done[l.date]).map((l) => fmtDay(l.date));
+    const madeUp = Object.keys(done).sort().map((d) => `${fmtDay(d)} (отработал ${fmtDay(done[d])})`);
+    const att = ls.length ? { held: s.att_held ?? ls.length, present: s.att_present || 0, pct: s.att_pct, absent, excused: by("у"), late: by("+-"), madeUp, mode: s.g?.att_excused_mode || "missed" } : null;
     const sub = grades.filter((g) => g.grade != null).length;
     // одна фраза «итого»: что сдано, где долги, почему
     const parts = [];
@@ -6476,9 +6539,9 @@ function statsDetails({ topics, stud, per }) {
   const lessons = [];
   const g0 = stud[0]?.s.g;
   if (g0 && stud.every((x) => x.s.g === g0)) {
-    (g0.lessons || []).filter((l) => l.held).forEach((l) => {
+    (g0.lessons || []).filter((l) => l.held && !l.makeup).forEach((l) => {
       const m = (x) => x.s.att?.[l.date] || "";
-      lessons.push({ l, absent: stud.filter((x) => !["+", "+-", "у"].includes(m(x))).map((x) => x.s.name), excused: stud.filter((x) => m(x) === "у").map((x) => x.s.name), late: stud.filter((x) => m(x) === "+-").map((x) => x.s.name), present: l.present, of: stud.length });
+      lessons.push({ l, absent: stud.filter((x) => !["+", "+-", "у"].includes(m(x)) && !x.s.att_closed?.[l.date]).map((x) => x.s.name), madeUp: stud.filter((x) => x.s.att_closed?.[l.date]).map((x) => x.s.name), excused: stud.filter((x) => m(x) === "у").map((x) => x.s.name), late: stud.filter((x) => m(x) === "+-").map((x) => x.s.name), present: l.present, of: stud.length });
     });
   }
   return { students, topics: topicsD, lessons };
@@ -6495,7 +6558,7 @@ function statsDetailHtml(det, which, multi = false) {
     <dl class="sd-facts">
       <dt>Долги</dt><dd>${d.debts.length ? d.debts.map((x) => `<span class="sd-line"><b>${esc(x.code)}</b> — ${esc(x.why)}</span>`).join("") : `<span class="sd-none">нет</span>`}</dd>
       <dt>Нарушения</dt><dd>${d.viols.length ? d.viols.map((x) => `<span class="sd-line"><b>${esc(x.code)}</b> — ${esc(x.why)}</span>`).join("") : `<span class="sd-none">нет</span>`}</dd>
-      ${d.att ? `<dt>Посещаемость</dt><dd>${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}${d.att.absent.length ? `<span class="sd-line">не был: ${list(d.att.absent)}</span>` : ""}${d.att.excused.length ? `<span class="sd-line">уважительная: ${list(d.att.excused)}${d.att.mode === "skip" ? " (не в счёт)" : d.att.mode === "present" ? " (как «был»)" : ""}</span>` : ""}${d.att.late.length ? `<span class="sd-line">опоздал или ушёл раньше: ${list(d.att.late)}</span>` : ""}</dd>` : ""}
+      ${d.att ? `<dt>Посещаемость</dt><dd>${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}${d.att.absent.length ? `<span class="sd-line">не был: ${list(d.att.absent)}</span>` : ""}${d.att.excused.length ? `<span class="sd-line">уважительная: ${list(d.att.excused)}${d.att.mode === "skip" ? " (не в счёт)" : d.att.mode === "present" ? " (как «был»)" : ""}</span>` : ""}${d.att.late.length ? `<span class="sd-line">опоздал или ушёл раньше: ${list(d.att.late)}</span>` : ""}${d.att.madeUp?.length ? `<span class="sd-line">отработал: ${list(d.att.madeUp)}</span>` : ""}</dd>` : ""}
       ${d.risk.length ? `<dt>Почему в группе риска</dt><dd class="sd-bad">${esc(d.risk.join("; "))}</dd>` : ""}
       ${d.calc.length ? `<dt>Расчётные</dt><dd>${d.calc.map(([n, v, c]) => `<span class="sd-line">${esc(n)}: <b>${v == null ? "—" : esc(String(c.digits < 0 ? Math.round(v) : (+v).toFixed(Math.max(0, Math.min(4, c.digits)))).replace(".", ","))}</b></span>`).join("")}</dd>` : ""}
     </dl></article>`).join("")}</div>`;
@@ -6586,7 +6649,7 @@ async function openJournalStats() {
     const totE = gradeStats(students.flatMap((s) => examTopics.filter((t) => hasT(s, t.code)).map((t) => val(s, t.code))));
     // посещаемость
     const lessons = groups.length === 1 ? (groups[0].lessons || []) : [];
-    const heldLs = lessons.filter((l) => l.held);
+    const heldLs = lessons.filter((l) => l.held && !l.makeup);
     const attAvg = (() => { const v = students.map((s) => s.att_pct).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; })();
     const missing = stud.reduce((a, x) => a + x.debts, 0);
     const risk = stud.filter((x) => (x.avg != null && x.avg < 3) || x.debts >= 2 || x.viol > 0).sort((a, b) => (a.avg ?? 0) - (b.avg ?? 0));
@@ -8909,14 +8972,53 @@ async function openFirstRun() {
       <section class="fr-sec"><h4>Обновления</h4>
         <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>Проверка закончилась, сроки сдачи, обновления</small></span></label></section>
-      <section class="fr-sec"><h4>Оформление</h4>
-        ${[["paper", "Светлое (тетрадь)"], ["uv", "Тёмное (УФ-лампа)"], ["auto", "Как в Windows"]].map(([v, t]) => `<label class="radio-row"><input type="radio" name="frT" value="${v}" ${(st.theme || "paper") === v ? "checked" : ""}> <span>${t}</span></label>`).join("")}
-        <p class="small muted">Ещё 20 схем, стили и шрифты — «Настройки → Оформление».</p></section>
+      <section class="fr-sec"><h4>Производительность</h4>
+        <p class="small muted" style="margin:0 0 6px">Анимации, картинки для модели, сколько работ проверять сразу. Каждую настройку можно поменять потом — «Настройки → Производительность».</p>
+        ${Object.entries(PERF_PRESETS).map(([k, p]) => `<label class="radio-row"><input type="radio" name="frP" value="${k}" ${(perfProfile() === "custom" ? "normal" : perfProfile()) === k ? "checked" : ""}> <span><b>${esc(p.name)}</b> — ${esc(p.hint)}</span></label>`).join("")}
+        <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>
     </div>
+    <section class="fr-sec fr-wide"><h4>Оформление</h4>
+      <p class="small muted" style="margin:0 0 8px">Меняется сразу — выбирайте, глядя на это окно.</p>
+      <div class="fr-styles">${STYLES.map((x) => `<button class="fr-st" data-frs="${x.id}" title="${esc(x.note)}">${esc(x.name)}</button>`).join("")}</div>
+      <div class="fr-ths" id="frThs">${[THEME_AUTO, ...["paper", "sky", "mint", "lavender", "sage", "sand", "uv", "midnight", "graphite", "ocean", "forest", "contrast"].map((id) => THEMES.find((t) => t.id === id)).filter(Boolean)].map((t) => `<button class="fr-th" data-frt="${t.id}" title="${esc(t.note || "")}">${themeSwatch(t)}<span>${esc(t.name)}</span></button>`).join("")}</div>
+      <p class="small muted" id="frThNote" style="margin:6px 0 0"></p>
+      <p class="small muted" style="margin:6px 0 0">Ещё схемы, свои цвета и шрифты — «Настройки → Оформление».</p></section>
     <section class="fr-sec fr-wide"><h4>Уже работали в приложении?</h4>
       <p class="small muted" style="margin:0 0 6px">Загрузите файл переноса или копию, которую программа удаления сохранила в «Документы» (<i>Проверка заданий — копия данных.proverka</i>): вернутся задания, работы, журналы и настройки — можно выбрать, что именно.</p>
       <button class="btn sm" id="frImp">Загрузить данные из файла…</button></section>`,
     { width: 860, foot: `<button class="btn ghost" id="frSkip">Пропустить</button><span style="flex:1"></span><button class="btn primary" id="frOk">Готово</button>` });
+  // оформление: выбор сразу виден; «Пропустить» возвращает как было
+  const look0 = { theme: st.theme || "paper", style: styleOf(st.look_style).id, font_ui: st.font_ui, font_head: st.font_head };
+  const look = { ...look0 };
+  const syncLook = () => {
+    const sx = styleOf(look.style);
+    $$("[data-frs]", md.el).forEach((b) => b.classList.toggle("on", b.dataset.frs === look.style));
+    $$("[data-frt]", md.el).forEach((b) => b.classList.toggle("on", b.dataset.frt === look.theme));
+    $("#frThs", md.el).classList.toggle("off", !sx.palette);
+    $("#frThNote", md.el).textContent = sx.palette ? "" : `У стиля «${sx.name}» свои цвета — цветовая схема к нему не применяется.`;
+    applyTheme(look.theme, look.style);
+    applyFonts({ ...settings(), font_ui: look.font_ui, font_head: look.font_head });
+  };
+  $$("[data-frs]", md.el).forEach((b) => (b.onclick = () => {
+    const x = styleOf(b.dataset.frs);
+    look.style = x.id; look.font_ui = firstFont(x.ui); look.font_head = firstFont(x.head);
+    if (x.palette && x.theme && look.theme === "paper") look.theme = x.theme;
+    if (x.id === "notebook") look.theme = look.theme === "lavender" || look.theme === "sky" || look.theme === "mono" || look.theme === "nord" ? "paper" : look.theme;
+    syncLook();
+  }));
+  $$("[data-frt]", md.el).forEach((b) => (b.onclick = () => {
+    look.theme = b.dataset.frt;
+    if (!styleOf(look.style).palette) { const x = styleOf("notebook"); look.style = x.id; look.font_ui = firstFont(x.ui); look.font_head = firstFont(x.head); }
+    syncLook();
+  }));
+  syncLook();
+  const perfHint = () => {
+    const k = $('input[name="frP"]:checked', md.el)?.value || "normal", p = PERF_PRESETS[k];
+    $("#frPerfHint", md.el).textContent = `${p.concurrency === 1 ? "Одна работа за раз" : `${p.concurrency} работы сразу`}, картинок модели — до ${p.max_images}, анимации ${p.animations ? "включены" : "выключены"}.`;
+    applyPerfUi({ ...settings(), animations: p.animations, perf: { ...(settings().perf || {}), effects: p.effects } });
+  };
+  $$('input[name="frP"]', md.el).forEach((x) => (x.onchange = perfHint));
+  perfHint();
   $("#frDir", md.el).onclick = async () => {
     const d = await pickFiles({ directory: true, multiple: false, title: "Папка для данных приложения" });
     if (!d.length) return;
@@ -8932,15 +9034,28 @@ async function openFirstRun() {
       $("#frDirNote", md.el).innerHTML = "<b>Применится после перезапуска</b> — приложение предложит перезапуститься, когда нажмёте «Готово».";
     } catch (e) { toast(String(e), "err"); }
   };
+  let finished = false;
+  // закрыли крестиком — оформление и анимации как были
+  new MutationObserver((_, ob) => {
+    if (md.el.isConnected) return;
+    ob.disconnect();
+    if (!finished) { const now = settings(); applyTheme(now.theme || "paper", now.look_style); applyFonts(now); applyPerfUi(now); }
+  }).observe(document.body, { childList: true, subtree: true });
   const finish = async (save) => {
-    const patch = { onboarded: true };
+    finished = true;
+    let patch = { onboarded: true };
     if (save) {
+      const pk = $('input[name="frP"]:checked', md.el)?.value;
+      if (pk && pk !== perfProfile()) patch = { ...patch, ...perfPatch(PERF_PRESETS[pk]) };
       patch.updates = { ...(settings().updates || {}), mode: $("#frUpd", md.el).value };
       patch.notify = { ...(settings().notify || {}), enabled: $("#frNtf", md.el).checked };
-      patch.theme = $('input[name="frT"]:checked', md.el)?.value || "paper";
+      Object.assign(patch, { theme: look.theme, look_style: look.style, font_ui: look.font_ui, font_head: look.font_head });
     }
     await saveSettings(patch);
-    if (save) applyTheme(patch.theme);
+    const now = settings();
+    applyTheme(now.theme || "paper", now.look_style);
+    applyFonts(now);
+    applyPerfUi(now);
     md.close();
     if (save && !vOn && $('input[name="frV"]:checked', md.el)?.value === "on") {
       try { const r = await api("vault_enable"); S.state = await api("state"); applyVaultUi(); await new Promise((res) => vaultEnabledModal(r.code, res)); } catch (e) { toast(String(e), "err"); }
@@ -9799,10 +9914,105 @@ function dvChartSvg(ch, W = 520, H = 300) {
 function dvSmartHtml(sm) {
   const items = sm?.items || [];
   if (!items.length) return `<span class="dv-noimg">SmartArt</span>`;
-  return `<div class="dv-smart" contenteditable="false" title="Рисунок SmartArt (текст можно поправить в Word)">${items.map((x) => `<div class="dv-sm-node" style="margin-left:${Math.min(x.d, 6) * 22}px" data-d="${x.d}">${esc(x.t)}</div>`).join("")}</div>`;
+  return `<span class="dv-smart" contenteditable="false" title="Рисунок SmartArt (текст можно поправить в Word)">${items.map((x) => `<span class="dv-sm-node" style="margin-left:${Math.min(x.d, 6) * 22}px" data-d="${x.d}">${esc(x.t)}</span>`).join("")}</span>`;
+}
+
+/** Контур фигуры Word (preset geometry) в SVG-пути по размеру w×h. */
+function dvGeom(k, w, h) {
+  const r = (x) => Math.round(x * 10) / 10;
+  const P = (pts) => `<path d="M${pts.map((p) => `${r(p[0])},${r(p[1])}`).join(" L")} Z"/>`;
+  const hw = Math.min(w, h) / 2;
+  switch (k) {
+    case "ellipse": case "flowChartConnector": return `<ellipse cx="${r(w / 2)}" cy="${r(h / 2)}" rx="${r(w / 2)}" ry="${r(h / 2)}"/>`;
+    case "roundRect": case "flowChartAlternateProcess": case "snipRoundRect": case "round2SameRect": return `<rect width="${r(w)}" height="${r(h)}" rx="${r(Math.min(w, h) * 0.1667)}"/>`;
+    case "flowChartTerminator": return `<rect width="${r(w)}" height="${r(h)}" rx="${r(h / 2)}"/>`;
+    case "triangle": case "flowChartExtract": return P([[w / 2, 0], [w, h], [0, h]]);
+    case "flowChartMerge": return P([[0, 0], [w, 0], [w / 2, h]]);
+    case "rtTriangle": return P([[0, 0], [0, h], [w, h]]);
+    case "diamond": case "flowChartDecision": return P([[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2]]);
+    case "parallelogram": case "flowChartInputOutput": return P([[w * 0.2, 0], [w, 0], [w * 0.8, h], [0, h]]);
+    case "trapezoid": case "flowChartManualOperation": return P([[0, 0], [w, 0], [w * 0.8, h], [w * 0.2, h]]);
+    case "hexagon": case "flowChartPreparation": return P([[w * 0.2, 0], [w * 0.8, 0], [w, h / 2], [w * 0.8, h], [w * 0.2, h], [0, h / 2]]);
+    case "octagon": return P([[w * 0.29, 0], [w * 0.71, 0], [w, h * 0.29], [w, h * 0.71], [w * 0.71, h], [w * 0.29, h], [0, h * 0.71], [0, h * 0.29]]);
+    case "pentagon": case "homePlate": return P([[0, 0], [w - hw, 0], [w, h / 2], [w - hw, h], [0, h]]);
+    case "chevron": return P([[0, 0], [w - hw, 0], [w, h / 2], [w - hw, h], [0, h], [hw, h / 2]]);
+    case "rightArrow": return P([[0, h * 0.25], [w - hw, h * 0.25], [w - hw, 0], [w, h / 2], [w - hw, h], [w - hw, h * 0.75], [0, h * 0.75]]);
+    case "leftArrow": return P([[w, h * 0.25], [hw, h * 0.25], [hw, 0], [0, h / 2], [hw, h], [hw, h * 0.75], [w, h * 0.75]]);
+    case "upArrow": return P([[w * 0.25, h], [w * 0.25, hw], [0, hw], [w / 2, 0], [w, hw], [w * 0.75, hw], [w * 0.75, h]]);
+    case "downArrow": return P([[w * 0.25, 0], [w * 0.75, 0], [w * 0.75, h - hw], [w, h - hw], [w / 2, h], [0, h - hw], [w * 0.25, h - hw]]);
+    case "leftRightArrow": return P([[0, h / 2], [hw, 0], [hw, h * 0.25], [w - hw, h * 0.25], [w - hw, 0], [w, h / 2], [w - hw, h], [w - hw, h * 0.75], [hw, h * 0.75], [hw, h]]);
+    case "flowChartDocument": return `<path d="M0,0 H${r(w)} V${r(h * 0.83)} C${r(w * 0.75)},${r(h * 0.66)} ${r(w * 0.5)},${r(h * 1.1)} 0,${r(h * 0.9)} Z"/>`;
+    case "flowChartPredefinedProcess": return `<rect width="${r(w)}" height="${r(h)}"/><path d="M${r(w * 0.12)},0 V${r(h)} M${r(w * 0.88)},0 V${r(h)}" fill="none"/>`;
+    case "can": case "flowChartMagneticDisk": { const e = Math.min(h * 0.15, w * 0.25); return `<path d="M0,${r(e)} A${r(w / 2)},${r(e)} 0 0 1 ${r(w)},${r(e)} V${r(h - e)} A${r(w / 2)},${r(e)} 0 0 1 0,${r(h - e)} Z"/><path d="M0,${r(e)} A${r(w / 2)},${r(e)} 0 0 0 ${r(w)},${r(e)}" fill="none"/>`; }
+    case "star5": { const pts = []; for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + (i * Math.PI) / 5, k2 = i % 2 ? 0.4 : 1; pts.push([w / 2 + (w / 2) * k2 * Math.cos(a), h / 2 + (h / 2) * k2 * Math.sin(a)]); } return P(pts); }
+    default: return `<rect width="${r(w)}" height="${r(h)}"/>`;
+  }
+}
+
+let DV_SH_ID = 0;
+/** Рисунок из фигур Word (схема, надписи, линии, группа) — блок w×h, фигуры внутри по координатам. */
+function dvShapesHtml(sh, scale = 1) {
+  const W = Math.max(1, sh.w || 1), H = Math.max(1, sh.h || 1);
+  const items = (sh.items || []).map((it) => {
+    const w = Math.max(0, it.w), h = Math.max(0, it.h);
+    const tf = [it.rot ? `rotate(${it.rot}deg)` : "", it.fh ? "scaleX(-1)" : "", it.fv ? "scaleY(-1)" : ""].filter(Boolean).join(" ");
+    const box = `left:${it.x}px;top:${it.y}px;width:${w}px;height:${h}px${tf ? `;transform:${tf}` : ""}`;
+    if (it.k === "img") return `<img class="dv-sh" style="${box}" src="${it.src}" alt="">`;
+    const sw = it.stroke ? Math.max(0.5, it.sw || 1) : 0;
+    const dash = it.dash ? ` stroke-dasharray="${/dot/i.test(it.dash) ? `${sw} ${sw * 2}` : `${sw * 4} ${sw * 3}`}"` : "";
+    let geo, defs = "";
+    if (it.k === "line") {
+      const id = `dvm${++DV_SH_ID}`;
+      if (it.he) defs += `<marker id="${id}s" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 Z" fill="${it.stroke || "#000"}"/></marker>`;
+      if (it.te) defs += `<marker id="${id}e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="${it.stroke || "#000"}"/></marker>`;
+      geo = `<line x1="0" y1="0" x2="${w}" y2="${h}"${it.he ? ` marker-start="url(#${id}s)"` : ""}${it.te ? ` marker-end="url(#${id}e)"` : ""}/>`;
+    } else geo = dvGeom(it.k, w, h);
+    const svg = it.fill || it.stroke ? `<svg class="dv-sh-g" width="${Math.max(w, 1)}" height="${Math.max(h, 1)}" overflow="visible">${defs ? `<defs>${defs}</defs>` : ""}<g fill="${it.k === "line" ? "none" : it.fill || "none"}" stroke="${it.stroke || "none"}" stroke-width="${sw}"${dash}>${geo}</g></svg>` : "";
+    const pad = it.pad || [5, 10, 5, 10];
+    const txt = it.txt?.length ? `<span class="dv-sh-t" style="padding:${pad.map((v) => `${v}px`).join(" ")};justify-content:${it.va === "ctr" ? "center" : it.va === "b" ? "flex-end" : "flex-start"};color:${it.tc || "#000"}">${it.txt.map((l) => `<span class="dv-sh-l" style="text-align:${l.jc === "center" ? "center" : l.jc === "right" || l.jc === "end" ? "right" : l.jc === "both" ? "justify" : "left"}${l.sz ? `;font-size:${(l.sz * 1.333 * scale).toFixed(1)}px` : ""}${l.color ? `;color:${l.color}` : ""}${l.b ? ";font-weight:700" : ""}${l.i ? ";font-style:italic" : ""}${l.u ? ";text-decoration:underline" : ""}">${esc(l.t) || "&nbsp;"}</span>`).join("")}</span>` : "";
+    return `<span class="dv-sh" style="${box}">${svg}${txt}</span>`;
+  }).join("");
+  return `<span class="dv-shp" style="width:${W}px;height:${H}px">${items}</span>`;
+}
+
+/** Плавающие фигуры Word — на свои места относительно страницы и абзаца; текст под ними сдвигается вниз. */
+function dvPlaceFloats(page, M) {
+  if (!page) return;
+  const fl = $$(".dv-fl", page);
+  if (!fl.length) return;
+  $$("[data-flpad]", page).forEach((e) => { e.style.marginTop = ""; delete e.dataset.flpad; });
+  const z = page.getBoundingClientRect().width / (page.offsetWidth || 1) || 1;
+  const cs = getComputedStyle(page);
+  const pl = parseFloat(cs.paddingLeft) || 0, pr = parseFloat(cs.paddingRight) || 0, pt = parseFloat(cs.paddingTop) || 0;
+  const cw = page.clientWidth - pl - pr;
+  const blockOf = (el) => el.closest(".dv-p, li, td, h1, h2, h3, h4") || el.parentElement;
+  for (const f of fl) {
+    const o = JSON.parse(f.dataset.fl || "{}"), box = f.firstElementChild;
+    const w = box.offsetWidth, h = box.offsetHeight;
+    const para = blockOf(f.parentElement || f);
+    const prc = page.getBoundingClientRect();
+    const top = (para.getBoundingClientRect().top - prc.top) / z;
+    const x0 = o.hr === "page" ? 0 : pl, span = o.hr === "page" ? page.clientWidth : cw;
+    let x = x0 + (o.x || 0);
+    if (o.ha === "center") x = x0 + (span - w) / 2; else if (o.ha === "right" || o.ha === "outside") x = x0 + span - w; else if (o.ha === "left" || o.ha === "inside") x = x0;
+    let y = top + (o.y || 0);
+    if (o.vr === "page") y = o.y || 0; else if (o.vr === "margin" || o.vr === "topMargin") y = pt + (o.y || 0);
+    f.style.left = `${Math.round(x)}px`; f.style.top = `${Math.round(y)}px`;
+    if (o.behind) continue;
+    // следующий абзац с текстом — ниже рисунка (в Word это делали пустые строки или разрыв страницы)
+    let nb = para.closest("table") || para;
+    for (nb = nb.nextElementSibling; nb && !nb.textContent.trim() && !nb.querySelector("img, svg, table"); nb = nb.nextElementSibling);
+    if (!nb) { page.style.paddingBottom = `${Math.max(parseFloat(cs.paddingBottom) || 0, y + h - page.clientHeight + 24)}px`; continue; }
+    const nTop = (nb.getBoundingClientRect().top - page.getBoundingClientRect().top) / z;
+    if (nTop < y + h + 6 && nTop > top) { nb.style.marginTop = `${Math.round(y + h + 6 - nTop + (parseFloat(getComputedStyle(nb).marginTop) || 0))}px`; nb.dataset.flpad = "1"; }
+  }
 }
 
 function dvRunHtml(r, pi, scale = 1) {
+  if (r.shapes) {
+    const inner = dvShapesHtml(r.shapes, scale);
+    return r.float ? `<span class="dv-fl${r.float.behind ? " behind" : ""}" contenteditable="false" data-fl="${esc(JSON.stringify(r.float))}">${inner}</span>` : `<span class="dv-obj" contenteditable="false">${inner}</span>`;
+  }
   if (r.chart) return `<span class="dv-obj" contenteditable="false">${dvChartSvg(r.chart, r.w ? Math.round(r.w * scale) : 520, r.h ? Math.round(r.h * scale) : 300)}</span>`;
   if (r.smart) return dvSmartHtml(r.smart);
   if (r.img) {
@@ -10037,6 +10247,10 @@ async function openDocView(path, { title = "" } = {}) {
       const w = M.page.w;
       body.innerHTML = `<div class="dv-paper" style="width:${w * st.zoom}px"><div class="dv-page" style="width:${w}px;min-height:${Math.round(w * 1.414)}px;padding:56px ${M.page.mr}px 72px ${M.page.ml}px;transform:scale(${st.zoom});${M.page.font ? `font-family:'${esc(M.page.font)}','Times New Roman',serif;` : ""}${M.page.sz ? `font-size:${(M.page.sz * 1.333).toFixed(1)}px` : ""}" ${st.edit ? `contenteditable="true" spellcheck="true"` : ""}>${dvBlocks(M.blocks) || `<p class="muted">Документ пустой.</p>`}</div></div>`;
       const page = $(".dv-page", body);
+      const place = () => dvPlaceFloats(page, M);
+      requestAnimationFrame(place);
+      $$("img", page).forEach((im) => im.complete || im.addEventListener("load", place, { once: true }));
+      document.fonts?.ready?.then(place);
       // высота обёртки под масштаб
       requestAnimationFrame(() => { $(".dv-paper", body).style.height = `${page.offsetHeight * st.zoom}px`; });
       st.orig = dvOrig(page);

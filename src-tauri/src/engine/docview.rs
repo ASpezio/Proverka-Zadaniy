@@ -259,6 +259,8 @@ struct DocxCtx<'a> {
     counters: HashMap<(String, String), u32>,
     pi: HashMap<usize, usize>,
     media: Media<'a>,
+    /// цвета темы документа (accent1, dk1…) для фигур
+    theme: HashMap<String, String>,
 }
 
 fn heading_of(name: &str) -> &'static str {
@@ -353,6 +355,381 @@ fn docx_image(ctx: &mut DocxCtx, d: &El) -> Option<Json> {
     }
     let src = ctx.media.url(&path);
     Some(Json::obj().with("src", src).with("w", w.round()).with("h", h.round()).with("name", super::core::file_name(&path).as_str()))
+}
+
+/// Цвета темы Office: dk1, lt1, accent1… → «RRGGBB».
+fn theme_colors(zip: &ZipArchive) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    let Some(xml) = zip.read_string("word/theme/theme1.xml") else { return m };
+    let t = tree(&xml);
+    let Some(cs) = t.deep("clrScheme") else { return m };
+    for c in cs.els() {
+        let v = c.els().find_map(|x| match x.local() {
+            "srgbClr" => x.attr("val"),
+            "sysClr" => x.attr("lastClr").or_else(|| Some(if x.attr("val").as_deref() == Some("window") { "FFFFFF".into() } else { "000000".into() })),
+            _ => None,
+        });
+        if let Some(v) = v {
+            m.insert(c.local().to_string(), v);
+        }
+    }
+    m
+}
+
+/// Цвет DrawingML (srgbClr, schemeClr с lumMod/lumOff/shade/tint, sysClr, prstClr) → «#rrggbb».
+fn dml_color(holder: Option<&El>, theme: &HashMap<String, String>) -> Option<String> {
+    let h = holder?;
+    for c in h.els() {
+        let base = match c.local() {
+            "srgbClr" => c.attr("val"),
+            "schemeClr" => {
+                let v = c.attr("val").unwrap_or_default();
+                let k = match v.as_str() {
+                    "tx1" => "dk1",
+                    "bg1" => "lt1",
+                    "tx2" => "dk2",
+                    "bg2" => "lt2",
+                    x => x,
+                };
+                theme.get(k).cloned().or_else(|| match k {
+                    "dk1" => Some("000000".into()),
+                    "lt1" => Some("FFFFFF".into()),
+                    "accent1" => Some("4472C4".into()),
+                    "accent2" => Some("ED7D31".into()),
+                    "accent3" => Some("A5A5A5".into()),
+                    "accent4" => Some("FFC000".into()),
+                    "accent5" => Some("5B9BD5".into()),
+                    "accent6" => Some("70AD47".into()),
+                    _ => None,
+                })
+            }
+            "sysClr" => c.attr("lastClr").or_else(|| Some(if c.attr("val").as_deref() == Some("window") { "FFFFFF".into() } else { "000000".into() })),
+            "prstClr" => Some(
+                match c.attr("val").unwrap_or_default().as_str() {
+                    "white" => "FFFFFF",
+                    "red" => "FF0000",
+                    "green" => "008000",
+                    "blue" => "0000FF",
+                    "yellow" => "FFFF00",
+                    "gray" | "grey" => "808080",
+                    _ => "000000",
+                }
+                .to_string(),
+            ),
+            _ => continue,
+        };
+        let base = base?;
+        if base.len() != 6 {
+            return None;
+        }
+        let p = |i: usize| u8::from_str_radix(&base[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
+        let (mut r, mut g, mut b) = (p(0), p(2), p(4));
+        for m in c.els() {
+            let v = m.num("val") / 100000.0;
+            match m.local() {
+                "lumMod" | "lumOff" => {
+                    let (hh, ss, mut ll) = rgb_hsl(r, g, b);
+                    if m.local() == "lumMod" { ll *= v } else { ll += v }
+                    (r, g, b) = hsl_rgb(hh, ss, ll.clamp(0.0, 1.0));
+                }
+                "shade" => {
+                    r *= v;
+                    g *= v;
+                    b *= v;
+                }
+                "tint" => {
+                    r += (1.0 - r) * (1.0 - v);
+                    g += (1.0 - g) * (1.0 - v);
+                    b += (1.0 - b) * (1.0 - v);
+                }
+                _ => {}
+            }
+        }
+        let q = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return Some(format!("#{:02x}{:02x}{:02x}", q(r), q(g), q(b)));
+    }
+    None
+}
+
+fn rgb_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (mx + mn) / 2.0;
+    if mx == mn {
+        return (0.0, 0.0, l);
+    }
+    let d = mx - mn;
+    let s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) };
+    let h = if mx == r { (g - b) / d + if g < b { 6.0 } else { 0.0 } } else if mx == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    (h / 6.0, s, l)
+}
+
+fn hsl_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    if s == 0.0 {
+        return (l, l, l);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let f = |mut t: f64| {
+        if t < 0.0 {
+            t += 1.0
+        }
+        if t > 1.0 {
+            t -= 1.0
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
+}
+
+/// Пересчёт координат фигур группы (EMU в системе группы) в пиксели рисунка.
+#[derive(Clone, Copy)]
+struct ShMap {
+    ox: f64,
+    oy: f64,
+    cx0: f64,
+    cy0: f64,
+    sx: f64,
+    sy: f64,
+}
+
+impl ShMap {
+    fn x(&self, v: f64) -> f64 {
+        self.ox + (v - self.cx0) * self.sx
+    }
+    fn y(&self, v: f64) -> f64 {
+        self.oy + (v - self.cy0) * self.sy
+    }
+}
+
+/// (off.x, off.y, ext.cx, ext.cy, chOff.x, chOff.y, chExt.cx, chExt.cy, поворот°, flipH, flipV)
+fn dml_xfrm(x: Option<&El>) -> Option<[f64; 11]> {
+    let x = x?;
+    let off = x.kid("off");
+    let ext = x.kid("ext");
+    let cho = x.kid("chOff");
+    let che = x.kid("chExt");
+    let g = |e: Option<&El>, k: &str| e.map(|e| e.num(k)).unwrap_or(0.0);
+    let on = |k: &str| matches!(x.attr(k).as_deref(), Some("1") | Some("true"));
+    Some([
+        g(off, "x"),
+        g(off, "y"),
+        g(ext, "cx"),
+        g(ext, "cy"),
+        g(cho, "x"),
+        g(cho, "y"),
+        g(che, "cx"),
+        g(che, "cy"),
+        x.num("rot") / 60000.0,
+        if on("flipH") { 1.0 } else { 0.0 },
+        if on("flipV") { 1.0 } else { 0.0 },
+    ])
+}
+
+/// Фигура (wsp/cxnSp), рисунок (pic) или группа (grpSp) — в список фигур рисунка.
+fn shape_items(ctx: &mut DocxCtx, el: &El, map: ShMap, out: &mut Vec<Json>, depth: usize) {
+    if depth > 8 || out.len() > 300 {
+        return;
+    }
+    match el.local() {
+        "grpSp" | "wgp" => {
+            let Some(xf) = dml_xfrm(el.kid("grpSpPr").and_then(|g| g.kid("xfrm"))) else { return };
+            let (bx, by, bw, bh) = (map.x(xf[0]), map.y(xf[1]), xf[2] * map.sx, xf[3] * map.sy);
+            let m = ShMap { ox: bx, oy: by, cx0: xf[4], cy0: xf[5], sx: if xf[6] > 0.0 { bw / xf[6] } else { map.sx }, sy: if xf[7] > 0.0 { bh / xf[7] } else { map.sy } };
+            for k in el.els() {
+                shape_items(ctx, k, m, out, depth + 1);
+            }
+        }
+        "wsp" | "cxnSp" | "sp" => {
+            let sp = el.kid("spPr");
+            let Some(xf) = dml_xfrm(sp.and_then(|s| s.kid("xfrm"))) else { return };
+            let mut j = Json::obj()
+                .with("x", map.x(xf[0]).round())
+                .with("y", map.y(xf[1]).round())
+                .with("w", (xf[2] * map.sx).round())
+                .with("h", (xf[3] * map.sy).round());
+            if xf[8] != 0.0 {
+                j.set("rot", xf[8]);
+            }
+            if xf[9] > 0.0 {
+                j.set("fh", true);
+            }
+            if xf[10] > 0.0 {
+                j.set("fv", true);
+            }
+            let prst = sp.and_then(|s| s.kid("prstGeom")).and_then(|g| g.attr("prst")).unwrap_or_else(|| "rect".into());
+            let is_line = prst.contains("line") || prst.contains("Connector") || el.local() == "cxnSp";
+            j.set("k", if is_line { "line".to_string() } else { prst });
+            let style = el.kid("style");
+            let sref = |name: &str| style.and_then(|s| s.kid(name));
+            // заливка
+            let fill = match sp {
+                Some(s) if s.kid("noFill").is_some() => None,
+                Some(s) if s.kid("solidFill").is_some() => dml_color(s.kid("solidFill"), &ctx.theme),
+                Some(s) if s.kid("gradFill").is_some() => dml_color(s.kid("gradFill").and_then(|g| g.deep("gs")), &ctx.theme),
+                _ if !is_line && sref("fillRef").map(|f| f.num("idx")).unwrap_or(0.0) > 0.0 => dml_color(sref("fillRef"), &ctx.theme),
+                _ => None,
+            };
+            if let Some(f) = fill {
+                j.set("fill", f);
+            }
+            // контур
+            let ln = sp.and_then(|s| s.kid("ln"));
+            let lref = sref("lnRef").map(|l| l.num("idx")).unwrap_or(0.0);
+            let stroke = match ln {
+                Some(l) if l.kid("noFill").is_some() => None,
+                Some(l) if l.kid("solidFill").is_some() => dml_color(l.kid("solidFill"), &ctx.theme),
+                _ if lref > 0.0 => dml_color(sref("lnRef"), &ctx.theme),
+                Some(_) => Some("#000000".into()),
+                None => None,
+            };
+            if let Some(c) = stroke {
+                let w = ln.map(|l| l.num("w")).filter(|w| *w > 0.0).map(|w| w / 9525.0).unwrap_or(match lref as i64 {
+                    1 => 0.7,
+                    3 => 2.0,
+                    _ => 1.33,
+                });
+                j.set("stroke", c);
+                j.set("sw", (w * 100.0).round() / 100.0);
+                if let Some(d) = ln.and_then(|l| l.kid("prstDash")).and_then(|d| d.attr("val")).filter(|d| d != "solid") {
+                    j.set("dash", d);
+                }
+                for (k, n) in [("he", "headEnd"), ("te", "tailEnd")] {
+                    if let Some(t) = ln.and_then(|l| l.kid(n)).and_then(|e| e.attr("type")).filter(|t| t != "none") {
+                        j.set(k, t);
+                    }
+                }
+            }
+            // текст фигуры или надписи
+            let tc = dml_color(sref("fontRef"), &ctx.theme);
+            let mut lines = Vec::new();
+            let mut ps = Vec::new();
+            el.all("txbxContent", &mut ps);
+            let mut paras = Vec::new();
+            for tb in ps {
+                for p in tb.kids_named("p") {
+                    paras.push(p);
+                }
+            }
+            for p in paras.into_iter().take(40) {
+                let mut t = String::new();
+                let mut first: Option<&El> = None;
+                let mut rs = Vec::new();
+                p.all("r", &mut rs);
+                for r in rs {
+                    let mut ts = Vec::new();
+                    r.all("t", &mut ts);
+                    let tx: String = ts.iter().map(|x| x.text()).collect();
+                    if !tx.is_empty() && first.is_none() {
+                        first = Some(r);
+                    }
+                    t.push_str(&tx);
+                }
+                let mut lj = Json::obj().with("t", t);
+                if let Some(jc) = p.path(&["pPr", "jc"]).and_then(|j| j.attr("w:val")) {
+                    lj.set("jc", jc);
+                }
+                let props = rpr_json(first.and_then(|r| r.kid("rPr")), ctx);
+                for k in ["b", "i", "u", "color", "sz"] {
+                    if !props.get(k).is_null() {
+                        lj.set(k, props.get(k).clone());
+                    }
+                }
+                lines.push(lj);
+            }
+            while lines.last().map(|l: &Json| l.get("t").str_or("").trim().is_empty()).unwrap_or(false) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                j.set("txt", Json::Arr(lines));
+                if let Some(c) = tc {
+                    j.set("tc", c);
+                }
+                if let Some(bp) = el.kid("bodyPr") {
+                    if let Some(a) = bp.attr("anchor") {
+                        j.set("va", a);
+                    }
+                    let ins = |k: &str, d: f64| bp.attr(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d) / 9525.0;
+                    j.set("pad", Json::Arr(vec![Json::Num(ins("tIns", 45720.0).round()), Json::Num(ins("rIns", 91440.0).round()), Json::Num(ins("bIns", 45720.0).round()), Json::Num(ins("lIns", 91440.0).round())]));
+                }
+            }
+            out.push(j);
+        }
+        "pic" => {
+            let Some(xf) = dml_xfrm(el.kid("spPr").and_then(|s| s.kid("xfrm"))) else { return };
+            let Some(id) = el.deep("blip").and_then(|b| b.attr("r:embed")) else { return };
+            let Some(target) = ctx.rels.get(&id).cloned() else { return };
+            let src = ctx.media.url(&resolve("word", &target));
+            out.push(Json::obj().with("k", "img").with("src", src).with("x", map.x(xf[0]).round()).with("y", map.y(xf[1]).round()).with("w", (xf[2] * map.sx).round()).with("h", (xf[3] * map.sy).round()));
+        }
+        _ => {}
+    }
+}
+
+/// Фигуры Word (схемы из прямоугольников, овалов, стрелок и надписей; группы; полотно):
+/// `{shapes: {w, h, items}, float?: {x, y, hr, vr, ha, va, wrap, behind}}`.
+fn docx_shapes(ctx: &mut DocxCtx, d: &El) -> Option<Json> {
+    let holder = d.els().find(|e| matches!(e.local(), "anchor" | "inline"))?;
+    let gd = holder.deep("graphicData")?;
+    let top = gd.els().find(|e| matches!(e.local(), "wsp" | "wgp" | "wpc"))?;
+    let ext = holder.kid("extent");
+    let (w, h) = (ext.map(|e| e.num("cx")).unwrap_or(0.0) / 9525.0, ext.map(|e| e.num("cy")).unwrap_or(0.0) / 9525.0);
+    let mut items = Vec::new();
+    match top.local() {
+        "wsp" => {
+            let xf = dml_xfrm(top.kid("spPr").and_then(|s| s.kid("xfrm"))).unwrap_or([0.0, 0.0, w * 9525.0, h * 9525.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            let k = 1.0 / 9525.0;
+            shape_items(ctx, top, ShMap { ox: 0.0, oy: 0.0, cx0: xf[0], cy0: xf[1], sx: k, sy: k }, &mut items, 0);
+        }
+        "wgp" => {
+            let xf = dml_xfrm(top.kid("grpSpPr").and_then(|g| g.kid("xfrm")))?;
+            let m = ShMap { ox: 0.0, oy: 0.0, cx0: xf[4], cy0: xf[5], sx: if xf[6] > 0.0 { w / xf[6] } else { 1.0 / 9525.0 }, sy: if xf[7] > 0.0 { h / xf[7] } else { 1.0 / 9525.0 } };
+            for k in top.els() {
+                shape_items(ctx, k, m, &mut items, 1);
+            }
+        }
+        _ => {
+            let k = 1.0 / 9525.0;
+            for c in top.els() {
+                shape_items(ctx, c, ShMap { ox: 0.0, oy: 0.0, cx0: 0.0, cy0: 0.0, sx: k, sy: k }, &mut items, 1);
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut j = Json::obj().with("shapes", Json::obj().with("w", w.round()).with("h", h.round()).with("items", Json::Arr(items)));
+    if holder.local() == "anchor" {
+        let pos = |name: &str| -> (String, Option<f64>, String) {
+            let p = holder.kid(name);
+            let rel = p.and_then(|p| p.attr("relativeFrom")).unwrap_or_else(|| "column".into());
+            let off = p.and_then(|p| p.kid("posOffset")).and_then(|o| o.text().trim().parse::<f64>().ok()).map(|v| (v / 9525.0).round());
+            let al = p.and_then(|p| p.kid("align")).map(|a| a.text().trim().to_string()).unwrap_or_default();
+            (rel, off, al)
+        };
+        let (hr, hx, ha) = pos("positionH");
+        let (vr, vy, va) = pos("positionV");
+        let wrap = holder.els().map(|e| e.local()).find(|l| l.starts_with("wrap")).unwrap_or("wrapNone").trim_start_matches("wrap").to_lowercase();
+        let mut f = Json::obj().with("x", hx.unwrap_or(0.0)).with("y", vy.unwrap_or(0.0)).with("hr", hr).with("vr", vr).with("wrap", wrap);
+        if !ha.is_empty() {
+            f.set("ha", ha);
+        }
+        if !va.is_empty() {
+            f.set("va", va);
+        }
+        if holder.attr("behindDoc").as_deref() == Some("1") {
+            f.set("behind", true);
+        }
+        j.set("float", f);
+    }
+    Some(j)
 }
 
 /// Диаграмма или SmartArt внутри рисунка Word: `{chart}` / `{smart}` для просмотра.
@@ -490,9 +867,28 @@ fn docx_para(ctx: &mut DocxCtx, p: &El) -> Json {
                                 text.push('□');
                                 *locked = true;
                             }
-                            "drawing" | "pict" | "object" => {
+                            "drawing" | "pict" | "object" | "AlternateContent" => {
                                 *locked = true;
                                 flush(&mut text, runs);
+                                // фигуры Word 2010+ лежат в mc:AlternateContent → mc:Choice → w:drawing
+                                // (в mc:Fallback — старая копия в VML: её не показываем, если поняли Choice)
+                                let c = if c.local() == "AlternateContent" {
+                                    match c.kid("Choice").and_then(|ch| ch.kid("drawing")) {
+                                        Some(dr) => dr,
+                                        None => match c.kid("Fallback").and_then(|f| f.els().next()) {
+                                            Some(x) => x,
+                                            None => continue,
+                                        },
+                                    }
+                                } else {
+                                    c
+                                };
+                                if c.local() == "drawing" {
+                                    if let Some(sh) = docx_shapes(ctx, c) {
+                                        runs.push(sh.with("r", ri));
+                                        continue;
+                                    }
+                                }
                                 if let Some(img) = docx_image(ctx, c) {
                                     runs.push(Json::obj().with("img", img).with("r", ri));
                                 } else if let Some(obj) = docx_object(ctx, c) {
@@ -701,7 +1097,7 @@ pub fn docx_model(bytes: &[u8]) -> Result<Json, String> {
     let mut paras = Vec::new();
     para_list(body, "p", "tc", &mut paras);
     let pi: HashMap<usize, usize> = paras.iter().enumerate().map(|(i, (e, _))| (e.start, i)).collect();
-    let mut ctx = DocxCtx { xml: &xml, rels: rels(&zip, "word/_rels/document.xml.rels"), styles: docx_styles(&zip), style_num: docx_style_nums(&zip), nums: docx_nums(&zip), counters: HashMap::new(), pi, media: Media { zip: &zip, budget: 30 << 20, cache: HashMap::new() } };
+    let mut ctx = DocxCtx { xml: &xml, rels: rels(&zip, "word/_rels/document.xml.rels"), styles: docx_styles(&zip), style_num: docx_style_nums(&zip), nums: docx_nums(&zip), counters: HashMap::new(), pi, media: Media { zip: &zip, budget: 30 << 20, cache: HashMap::new() }, theme: theme_colors(&zip) };
     let blocks = docx_blocks(&mut ctx, body);
     // страница: ширина и поля последнего раздела (twips → px)
     let mut page = Json::obj().with("w", 794.0).with("ml", 113.0).with("mr", 57.0);
@@ -854,7 +1250,7 @@ pub fn docx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
     let body = t.path(&["document", "body"]).ok_or("Не найдено тело документа")?;
     let mut paras = Vec::new();
     para_list(body, "p", "tc", &mut paras);
-    let ctx = DocxCtx { xml: &xml, rels: HashMap::new(), styles: docx_styles(&zip), style_num: HashMap::new(), nums: HashMap::new(), counters: HashMap::new(), pi: HashMap::new(), media: Media { zip: &zip, budget: 0, cache: HashMap::new() } };
+    let ctx = DocxCtx { xml: &xml, rels: HashMap::new(), styles: docx_styles(&zip), style_num: HashMap::new(), nums: HashMap::new(), counters: HashMap::new(), pi: HashMap::new(), media: Media { zip: &zip, budget: 0, cache: HashMap::new() }, theme: HashMap::new() };
     let mut parts = Vec::new();
     for e in edits.as_arr() {
         let i = e.get("pi").f64_or(-1.0);
@@ -2466,6 +2862,42 @@ mod tests {
         assert!(!z.read_string("xl/_rels/workbook.xml.rels").unwrap().contains("calcChain"));
         let m2 = xlsx_model(&out).unwrap();
         assert_eq!(m2.get("sheets").as_arr()[0].get("cells").get("A3").get("v").str_or(""), "Лесовикова");
+    }
+
+    #[test]
+    fn word_shapes_and_groups() {
+        use super::super::zip::ZipWriter;
+        let wsp = |x: i64, y: i64, prst: &str, fill: &str, txt: &str| {
+            format!(
+                r#"<wps:wsp><wps:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="{prst}"/>{fill}<a:ln w="12700"><a:solidFill><a:srgbClr val="1F3864"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></wps:spPr>{t}<wps:bodyPr anchor="ctr"/></wps:wsp>"#,
+                t = if txt.is_empty() { String::new() } else { format!("<wps:txbx><w:txbxContent><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>{}</w:t></w:r></w:p></w:txbxContent></wps:txbx>", txt) }
+            )
+        };
+        let grp = format!(
+            r#"<wpg:wgp><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/><a:chOff x="0" y="0"/><a:chExt cx="3810000" cy="1905000"/></a:xfrm></wpg:grpSpPr>{}{}</wpg:wgp>"#,
+            wsp(0, 0, "ellipse", r#"<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill>"#, "Сервер"),
+            wsp(1905000, 952500, "straightConnector1", "", "")
+        );
+        let doc = format!(
+            r#"<w:document xmlns:w="w" xmlns:wp="wp" xmlns:a="a" xmlns:wps="wps" xmlns:wpg="wpg" xmlns:mc="mc"><w:body><w:p><w:r><w:t>Схема сети</w:t></w:r></w:p><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wpg"><w:drawing><wp:anchor behindDoc="0"><wp:positionH relativeFrom="column"><wp:posOffset>952500</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>95250</wp:posOffset></wp:positionV><wp:extent cx="1905000" cy="952500"/><wp:wrapTopAndBottom/><a:graphic><a:graphicData>{grp}</a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict>старая копия</w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>"#
+        );
+        let mut z = ZipWriter::new();
+        z.add("[Content_Types].xml", b"<Types/>");
+        z.add("word/document.xml", doc.as_bytes());
+        z.add("word/theme/theme1.xml", br#"<a:theme xmlns:a="a"><a:themeElements><a:clrScheme><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:accent1><a:srgbClr val="4F81BD"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"#);
+        let m = docx_model(&z.finish()).unwrap();
+        let run = m.get("blocks").as_arr().iter().flat_map(|b| b.get("runs").as_arr().iter().cloned().collect::<Vec<_>>()).find(|r| !r.get("shapes").is_null()).expect("фигуры");
+        let f = run.get("float");
+        assert_eq!((f.get("x").f64_or(0.0), f.get("y").f64_or(0.0), f.get("wrap").str_or("")), (100.0, 10.0, "topandbottom".to_string()));
+        let sh = run.get("shapes");
+        assert_eq!((sh.get("w").f64_or(0.0), sh.get("h").f64_or(0.0)), (200.0, 100.0));
+        let items = sh.get("items").as_arr();
+        assert_eq!(items.len(), 2);
+        // группа уменьшена вдвое: 952500 EMU (100 px) → 50 px
+        assert_eq!((items[0].get("k").str_or(""), items[0].get("w").f64_or(0.0), items[0].get("fill").str_or("")), ("ellipse".to_string(), 50.0, "#254061".to_string()));
+        assert_eq!(items[0].get("txt").as_arr()[0].get("t").str_or(""), "Сервер");
+        assert_eq!((items[1].get("k").str_or(""), items[1].get("x").f64_or(0.0), items[1].get("te").str_or("")), ("line".to_string(), 100.0, "triangle".to_string()));
+        assert!(!m.to_string().contains("старая копия"));
     }
 
     #[test]

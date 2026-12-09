@@ -3640,7 +3640,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         return Err("Укажите дату занятия".into());
                     }
                     let old = p.get("old").str_or("");
-                    j.set_lesson(&g, &old, super::journal::Lesson { date: date.clone(), note: p.get("note").str_or("").trim().to_string() });
+                    j.set_lesson(&g, &old, super::journal::Lesson { date: date.clone(), note: p.get("note").str_or("").trim().to_string(), makeup: p.get("makeup").bool_or(false), for_date: if p.get("makeup").bool_or(false) { p.get("for").str_or("") } else { String::new() }, no_credit: p.get("makeup").bool_or(false) && p.get("no_credit").bool_or(false) });
                     // «выдать в этот день»: отмеченным темам — дата выдачи этого занятия
                     if !p.get("issue").is_null() {
                         let want = p.get("issue").str_list();
@@ -3658,6 +3658,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                     }
                 }
+                j.save();
+            }
+            Ok(journal_view(core, &p))
+        }
+        "journal_makeup" => {
+            // отработка студента — за какой пропуск («» — за самый ранний незакрытый)
+            let g = p.get("group").str_or("");
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                j.set_makeup_target(&g, &p.get("student").str_or(""), &p.get("date").str_or(""), &p.get("for").str_or(""));
                 j.save();
             }
             Ok(journal_view(core, &p))
@@ -5022,6 +5032,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         let mut heads = vec!["№".to_string(), "ФИО".to_string()];
         for l in &lessons {
             let note = l.get("note").str_or("");
+            let note = if l.get("makeup").bool_or(false) { if note.is_empty() { "отработка".to_string() } else { format!("отработка, {}", note) } } else { note };
             heads.push(if note.is_empty() { dm(&l.get("date").str_or("")) } else { format!("{} ({})", dm(&l.get("date").str_or("")), note) });
         }
         heads.extend(["Посещено".to_string(), "Пропущено".to_string(), "Посещаемость, %".to_string()]);
@@ -5031,9 +5042,13 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             let mut r = vec![(i + 1).to_string(), st.get("name").str_or("")];
             let mut f = vec![String::new(), String::new()];
             for l in &lessons {
-                let m = st.get("att").get(&l.get("date").str_or("")).str_or("");
-                f.push(match m.as_str() { "+" => "C6EFCE", "+-" => "FFEB9C", "н" => "F8CBAD", "у" => "DDEBF7", _ => "" }.to_string());
-                r.push(if m.is_empty() { m } else { label(&m) });
+                let d = l.get("date").str_or("");
+                let m = st.get("att").get(&d).str_or("");
+                // пропуск, закрытый отработкой: «н (отр. 28.11)», зелёным
+                let by = st.get("att_closed").get(&d).str_or("");
+                f.push(if !by.is_empty() { "E2F0D9" } else { match m.as_str() { "+" => "C6EFCE", "+-" => "FFEB9C", "н" => "F8CBAD", "у" => "DDEBF7", _ => "" } }.to_string());
+                let shown = if m.is_empty() { m } else { label(&m) };
+                r.push(if by.is_empty() { shown } else { format!("{} (отр. {})", if shown.is_empty() { label("н") } else { shown }, dm(&by)) });
             }
             r.push(st.get("att_present").i64_or(0).to_string());
             r.push(st.get("att_missed").i64_or(0).to_string());
@@ -5060,8 +5075,8 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         out.push(JSheet {
             title: format!("Посещаемость группы {}", gname),
             legend: format!(
-                "Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине ({})",
-                lessons.len(),
+                "Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине ({}){}",
+                lessons.iter().filter(|l| !l.get("makeup").bool_or(false)).count(),
                 held,
                 label("+"),
                 label("+-"),
@@ -5071,7 +5086,8 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
                     "skip" => "не считается пропуском, занятие студенту не учитывается",
                     "present" => "считается присутствием",
                     _ => "считается пропуском",
-                }
+                },
+                if lessons.iter().any(|l| l.get("makeup").bool_or(false)) { ". Отработка: отсутствие на ней не пропуск; «(отр. дата)» — пропуск закрыт отработкой" } else { "" }
             ),
             heads,
             rows,
@@ -5371,7 +5387,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         // занятия группы (посещаемость) — по фильтру семестра; проведённые — по сегодня включительно
         let today = super::core::ymd(now + tz);
         let lessons: Vec<super::journal::Lesson> = j.lessons_of(g).into_iter().filter(|l| f_sem.is_empty() || j.semester_for(g, &l.date) == f_sem).collect();
-        let held = lessons.iter().filter(|l| l.date <= today).count();
+        // отработки — не занятия по расписанию: в «проведено» и в пропуски не входят
+        let held = lessons.iter().filter(|l| l.date <= today && !l.makeup).count();
         let mut rows = Json::arr();
         for stu in &students {
             let mut tv: Vec<(String, Option<f64>, String)> = Vec::new();
@@ -5515,13 +5532,57 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
             // расчётные столбцы: формулы над оценками, средними и прошлыми столбцами
             // посещаемость: «+» и «+-» — был; «н» и пусто на проведённом занятии — не был;
             // «у» — по настройке `journal_opts.att_excused` (пропуск, не считается или «был»)
-            let marks = j.attend.get(g).and_then(|m| m.get(stu)).cloned().unwrap_or_default();
+            let raw = j.attend.get(g).and_then(|m| m.get(stu)).cloned().unwrap_or_default();
+            let marks: std::collections::BTreeMap<String, String> = raw.iter().map(|(k, v)| (k.clone(), super::journal::split_mark(v).0.to_string())).collect();
             let mut att = Json::obj();
             let (mut present, mut late, mut excused) = (0usize, 0usize, 0usize);
+            // отработки: пришёл — закрывает пропуск (выбранный или самый ранний незакрытый)
+            let open: Vec<String> = lessons
+                .iter()
+                .filter(|l| !l.makeup && l.date <= today)
+                .filter(|l| {
+                    let m = marks.get(&l.date).map(|s| s.as_str()).unwrap_or("");
+                    !(m == "+" || m == "+-" || (m == "у" && exc != "missed"))
+                })
+                .map(|l| l.date.clone())
+                .collect();
+            let mut closed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+            for l in lessons.iter().filter(|l| l.makeup && l.date <= today) {
+                let m = marks.get(&l.date).map(|s| s.as_str()).unwrap_or("");
+                if m != "+" && m != "+-" {
+                    continue;
+                }
+                let free = |d: &str, c: &std::collections::BTreeMap<String, String>| open.iter().any(|x| x == d) && !c.contains_key(d);
+                let chosen = raw.get(&l.date).map(|v| super::journal::split_mark(v).1.to_string()).unwrap_or_default();
+                // не засчитывать: у студента («none») или у всей отработки (если студенту не выбран пропуск)
+                if chosen == "none" || (l.no_credit && chosen.len() != 10) {
+                    continue;
+                }
+                let target = if free(&chosen, &closed) {
+                    Some(chosen)
+                } else if free(&l.for_date, &closed) {
+                    Some(l.for_date.clone())
+                } else {
+                    open.iter().filter(|d| d.as_str() < l.date.as_str()).find(|d| !closed.contains_key(d.as_str())).or_else(|| open.iter().find(|d| !closed.contains_key(d.as_str()))).cloned()
+                };
+                if let Some(t) = target {
+                    closed.insert(t, l.date.clone());
+                }
+            }
             for l in &lessons {
                 let m = marks.get(&l.date).cloned().unwrap_or_default();
                 if !m.is_empty() {
                     att.set(&l.date, m.as_str());
+                }
+                if l.makeup {
+                    continue;
+                }
+                if closed.contains_key(&l.date) {
+                    present += 1;
+                    if m == "у" {
+                        excused += 1;
+                    }
+                    continue;
                 }
                 if l.date <= today {
                     match m.as_str() {
@@ -5608,6 +5669,9 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("att_late", late)
                     .with("att_excused", excused)
                     .with("att_missed", s_held.saturating_sub(present))
+                    .with("att_closed", Json::Obj(closed.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect()))
+                    .with("att_nocredit", Json::Arr(raw.iter().filter(|(_, v)| super::journal::split_mark(v).1 == "none").map(|(k, _)| Json::Str(k.clone())).collect()))
+                    .with("att_open", Json::Arr(open.iter().filter(|d| !closed.contains_key(d.as_str())).map(|d| Json::Str(d.clone())).collect()))
                     .with("att_held", s_held)
                     .with("att_pct", if s_held > 0 { Json::Num(r2(present as f64 * 100.0 / s_held as f64)) } else { Json::Null })
                     .with("avg_own", own)
@@ -5638,7 +5702,15 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .map(|l| {
                     let issued: Vec<String> = codes.iter().filter(|c| topics.as_arr().iter().any(|t| t.get("code").str_or("") == **c && t.get("issued").str_or("") == l.date)).cloned().collect();
                     let came = students.iter().filter(|s| { let m = j.mark(g, s, &l.date); m == "+" || m == "+-" || (m == "у" && exc == "present") }).count();
-                    Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came)
+                    let mut lj = Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came);
+                    if l.makeup {
+                        lj.set("makeup", true);
+                        lj.set("for", l.for_date.as_str());
+                        if l.no_credit {
+                            lj.set("no_credit", true);
+                        }
+                    }
+                    lj
                 })
                 .collect(),
         );

@@ -190,6 +190,39 @@ pub fn att_norm(m: &str) -> String {
 pub struct Lesson {
     pub date: String,
     pub note: String,
+    /// отработка: отсутствие на ней — не пропуск, а приход закрывает пропуск основного занятия
+    pub makeup: bool,
+    /// отработка за это занятие (дата), если пусто — за самый ранний незакрытый пропуск
+    pub for_date: String,
+    /// отработка не засчитывается за пару: приход только отмечается, пропуски остаются
+    pub no_credit: bool,
+}
+
+impl Lesson {
+    pub fn from_json(l: &Json) -> Lesson {
+        Lesson { date: l.get("date").str_or(""), note: l.get("note").str_or(""), makeup: l.get("makeup").bool_or(false), for_date: l.get("for").str_or(""), no_credit: l.get("no_credit").bool_or(false) }
+    }
+    pub fn to_json(&self) -> Json {
+        let mut j = Json::obj().with("date", self.date.as_str()).with("note", self.note.as_str());
+        if self.makeup {
+            j.set("makeup", true);
+            if !self.for_date.is_empty() {
+                j.set("for", self.for_date.as_str());
+            }
+            if self.no_credit {
+                j.set("no_credit", true);
+            }
+        }
+        j
+    }
+}
+
+/// Отметка с выбранным пропуском для отработки: «+>2026-10-12» → («+», «2026-10-12»).
+pub fn split_mark(m: &str) -> (&str, &str) {
+    match m.split_once('>') {
+        Some((a, b)) => (a, b),
+        None => (m, ""),
+    }
 }
 
 /// Слова в отзыве, по которым оценка помечается «упоминается ИИ».
@@ -498,7 +531,7 @@ impl Journal {
             }
             j.sem_periods = doc.get("semester_periods").as_arr().iter().map(SemPeriod::from_json).filter(|x| !x.name.is_empty() && x.start.len() == 10 && x.end.len() == 10).collect();
             for (g, list) in doc.get("lessons").as_obj() {
-                let mut v: Vec<Lesson> = list.as_arr().iter().map(|l| Lesson { date: l.get("date").str_or(""), note: l.get("note").str_or("") }).filter(|l| l.date.len() == 10).collect();
+                let mut v: Vec<Lesson> = list.as_arr().iter().map(Lesson::from_json).filter(|l| l.date.len() == 10).collect();
                 v.sort_by(|a, b| a.date.cmp(&b.date));
                 if !v.is_empty() {
                     j.lessons.insert(g.clone(), v);
@@ -564,7 +597,7 @@ impl Journal {
         let mut lessons = Json::obj();
         for (g, list) in &self.lessons {
             if !list.is_empty() {
-                lessons.set(g, Json::Arr(list.iter().map(|l| Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str())).collect()));
+                lessons.set(g, Json::Arr(list.iter().map(|l| l.to_json()).collect()));
             }
         }
         let mut attendance = Json::obj();
@@ -1037,6 +1070,17 @@ impl Journal {
                     if let Some(v) = d.remove(&from) {
                         d.insert(l.date.clone(), v);
                     }
+                    // отработки, выбранные за это занятие, — на новую дату
+                    for v in d.values_mut() {
+                        if split_mark(v).1 == from {
+                            *v = format!("{}>{}", split_mark(v).0, l.date);
+                        }
+                    }
+                }
+            }
+            if let Some(v) = self.lessons.get_mut(group) {
+                for x in v.iter_mut().filter(|x| x.for_date == from) {
+                    x.for_date = l.date.clone();
                 }
             }
         }
@@ -1048,7 +1092,7 @@ impl Journal {
         let mut n = 0;
         for (d, note) in dates {
             if d.len() == 10 && !list.iter().any(|x| &x.date == d) {
-                list.push(Lesson { date: d.clone(), note: note.clone() });
+                list.push(Lesson { date: d.clone(), note: note.clone(), ..Default::default() });
                 n += 1;
             }
         }
@@ -1056,8 +1100,7 @@ impl Journal {
         n
     }
 
-    /// Удалить занятие вместе с отметками.
-    /// Удалить посещаемость группы: все отметки, а с `lessons` — и сами занятия.
+        /// Удалить посещаемость группы: все отметки, а с `lessons` — и сами занятия.
     pub fn clear_attendance(&mut self, group: &str, lessons: bool) -> usize {
         let n = self.attend.remove(group).map(|m| m.values().map(|d| d.len()).sum()).unwrap_or(0);
         if lessons {
@@ -1069,10 +1112,18 @@ impl Journal {
     pub fn delete_lesson(&mut self, group: &str, date: &str) {
         if let Some(l) = self.lessons.get_mut(group) {
             l.retain(|x| x.date != date);
+            for x in l.iter_mut().filter(|x| x.for_date == date) {
+                x.for_date.clear();
+            }
         }
         if let Some(m) = self.attend.get_mut(group) {
             for d in m.values_mut() {
                 d.remove(date);
+                for v in d.values_mut() {
+                    if split_mark(v).1 == date {
+                        *v = split_mark(v).0.to_string();
+                    }
+                }
             }
             m.retain(|_, d| !d.is_empty());
         }
@@ -1095,7 +1146,15 @@ impl Journal {
     }
 
     pub fn mark(&self, group: &str, student: &str, date: &str) -> String {
-        self.attend.get(group).and_then(|m| m.get(student)).and_then(|d| d.get(date)).cloned().unwrap_or_default()
+        self.attend.get(group).and_then(|m| m.get(student)).and_then(|d| d.get(date)).map(|v| split_mark(v).0.to_string()).unwrap_or_default()
+    }
+
+    /// Отработка студента (`date`) — за пропуск `target` («» — как у занятия, «none» — не засчитывать). Ставит «+», если отметки не было.
+    pub fn set_makeup_target(&mut self, group: &str, student: &str, date: &str, target: &str) {
+        let cur = self.mark(group, student, date);
+        let base = if cur == "+" || cur == "+-" { cur } else { "+".to_string() };
+        let v = if target.len() == 10 || target == "none" { format!("{}>{}", base, target) } else { base };
+        self.attend.entry(group.to_string()).or_default().entry(student.to_string()).or_default().insert(date.to_string(), v);
     }
 
     pub fn upsert(&mut self, e: Entry) {
@@ -1225,6 +1284,25 @@ pub fn surname_from_file(file_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makeup_marks() {
+        let mut j = Journal::default();
+        j.add_lessons("Т-1", &[("2026-11-02".into(), String::new()), ("2026-11-09".into(), String::new())]);
+        j.set_lesson("Т-1", "", Lesson { date: "2026-11-20".into(), makeup: true, ..Default::default() });
+        j.set_makeup_target("Т-1", "Лесовиков Иван", "2026-11-20", "2026-11-09");
+        assert_eq!(j.mark("Т-1", "Лесовиков Иван", "2026-11-20"), "+");
+        assert_eq!(split_mark(&j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"]), ("+", "2026-11-09"));
+        // пару перенесли — выбор переезжает; удалили — выбор снимается
+        j.set_lesson("Т-1", "2026-11-09", Lesson { date: "2026-11-10".into(), ..Default::default() });
+        assert_eq!(split_mark(&j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"]).1, "2026-11-10");
+        j.delete_lesson("Т-1", "2026-11-10");
+        assert_eq!(j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"], "+");
+        j.set_makeup_target("Т-1", "Лесовиков Иван", "2026-11-20", "none");
+        assert_eq!(split_mark(&j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"]).1, "none");
+        let back = Lesson::from_json(&Lesson { date: "2026-11-20".into(), makeup: true, no_credit: true, for_date: "2026-11-02".into(), note: String::new() }.to_json());
+        assert!(back.makeup && back.no_credit && back.for_date == "2026-11-02");
+    }
     #[test]
     fn names() {
         assert_eq!(surname_from_file("ПР2_Лесовиков_В1.docx").as_deref(), Some("Лесовиков"));

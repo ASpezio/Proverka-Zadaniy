@@ -1620,6 +1620,12 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .am { display: inline-block; min-width: 22px; text-align: center; border-radius: 5px; padding: 0 4px; font-weight: 700; }
 .jt.att th.th-les { cursor: pointer; min-width: 52px; }
 .jt.att th.th-les.future .th-code { opacity: .55; }
+.jt.att th.th-mk { background: color-mix(in srgb, var(--uv) 10%, transparent); }
+.jt.att th.th-mk .th-date { color: var(--uv); font-weight: 600; }
+.jt.att td.acell.mk { background-color: color-mix(in srgb, var(--uv) 6%, transparent); }
+.jt.att td.acell .a-for { display: block; font-size: 10.5px; font-weight: 500; color: var(--uv); text-decoration: underline dotted; white-space: nowrap; }
+.jt.att td.acell.a-done, .am.a-done { background: color-mix(in srgb, var(--g5) 12%, transparent); color: color-mix(in srgb, var(--g5) 70%, var(--ink)); }
+.jt.att td.acell .a-ok { font-size: 11px; margin-left: 1px; color: var(--g5); }
 .jt.att .th-tp { display: block; font-size: 10.5px; font-weight: 600; color: var(--uv); white-space: nowrap; }
 .jt.att tfoot td { border-top: 2px solid var(--line-2); text-align: center; font-weight: 600; }
 .a-pct { font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -1881,6 +1887,15 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .fr-sec { border: 1px solid var(--line); border-radius: var(--r-m, 12px); padding: 12px 14px; min-width: 0; }
 .fr-sec h4 { margin: 0 0 6px; font-size: 14px; }
 .fr-wide { margin-top: 12px; }
+.fr-styles { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.fr-st { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+.fr-st.on { border-color: var(--pen); box-shadow: inset 0 0 0 1px var(--pen); font-weight: 600; }
+.fr-ths { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; transition: opacity .2s; }
+.fr-ths.off { opacity: .45; }
+.fr-th { font: inherit; font-size: 12px; display: grid; gap: 4px; padding: 6px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; text-align: left; min-width: 0; }
+.fr-th > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fr-th.on { border-color: var(--pen); box-shadow: inset 0 0 0 1px var(--pen); }
+.fr-th .th-prev { height: 44px; border-radius: 6px; overflow: hidden; }
 .fr-path { font-family: var(--font-mono, monospace); font-size: 12.5px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--ink) 5%, transparent); overflow-wrap: anywhere; }
 .radio-row { display: flex; gap: 8px; align-items: flex-start; margin: 5px 0; font-size: 13.5px; }
 .radio-row input { margin-top: 3px; }
@@ -1902,7 +1917,18 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .dv-dtext { padding: 6px 8px; font: 13px Calibri, Carlito, "Segoe UI", sans-serif; color: #111; white-space: pre-wrap; align-self: start; justify-self: start; }
 .dv-obj { display: inline-block; max-width: 100%; }
 .dv-obj .dv-chart { max-width: 100%; height: auto; background: #fff; }
-.dv-smart { display: grid; gap: 6px; margin: 6px 0; padding: 10px; border: 1px dashed #9aa5b1; border-radius: 8px; background: #f7f9fc; }
-.dv-sm-node { padding: 6px 10px; border-radius: 6px; background: #4472c4; color: #fff; font-size: 13px; width: fit-content; max-width: 100%; }
+.dv-smart { display: grid; white-space: normal; gap: 6px; margin: 6px 0; padding: 10px; border: 1px dashed #9aa5b1; border-radius: 8px; background: #f7f9fc; }
+.dv-sm-node { display: block; padding: 6px 10px; border-radius: 6px; background: #4472c4; color: #fff; font-size: 13px; width: fit-content; max-width: 100%; }
 .dv-sm-node[data-d="1"] { background: #dbe5f5; color: #1f2d4d; }
 .dv-sm-node[data-d="2"], .dv-sm-node[data-d="3"], .dv-sm-node[data-d="4"] { background: #fff; color: #1f2d4d; border: 1px solid #c5d0e6; }
+
+/* Фигуры Word: схемы из прямоугольников, овалов, линий и надписей */
+.dv-page, .wt-doc { position: relative; }
+.dv-shp { position: relative; display: inline-block; vertical-align: top; white-space: normal; text-indent: 0; line-height: 1.15; font-size: 14.7px; }
+.dv-sh { position: absolute; display: block; transform-origin: center; }
+.dv-sh-l { display: block; }
+.dv-sh-g { position: absolute; left: 0; top: 0; overflow: visible; }
+.dv-sh-t { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; overflow-wrap: anywhere; }
+img.dv-sh { object-fit: fill; }
+.dv-fl { position: absolute; left: 0; top: 0; z-index: 1; text-indent: 0; }
+.dv-fl.behind { z-index: 0; opacity: .85; }
