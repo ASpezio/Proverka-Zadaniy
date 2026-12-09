@@ -110,6 +110,8 @@ FunctionEnd
 !macroend
 
 Function .onInit
+  ; установщик 32-битный: без этого записи HKLM уходят в WOW6432Node
+  SetRegView 64
   StrCpy $Failed 0
   StrCpy $DataCustom 0
   StrCpy $AllUsers 0
@@ -409,6 +411,7 @@ SectionEnd
 
 ; ---------------------------------------------------------------- удаление
 Function un.onInit
+  SetRegView 64
   StrCpy $UnAll 0
   ${If} ${FileExists} "$INSTDIR\allusers.flag"
     StrCpy $UnAll 1
