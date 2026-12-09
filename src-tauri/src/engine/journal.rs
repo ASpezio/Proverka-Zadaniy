@@ -49,6 +49,8 @@ pub struct Topic {
     /// не ставить «2» за несдачу (необязательная работа): в выгрузке «несданные — это 2»
     /// и в тепловой карте с двойками клетка остаётся пустой
     pub no_two: bool,
+    /// не считать долгом: несданная тема не идёт в «Долги», «2» за неё не ставится (доп. задание, по желанию)
+    pub no_debt: bool,
 }
 
 impl Topic {
@@ -66,10 +68,11 @@ impl Topic {
             .with("moodle", self.moodle.as_str())
             .with("mscale", self.mscale.as_str())
             .with("no_two", self.no_two)
+            .with("no_debt", self.no_debt)
     }
     pub fn from_json(j: &Json) -> Topic {
         let f = |k: &str| j.get(k).str_or("").trim().to_string();
-        Topic { kind: f("kind"), title: f("title"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale"), no_two: j.get("no_two").bool_or(false) }
+        Topic { kind: f("kind"), title: f("title"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale"), no_two: j.get("no_two").bool_or(false), no_debt: j.get("no_debt").bool_or(false) }
     }
     pub fn is_empty(&self) -> bool {
         *self == Topic::default()
@@ -714,6 +717,7 @@ impl Journal {
         fill(&mut dst.unit, &src.unit);
         fill(&mut dst.short, &src.short);
         dst.no_two = dst.no_two || src.no_two;
+        dst.no_debt = dst.no_debt || src.no_debt;
         if move_it {
             fill(&mut dst.moodle, &src.moodle);
             fill(&mut dst.mscale, &src.mscale);
@@ -1053,6 +1057,15 @@ impl Journal {
     }
 
     /// Удалить занятие вместе с отметками.
+    /// Удалить посещаемость группы: все отметки, а с `lessons` — и сами занятия.
+    pub fn clear_attendance(&mut self, group: &str, lessons: bool) -> usize {
+        let n = self.attend.remove(group).map(|m| m.values().map(|d| d.len()).sum()).unwrap_or(0);
+        if lessons {
+            self.lessons.remove(group);
+        }
+        n
+    }
+
     pub fn delete_lesson(&mut self, group: &str, date: &str) {
         if let Some(l) = self.lessons.get_mut(group) {
             l.retain(|x| x.date != date);

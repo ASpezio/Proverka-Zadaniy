@@ -159,11 +159,35 @@ jobs:
           if (-not (Test-Path (Join-Path $dir "Удалить.exe"))) { throw "Нет программы удаления" }
           $key = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProverkaZadaniy" -ErrorAction SilentlyContinue
           if (-not $key -or $key.InstallLocation -ne $dir) { throw "Нет записи в «Приложениях» или неверная папка" }
+          # данные пользователя (вымышленные): при удалении — копия в «Документы», сама папка удаляется
+          $data = Join-Path $env:APPDATA "proverka"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          Set-Content -Path (Join-Path $data "journal.json") -Value '{"version":2,"groups":[{"name":"ТЕСТ-1"}],"rosters":{"ТЕСТ-1":["Лесовиков Иван"]}}' -Encoding UTF8
           Start-Process (Join-Path $dir "Удалить.exe") -ArgumentList "/S", "_?=$dir" -Wait
           $exe = Join-Path $dir "Проверка заданий.exe"
           for ($i = 0; $i -lt 20 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $exe) { throw "Программа удаления не удалила файлы" }
-          "Установщик: установка и удаление прошли"
+          if (Test-Path $data) { throw "Программа удаления не удалила данные $data" }
+          $docs = [Environment]::GetFolderPath("MyDocuments")
+          $bak = Get-ChildItem $docs -Filter "Проверка заданий — копия данных*.proverka" -ErrorAction SilentlyContinue
+          if (-not $bak) { throw "Нет копии данных в «Документах»" }
+          "Установщик (для одного пользователя): установка, копия данных и удаление прошли"
+
+          # для всех пользователей: Program Files, запись в HKLM, своя папка данных
+          $dir2 = Join-Path $env:RUNNER_TEMP "ProverkaAll"
+          $data2 = Join-Path $env:RUNNER_TEMP "ProverkaData"
+          Start-Process dist/Proverka-Setup.exe -ArgumentList "/S", "/ALLUSERS", "/DATA=$data2", "/D=$dir2" -Wait
+          if (-not (Test-Path (Join-Path $dir2 "Проверка заданий.exe"))) { throw "Установка для всех: нет программы в $dir2" }
+          if (-not (Test-Path (Join-Path $dir2 "allusers.flag"))) { throw "Установка для всех: нет отметки режима" }
+          if (-not (Test-Path (Join-Path $dir2 "data_location.txt"))) { throw "Установка для всех: не записана папка данных" }
+          $key2 = Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProverkaZadaniy" -ErrorAction SilentlyContinue
+          if (-not $key2 -or $key2.InstallLocation -ne $dir2) { throw "Установка для всех: нет записи в HKLM" }
+          Start-Process (Join-Path $dir2 "Удалить.exe") -ArgumentList "/S", "/ALLUSERS", "_?=$dir2" -Wait
+          $exe2 = Join-Path $dir2 "Проверка заданий.exe"
+          for ($i = 0; $i -lt 20 -and (Test-Path $exe2); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $exe2) { throw "Установка для всех: программа удаления не удалила файлы" }
+          if (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProverkaZadaniy") { throw "Установка для всех: запись в HKLM осталась" }
+          "Установщик (для всех пользователей): установка и удаление прошли"
 
       - uses: actions/upload-artifact@v6
         with:

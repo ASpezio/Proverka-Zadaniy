@@ -293,7 +293,10 @@ impl Work {
 
     /// Страницы — картинки, вставленные в сам документ (не фото и не скан).
     pub fn embedded_pictures(&self) -> bool {
-        !self.pages.is_empty() && !docx::is_image(&self.path) && ext_of(&self.path) != "pdf" && self.pages.iter().all(|p| p.src == self.path)
+        !self.pages.is_empty()
+            && !docx::is_image(&self.path)
+            && (ext_of(&self.path) != "pdf" || self.pages.iter().all(|p| is_pdf_figure(&p.file)))
+            && self.pages.iter().all(|p| p.src == self.path)
     }
 
     /// Все ссылки работы: гиперссылки из файлов и адреса в тексте (в том числе из PDF и с фото).
@@ -444,6 +447,11 @@ pub fn apply_transcript(w: &mut Work, texts: &[String]) {
 }
 
 /// Таблицы, презентации и документы, вставленные внутрь файла Office (word/embeddings…).
+/// Рисунок, извлечённый из PDF с текстом (а не страница скана).
+pub fn is_pdf_figure(file: &str) -> bool {
+    file.contains("-pdfimg-")
+}
+
 pub fn embedded_kinds(bytes: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !bytes.starts_with(b"PK") {
@@ -628,11 +636,98 @@ pub fn default_data_dir() -> PathBuf {
     let dir = base.join("proverka");
     migrate_data_dir(&base.join("ru.pspu.proverka"), &dir);
     // папку данных можно перенести (Настройки → «О программе» → «Сменить папку»):
-    // в стандартной папке остаётся только указатель `moved_to.txt`
+    // в стандартной папке остаётся только указатель `moved_to.txt` (выбор в приложении главнее установщика)
     if let Some(p) = moved_dir(&dir) {
         return p;
     }
+    if moved_target(&dir).map(|p| p == dir).unwrap_or(false) {
+        return dir;
+    }
+    // папка, выбранная при установке (`data_location.txt` рядом с программой)
+    if let Some(p) = installer_data_dir() {
+        return p;
+    }
     dir
+}
+
+/// Путь из `moved_to.txt` (без проверки и создания папки).
+fn moved_target(std_dir: &Path) -> Option<PathBuf> {
+    let t = std::fs::read_to_string(std_dir.join("moved_to.txt")).ok()?;
+    let t = t.trim();
+    if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+}
+
+/// Текст файла-указателя: UTF-8 (с BOM или без) или UTF-16LE с BOM (так пишет установщик).
+fn read_pointer(path: &Path) -> Option<String> {
+    let b = std::fs::read(path).ok()?;
+    let t = if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+        let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).to_string()
+    };
+    let t = t.trim().trim_matches('\0').trim().to_string();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+/// Папка данных, выбранная в установщике: `data_location.txt` рядом с exe. Нет файла или папка недоступна — None.
+pub fn installer_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let t = read_pointer(&exe.parent()?.join("data_location.txt"))?;
+    let p = PathBuf::from(t);
+    if !p.is_absolute() || std::fs::create_dir_all(&p).is_err() || !p.is_dir() {
+        return None;
+    }
+    Some(p)
+}
+
+/// Что лежит в папке данных (для удаления приложения, когда папка выбрана вручную и в ней может быть чужое).
+pub const DATA_ENTRIES: &[&str] = &[
+    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "vault.json", "vault.json.tmp",
+    "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
+    "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы",
+];
+
+/// Удаление приложения: стереть данные этого пользователя — стандартную папку целиком, перенесённую
+/// или выбранную при установке — только свои файлы (чужие не трогаем), файл ключа в «Документах».
+/// Возвращает, что удалено.
+pub fn wipe_user_data() -> Vec<String> {
+    let mut gone = Vec::new();
+    let std_dir = standard_data_dir();
+    let mut custom: Vec<PathBuf> = Vec::new();
+    if let Some(p) = moved_target(&std_dir) {
+        custom.push(p);
+    }
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(t) = exe.parent().and_then(|d| read_pointer(&d.join("data_location.txt"))) {
+            custom.push(PathBuf::from(t));
+        }
+    }
+    for d in custom {
+        if d == std_dir || !d.is_dir() || !d.join("settings.json").exists() && !d.join("journal.json").exists() && !d.join("session.json").exists() {
+            continue;
+        }
+        for e in DATA_ENTRIES {
+            let p = d.join(e);
+            let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { p.exists() && std::fs::remove_file(&p).is_ok() };
+            if ok {
+                gone.push(p.to_string_lossy().to_string());
+            }
+        }
+        // папка опустела — убрать и её (если в ней что-то своё у пользователя — останется)
+        let _ = std::fs::remove_dir(&d);
+    }
+    if std_dir.is_dir() && std::fs::remove_dir_all(&std_dir).is_ok() {
+        gone.push(std_dir.to_string_lossy().to_string());
+    }
+    let _ = std::fs::remove_dir_all(std_dir.with_file_name("ru.pspu.proverka"));
+    for k in super::vault::default_key_files() {
+        if std::fs::remove_file(&k).is_ok() {
+            gone.push(k.to_string_lossy().to_string());
+        }
+    }
+    super::vault::clean_temp();
+    gone
 }
 
 /// Стандартная папка данных (без учёта переноса и переносного режима).
@@ -747,6 +842,10 @@ impl Core {
                     sv.set("programs", list);
                 }
                 sv.set("programs_school", true);
+            }
+            // окно первого запуска — только для новой установки, у кого настройки уже есть, его не показываем
+            if !sv.is_null() && sv.get("onboarded").is_null() {
+                sv.set("onboarded", true);
             }
             // оценки в журнал теперь записываются только кнопкой — один раз выключаем автозапись
             if !sv.is_null() && !sv.get("journal_manual").bool_or(false) {
@@ -1309,8 +1408,9 @@ impl Core {
             .filter(|p| !known.contains(p))
             .filter(|p| {
                 // служебные файлы преподавателя (ведомости, ответы) — не работы студентов
+                // (ответы из архива Moodle — всегда работы студентов, даже «Ведомость_зарплаты.xlsx»)
                 let lname = file_name(p).to_lowercase();
-                !(lname.contains("ведомост") || lname.contains("_ответы") || lname.starts_with("ответы"))
+                p.contains("_assignsubmission_") || !(lname.contains("ведомост") || lname.contains("_ответы") || lname.starts_with("ответы"))
             })
             .collect();
         let (mains, attach) = if auto_pages { group_pages(&files, paths) } else { (files, HashMap::new()) };
@@ -1477,6 +1577,27 @@ impl Core {
             out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(&b), size: b.len() as u64, ready: true });
         }
         out
+    }
+
+    /// Рисунки из PDF с текстом (скриншоты, схемы, фото), извлечённые интерфейсом:
+    /// как картинки внутри Word — их описывает модель с поддержкой изображений.
+    pub fn set_pdf_figures(&self, w: &mut Work, images: &[Vec<u8>], total: usize) {
+        let dir = self.pages_dir();
+        let src = w.path.clone();
+        w.pages.retain(|p| !(p.src == src && is_pdf_figure(&p.file)));
+        for (i, b) in images.iter().enumerate() {
+            let f = dir.join(format!("{:016x}-pdfimg-{}.jpg", w.hash, i + 1));
+            if super::vault::write(&f, b).is_ok() {
+                w.pages.push(Page { src: src.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
+            }
+        }
+        w.images = total.max(images.len());
+        w.notes.retain(|x| !x.starts_with("Рисунков в PDF"));
+        if total > 0 {
+            w.notes.push(format!("Рисунков в PDF: {}{} — их описывает модель с поддержкой изображений", total, if images.len() < total { format!(" (модели отправляются первые {})", images.len()) } else { String::new() }));
+        }
+        self.reset_transcript(w);
+        self.load_cached_transcripts(w);
     }
 
     /// Страницы скана PDF, подготовленные интерфейсом (JPEG).
@@ -2743,6 +2864,20 @@ impl Core {
             .with("prep", Json::Arr(w.pages.iter().enumerate().filter(|(_, p)| !p.ready).map(|(i, p)| Json::obj().with("i", i).with("name", file_name(&p.src).as_str())).collect()))
             .with("sources", Json::Arr(w.sources.iter().map(|x| Json::from(file_name(x))).collect()))
             .with("source_paths", w.sources.clone())
+            // когда сохранён каждый файл работы (для Moodle — время из архива): видно, какой из одноимённых новее
+            .with(
+                "file_times",
+                Json::Arr(
+                    std::iter::once(&w.path)
+                        .chain(w.sources.iter())
+                        .map(|p| {
+                            let m = std::fs::metadata(p).ok();
+                            let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                            Json::obj().with("path", p.as_str()).with("mtime", t).with("size", m.map(|m| m.len() as i64).unwrap_or(0))
+                        })
+                        .collect(),
+                ),
+            )
             .with("missing_files", scan.missing_files.clone())
             .with("required_files", scan.required_files.clone())
             .with("excel_findings", scan.excel_findings.clone())

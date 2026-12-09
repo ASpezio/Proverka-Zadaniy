@@ -239,6 +239,23 @@ async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // для программы удаления: копия всех данных перед удалением (`--backup-data <путь без расширения>`)
+    if let Some(i) = args.iter().position(|a| a == "--backup-data") {
+        let base = args.get(i + 1).cloned().unwrap_or_default();
+        if base.trim().is_empty() {
+            std::process::exit(2);
+        }
+        let core = Core::new(engine::core::default_data_dir(), Arc::new(UreqClient), Arc::new(|_: &str, _: String| {}));
+        let code = if engine::transfer::backup_all(&core, &base).is_ok() { 0 } else { 1 };
+        std::process::exit(code);
+    }
+    // для программы удаления: стереть данные этого пользователя (`--wipe-data`)
+    if args.iter().any(|a| a == "--wipe-data") {
+        engine::core::wipe_user_data();
+        return;
+    }
+
     let data_dir = engine::core::default_data_dir();
 
     // MCP-сервер для внешних клиентов (LM Studio, Claude Desktop, Cursor…)

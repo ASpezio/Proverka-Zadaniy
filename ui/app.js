@@ -676,6 +676,19 @@ const fmtG = (g) => (g == null || g === "" ? "—" : Number.isInteger(+g) ? Stri
 const gradeTone = (g) => { g = +g; const w = Math.floor(g); return Math.min(5, Math.max(2, Math.abs(g - w - 0.5) < 1e-9 ? w : Math.round(g))); };
 /** шкала для кнопок: 5, 4,5, 4 … 2 (половинки — по настройке) */
 const gradeScale = () => (settings().half_grades !== false ? [5, 4.5, 4, 3.5, 3, 2.5, 2] : [5, 4, 3, 2]);
+/** «· сохранён 12.11.2026 14:05 · 34 КБ» у файла работы; у одноимённых — какой новее. */
+function fileTimeNote(w, p) {
+  const ft = (w.file_times || []).find((x) => x.path === p);
+  if (!ft || !ft.mtime) return "";
+  const base = (x) => x.split(/[\\/]/).pop().toLowerCase().replace(/\s*\(\d+\)(?=\.[^.]+$)/, "");
+  const same = (w.file_times || []).filter((x) => x.path !== p && base(x.path) === base(p) && x.mtime);
+  const d = new Date(ft.mtime * 1000);
+  const when = `${d.toLocaleDateString("ru-RU")} ${d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
+  const kb = ft.size ? ` · ${ft.size >= 1048576 ? (ft.size / 1048576).toFixed(1).replace(".", ",") + " МБ" : Math.max(1, Math.round(ft.size / 1024)) + " КБ"}` : "";
+  const tag = same.length ? (same.every((x) => x.mtime < ft.mtime) ? ` <span class="chip ok" title="Есть файл с тем же именем — этот сохранён позже">новее</span>` : same.every((x) => x.mtime > ft.mtime) ? ` <span class="chip" title="Есть файл с тем же именем — этот сохранён раньше">старее</span>` : "") : "";
+  return ` <span class="small muted" title="Когда файл сохранён (для ответов из Moodle — время из архива)">· ${when}${kb}</span>${tag}`;
+}
+
 function gradeSvg(g, key, size = "") {
   if (!g) return `<span class="grade empty ${size}"><svg viewBox="0 0 44 44"><path class="ring" d="${RING}" stroke-dasharray="3 5"/></svg></span>`;
   g = +g;
@@ -845,6 +858,59 @@ async function renderPdfPage(doc, n) {
   return jpegB64(c);
 }
 
+/** Рисунки из PDF с текстом: скриншоты, схемы, фото. Берём сами изображения со страниц
+ *  (значки и линии пропускаем); не удалось достать картинку — отрисовываем страницу целиком. */
+async function pdfFigures(pdfjs, doc, limit = 20) {
+  const OPS = pdfjs.OPS, out = [], seen = new Set();
+  let total = 0;
+  const objOf = (page, id) => new Promise((res) => {
+    const store = id.startsWith("g_") ? page.commonObjs : page.objs;
+    const t = setTimeout(() => res(null), 4000);
+    try { store.get(id, (o) => { clearTimeout(t); res(o); }); } catch (e) { clearTimeout(t); res(null); }
+  });
+  const toJpeg = (img) => {
+    const w = img.width || img.bitmap?.width, h = img.height || img.bitmap?.height;
+    if (!w || !h) return null;
+    const k = Math.min(1, 2000 / Math.max(w, h));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+    if (img.bitmap) ctx.drawImage(img.bitmap, 0, 0, c.width, c.height);
+    else if (img.data) {
+      const id = new ImageData(w, h), d = id.data, src = img.data;
+      if (src.length >= w * h * 4) d.set(src.subarray(0, w * h * 4));
+      else if (src.length >= w * h * 3) for (let i = 0, j = 0; i < w * h; i++, j += 3) { d[i * 4] = src[j]; d[i * 4 + 1] = src[j + 1]; d[i * 4 + 2] = src[j + 2]; d[i * 4 + 3] = 255; }
+      else { const row = (w + 7) >> 3; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const v = src[y * row + (x >> 3)] & (128 >> (x & 7)) ? 255 : 0, o = (y * w + x) * 4; d[o] = d[o + 1] = d[o + 2] = v; d[o + 3] = 255; } }
+      const t = document.createElement("canvas"); t.width = w; t.height = h; t.getContext("2d").putImageData(id, 0, 0);
+      ctx.drawImage(t, 0, 0, c.width, c.height);
+    } else return null;
+    return jpegB64(c);
+  };
+  for (let i = 1; i <= doc.numPages; i++) {
+    let page, ops;
+    try { page = await doc.getPage(i); ops = await page.getOperatorList(); } catch (e) { continue; }
+    let pageNeedsRender = false;
+    for (let k = 0; k < ops.fnArray.length; k++) {
+      const fn = ops.fnArray[k], a = ops.argsArray[k];
+      let img = null, key = "";
+      if (fn === OPS.paintImageXObject || fn === OPS.paintImageXObjectRepeat) { key = String(a[0]); if (seen.has(key)) continue; seen.add(key); img = { id: key, w: a[1], h: a[2] }; }
+      else if (fn === OPS.paintInlineImageXObject) img = { inline: a[0], w: a[0]?.width, h: a[0]?.height };
+      else continue;
+      if (img.w && img.h && (img.w < 90 || img.h < 60 || img.w * img.h < 20000)) continue; // значки, маркеры, линии
+      total++;
+      if (out.length >= limit) continue;
+      const o = img.inline || (await objOf(page, img.id));
+      if (o && (o.width || o.bitmap) && ((o.width || o.bitmap.width) < 90 || (o.height || o.bitmap.height) < 60)) { total--; continue; }
+      let jpg = null;
+      try { jpg = o ? toJpeg(o) : null; } catch (e) { jpg = null; }
+      if (jpg) out.push(jpg); else pageNeedsRender = true;
+    }
+    if (pageNeedsRender && out.length < limit) { try { out.push(await renderPdfPage(doc, i)); } catch (e) { /* пропускаем страницу */ } }
+  }
+  return { images: out, total };
+}
+
 async function shrinkImage(bytes, name) {
   const ext = (name.split(".").pop() || "").toLowerCase();
   const type = { png: "image/png", webp: "image/webp", gif: "image/gif", bmp: "image/bmp" }[ext] || "image/jpeg";
@@ -878,18 +944,25 @@ async function prepareFiles() {
       }
       const { b64 } = await api("read_file_b64", { id: it.id });
       const doc = await pdfjs.getDocument({ data: b64ToBytes(b64) }).promise;
-      let text = "";
+      let text = "", bad = 0;
       for (let i = 1; i <= doc.numPages; i++) {
-        const page = await doc.getPage(i);
-        text += pdfPageText(await page.getTextContent()) + "\n\n";
+        // одна испорченная страница не должна обрывать чтение всего файла
+        try { text += pdfPageText(await (await doc.getPage(i)).getTextContent()) + "\n\n"; } catch (e) { bad++; text += `[страница ${i} не прочитана]\n\n`; }
       }
       await api("set_pdf_text", { id: it.id, text });
+      if (bad) toast(`${it.name}: не удалось прочитать страниц — ${bad}`, "err");
       // скан или фото, сохранённые в PDF: текста почти нет — отрисовываем страницы
       if (it.work && text.replace(/\s+/g, "").length < 60 * doc.numPages) {
         const images = [];
         for (let i = 1; i <= Math.min(doc.numPages, 20); i++) images.push(await renderPdfPage(doc, i));
         await api("set_pages", { id: it.id, images });
         scans++;
+      } else if (it.work) {
+        // PDF с текстом: рисунки (скриншоты, схемы) — модели, как картинки внутри Word
+        try {
+          const fig = await pdfFigures(pdfjs, doc, Math.max(1, Math.min(60, settings().media?.max_images || 20)));
+          if (fig.total) await api("set_pdf_images", { id: it.id, images: fig.images, total: fig.total });
+        } catch (e) { /* без рисунков работа проверяется по тексту */ }
       }
     } catch (e) {
       failed.push(it.name);
@@ -910,7 +983,7 @@ async function prepareFiles() {
         const doc = await pdfjs.getDocument({ data: b64ToBytes(b64) }).promise;
         let text = "";
         for (let i = 1; i <= doc.numPages; i++) {
-          text += pdfPageText(await (await doc.getPage(i)).getTextContent()) + "\n\n";
+          try { text += pdfPageText(await (await doc.getPage(i)).getTextContent()) + "\n\n"; } catch (e) { text += `[страница ${i} не прочитана]\n\n`; }
         }
         const images = [];
         if (text.replace(/\s+/g, "").length < 60 * doc.numPages) {
@@ -2148,7 +2221,7 @@ async function openWork(id) {
     ${w.assignment_id ? `<div class="wd-task section-actions" style="margin:-8px 0 14px"><button class="btn ghost sm lock-ok" data-wtask="task" title="Условие задания, которое решал студент">Условие${w.variant || w.variant_checked ? ` варианта ${esc(w.variant || w.variant_checked)}` : ""} (${esc(w.assignment)})</button>${w.assignment_has_key ? `<button class="btn ghost sm lock-ok" data-wtask="key" title="Ответы к этому варианту">Ответы${w.variant || w.variant_checked ? ` к варианту ${esc(w.variant || w.variant_checked)}` : ""}</button>` : ""}</div>` : ""}
     ${o.checked_at || o.tokens_in || o.tokens_out ? `<div class="muted small" style="margin:-10px 0 16px">${o.checked_at && (o.status === "done" || o.override_grade != null) ? `Проверено: <b>${esc(fmtWhen(o.checked_at))}</b>` : ""}${o.model ? ` • модель ${esc(o.model)}` : ""}${o.duration_ms ? ` • ${(o.duration_ms / 1000).toFixed(0)} с` : ""}${o.tokens_in || o.tokens_out ? ` • токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}${o.from_cache ? ` • <span title="Работа, задание и модель не менялись — нейросеть не вызывалась">результат прошлой проверки (${esc(fmtWhen(o.from_cache))})</span>` : ""}${o.status === "done" && !S.run.running ? ` <button class="btn ghost sm lock-ok" id="wdFresh" title="Проверить нейросетью ещё раз, не беря сохранённый результат">Проверить заново</button>` : ""}</div>` : ""}
     <div style="display:flex;gap:18px;align-items:center;margin-bottom:8px">
-      ${gradeSvg(o.final_grade, "d" + id)}
+      ${gradeSvg(o.final_grade, "d" + id, "lg")}
       <div>${o.status === "done" ? `<b>${o.violation === "ai" ? "Использование ИИ" : o.violation === "plagiarism" ? "Списывание" : "Нарушений не найдено"}</b>` : `<b>${o.status === "error" ? "Ошибка проверки" : "Ещё не проверена"}</b>`}
       <div class="small muted">${esc(o.status === "error" ? o.message : (llm.summary || ""))}</div></div>
     </div>
@@ -2182,7 +2255,7 @@ async function openWork(id) {
       ${w.file_meta.map((x) => `<div class="ev"><span class="w ${/python-docx|openpyxl|python-pptx|xlsxwriter|generated by|chatgpt|openai|gemini|deepseek|gigachat/i.test(x) ? "medium" : "ok"}"></span><div>${esc(x)}</div></div>`).join("")}` : ""}
     <h3 class="sec">Файлы работы <span class="count">${(w.source_paths || []).length + 1}</span></h3>
       ${w.source_paths?.length ? `<div class="small muted" style="margin-bottom:8px">Нейросеть проверяет все файлы вместе: их текст идёт подряд, каждый под заголовком «=== Файл … ===».</div>` : ""}
-      <div class="link-list">${[w.path, ...(w.source_paths || [])].map((p, k) => `<div class="link-row"><a href="#" data-view-doc="${esc(p)}" title="Посмотреть и поправить в приложении">${esc(p.split(/[\\/]/).pop())}</a>${k === 0 && w.source_paths?.length ? ` <span class="small muted">— главный</span>` : ""} <a href="#" class="small muted" data-open-path="${esc(p)}" title="Открыть файл в Word, Excel или другой программе">в программе</a> <a href="#" class="small muted" data-open-path="${esc(p)}" data-select="1" title="Открыть папку с этим файлом">в папке</a></div>`).join("")}</div>
+      <div class="link-list">${[w.path, ...(w.source_paths || [])].map((p, k) => `<div class="link-row"><a href="#" data-view-doc="${esc(p)}" title="Посмотреть и поправить в приложении">${esc(p.split(/[\\/]/).pop())}</a>${k === 0 && w.source_paths?.length ? ` <span class="small muted">— главный</span>` : ""}${fileTimeNote(w, p)} <a href="#" class="small muted" data-open-path="${esc(p)}" title="Открыть файл в Word, Excel или другой программе">в программе</a> <a href="#" class="small muted" data-open-path="${esc(p)}" data-select="1" title="Открыть папку с этим файлом">в папке</a></div>`).join("")}</div>
     ${w.links?.length ? `<h3 class="sec">Ссылки в работе <span class="count">${w.links.length}</span></h3>
       ${!settings().links?.enabled ? `<div class="small muted" style="margin-bottom:8px">Нейросеть их не открывает. Чтобы открывала, включите «Открывать ссылки из работ» на шаге «Проверка» и проверьте работу заново.</div>` : ""}
       <div class="link-list">${w.links.map((u) => {
@@ -4316,7 +4389,7 @@ function openMoodleImport() {
       S.state = st; updateRail(); SND.play("add");
       extractPdfs();
       const m = st.moodle;
-      ($("#mdOut") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>${m.updated ? `Дополнено работ: <b>${m.updated}</b> — к ним присоединены недостающие файлы студентов (Excel, PowerPoint, PDF, фото); проверьте их заново. ` : ""}${m.students || !m.updated ? `Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».` : ""}${m.extra ? ` Ещё ${m.extra} файлов (Excel, PowerPoint, PDF, фото) присоединены к работам своих студентов и проверяются вместе с ними.` : ""}${m.skipped_count ? `<small>Пропущено файлов (не документы или без ФИО): ${m.skipped_count}${m.skipped.length ? ` — ${m.skipped.slice(0, 5).map(esc).join(", ")}${m.skipped_count > 5 ? "…" : ""}` : ""}</small>` : ""}</div></div>${st.errors?.length ? `<div class="small" style="color:var(--pen)">Не удалось прочитать: ${st.errors.slice(0, 3).map(esc).join("; ")}</div>` : ""}`;
+      ($("#mdOut") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>${m.updated ? `Дополнено работ: <b>${m.updated}</b> — к ним присоединены недостающие файлы студентов (Excel, PowerPoint, PDF, фото); проверьте их заново. ` : ""}${m.students || !m.updated ? `Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».` : ""}${m.extra ? ` Ещё ${m.extra} файлов (Excel, PowerPoint, PDF, фото) присоединены к работам своих студентов и проверяются вместе с ними.` : ""}${m.no_files?.length ? `<div class="small" style="color:var(--pen)">Нет файлов, которые можно проверить (студенты добавлены в список группы): ${m.no_files.slice(0, 6).map((x) => `<b>${esc(x.student)}</b>${x.files.length ? ` — ${esc(x.files.slice(0, 3).join(", "))}` : ""}`).join("; ")}${m.no_files.length > 6 ? "…" : ""}. Откройте их ответы в Moodle или попросите прислать документ.</div>` : ""}${m.skipped_count ? `<small>Пропущено файлов (не документы или без ФИО): ${m.skipped_count}${m.skipped.length ? ` — ${m.skipped.slice(0, 5).map(esc).join(", ")}${m.skipped_count > 5 ? "…" : ""}` : ""}</small>` : ""}</div></div>${st.errors?.length ? `<div class="small" style="color:var(--pen)">Не удалось прочитать: ${st.errors.slice(0, 3).map(esc).join("; ")}</div>` : ""}`;
       S.filters.wGroup = m.group;
       if (S.view === "works") { VIEWS.works($("#view")); applyLock(); }
     } catch (e) { ($("#mdOut") || {}).innerHTML = `<div class="small" style="color:var(--pen)">${esc(String(e))}</div>`; SND.play("error"); }
@@ -5031,7 +5104,7 @@ function renderJournal() {
   const head = (t) => {
     const dates = [t.issued ? `выдано ${fmtDay(t.issued)}` : "", t.deadline ? `до ${fmtDay(t.deadline)}` : ""].filter(Boolean).join(" · ");
     return `<th class="th-topic k-${t.kind} ${t.overdue ? "overdue" : ""}" data-topic="${esc(t.code)}" title="${esc([t.title || t.code, KIND_NAME[t.kind], t.subject, t.semester, t.note].filter(Boolean).join(" • "))}. Щёлкните: вид, даты, «2» несдавшим, переименовать, удалить">
-      <span class="th-code${(t.short || t.code).length > 14 ? " long" : ""}">${esc(t.short || t.code)}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${t.no_two ? `<span class="th-kind" title="За несдачу «2» не ставится">без «2»</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
+      <span class="th-code${(t.short || t.code).length > 14 ? " long" : ""}">${esc(t.short || t.code)}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${t.no_debt ? `<span class="th-kind" title="Не считается долгом: за несдачу ни долга, ни «2»">не долг</span>` : t.no_two ? `<span class="th-kind" title="За несдачу «2» не ставится">без «2»</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
   };
   const cell = (s, t) => {
     const x = s.cells[t.code];
@@ -5145,6 +5218,7 @@ function attHtml(g) {
       <button class="btn sm" id="aGen" title="Занятия по дням недели за период">Занятия по дням недели…</button>
       <button class="btn sm ghost" id="aFromTopics" title="Занятием станет каждая дата выдачи темы">Из дат выдачи тем</button>
       <button class="btn sm ghost" id="aSched" title="Загрузите график занятий — его даты станут занятиями">По графику…</button>
+      <button class="btn sm ghost danger" id="aClear" title="Удалить все отметки посещаемости (и, по желанию, занятия) этой группы или нескольких групп">Удалить посещаемость…</button>
       <span class="j-sp"></span>
       <span class="small muted a-help">Щёлкните по клетке: <span class="am a-in">+</span> был → <span class="am a-late">+-</span> опоздал или ушёл → <span class="am a-out">н</span> не был → <span class="am a-exc">у</span> уважительная → пусто. С клавиатуры: + − н у, Delete — снять, стрелки — по клеткам.</span>
     </div>
@@ -5161,11 +5235,38 @@ function attHtml(g) {
       <p class="small muted j-legend">Занятий ${ls.length}, проведено ${g.lessons_held || 0}. Пропуск считается по проведённым занятиям (по сегодня): «+» и «+-» — был, «н» и пусто — не был, «у» — ${{ skip: "не пропуск, занятие студенту не считается", present: "как «был»" }[g.att_excused_mode] || "пропуск"} (меняется в «Как считать…»). Задания, выданные на занятии, показаны под датой. В формулах: <code>посещено</code>, <code>пропущено</code>, <code>посещаемость</code> (%). В выгрузку журнала — галочка «Посещаемость».</p>`}`;
 }
 
+/** Удалить посещаемость: группы на выбор, только отметки или отметки вместе с занятиями. */
+function clearAttendance(group) {
+  const gs = (S.journal?.groups || []).filter((g) => (g.lessons || []).length || g.students.some((s) => Object.keys(s.att || {}).length));
+  if (!gs.length) { toast("Посещаемости нет ни в одной группе"); return; }
+  const md = simpleModal("Удалить посещаемость", `
+    <p class="small muted" style="margin-top:0">Отметки «+», «+-», «н», «у» удаляются у всех студентов выбранных групп. Оценки и темы не трогаются. «Отменить» вернёт как было.</p>
+    <div class="ca-groups">${gs.map((g) => { const n = g.students.reduce((a, s) => a + Object.keys(s.att || {}).length, 0); return `<label class="idea"><input type="checkbox" class="cbx" data-cag="${esc(g.name)}" ${g.name === group ? "checked" : ""}><span><b>${esc(g.name)}</b> — занятий ${(g.lessons || []).length}, отметок ${n}</span></label>`; }).join("")}</div>
+    <div class="section-actions" style="margin:6px 0"><button class="btn sm ghost" id="caAll" type="button">Отметить все группы</button></div>
+    <label class="radio-row"><input type="radio" name="caWhat" value="marks" checked> <span><b>Только отметки</b> — занятия (даты) остаются, клетки станут пустыми</span></label>
+    <label class="radio-row"><input type="radio" name="caWhat" value="all"> <span><b>Отметки и сами занятия</b> — посещаемость группы будет пустой, как новая</span></label>`,
+    { width: 560, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn danger-solid" id="caGo">Удалить</button>` });
+  $("#caAll", md.el).onclick = () => $$("[data-cag]", md.el).forEach((c) => (c.checked = true));
+  $("[data-close2]", md.el).onclick = md.close;
+  $("#caGo", md.el).onclick = async () => {
+    const groups = $$("[data-cag]", md.el).filter((c) => c.checked).map((c) => c.dataset.cag);
+    if (!groups.length) { toast("Выберите группы"); return; }
+    const lessons = $('input[name="caWhat"]:checked', md.el).value === "all";
+    try {
+      const r = await api("journal_attendance_clear", { groups, lessons });
+      md.close();
+      await loadJournal(); renderJournal();
+      toast(`Удалено отметок: ${r.marks}${lessons ? ", занятия тоже" : ""}`, "ok", { label: "Отменить", run: undoLast });
+    } catch (e) { toast(String(e), "err"); }
+  };
+}
+
 function bindAttendance(g) {
   const group = g.name;
   $("#aAdd").onclick = () => editLesson(group, -1);
   $("#aGen").onclick = () => genLessons(group);
   $("#aSched").onclick = () => openSchedule();
+  $("#aClear").onclick = () => clearAttendance(group);
   $("#aFromTopics").onclick = async () => {
     const r = await loadJournal("journal_lessons_add", { group, from_topics: true, dates: [] });
     renderJournal(); toast(r.added ? `Добавлено занятий: ${r.added}` : "Новых дат нет — у тем нет дат выдачи или занятия уже есть", r.added ? "ok" : undefined, r.added ? { label: "Отменить", run: undoLast } : undefined);
@@ -5328,7 +5429,8 @@ function editTopic(group, code, kindNew = "") {
       ${(g?.lessons || []).length ? `<div class="field tp-lessons" style="grid-column:1/-1"><span>По занятию — выдано на занятии, срок — до следующего</span><div class="tp-lchips">${g.lessons.map((l, i) => `<button type="button" class="chip-btn ${l.date === (t.issued_set || t.issued) ? "on" : ""}" data-les="${i}" title="${esc([l.note, (l.topics || []).join(", ")].filter(Boolean).join(" · "))}">${esc(fmtDay(l.date))}${l.note ? ` <span class="muted small">${esc(l.note)}</span>` : ""}</button>`).join("")}</div></div>` : ""}
       <label class="field"><span>Семестр</span><input class="input" id="tpSem" list="tpSems" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester || "по дате выдачи")}"><datalist id="tpSems">${(S.journal.semesters || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
       <label class="field"><span>Заметка</span><input class="input" id="tpNote" value="${esc(t.note)}" placeholder="например: защита на паре"></label>
-      ${t.kind !== "custom" ? `<label class="idea" style="grid-column:1/-1" title="Необязательная работа: в выгрузке «несданные — это 2» и в тепловой карте с двойками клетка остаётся пустой"><input type="checkbox" class="cbx" id="tpNoTwo" ${t.no_two ? "checked" : ""}><span>Не ставить «2» за несдачу этой темы (необязательная работа)</span></label>` : ""}
+      ${t.kind !== "custom" ? `<label class="idea" style="grid-column:1/-1" title="Необязательная работа: в выгрузке «несданные — это 2» и в тепловой карте с двойками клетка остаётся пустой"><input type="checkbox" class="cbx" id="tpNoTwo" ${t.no_two ? "checked" : ""}><span>Не ставить «2» за несдачу этой темы (необязательная работа)</span></label>
+      <label class="idea" style="grid-column:1/-1" title="Дополнительное задание или задание по желанию: кто не сдал — у того нет ни долга, ни «2»; сданная оценка идёт в средний как обычно"><input type="checkbox" class="cbx" id="tpNoDebt" ${t.no_debt ? "checked" : ""}><span>Не считать долгом — задание по желанию: кто не сдал, у того нет ни долга, ни «2»</span></label>` : ""}
       <label class="field"><span>Короткое имя в шапке журнала</span><input class="input" id="tpShort" value="${esc(t.short_set || "")}" placeholder="${esc(t.short || "как шифр")}" maxlength="24"></label>
     </div>
     ${t.moodle ? `<p class="small muted">В Moodle: «${esc(t.moodle)}»${t.mscale ? `, шкала ${esc(t.mscale)}` : ""} — под этим именем оценки уходят обратно в Moodle.</p>` : ""}
@@ -5345,7 +5447,7 @@ function editTopic(group, code, kindNew = "") {
     $$("[data-les]").forEach((x) => x.classList.toggle("on", x === b));
   }));
   $("#tpKind").onchange = () => ($(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value));
-  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim(), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}) });
+  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim(), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}), ...($("#tpNoDebt") ? { no_debt: $("#tpNoDebt").checked } : {}) });
   $("#tpSave").onclick = async () => {
     const to = $("#tpCode").value.trim();
     if (!to) { toast("Укажите название", "err"); return; }
@@ -5397,14 +5499,15 @@ async function editTopics(group) {
     <div class="section-actions tp-bulk"><label class="idea"><input type="checkbox" class="cbx" id="tpAll"><span>все</span></label>
       <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
       <button class="btn sm" id="tpBulkGo">Назначить семестр</button>${S.journal.groups.length > 1 ? `<button class="btn sm" id="tpBulkMove" title="Скопировать отмеченные темы в другие группы или перенести с оценками">В другую группу…</button>` : ""}<button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
-    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th></th></tr></thead><tbody>
+    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th title="Не считать долгом: задание по желанию — за несдачу ни долга, ни «2»">Не долг</th><th></th></tr></thead><tbody>
     ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="exam" ${t.kind_set === "exam" ? "selected" : ""}>итоговая</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
       <td><input class="input sm" data-ts="${esc(t.code)}" list="tpSubjs2" value="${esc(t.subject)}" placeholder="—"></td>
       <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}" style="min-width:150px"></td>
       <td class="small">${esc(fmtDay(t.issued) || "—")}</td>
       <td style="text-align:center">${t.kind !== "custom" ? `<input type="checkbox" class="cbx" data-tn2="${esc(t.code)}" ${t.no_two ? "checked" : ""} title="Не ставить «2» за несдачу">` : ""}</td>
-      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small">Тем пока нет.</td></tr>`}
+      <td style="text-align:center">${t.kind !== "custom" ? `<input type="checkbox" class="cbx" data-tnd="${esc(t.code)}" ${t.no_debt ? "checked" : ""} title="Не считать долгом: за несдачу ни долга, ни «2»">` : ""}</td>
+      <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="9" class="muted small">Тем пока нет.</td></tr>`}
     </tbody></table><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist><datalist id="tpSems2">${semOpts.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
     <div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="tpsSave">Сохранить виды, предметы и семестры</button><button class="btn sm ghost" id="tpsNew">${ICON.plus}Новая тема</button>${topics.length ? `<span style="flex:1"></span><button class="btn sm ghost danger" id="tpsDelAll" title="Убрать все темы и их оценки. Группа, список студентов, варианты и пары остаются">${ICON.trash}Удалить все темы</button>` : ""}</div>
     <h3 class="sec">Свои средние</h3>
@@ -5434,8 +5537,9 @@ async function editTopics(group) {
       const sem = $(`[data-tsem="${CSS.escape(t.code)}"]`).value.trim();
       if (sem !== (t.semester_set || "")) sems[t.code] = sem;
       const n2 = $(`[data-tn2="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_two;
-      if (kind === (t.kind_set || "") && subject === (t.subject || "") && n2 === !!t.no_two) continue;
-      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit, no_two: n2 } });
+      const nd = $(`[data-tnd="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_debt;
+      if (kind === (t.kind_set || "") && subject === (t.subject || "") && n2 === !!t.no_two && nd === !!t.no_debt) continue;
+      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit, no_two: n2, no_debt: nd } });
     }
     if (Object.keys(sems).length) await api("journal_semesters", { group, set: sems });
     await loadJournal(); closeDrawer(); renderJournal(); toast("Сохранено");
@@ -8783,6 +8887,115 @@ function askPackKey(msg) {
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
 }
+/** Первый запуск: где хранить данные, шифрование, обновления, уведомления, оформление, загрузка прежних данных. */
+async function openFirstRun() {
+  let info = {};
+  try { info = await api("portable_info"); } catch (e) { /* в браузере без папки */ }
+  let newDir = "";
+  let vOn = false;
+  try { vOn = !!(await api("vault_status")).on; } catch (e) { /* нет шифрования */ }
+  const st = settings();
+  const md = simpleModal("Добро пожаловать в «Проверку заданий»", `
+    <p style="margin-top:0">Несколько настроек перед началом. Всё можно поменять потом — в «Настройках» (внизу слева).</p>
+    <div class="fr-grid">
+      <section class="fr-sec"><h4>Где хранить данные</h4>
+        <p class="small muted">Задания, работы студентов, журналы, результаты проверки и настройки.</p>
+        <div class="fr-path" id="frPath">${esc(info.data_dir || "папка приложения")}</div>
+        <div class="section-actions" style="margin:6px 0 0"><button class="btn sm" id="frDir" ${info.portable ? "disabled title=\"Включён переносной режим: данные — в папке «Данные» рядом с программой\"" : ""}>Выбрать другую папку…</button></div>
+        <p class="small muted" id="frDirNote">${info.installer ? "Папка выбрана при установке." : "Например, на диск D:, если на C: мало места."}</p></section>
+      <section class="fr-sec"><h4>Шифрование</h4>
+        <label class="radio-row"><input type="radio" name="frV" value="off" ${vOn ? "" : "checked"}> <span><b>Выключено</b> — данные лежат обычными файлами, как в любой программе</span></label>
+        <label class="radio-row"><input type="radio" name="frV" value="on" ${vOn ? "checked" : ""}> <span><b>Включить</b> — данные студентов открываются только под вашей учётной записью Windows; пароль и флешку с ключом можно добавить потом</span></label></section>
+      <section class="fr-sec"><h4>Обновления</h4>
+        <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>Проверка закончилась, сроки сдачи, обновления</small></span></label></section>
+      <section class="fr-sec"><h4>Оформление</h4>
+        ${[["paper", "Светлое (тетрадь)"], ["uv", "Тёмное (УФ-лампа)"], ["auto", "Как в Windows"]].map(([v, t]) => `<label class="radio-row"><input type="radio" name="frT" value="${v}" ${(st.theme || "paper") === v ? "checked" : ""}> <span>${t}</span></label>`).join("")}
+        <p class="small muted">Ещё 20 схем, стили и шрифты — «Настройки → Оформление».</p></section>
+    </div>
+    <section class="fr-sec fr-wide"><h4>Уже работали в приложении?</h4>
+      <p class="small muted" style="margin:0 0 6px">Загрузите файл переноса или копию, которую программа удаления сохранила в «Документы» (<i>Проверка заданий — копия данных.proverka</i>): вернутся задания, работы, журналы и настройки — можно выбрать, что именно.</p>
+      <button class="btn sm" id="frImp">Загрузить данные из файла…</button></section>`,
+    { width: 860, foot: `<button class="btn ghost" id="frSkip">Пропустить</button><span style="flex:1"></span><button class="btn primary" id="frOk">Готово</button>` });
+  $("#frDir", md.el).onclick = async () => {
+    const d = await pickFiles({ directory: true, multiple: false, title: "Папка для данных приложения" });
+    if (!d.length) return;
+    try {
+      let r = await api("data_dir_move", { dir: d[0] });
+      if (r.exists) {
+        const use = await askChoice(`В папке «${r.dir}» уже есть данные приложения`, [["use", "Работать с ними"], ["no", "Выбрать другую"]]);
+        if (use !== "use") return;
+        r = await api("data_dir_move", { dir: d[0], use_existing: true });
+      }
+      newDir = r.dir;
+      $("#frPath", md.el).textContent = r.dir;
+      $("#frDirNote", md.el).innerHTML = "<b>Применится после перезапуска</b> — приложение предложит перезапуститься, когда нажмёте «Готово».";
+    } catch (e) { toast(String(e), "err"); }
+  };
+  const finish = async (save) => {
+    const patch = { onboarded: true };
+    if (save) {
+      patch.updates = { ...(settings().updates || {}), mode: $("#frUpd", md.el).value };
+      patch.notify = { ...(settings().notify || {}), enabled: $("#frNtf", md.el).checked };
+      patch.theme = $('input[name="frT"]:checked', md.el)?.value || "paper";
+    }
+    await saveSettings(patch);
+    if (save) applyTheme(patch.theme);
+    md.close();
+    if (save && !vOn && $('input[name="frV"]:checked', md.el)?.value === "on") {
+      try { const r = await api("vault_enable"); S.state = await api("state"); applyVaultUi(); await new Promise((res) => vaultEnabledModal(r.code, res)); } catch (e) { toast(String(e), "err"); }
+    }
+    if (newDir) {
+      if (await askConfirm(`Данные будут храниться в «${newDir}». Перезапустить приложение сейчас?`, { ok: "Перезапустить", cancel: "Позже" })) {
+        try { await api("app_restart"); } catch (e) { toast(`${e}. Закройте и откройте приложение.`, "err"); }
+      }
+    }
+  };
+  $("#frSkip", md.el).onclick = () => finish(false);
+  $("#frOk", md.el).onclick = () => finish(true);
+  $("#frImp", md.el).onclick = async () => { await finish(true); openImport(); };
+}
+
+/** Импорт: по каждой части — оставить своё, добавить из файла или заменить своё; заменённое можно удалить с концами. */
+function importPartsModal(lead, has) {
+  return new Promise((resolve) => {
+    const rows = [
+      ["session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ; файлы работ — если они есть в файле", true],
+      ["journal", "Журнал групп", "оценки, посещаемость, списки групп, варианты, пары, календарь семестров", true],
+      ["settings", "Настройки", "нейросети, правила проверки, критерии, группы", false],
+      ["results", "Кэш результатов", "повторная проверка без изменений не тратит время", false],
+      ["looks", "Оформление", "стиль, цвета, свои темы и шрифты", false],
+    ].filter(([k]) => has[k]);
+    const opts = (k, merge) => (merge ? [["merge", "Добавить к моему"], ["replace", "Заменить моё (моё удалить)"], ["skip", "Не загружать — оставить моё"]] : [["replace", "Загрузить (заменить моё)"], ["skip", "Не загружать — оставить моё"]]).map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
+    const md = simpleModal("Импорт", `<p class="small muted" style="margin-top:0">${lead}</p>
+      <div class="imp-rows">${rows.map(([k, t, d, m]) => `<div class="imp-row"><div><b>${t}</b><small class="muted">${d}</small></div><select class="select input sm" data-imp="${k}">${opts(k, m)}</select></div>`).join("") || `<p class="muted">В файле нет данных для загрузки.</p>`}</div>
+      <p class="small muted" id="impHint" style="margin:8px 0 0"></p>
+      <label class="switch" style="margin-top:10px"><input type="checkbox" id="impWipe"><span class="track"></span><span class="lbl"><b>Заменённое удалить с концами</b><small>Без кнопки «Отменить»: прежние работы, их файлы и страницы-картинки, прежний журнал и кэш удаляются сразу. Без галочки «Отменить» вернёт как было.</small></span></label>`,
+      { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="impGo">Загрузить</button>` });
+    const hint = () => {
+      const v = Object.fromEntries($$("[data-imp]", md.el).map((x) => [x.dataset.imp, x.value]));
+      const t = [];
+      if (v.session === "merge") t.push("работы из файла добавятся к вашим (та же работа заменится)");
+      if (v.session === "replace") t.push("ваши работы заменятся работами из файла");
+      if (v.journal === "merge") t.push("группы из файла заменят такие же группы журнала, остальные ваши группы останутся");
+      if (v.journal === "replace") t.push("весь ваш журнал заменится журналом из файла");
+      $("#impHint", md.el).textContent = t.length ? `Итог: ${t.join("; ")}.` : "";
+    };
+    $$("[data-imp]", md.el).forEach((x) => (x.onchange = hint));
+    hint();
+    let done = false;
+    const fin = (v) => { done = true; md.close(); resolve(v); };
+    $("[data-close2]", md.el).onclick = () => fin(null);
+    $("#impGo", md.el).onclick = () => {
+      const v = Object.fromEntries($$("[data-imp]", md.el).map((x) => [x.dataset.imp, x.value]));
+      const on = (k) => !!v[k] && v[k] !== "skip";
+      if (!["session", "journal", "settings", "results", "looks"].some(on)) { toast("Выберите, что загрузить"); return; }
+      fin({ settings: on("settings"), session: on("session"), journal: on("journal"), results: on("results"), looks: on("looks"), keys: false, files: false, merge: false, modes: { session: v.session === "merge" ? "merge" : "replace", journal: v.journal === "merge" ? "merge" : "replace" }, wipe: $("#impWipe", md.el).checked });
+    };
+    new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
+  });
+}
+
 async function openImport() {
   const picked = await pickFiles({ multiple: false, title: "Файл экспорта", only: [{ name: "Экспорт «Проверки заданий»", extensions: ["proverka", "zip"] }] });
   if (!picked.length) return;
@@ -8798,7 +9011,7 @@ async function openImport() {
   const has = man.parts || {};
   const c = man.counts || {};
   const when = man.created ? new Date(man.created * 1000).toLocaleString("ru-RU") : "";
-  const parts = await partsModal("Импорт", `Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}${has.partial ? " (выгружена часть работ или групп)" : ""}. «Отменить» вернёт как было.`, { settings: !!has.settings, session: !!has.session, journal: !!has.journal, results: !!has.results, looks: !!has.looks, merge: true }, "Загрузить");
+  const parts = await importPartsModal(`Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}${has.partial ? " (выгружена часть работ или групп)" : ""}.`, has);
   if (!parts) return;
   try {
     const ok = await withProgress("Загрузка данных", async (step) => {
@@ -8808,9 +9021,9 @@ async function openImport() {
       step("Применяю оформление и шрифты…", 0.95);
       applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
       updateRail(); go(S.view);
-      return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}. Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z.` };
+      return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}.${parts.wipe ? "" : " Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z."}` };
     });
-    if (ok) toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}`, "ok", { label: "Отменить", run: undoLast });
+    if (ok) toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}`, "ok", parts.wipe ? undefined : { label: "Отменить", run: undoLast });
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -8913,6 +9126,17 @@ function bindPerf(box) {
   $$("#pfMore input, #pfMore select", box).forEach((x) => (x.onchange = () => save(read())));
 }
 
+/** Окно «Шифрование включено»: код восстановления, копирование, сохранение файла ключа. */
+function vaultEnabledModal(code, after) {
+  const md = simpleModal("Шифрование включено", `<p style="margin-top:0">Запишите <b>код восстановления</b> и храните отдельно от компьютера. Он нужен, только если данные придётся открыть на другом компьютере или после переустановки Windows. На этом компьютере ничего вводить не нужно.</p>
+          <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(code)}</div>
+          <p class="small muted">Вместо кода можно хранить файл ключа (например, на флешке) — кнопка ниже. Код и файл ключа всегда можно снова посмотреть и сохранить здесь, в настройках.</p>`,
+          { width: 580, foot: `<button class="btn" id="enCopy">Копировать</button><button class="btn" id="enSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
+  $("#enCopy", md.el).onclick = () => copyText(code);
+  $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); } };
+  $("[data-close2]", md.el).onclick = () => { md.close(); after && after(); };
+}
+
 // ---------------------------------------------------------------- шифрование данных (152-ФЗ)
 async function renderVault(box) {
   if (!box) return;
@@ -8929,13 +9153,7 @@ async function renderVault(box) {
       try {
         const r = await api("vault_enable");
         S.state = await api("state"); applyVaultUi();
-        const md = simpleModal("Шифрование включено", `<p style="margin-top:0">Запишите <b>код восстановления</b> и храните отдельно от компьютера. Он нужен, только если данные придётся открыть на другом компьютере или после переустановки Windows. На этом компьютере ничего вводить не нужно.</p>
-          <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(r.code)}</div>
-          <p class="small muted">Вместо кода можно хранить файл ключа (например, на флешке) — кнопка ниже. Код и файл ключа всегда можно снова посмотреть и сохранить здесь, в настройках.</p>`,
-          { width: 580, foot: `<button class="btn" id="enCopy">Копировать</button><button class="btn" id="enSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
-        $("#enCopy", md.el).onclick = () => copyText(r.code);
-        $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); } };
-        $("[data-close2]", md.el).onclick = () => { md.close(); renderVault(box); };
+        vaultEnabledModal(r.code, () => renderVault(box));
       } catch (e) { toast(String(e), "err"); }
     };
     return;
@@ -9316,7 +9534,7 @@ async function openSettings() {
       <div class="small muted">Оценки, отзывы и признаки ИИ предлагает нейросеть — она может ошибаться. Окончательное решение остаётся за преподавателем.</div>
       ${info.data_dir ? `<div class="small muted" style="margin-top:4px">Настройки, сессия и журнал: ${esc(info.data_dir)}</div>` : ""}
       <div class="section-actions" style="margin-top:10px">
-        ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span>` : ""}
+        ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
         ${info.exe ? `<button class="btn sm" id="sHelp">Открыть инструкцию</button>` : ""}
       </div>
     </div>`);
@@ -9382,6 +9600,7 @@ async function openSettings() {
       await askConfirm(`Готово${r.files ? `: скопировано файлов ${r.files}` : ""}. Новая папка: ${r.dir}.\n\nПерезапустите приложение — оно начнёт работать с этой папкой. Прежняя папка остаётся как есть (это ещё и копия).`, { ok: "Понятно", cancel: "Закрыть", title: "Папка данных перенесена" });
     } catch (e) { toast(String(e), "err"); }
   };
+  $("#sFirstRun")?.addEventListener("click", () => { closeDrawer(); openFirstRun(); });
   $("#sDataMove")?.addEventListener("click", async () => {
     const d = await pickFiles({ directory: true, multiple: false, title: "Новая папка для настроек, сессии и журнала" });
     if (!d.length) return;
@@ -9504,7 +9723,88 @@ function dvText(t) {
   return esc(t).replace(/\n/g, "<br>");
 }
 
+/** Диаграмма документа (Excel/Word) как SVG: столбцы, полосы, линии, области, круговая, точки. */
+const DV_PAL = ["#4472c4", "#ed7d31", "#a5a5a5", "#ffc000", "#5b9bd5", "#70ad47", "#264478", "#9e480e", "#636363", "#997300"];
+function dvChartSvg(ch, W = 520, H = 300) {
+  if (!ch || !ch.series?.length) return `<div class="dv-noimg">диаграмма</div>`;
+  W = Math.max(260, Math.min(W || 520, 1400)); H = Math.max(180, Math.min(H || 300, 900));
+  const ser = ch.series.slice(0, 10);
+  const cats = ser.reduce((a, s) => (s.cats?.length > a.length ? s.cats : a), []);
+  const n = Math.max(cats.length, ...ser.map((s) => s.vals.length));
+  const num = (v) => (v == null ? null : +v);
+  const fmt = (v) => (v == null ? "" : String(Math.round(v * 100) / 100).replace(".", ","));
+  const title = ch.title ? `<text x="${W / 2}" y="18" text-anchor="middle" font-size="14" font-weight="600" fill="#222">${esc(ch.title)}</text>` : "";
+  const top = ch.title ? 30 : 12;
+  const legendH = ser.length > 1 || ch.type === "pie" || ch.type === "doughnut" ? 22 : 0;
+  let g = "";
+  if (ch.type === "pie" || ch.type === "doughnut") {
+    const s0 = ser[0], vals = s0.vals.map((v) => Math.max(0, num(v) || 0)), sum = vals.reduce((a, b) => a + b, 0) || 1;
+    const cx = W / 2, cy = top + (H - top - legendH) / 2, r = Math.min(W / 2 - 20, (H - top - legendH) / 2 - 6), ri = ch.type === "doughnut" ? r * 0.55 : 0;
+    let a0 = -Math.PI / 2;
+    vals.forEach((v, i) => {
+      const a1 = a0 + (v / sum) * Math.PI * 2, big = a1 - a0 > Math.PI ? 1 : 0;
+      const p = (a, rr) => `${cx + rr * Math.cos(a)},${cy + rr * Math.sin(a)}`;
+      const d = ri ? `M${p(a0, r)} A${r},${r} 0 ${big} 1 ${p(a1, r)} L${p(a1, ri)} A${ri},${ri} 0 ${big} 0 ${p(a0, ri)}Z` : `M${cx},${cy} L${p(a0, r)} A${r},${r} 0 ${big} 1 ${p(a1, r)}Z`;
+      if (v > 0 && v / sum > 0.9999) g += `<circle cx="${cx}" cy="${cy}" r="${ri ? (r + ri) / 2 : r / 2}" fill="none" stroke="${DV_PAL[i % DV_PAL.length]}" stroke-width="${ri ? r - ri : r}"><title>${esc(cats[i] || "")}: ${fmt(v)} (100 %)</title></circle>`;
+      else if (v > 0) g += `<path d="${d}" fill="${DV_PAL[i % DV_PAL.length]}" stroke="#fff" stroke-width="1"><title>${esc(cats[i] || "")}: ${fmt(v)} (${Math.round((v / sum) * 100)} %)</title></path>`;
+      a0 = a1;
+    });
+    const lg = cats.slice(0, 12).map((c, i) => `<tspan fill="${DV_PAL[i % DV_PAL.length]}">■</tspan> ${esc(String(c).slice(0, 18))}`).join("   ");
+    return `<svg class="dv-chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="Calibri, Carlito, Segoe UI, sans-serif">${title}${g}<text x="${W / 2}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#333">${lg}</text></svg>`;
+  }
+  const all = ser.flatMap((s) => s.vals.map(num)).filter((v) => v != null);
+  if (!all.length) return `<div class="dv-noimg">диаграмма без данных</div>`;
+  let lo = Math.min(0, ...all), hi = Math.max(0, ...all);
+  if (hi === lo) hi = lo + 1;
+  const step = (() => { const raw = (hi - lo) / 5, p = 10 ** Math.floor(Math.log10(raw)); return [1, 2, 2.5, 5, 10].map((k) => k * p).find((k) => k >= raw) || raw; })();
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const horiz = ch.type === "hbar";
+  const pl = horiz ? Math.min(160, 14 + Math.max(...cats.map((c) => String(c).length)) * 6.5) : 44, pr = 12, pb = (horiz ? 24 : 34) + legendH, pt = top;
+  const iw = W - pl - pr, ih = H - pt - pb;
+  const vx = (v) => pl + ((v - lo) / (hi - lo)) * iw, vy = (v) => pt + ih - ((v - lo) / (hi - lo)) * ih;
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    g += horiz ? `<line x1="${vx(v)}" x2="${vx(v)}" y1="${pt}" y2="${pt + ih}" stroke="#ddd"/><text x="${vx(v)}" y="${pt + ih + 14}" text-anchor="middle" font-size="10" fill="#555">${fmt(v)}</text>`
+      : `<line x1="${pl}" x2="${pl + iw}" y1="${vy(v)}" y2="${vy(v)}" stroke="#ddd"/><text x="${pl - 6}" y="${vy(v) + 3}" text-anchor="end" font-size="10" fill="#555">${fmt(v)}</text>`;
+  }
+  const slot = (horiz ? ih : iw) / Math.max(1, n);
+  const lab = (i) => String(cats[i] ?? i + 1);
+  for (let i = 0; i < n; i++) {
+    if (horiz) g += `<text x="${pl - 6}" y="${pt + slot * (i + 0.5) + 4}" text-anchor="end" font-size="10.5" fill="#333">${esc(lab(i).slice(0, 24))}</text>`;
+    else if (n <= 40 || i % Math.ceil(n / 40) === 0) g += `<text x="${pl + slot * (i + 0.5)}" y="${pt + ih + 14}" text-anchor="middle" font-size="10.5" fill="#333">${esc(lab(i).slice(0, Math.max(3, Math.floor(slot / 6))))}</text>`;
+  }
+  const bars = ser.filter((s) => (s.kind || ch.type) === "bar" || (s.kind || ch.type) === "hbar");
+  const bw = slot * 0.8 / Math.max(1, bars.length);
+  ser.forEach((s, si) => {
+    const col = DV_PAL[si % DV_PAL.length], kind = s.kind || ch.type;
+    if (kind === "bar" || kind === "hbar") {
+      const bi = bars.indexOf(s);
+      s.vals.forEach((v, i) => {
+        v = num(v); if (v == null) return;
+        if (horiz) { const y = pt + slot * i + slot * 0.1 + bw * bi; g += `<rect x="${Math.min(vx(0), vx(v))}" y="${y}" width="${Math.abs(vx(v) - vx(0))}" height="${Math.max(1, bw - 1)}" fill="${col}"><title>${esc(s.name || "")} ${esc(lab(i))}: ${fmt(v)}</title></rect>`; }
+        else { const x = pl + slot * i + slot * 0.1 + bw * bi; g += `<rect x="${x}" y="${Math.min(vy(0), vy(v))}" width="${Math.max(1, bw - 1)}" height="${Math.abs(vy(v) - vy(0))}" fill="${col}"><title>${esc(s.name || "")} ${esc(lab(i))}: ${fmt(v)}</title></rect>`; }
+      });
+    } else {
+      const ptsA = s.vals.map((v, i) => (num(v) == null ? null : [pl + slot * (i + 0.5), vy(num(v))])).filter(Boolean);
+      if (kind === "area" && ptsA.length) g += `<path d="M${ptsA[0][0]},${vy(0)} ${ptsA.map((p) => `L${p[0]},${p[1]}`).join(" ")} L${ptsA[ptsA.length - 1][0]},${vy(0)}Z" fill="${col}" opacity=".45"/>`;
+      if (kind !== "scatter") g += `<polyline points="${ptsA.map((p) => p.join(",")).join(" ")}" fill="none" stroke="${col}" stroke-width="2"/>`;
+      ptsA.forEach((p, k) => (g += `<circle cx="${p[0]}" cy="${p[1]}" r="${kind === "scatter" ? 3.5 : 2.5}" fill="${col}"><title>${esc(s.name || "")}: ${fmt(num(s.vals.filter((v) => num(v) != null)[k]))}</title></circle>`));
+    }
+  });
+  g += horiz ? `<line x1="${vx(0)}" x2="${vx(0)}" y1="${pt}" y2="${pt + ih}" stroke="#888"/>` : `<line x1="${pl}" x2="${pl + iw}" y1="${vy(0)}" y2="${vy(0)}" stroke="#888"/>`;
+  const lg = legendH ? `<text x="${W / 2}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#333">${ser.map((s, i) => `<tspan fill="${DV_PAL[i % DV_PAL.length]}">■</tspan> ${esc(String(s.name || `Ряд ${i + 1}`).slice(0, 24))}`).join("   ")}</text>` : "";
+  return `<svg class="dv-chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="Calibri, Carlito, Segoe UI, sans-serif">${title}${g}${lg}</svg>`;
+}
+
+/** SmartArt: блоки по уровням (как схема), текст — из данных SmartArt. */
+function dvSmartHtml(sm) {
+  const items = sm?.items || [];
+  if (!items.length) return `<span class="dv-noimg">SmartArt</span>`;
+  return `<div class="dv-smart" contenteditable="false" title="Рисунок SmartArt (текст можно поправить в Word)">${items.map((x) => `<div class="dv-sm-node" style="margin-left:${Math.min(x.d, 6) * 22}px" data-d="${x.d}">${esc(x.t)}</div>`).join("")}</div>`;
+}
+
 function dvRunHtml(r, pi, scale = 1) {
+  if (r.chart) return `<span class="dv-obj" contenteditable="false">${dvChartSvg(r.chart, r.w ? Math.round(r.w * scale) : 520, r.h ? Math.round(r.h * scale) : 300)}</span>`;
+  if (r.smart) return dvSmartHtml(r.smart);
   if (r.img) {
     const w = Math.min(r.img.w || 200, 2000), h = r.img.h || "";
     return r.img.src ? `<img src="${r.img.src}" alt="" style="width:${w}px;${h ? `height:${h}px;` : ""}max-width:100%;height:auto">` : `<span class="dv-noimg" contenteditable="false">рисунок ${esc(r.img.name || "")}</span>`;
@@ -9535,6 +9835,63 @@ function dvParaHtml(b, tag = "p", scale = 1) {
 
 function dvBlocks(blocks) {
   return blocks.map((b) => (b.t === "tbl" ? dvTable(b) : dvParaHtml(b))).join("");
+}
+
+/** Рисунки, диаграммы и надписи листа Excel — поверх таблицы, по якорям ячеек (как в Excel). */
+/** Значения диаграммы по ссылкам на ячейки ('Лист'!$B$2:$B$5), когда файл не хранит их копию. */
+function dvChartFill(ch, sheets, cur) {
+  const colN = (s) => [...s].reduce((a, c) => a * 26 + c.charCodeAt(0) - 64, 0);
+  const colS = (n) => { let s = ""; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
+  const read = (f) => {
+    const m = /^(?:'((?:[^']|'')+)'|([^!]+))?!?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(String(f || "").trim().replace(/^\(|\)$/g, ""));
+    if (!m) return null;
+    const name = m[1] ? m[1].replace(/''/g, "'") : m[2] || "";
+    const sh = (name && sheets.find((x) => x.name === name)) || cur;
+    if (!sh) return null;
+    const c0 = colN(m[3]), r0 = +m[4], c1 = m[5] ? colN(m[5]) : c0, r1 = m[6] ? +m[6] : r0, out = [];
+    for (let r = r0; r <= Math.min(r1, r0 + 500); r++) for (let c = c0; c <= Math.min(c1, c0 + 50); c++) out.push(sh.cells[colS(c) + r]?.v ?? "");
+    return out;
+  };
+  for (const s of ch?.series || []) {
+    if (!s.ref) continue;
+    if (!s.vals.some((v) => v != null) && s.ref.vals) { const v = read(s.ref.vals); if (v) s.vals = v.map((x) => (x === "" || isNaN(+String(x).replace(",", ".")) ? null : +String(x).replace(",", "."))); }
+    if (!s.cats.some((v) => v) && s.ref.cats) { const v = read(s.ref.cats); if (v) s.cats = v.map(String); }
+    if (!s.name && s.ref.name) { const v = read(s.ref.name); if (v) s.name = v.join(" "); }
+  }
+  return ch;
+}
+
+function placeDrawings(sh, body, sheets = []) {
+  const wrap = $(".dv-grid-wrap", body), table = $(".dv-grid", body);
+  if (!wrap || !table || !sh.drawings?.length) return;
+  const heads = $$("thead th", table);
+  const colX = (c) => (heads[c + 1] ? heads[c + 1].offsetLeft : null);
+  const rowY = (r) => { const th = $(`th[data-xr="${r + 1}"]`, table); return th ? th.closest("tr").offsetTop : null; };
+  const layer = document.createElement("div");
+  layer.className = "dv-draw";
+  for (const d of sh.drawings) {
+    const x0 = colX(d.from.c), y0 = rowY(d.from.r);
+    if (x0 == null || y0 == null) continue;
+    const x = x0 + (d.from.co || 0), y = y0 + (d.from.ro || 0);
+    let w = d.ext?.w, h = d.ext?.h;
+    if (d.to) { const x1 = colX(d.to.c), y1 = rowY(d.to.r); if (x1 != null) w = x1 + (d.to.co || 0) - x; if (y1 != null) h = y1 + (d.to.ro || 0) - y; }
+    w = Math.max(40, w || 320); h = Math.max(30, h || 200);
+    const el = document.createElement("div");
+    el.className = `dv-dobj dv-d-${d.kind}`;
+    el.style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px`;
+    el.innerHTML = d.kind === "img" ? (d.src ? `<img src="${d.src}" alt="${esc(d.name || "")}">` : `<span class="dv-noimg">рисунок ${esc(d.name || "")}</span>`)
+      : d.kind === "chart" ? dvChartSvg(dvChartFill(d.chart, sheets, sh), w, h) : `<div class="dv-dtext">${esc(d.text || "")}</div>`;
+    el.title = d.kind === "img" ? `Рисунок ${d.name || ""}` : d.kind === "chart" ? `Диаграмма${d.chart?.title ? ` «${d.chart.title}»` : ""}` : "Надпись";
+    layer.appendChild(el);
+  }
+  // под надписями — щелчок по ячейке; рисунок можно спрятать двойным щелчком
+  layer.addEventListener("dblclick", (e) => { const o = e.target.closest(".dv-dobj"); if (o) o.style.display = "none"; });
+  table.parentNode.insertBefore(layer, table.nextSibling);
+  if (sh.drawings.length) {
+    const tabs = $(".dv-tabs", body);
+    if (tabs && !$("#dvDrawToggle", body)) tabs.insertAdjacentHTML("beforeend", `<button class="dv-tab" id="dvDrawToggle" title="Показать или скрыть рисунки и диаграммы листа">Рисунки и диаграммы: ${sh.drawings.length}</button>`);
+    $("#dvDrawToggle", body)?.addEventListener("click", () => layer.classList.toggle("off"));
+  }
 }
 
 function dvTable(t) {
@@ -9796,7 +10153,7 @@ async function openDocView(path, { title = "" } = {}) {
     for (let r = 1; r <= limit; r++) {
       const hh = sh.heights[r];
       if (hh === 0) continue;
-      rows += `<tr${hh ? ` style="height:${hh}px"` : ""}><th>${r}</th>`;
+      rows += `<tr${hh ? ` style="height:${hh}px"` : ""}><th data-xr="${r}">${r}</th>`;
       for (let c = 0; c < sh.cols; c++) {
         const ref = xlRef(c, r);
         if (covered.has(ref)) continue;
@@ -9824,10 +10181,11 @@ async function openDocView(path, { title = "" } = {}) {
       <div class="dv-grid-wrap"><table class="dv-grid"><thead>${head}</thead><tbody>${rows}</tbody></table>${limit < sh.rows ? `<div class="section-actions"><button class="btn sm" id="dvMore">Показать ещё строки (${sh.rows - limit})</button></div>` : ""}${sh.truncated ? `<p class="small muted">Лист очень большой — показана только часть. Целиком — «В программе».</p>` : ""}</div>
       <div class="dv-tabs">${M.sheets.map((x, i) => `<button class="dv-tab ${i === st.sheet ? "on" : ""}${x.hidden ? " muted" : ""}" data-sh="${i}">${esc(x.name)}${x.hidden ? " (скрыт)" : ""}${st.cells[i] && Object.keys(st.cells[i]).length ? " •" : ""}</button>`).join("")}</div>
       ${st.edit ? `<p class="small muted dv-xnote">Excel пересчитает формулы при открытии файла; здесь у изменённых ячеек видно введённое значение. Двойной щелчок или ввод с клавиатуры — правка ячейки, Enter — записать, Esc — отменить.</p>` : ""}</div>`;
+    placeDrawings(sh, body, st.M.sheets || []);
     $("#dvMore", body)?.addEventListener("click", () => { st.rowsShown = Math.min(sh.rows, limit + 1000); drawSheet(); });
     $$("[data-sh]", body).forEach((b) => (b.onclick = () => { st.sheet = +b.dataset.sh; st.sel = null; st.rowsShown = 0; drawSheet(); }));
     const fx = $("#dvFx", body);
-    const rawOf = (ref) => (ch[ref] != null ? ch[ref] : sh.cells[ref] ? (sh.cells[ref].shared ? sh.cells[ref].v : sh.cells[ref].raw) : "");
+    const rawOf = (ref) => (ch[ref] != null ? ch[ref] : sh.cells[ref] ? sh.cells[ref].raw || sh.cells[ref].v : "");
     const select = (ref) => {
       $$(".dv-grid td.on", body).forEach((t) => t.classList.remove("on"));
       const td = $(`td[data-ref="${ref}"]`, body);
@@ -9836,7 +10194,7 @@ async function openDocView(path, { title = "" } = {}) {
       st.sel = ref;
       $("#dvRef", body).textContent = ref;
       fx.value = rawOf(ref);
-      if (sh.cells[ref]?.shared && ch[ref] == null) fx.title = "Формула общая для диапазона — здесь видно значение; введите своё, чтобы заменить";
+      fx.title = sh.cells[ref]?.shared && ch[ref] == null ? "Формула протянута из первой ячейки диапазона (общая формула Excel)" : "";
       td.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     const commit = (ref, val) => {
@@ -10229,8 +10587,11 @@ document.addEventListener("click", (e) => {
   $("#lockBtn")?.addEventListener("click", () => lockNow());
   document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && (S.state?.vault_pw || S.vault?.mode === "file")) { e.preventDefault(); lockNow(); } });
   applyVaultUi();
+  // новая установка: окно с основными настройками (в браузере для проверки — с ?firstrun)
+  const firstRun = !st.vault_locked && settings().onboarded === false && (TAURI || /firstrun/.test(location.search));
+  if (firstRun) setTimeout(() => openFirstRun(), 500);
   if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
-  else if (!st.vault_shown && TAURI) setTimeout(() => vaultFirstHint(), 3000);
+  else if (!st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
   api("app_info").then((info) => {
     const b = info.build || "";

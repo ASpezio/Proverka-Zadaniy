@@ -355,6 +355,28 @@ fn docx_image(ctx: &mut DocxCtx, d: &El) -> Option<Json> {
     Some(Json::obj().with("src", src).with("w", w.round()).with("h", h.round()).with("name", super::core::file_name(&path).as_str()))
 }
 
+/// Диаграмма или SmartArt внутри рисунка Word: `{chart}` / `{smart}` для просмотра.
+fn docx_object(ctx: &mut DocxCtx, d: &El) -> Option<Json> {
+    let size = d.deep("extent").map(|e| (e.num("cx") / 9525.0, e.num("cy") / 9525.0)).unwrap_or((0.0, 0.0));
+    if let Some(id) = d.deep("chart").and_then(|c| c.attr("r:id")) {
+        let path = resolve("word", ctx.rels.get(&id)?);
+        let ch = chart_model(&ctx.media.zip.read_string(&path)?);
+        if ch.is_null() {
+            return None;
+        }
+        return Some(Json::obj().with("chart", ch).with("w", size.0.round()).with("h", size.1.round()));
+    }
+    if let Some(dm) = d.deep("relIds").and_then(|r| r.attr("r:dm")) {
+        let path = resolve("word", ctx.rels.get(&dm)?);
+        let sm = smartart_model(&ctx.media.zip.read_string(&path)?);
+        if sm.is_null() {
+            return None;
+        }
+        return Some(Json::obj().with("smart", sm).with("w", size.0.round()).with("h", size.1.round()));
+    }
+    None
+}
+
 fn docx_para(ctx: &mut DocxCtx, p: &El) -> Json {
     let pi = ctx.pi.get(&p.start).copied().map(|x| x as f64).unwrap_or(-1.0);
     let mut j = Json::obj().with("t", "p").with("pi", pi);
@@ -473,6 +495,8 @@ fn docx_para(ctx: &mut DocxCtx, p: &El) -> Json {
                                 flush(&mut text, runs);
                                 if let Some(img) = docx_image(ctx, c) {
                                     runs.push(Json::obj().with("img", img).with("r", ri));
+                                } else if let Some(obj) = docx_object(ctx, c) {
+                                    runs.push(obj.with("r", ri));
                                 }
                                 // надписи (txbxContent) — текстом рядом
                                 let mut ps = Vec::new();
@@ -1171,9 +1195,270 @@ fn x_display(c: &El, book: &XBook) -> (String, String, bool) {
     (shown, raw, shared_dep)
 }
 
+/// Диаграмма для просмотра: вид, заголовок, ряды (подписи и значения из кэша диаграммы).
+pub fn chart_model(xml: &str) -> Json {
+    let t = tree(xml);
+    let Some(ch) = t.deep("chart") else { return Json::Null };
+    let title = ch.kid("title").map(|x| {
+        let mut ts = Vec::new();
+        x.all("t", &mut ts);
+        ts.iter().map(|e| e.text()).collect::<Vec<_>>().join("")
+    }).unwrap_or_default();
+    let Some(pa) = ch.kid("plotArea") else { return Json::Null };
+    let pts = |e: Option<&El>| -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        if let Some(e) = e {
+            let mut v = Vec::new();
+            e.all("pt", &mut v);
+            for p in v {
+                out.push((p.num("idx") as usize, p.kid("v").map(|x| x.text()).unwrap_or_default()));
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    };
+    let mut kind = String::new();
+    let mut series = Vec::new();
+    for c in pa.els() {
+        let l = c.local();
+        if !l.ends_with("Chart") {
+            continue;
+        }
+        let k = match l {
+            "barChart" | "bar3DChart" => if c.kid("barDir").and_then(|b| b.attr("val")).as_deref() == Some("bar") { "hbar" } else { "bar" },
+            "lineChart" | "line3DChart" | "stockChart" => "line",
+            "pieChart" | "pie3DChart" | "ofPieChart" => "pie",
+            "doughnutChart" => "doughnut",
+            "areaChart" | "area3DChart" => "area",
+            "scatterChart" | "bubbleChart" => "scatter",
+            "radarChart" => "line",
+            _ => "bar",
+        };
+        if kind.is_empty() {
+            kind = k.to_string();
+        }
+        for ser in c.kids_named("ser") {
+            let name = ser.kid("tx").map(|x| {
+                let mut v = Vec::new();
+                x.all("v", &mut v);
+                if v.is_empty() {
+                    x.all("t", &mut v);
+                }
+                v.iter().map(|e| e.text()).collect::<Vec<_>>().join(" ")
+            }).unwrap_or_default();
+            let cats = pts(ser.kid("cat").or_else(|| ser.kid("xVal")));
+            let vals = pts(ser.kid("val").or_else(|| ser.kid("yVal")));
+            let n = vals.iter().map(|x| x.0 + 1).max().unwrap_or(0).max(cats.iter().map(|x| x.0 + 1).max().unwrap_or(0)).min(500);
+            let mut cv = vec![String::new(); n];
+            for (i, v) in cats {
+                if i < n {
+                    cv[i] = v;
+                }
+            }
+            let mut vv: Vec<Json> = vec![Json::Null; n];
+            for (i, v) in vals {
+                if i < n {
+                    if let Ok(x) = v.trim().parse::<f64>() {
+                        vv[i] = Json::Num(x);
+                    }
+                }
+            }
+            // ссылки на ячейки: если в файле нет сохранённых значений (так пишут некоторые программы), их подставит просмотр листа
+            let f_of = |e: Option<&El>| e.and_then(|x| x.deep("f")).map(|f| f.text()).unwrap_or_default();
+            let mut sj = Json::obj().with("name", name).with("cats", cv).with("vals", Json::Arr(vv)).with("kind", k);
+            let refs = (f_of(ser.kid("tx")), f_of(ser.kid("cat").or_else(|| ser.kid("xVal"))), f_of(ser.kid("val").or_else(|| ser.kid("yVal"))));
+            if !refs.0.is_empty() || !refs.1.is_empty() || !refs.2.is_empty() {
+                sj.set("ref", Json::obj().with("name", refs.0).with("cats", refs.1).with("vals", refs.2));
+            }
+            series.push(sj);
+        }
+    }
+    if series.is_empty() {
+        return Json::Null;
+    }
+    Json::obj().with("type", if kind.is_empty() { "bar".to_string() } else { kind }).with("title", title).with("series", Json::Arr(series))
+}
+
+/// SmartArt для просмотра: узлы по порядку с уровнем вложенности.
+pub fn smartart_model(data_xml: &str) -> Json {
+    let txt = super::office::smartart_text(data_xml);
+    let items: Vec<Json> = txt
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_end();
+            if !l.starts_with(['•', '◦']) {
+                return None; // заголовок «Схема SmartArt:»
+            }
+            let d = l.chars().take_while(|c| *c == '◦').count();
+            let t = l.trim_start_matches(['•', '◦']).trim();
+            if t.is_empty() { None } else { Some(Json::obj().with("t", t).with("d", d as i64)) }
+        })
+        .collect();
+    if items.is_empty() { Json::Null } else { Json::obj().with("items", Json::Arr(items)) }
+}
+
+/// Рисунки, диаграммы и надписи листа Excel: якорь (столбец/строка + сдвиг в пикселях) и содержимое.
+fn xlsx_drawings(zip: &ZipArchive, sheet_path: &str, media: &mut Media) -> Vec<Json> {
+    let (dir, file) = sheet_path.rsplit_once('/').unwrap_or(("", sheet_path));
+    let srels = rels(zip, &format!("{}/_rels/{}.rels", dir, file));
+    let Some(xml) = zip.read_string(sheet_path) else { return vec![] };
+    let t = tree(&xml);
+    let Some(ws) = t.kid("worksheet") else { return vec![] };
+    let mut out = Vec::new();
+    for d in ws.kids_named("drawing") {
+        let Some(target) = d.attr("r:id").and_then(|id| srels.get(&id).cloned()) else { continue };
+        let dpath = resolve(dir, &target);
+        let Some(dxml) = zip.read_string(&dpath) else { continue };
+        let (ddir, dfile) = dpath.rsplit_once('/').unwrap_or(("", &dpath));
+        let drels = rels(zip, &format!("{}/_rels/{}.rels", ddir, dfile));
+        let dt = tree(&dxml);
+        let Some(root) = dt.els().next() else { continue };
+        let emu = |v: f64| (v / 9525.0).round();
+        for a in root.els() {
+            let anchor = a.local();
+            if !anchor.ends_with("Anchor") {
+                continue;
+            }
+            let pos = |e: Option<&El>| e.map(|f| {
+                let g = |k: &str| f.kid(k).map(|x| x.text().trim().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+                Json::obj().with("c", g("col")).with("co", emu(g("colOff"))).with("r", g("row")).with("ro", emu(g("rowOff")))
+            });
+            let from = pos(a.kid("from"));
+            let to = pos(a.kid("to"));
+            let ext = a.kid("ext").map(|e| Json::obj().with("w", emu(e.num("cx"))).with("h", emu(e.num("cy"))));
+            if from.is_none() {
+                continue;
+            }
+            let mut item = Json::obj().with("from", from.unwrap_or(Json::Null)).with("to", to.unwrap_or(Json::Null)).with("ext", ext.unwrap_or(Json::Null));
+            // содержимое: картинка, диаграмма, надпись (в группе — первое найденное)
+            if let Some(id) = a.deep("blip").and_then(|b| b.attr("r:embed")) {
+                if let Some(tg) = drels.get(&id) {
+                    let ip = resolve(ddir, tg);
+                    item.set("kind", "img");
+                    item.set("src", media.url(&ip));
+                    item.set("name", super::core::file_name(&ip).as_str());
+                }
+            } else if let Some(id) = a.deep("chart").and_then(|c| c.attr("r:id")) {
+                if let Some(tg) = drels.get(&id) {
+                    let cp = resolve(ddir, tg);
+                    item.set("kind", "chart");
+                    item.set("chart", zip.read_string(&cp).map(|x| chart_model(&x)).unwrap_or(Json::Null));
+                }
+            } else {
+                let mut ts = Vec::new();
+                a.all("t", &mut ts);
+                let text = ts.iter().map(|e| e.text()).collect::<Vec<_>>().join(" ");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                item.set("kind", "text");
+                item.set("text", text.trim());
+            }
+            if item.get("kind").is_null() {
+                continue;
+            }
+            out.push(item);
+            if out.len() >= 60 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Сдвинуть относительные ссылки формулы (A1, $A1, A$1; не $A$1) на `dr` строк и `dc` столбцов —
+/// как при протягивании в Excel. Строки в кавычках и имена функций («LOG10(») не трогаются.
+pub fn shift_formula(f: &str, dr: i64, dc: i64) -> String {
+    let ch: Vec<char> = f.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let col_num = |s: &str| s.chars().fold(0i64, |a, c| a * 26 + (c as i64 - 'A' as i64 + 1));
+    let col_name = |mut n: i64| {
+        let mut s = Vec::new();
+        while n > 0 {
+            let r = (n - 1) % 26;
+            s.push((b'A' + r as u8) as char);
+            n = (n - 1) / 26;
+        }
+        s.iter().rev().collect::<String>()
+    };
+    while i < ch.len() {
+        let c = ch[i];
+        if c == '"' {
+            // строка: до закрывающей кавычки («""» внутри — кавычка)
+            out.push(c);
+            i += 1;
+            while i < ch.len() {
+                out.push(ch[i]);
+                if ch[i] == '"' {
+                    if i + 1 < ch.len() && ch[i + 1] == '"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            // имя листа в кавычках
+            out.push(c);
+            i += 1;
+            while i < ch.len() {
+                out.push(ch[i]);
+                i += 1;
+                if ch[i - 1] == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let prev_ok = i == 0 || !(ch[i - 1].is_alphanumeric() || ch[i - 1] == '_' || ch[i - 1] == '.');
+        if prev_ok && (c == '$' || c.is_ascii_uppercase()) {
+            // [$]БУКВЫ[$]ЦИФРЫ
+            let mut j = i;
+            let abs_c = ch[j] == '$';
+            if abs_c {
+                j += 1;
+            }
+            let cs = j;
+            while j < ch.len() && ch[j].is_ascii_uppercase() && j - cs < 3 {
+                j += 1;
+            }
+            let ce = j;
+            let abs_r = j < ch.len() && ch[j] == '$';
+            if abs_r {
+                j += 1;
+            }
+            let rs = j;
+            while j < ch.len() && ch[j].is_ascii_digit() && j - rs < 7 {
+                j += 1;
+            }
+            let re = j;
+            let next_ok = j >= ch.len() || !(ch[j].is_alphanumeric() || ch[j] == '_' || ch[j] == '(' || ch[j] == '!');
+            if ce > cs && re > rs && next_ok {
+                let col: String = ch[cs..ce].iter().collect();
+                let row: i64 = ch[rs..re].iter().collect::<String>().parse().unwrap_or(1);
+                let nc = if abs_c { col_num(&col) } else { (col_num(&col) + dc).max(1) };
+                let nr = if abs_r { row } else { (row + dr).max(1) };
+                out.push_str(&format!("{}{}{}{}", if abs_c { "$" } else { "" }, col_name(nc), if abs_r { "$" } else { "" }, nr));
+                i = j;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
     let zip = ZipArchive::open(bytes)?;
     let book = x_book(&zip)?;
+    let mut media = Media { zip: &zip, budget: 30_000_000, cache: HashMap::new() };
     let mut sheets = Vec::new();
     for (name, path, hidden) in &book.sheets {
         let Some(xml) = zip.read_string(path) else { continue };
@@ -1195,6 +1480,22 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
         let mut heights = Json::obj();
         let (mut max_r, mut max_c) = (0usize, 0usize);
         let mut truncated = false;
+        // общие формулы (Excel хранит текст только у первой ячейки): номер → (столбец, строка, текст)
+        let mut shared_f: HashMap<String, (usize, usize, String)> = HashMap::new();
+        if let Some(sd) = ws.kid("sheetData") {
+            for row in sd.kids_named("row") {
+                for c in row.kids_named("c") {
+                    if let Some(f) = c.kid("f") {
+                        let txt = f.text();
+                        if f.attr("t").as_deref() == Some("shared") && !txt.is_empty() {
+                            if let (Some(si), Some((ci, ri))) = (f.attr("si"), cell_pos(&c.attr("r").unwrap_or_default())) {
+                                shared_f.insert(si, (ci, ri, txt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(sd) = ws.kid("sheetData") {
             for row in sd.kids_named("row") {
                 let rn = row.num("r") as usize;
@@ -1215,7 +1516,14 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                         truncated = true;
                         continue;
                     }
-                    let (shown, raw, sh) = x_display(c, &book);
+                    let (shown, mut raw, sh) = x_display(c, &book);
+                    if sh {
+                        // формула «протянута» из первой ячейки: сдвигаем её ссылки, как Excel
+                        if let Some((mc, mr, txt)) = c.kid("f").and_then(|f| f.attr("si")).and_then(|si| shared_f.get(&si)) {
+                            let moved = shift_formula(txt, ri as i64 - *mr as i64, ci as i64 - *mc as i64);
+                            raw = format!("={}", super::office::formula_ru(&moved));
+                        }
+                    }
                     let s = c.num("s");
                     if shown.is_empty() && raw.is_empty() && s == 0.0 {
                         continue;
@@ -1257,6 +1565,7 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 .with("cells", cells)
                 .with("merges", Json::Arr(merges))
                 .with("freeze", freeze)
+                .with("drawings", Json::Arr(xlsx_drawings(&zip, path, &mut media)))
                 .with("truncated", truncated),
         );
     }
@@ -2157,6 +2466,21 @@ mod tests {
         assert!(!z.read_string("xl/_rels/workbook.xml.rels").unwrap().contains("calcChain"));
         let m2 = xlsx_model(&out).unwrap();
         assert_eq!(m2.get("sheets").as_arr()[0].get("cells").get("A3").get("v").str_or(""), "Лесовикова");
+    }
+
+    #[test]
+    fn shared_formulas_and_charts() {
+        assert_eq!(shift_formula("B2*C2", 3, 0), "B5*C5");
+        assert_eq!(shift_formula("SUM($A$1:A1)+LOG10(B1)", 2, 1), "SUM($A$1:B3)+LOG10(C3)");
+        assert_eq!(shift_formula("IF(A1>0,\"A1\",'Лист 1'!B$2)", 1, 1), "IF(B2>0,\"A1\",'Лист 1'!C$2)");
+        let x = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Оценки</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>ИТ-21</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>ПР1</c:v></c:pt><c:pt idx="1"><c:v>ПР2</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>4.5</c:v></c:pt><c:pt idx="1"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let m = chart_model(x);
+        assert_eq!(m.get("type").str_or(""), "bar");
+        assert_eq!(m.get("title").str_or(""), "Оценки");
+        let s0 = &m.get("series").as_arr()[0];
+        assert_eq!(s0.get("name").str_or(""), "ИТ-21");
+        assert_eq!(s0.get("cats").str_list(), vec!["ПР1", "ПР2"]);
+        assert_eq!(s0.get("vals").as_arr()[0].as_f64(), Some(4.5));
     }
 
     #[test]

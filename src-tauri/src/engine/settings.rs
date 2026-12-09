@@ -133,6 +133,8 @@ pub fn defaults() -> Json {
         .with("notify", Json::obj().with("enabled", true).with("only_background", true).with("kinds", Json::obj()))
         // проверка новой версии на GitHub: start | weekly | manual
         .with("updates", Json::obj().with("mode", "start").with("last_check", 0).with("skip", ""))
+        // первый запуск: окно с основными настройками (папка данных, шифрование, обновления…)
+        .with("onboarded", false)
         .with("animations", true)
 }
 

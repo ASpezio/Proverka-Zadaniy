@@ -895,7 +895,7 @@ fn transcribe(core: &Arc<Core>, p: &Provider, wid: &str) -> Result<(), String> {
             let bytes = super::vault::read(&pg.file).map_err(|e| format!("Не удалось открыть изображение «{}»: {}", super::core::file_name(&pg.src), e))?;
             // большое фото с телефона — уменьшенная копия: быстрее и дешевле для модели
             let (mime, bytes) = super::imgfit::fit(core, super::docx::image_mime(&pg.file), bytes);
-            let inside_doc = pg.src == main_path && !super::docx::is_image(&pg.src) && !pg.src.to_lowercase().ends_with(".pdf");
+            let inside_doc = pg.src == main_path && !super::docx::is_image(&pg.src) && (!pg.src.to_lowercase().ends_with(".pdf") || super::core::is_pdf_figure(&pg.file));
             let ask = if inside_doc {
                 format!("Рисунок {} из {} внутри документа студента. Перепиши весь текст с него и опиши, что изображено: скриншот какой программы и что в нём сделано, схема, график или диаграмма (с подписями и значениями), фото.", i + 1, n)
             } else {

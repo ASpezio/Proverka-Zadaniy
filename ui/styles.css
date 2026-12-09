@@ -253,7 +253,8 @@ textarea.input { resize: vertical; min-height: 120px; line-height: 1.5; }
 .pad { padding: 18px 20px; }
 
 .dropzone {
-  position: relative; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 22px;
+  /* в узком окне кнопки переносятся под текст, а не вылезают за рамку */
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 18px 22px;
   padding: 26px 28px; border-radius: var(--r-l);
   border: 2px dashed var(--line-2); background: color-mix(in srgb, var(--paper-2) 75%, transparent);
   transition: border-color .3s, background .3s, transform .3s var(--spring);
@@ -268,7 +269,11 @@ textarea.input { resize: vertical; min-height: 120px; line-height: 1.5; }
 .dropzone:hover .dz-icon i:nth-child(2), .dropzone.hot .dz-icon i:nth-child(2) { transform: rotate(13deg) translate(11px, 2px); }
 .dz-text b { font: 600 18px var(--font-head); display: block; }
 .dz-text span { color: var(--ink-2); font-size: 13px; }
-.dz-actions { display: flex; gap: 10px; }
+.dz-icon { flex: none; }
+.dz-text { flex: 1 1 240px; min-width: 0; }
+.dz-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-left: auto; max-width: 100%; min-width: 0; }
+.dz-actions .select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
+@media (max-width: 720px) { .dz-icon { display: none; } .dz-actions { margin-left: 0; } }
 
 .list { display: grid; gap: 8px; }
 .item {
@@ -332,7 +337,9 @@ textarea.input { resize: vertical; min-height: 120px; line-height: 1.5; }
 .table select.select { padding: 5px 8px; font-size: 13px; border-radius: 8px; }
 
 /* ------------------------------------------------------------ оценки красной ручкой */
-.grade { width: 44px; height: 44px; position: relative; display: inline-block; vertical-align: middle; }
+/* flex: none — в строке с длинным текстом (карточка работы) оценка сжималась почти до нуля */
+.grade { width: 44px; height: 44px; position: relative; display: inline-block; vertical-align: middle; flex: none; }
+.grade.lg { width: 64px; height: 64px; }
 .grade svg { width: 100%; height: 100%; overflow: visible; }
 .grade .ring { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-dasharray: 130; stroke-dashoffset: 0; }
 .grade .digit { fill: none; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 60; stroke-dashoffset: 0; }
@@ -1868,3 +1875,34 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .cm-new { border-color: var(--g3, #f59f00) !important; }
 .badge-n { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 4px; border-radius: 999px; background: var(--g3, #f59f00); color: #fff; font-size: 11px; font-weight: 700; }
 @media (max-width: 760px) { .cm-row { grid-template-columns: 1fr; } }
+
+/* Первый запуск */
+.fr-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 12px; }
+.fr-sec { border: 1px solid var(--line); border-radius: var(--r-m, 12px); padding: 12px 14px; min-width: 0; }
+.fr-sec h4 { margin: 0 0 6px; font-size: 14px; }
+.fr-wide { margin-top: 12px; }
+.fr-path { font-family: var(--font-mono, monospace); font-size: 12.5px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--ink) 5%, transparent); overflow-wrap: anywhere; }
+.radio-row { display: flex; gap: 8px; align-items: flex-start; margin: 5px 0; font-size: 13.5px; }
+.radio-row input { margin-top: 3px; }
+
+/* Импорт по частям */
+.imp-rows { display: grid; gap: 8px; }
+.imp-row { display: grid; grid-template-columns: 1fr 260px; gap: 12px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-s, 8px); }
+.imp-row small { display: block; font-size: 12px; }
+@media (max-width: 640px) { .imp-row { grid-template-columns: 1fr; } }
+
+/* Просмотр документов: рисунки и диаграммы Excel, диаграммы и SmartArt Word */
+.dv-grid-wrap { position: relative; }
+.dv-draw { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 1; }
+.dv-draw.off { display: none; }
+.dv-dobj { position: absolute; background: #fff; border: 1px solid #c8ccd0; box-shadow: 0 2px 8px rgba(0,0,0,.12); overflow: hidden; display: grid; place-items: center; }
+.dv-dobj img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.dv-dobj .dv-chart { width: 100%; height: 100%; }
+.dv-d-text { background: #fffef4; }
+.dv-dtext { padding: 6px 8px; font: 13px Calibri, Carlito, "Segoe UI", sans-serif; color: #111; white-space: pre-wrap; align-self: start; justify-self: start; }
+.dv-obj { display: inline-block; max-width: 100%; }
+.dv-obj .dv-chart { max-width: 100%; height: auto; background: #fff; }
+.dv-smart { display: grid; gap: 6px; margin: 6px 0; padding: 10px; border: 1px dashed #9aa5b1; border-radius: 8px; background: #f7f9fc; }
+.dv-sm-node { padding: 6px 10px; border-radius: 6px; background: #4472c4; color: #fff; font-size: 13px; width: fit-content; max-width: 100%; }
+.dv-sm-node[data-d="1"] { background: #dbe5f5; color: #1f2d4d; }
+.dv-sm-node[data-d="2"], .dv-sm-node[data-d="3"], .dv-sm-node[data-d="4"] { background: #fff; color: #1f2d4d; border: 1px solid #c5d0e6; }

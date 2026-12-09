@@ -42,6 +42,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "set_task_scope",
     "set_pdf_text",
     "set_pages",
+    "set_pdf_images",
     "set_source_text",
     "set_page_image",
     "merge_works",
@@ -449,6 +450,20 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
             }
             core.compute_plagiarism();
+            core.save_session();
+            Ok(Json::obj().with("ok", true))
+        }
+
+        // рисунки из PDF с текстом
+        "set_pdf_images" => {
+            let id = p.get("id").str_or("");
+            let images: Vec<Vec<u8>> = p.get("images").str_list().iter().map(|x| b64_decode(x)).filter(|b| !b.is_empty()).collect();
+            let total = p.get("total").i64_or(images.len() as i64).max(0) as usize;
+            {
+                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                let w = ws.works.iter_mut().find(|w| w.id == id).ok_or("работа не найдена")?;
+                core.set_pdf_figures(w, &images, total);
+            }
             core.save_session();
             Ok(Json::obj().with("ok", true))
         }
@@ -1231,7 +1246,14 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             } else {
                 return Err("Нужен .zip-архив из Moodle или папка с распакованными ответами".into());
             };
-            let (subs, skipped) = super::moodle::collect(&root, super::core::SUPPORTED);
+            let (subs, skipped, no_files) = super::moodle::collect_ex(&root, super::core::SUPPORTED);
+            let no_files_json = Json::Arr(no_files.iter().map(|(s, f)| Json::obj().with("student", s.as_str()).with("files", f.clone())).collect());
+            if subs.is_empty() && !no_files.is_empty() {
+                return Err(format!(
+                    "В архиве нет файлов, которые можно проверить: {}",
+                    no_files.iter().take(5).map(|(s, f)| format!("{} ({})", s, f.join(", "))).collect::<Vec<_>>().join("; ")
+                ));
+            }
             if subs.is_empty() {
                 return Err("В архиве не найдено ответов Moodle: имена файлов должны быть вида «Фамилия Имя_123456_assignsubmission_file_…». Скачайте ответы кнопкой «Скачать все ответы» в задании Moodle.".into());
             }
@@ -1279,8 +1301,36 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 st.set("moodle", Json::obj().with("students", 0).with("updated", updated).with("group", p.get("group").str_or("").as_str()).with("extra", 0).with("skipped", Json::Arr(vec![])).with("skipped_count", 0));
                 return Ok(st);
             }
+            let mut subs = subs;
             let paths: Vec<String> = subs.iter().map(|s| s.main.clone()).collect();
-            let errors = core.add_works_ex(&paths, None, &group, false);
+            let mut errors = core.add_works_ex(&paths, None, &group, false);
+            // главный файл не прочитался (повреждён, пустой, под паролем) — студента не теряем:
+            // берём следующий его файл, а остальные присоединяем как обычно
+            let mut failed: Vec<String> = Vec::new();
+            for s in subs.iter_mut() {
+                let added = |c: &super::core::Core, path: &str| c.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter().any(|w| w.path == path);
+                if added(core, &s.main) {
+                    continue;
+                }
+                let mut ok = false;
+                for i in 0..s.extra.len() {
+                    let cand = s.extra[i].clone();
+                    let _ = core.add_works_ex(&[cand.clone()], None, &group, false);
+                    if added(core, &cand) {
+                        let old = std::mem::replace(&mut s.main, cand);
+                        s.extra.remove(i);
+                        s.extra.push(old);
+                        ok = true;
+                        break;
+                    }
+                }
+                if !ok {
+                    failed.push(s.student.clone());
+                }
+            }
+            if !failed.is_empty() {
+                errors.push(format!("Не удалось прочитать ни один файл студентов: {}", failed.join(", ")));
+            }
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 for s in &subs {
@@ -1309,9 +1359,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 let list = j.rosters.entry(group.clone()).or_default();
                 let mut added = 0;
-                for s in &subs {
-                    if !list.iter().any(|n| super::moodle::same_person(n, &s.student)) {
-                        list.push(s.student.clone());
+                for name in subs.iter().map(|s| &s.student).chain(no_files.iter().map(|x| &x.0)) {
+                    if !list.iter().any(|n| super::moodle::same_person(n, name)) {
+                        list.push(name.clone());
                         added += 1;
                     }
                 }
@@ -1325,7 +1375,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             st.set(
                 "moodle",
                 Json::obj()
-                    .with("students", subs.len())
+                    .with("students", subs.len() - failed.len())
+                    .with("no_files", no_files_json)
                     .with("updated", updated)
                     .with("group", group.as_str())
                     .with("extra", subs.iter().map(|s| s.extra.len()).sum::<usize>())
@@ -2929,6 +2980,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                             if p.get("topic").get("no_two").is_null() {
                                 t.no_two = old.no_two;
                             }
+                            if p.get("topic").get("no_debt").is_null() {
+                                t.no_debt = old.no_debt;
+                            }
                             j.set_topic(g, &code, t);
                             // тема без даты и без оценок всё равно должна остаться столбцом
                             if j.topic(g, &code).is_empty() && !j.entries.iter().any(|e| &e.group == g && e.code == code) {
@@ -3180,12 +3234,45 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             let _ = std::fs::create_dir_all(&std_dir);
             if to == std_dir {
-                let _ = std::fs::remove_file(std_dir.join("moved_to.txt"));
+                // папка из установщика главнее «ничего не выбрано» — явно указываем стандартную
+                if super::core::installer_data_dir().is_some() {
+                    std::fs::write(std_dir.join("moved_to.txt"), std_dir.to_string_lossy().as_bytes()).map_err(|e| format!("Не удалось запомнить папку: {}", e))?;
+                } else {
+                    let _ = std::fs::remove_file(std_dir.join("moved_to.txt"));
+                }
             } else {
                 std::fs::write(std_dir.join("moved_to.txt"), to.to_string_lossy().as_bytes()).map_err(|e| format!("Не удалось запомнить новую папку: {}", e))?;
             }
             core.log(&format!("Папка данных: {} → {} (после перезапуска)", core.data_dir.display(), to.display()));
             Ok(Json::obj().with("dir", to.to_string_lossy().to_string()).with("files", n).with("restart", true))
+        }
+
+        "app_restart" => {
+            // перезапуск приложения (после смены папки данных): сохранить всё, запустить заново и выйти
+            core.save_session();
+            core.save_settings();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let cmd = format!("Start-Sleep -Milliseconds 1200; Start-Process -FilePath '{}'", exe.to_string_lossy().replace('\'', "''"));
+                std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &cmd])
+                    .creation_flags(0x08000000)
+                    .spawn()
+                    .map_err(|e| format!("не удалось перезапустить: {}", e))?;
+                super::llamacpp::stop_all();
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    std::process::exit(0);
+                });
+                Ok(Json::obj().with("restarting", true))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("Перезапустите приложение вручную".into())
+            }
         }
 
         "portable_info" => {
@@ -3194,6 +3281,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 .with("portable", super::core::portable_dir().map(|d| d == core.data_dir).unwrap_or(false))
                 .with("data_dir", core.data_dir.to_string_lossy().to_string())
                 .with("standard", core.data_dir == super::core::standard_data_dir())
+                .with("installer", super::core::installer_data_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default())
+                .with("standard_dir", super::core::standard_data_dir().to_string_lossy().to_string())
                 .with("exe_dir", exe_dir.map(|d| d.to_string_lossy().to_string()).unwrap_or_default()))
         }
 
@@ -3523,6 +3612,21 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(journal_view(core, &p))
         }
 
+        "journal_attendance_clear" => {
+            // удалить посещаемость групп целиком: отметки, а по желанию и сами занятия (с «Отменить»)
+            let groups = p.get("groups").str_list();
+            if groups.is_empty() {
+                return Err("Выберите группы".into());
+            }
+            let with_lessons = p.get("lessons").bool_or(false);
+            core.snapshot(&format!("удаление посещаемости: {}", groups.join(", ")));
+            let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+            let marks: usize = groups.iter().map(|g| j.clear_attendance(g, with_lessons)).sum();
+            j.save();
+            drop(j);
+            core.log(&format!("Удалена посещаемость групп {}: отметок {}{}", groups.join(", "), marks, if with_lessons { ", занятия тоже" } else { "" }));
+            Ok(Json::obj().with("marks", marks))
+        }
         "journal_lesson" => {
             // занятие: добавить, изменить дату или пометку, удалить; темы, выданные в этот день
             let g = p.get("group").str_or("");
@@ -4999,7 +5103,27 @@ pub fn open_in_os(path: &str, select: bool) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         if select {
-            let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path)).spawn();
+            // проводник понимает только «\\» (пути из архивов Moodle бывают с «/»), а несуществующий
+            // путь он молча заменяет рабочим столом — тогда открываем ближайшую существующую папку
+            let norm = path.replace('/', "\\");
+            let norm = match norm.strip_prefix("\\\\?\\") {
+                Some(x) => x.to_string(),
+                None => norm.clone(),
+            };
+            let p = std::path::Path::new(&norm);
+            // очень длинный путь (папки ответов Moodle) проводник выделить не может — открываем папку файла
+            if p.exists() && norm.chars().count() < 250 {
+                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", norm)).spawn();
+            } else {
+                let mut d = p.parent();
+                while let Some(x) = d {
+                    if x.is_dir() {
+                        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", x.display())).spawn();
+                        break;
+                    }
+                    d = x.parent();
+                }
+            }
         } else {
             let _ = std::process::Command::new("cmd").args(["/C", "start", "", path]).creation_flags(CREATE_NO_WINDOW).spawn();
         }
@@ -5179,7 +5303,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut due: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         // темы, за несдачу которых «2» не ставится
-        let no_two: Vec<String> = codes_all.iter().filter(|c| j.topic(g, c).no_two).cloned().collect();
+        let no_two: Vec<String> = codes_all.iter().filter(|c| { let t = j.topic(g, c); t.no_two || t.no_debt }).cloned().collect();
         for c in &codes_all {
             let t = j.topic(g, c);
             let kind = j.kind_of(g, c);
@@ -5200,7 +5324,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
             let dl = parse_local(&t.deadline).map(|x| x - tz).unwrap_or(0);
             let graded = j.entries.iter().filter(|e| &e.group == g && &e.code == c && e.grade.is_some()).count();
             // долг: работа уже оценивалась у кого-то или срок прошёл
-            let is_due = kind != "custom" && (graded > 0 || (dl > 0 && dl < now));
+            // «не считать долгом» (доп. задание): несдача — не долг и не «2»
+            let is_due = kind != "custom" && !t.no_debt && (graded > 0 || (dl > 0 && dl < now));
             topics.push(
                 Json::obj()
                     .with("code", c.as_str())
@@ -5221,6 +5346,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("moodle", t.moodle.as_str())
                     .with("mscale", t.mscale.as_str())
                     .with("no_two", t.no_two)
+                    .with("no_debt", t.no_debt)
                     .with("graded", graded)
                     .with("due", is_due),
             );

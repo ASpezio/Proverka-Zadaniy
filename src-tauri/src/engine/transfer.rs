@@ -25,6 +25,11 @@ pub struct Parts {
     pub groups: Option<Vec<String>>,
     /// импорт: добавить к текущему (работы — по файлу, журнал — по группам), а не заменить всё
     pub merge: bool,
+    /// импорт по частям: работы / журнал — добавить (true) или заменить (false); None — как `merge`
+    pub merge_session: Option<bool>,
+    pub merge_journal: Option<bool>,
+    /// импорт: заменённое удалить с концами — без «Отменить» и с файлами, на которые больше ничего не ссылается
+    pub wipe: bool,
 }
 
 impl Parts {
@@ -42,15 +47,56 @@ impl Parts {
             works: list("works"),
             groups: list("groups"),
             merge: b("merge", false),
+            merge_session: match j.get("modes").get("session").str_or("").as_str() { "merge" => Some(true), "replace" => Some(false), _ => None },
+            merge_journal: match j.get("modes").get("journal").str_or("").as_str() { "merge" => Some(true), "replace" => Some(false), _ => None },
+            wipe: b("wipe", false),
         }
     }
+}
+
+impl Parts {
+    /// Всё: для копии перед удалением приложения.
+    pub fn everything() -> Parts {
+        Parts { settings: true, keys: true, session: true, journal: true, results: true, looks: true, files: true, works: None, groups: None, merge: false, merge_session: None, merge_journal: None, wipe: false }
+    }
+}
+
+/// Копия всех данных (перед удалением приложения): файл `<base>.proverka`, а если данные закрыты
+/// паролем и прочитать их нельзя — папка `<base>` с копией папки данных как есть. Возвращает путь.
+pub fn backup_all(core: &Core, base: &str) -> Result<String, String> {
+    if super::vault::is_locked() {
+        fn copy_dir(a: &Path, b: &Path) -> usize {
+            let _ = std::fs::create_dir_all(b);
+            let mut n = 0;
+            if let Ok(rd) = std::fs::read_dir(a) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let t = b.join(e.file_name());
+                    if p.is_dir() {
+                        n += copy_dir(&p, &t);
+                    } else if std::fs::copy(&p, &t).is_ok() {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let to = PathBuf::from(base);
+        if copy_dir(&core.data_dir, &to) == 0 {
+            return Err("нечего копировать".into());
+        }
+        return Ok(to.to_string_lossy().to_string());
+    }
+    let path = format!("{}.proverka", base);
+    export(core, &path, &Parts::everything())?;
+    Ok(path)
 }
 
 /// Журнал только выбранных групп.
 fn journal_only(doc: &Json, groups: &[String]) -> Json {
     let keep = |g: &str| groups.iter().any(|x| x == g);
     let mut out = doc.clone();
-    for k in ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters"] {
+    for k in JOURNAL_BY_GROUP {
         let mut o = Json::obj();
         for (g, v) in doc.get(k).as_obj() {
             if keep(g) {
@@ -61,14 +107,24 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
     }
     out.set("groups", Json::Arr(doc.get("groups").as_arr().iter().filter(|g| keep(&g.get("name").str_or(""))).cloned().collect()));
     out.set("entries", Json::Arr(doc.get("entries").as_arr().iter().filter(|e| keep(&e.get("group").str_or(""))).cloned().collect()));
+    // календарь семестров: общие периоды и периоды выбранных групп
+    out.set(
+        "semester_periods",
+        Json::Arr(doc.get("semester_periods").as_arr().iter().filter(|p| { let gs = p.get("groups").str_list(); gs.is_empty() || gs.iter().any(|g| keep(g)) }).cloned().collect()),
+    );
     out
 }
+
+/// Части журнала, разложенные по группам (группа → …): переносятся и объединяются по группам.
+const JOURNAL_BY_GROUP: [&str; 10] = ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
 fn journal_merge(cur: &Json, inc: &Json) -> Json {
     let inc_groups: Vec<String> = {
         let mut g: Vec<String> = inc.get("groups").as_arr().iter().map(|x| x.get("name").str_or("")).collect();
-        g.extend(inc.get("rosters").as_obj().iter().map(|(k, _)| k.clone()));
+        for k in ["rosters", "topics", "lessons", "attendance"] {
+            g.extend(inc.get(k).as_obj().iter().map(|(k, _)| k.clone()));
+        }
         g.extend(inc.get("entries").as_arr().iter().map(|e| e.get("group").str_or("")));
         g.sort();
         g.dedup();
@@ -76,7 +132,7 @@ fn journal_merge(cur: &Json, inc: &Json) -> Json {
     };
     let ours = |g: &str| inc_groups.iter().any(|x| x == g);
     let mut out = if cur.is_null() { Json::obj() } else { cur.clone() };
-    for k in ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters"] {
+    for k in JOURNAL_BY_GROUP {
         let mut o = Json::obj();
         for (g, v) in cur.get(k).as_obj() {
             if !ours(g) {
@@ -94,6 +150,10 @@ fn journal_merge(cur: &Json, inc: &Json) -> Json {
     let mut entries: Vec<Json> = cur.get("entries").as_arr().iter().filter(|e| !ours(&e.get("group").str_or(""))).cloned().collect();
     entries.extend(inc.get("entries").as_arr().iter().cloned());
     out.set("entries", Json::Arr(entries));
+    // календарь семестров: периоды из файла заменяют одноимённые свои
+    let mut per: Vec<Json> = cur.get("semester_periods").as_arr().iter().filter(|p| !inc.get("semester_periods").as_arr().iter().any(|q| q.get("name").str_or("") == p.get("name").str_or(""))).cloned().collect();
+    per.extend(inc.get("semester_periods").as_arr().iter().cloned());
+    out.set("semester_periods", Json::Arr(per));
     if out.get("version").is_null() {
         out.set("version", inc.get("version").clone());
     }
@@ -413,7 +473,7 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
             if !old_dd.is_empty() {
                 text = text.replace(&json_str(&old_dd), &json_str(&dd.to_string_lossy()));
             }
-            let text = if want.merge {
+            let text = if want.merge_session.unwrap_or(want.merge) {
                 let cur = super::vault::read_to_string(dd.join("session.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
                 session_merge(&cur, &json::parse(&text).unwrap_or(Json::Null)).to_string()
             } else {
@@ -425,7 +485,7 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
     }
     if want.journal && has.journal {
         if let Some(t) = z.read_string("journal.json") {
-            let t = if want.merge {
+            let t = if want.merge_journal.unwrap_or(want.merge) {
                 let cur = super::vault::read_to_string(dd.join("journal.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
                 journal_merge(&cur, &json::parse(&t).unwrap_or(Json::Null)).pretty()
             } else {
@@ -463,6 +523,10 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
         if unpack("data/archive/") > 0 {
             done.push("архив прошлых лет");
         }
+    }
+    if want.results && has.results && want.wipe {
+        // кэш заменяется целиком
+        let _ = std::fs::remove_dir_all(dd.join("results"));
     }
     if want.results && has.results && unpack("data/results/") > 0 {
         done.push("кэш результатов");
@@ -517,6 +581,12 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
         }
     }
     core.reload_from_disk();
+    if want.wipe {
+        // «с концами»: без возможности отменить, и файлы прежних работ, на которые больше ничего не ссылается, — тоже
+        let _ = std::fs::remove_dir_all(dd.join("undo"));
+        core.cleanup_files();
+        done.push("заменённое удалено с концами");
+    }
     core.log(&format!("Импорт из файла: {}", done.join(", ")));
     Ok(Json::obj().with("imported", done.into_iter().map(String::from).collect::<Vec<_>>()))
 }

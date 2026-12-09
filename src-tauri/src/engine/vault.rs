@@ -263,6 +263,11 @@ pub fn code_from_file(path: &str) -> Result<String, String> {
 }
 
 /// Папка «Документы» пользователя: туда при первом запуске кладётся файл ключа.
+/// Файлы ключа, которые приложение само кладёт в «Документы» (для удаления приложения).
+pub fn default_key_files() -> Vec<PathBuf> {
+    vec![documents_dir().join(KEY_FILE_NAME)]
+}
+
 fn documents_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let docs = home.join("Documents");

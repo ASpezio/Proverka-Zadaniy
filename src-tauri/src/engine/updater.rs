@@ -118,8 +118,9 @@ pub fn download(core: &Core, url: &str, version: &str) -> Result<String, String>
          Copy-Item -LiteralPath $exe -Destination ($exe + '.old') -Force\r\n\
          $ok = $false\r\n\
          for ($i = 0; $i -lt 20 -and -not $ok; $i++) {{ try {{ Copy-Item -LiteralPath $new -Destination $exe -Force -ErrorAction Stop; $ok = $true }} catch {{ Start-Sleep -Milliseconds 500 }} }}\r\n\
-         if ($ok) {{\r\n  $k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProverkaZadaniy'\r\n  if (Test-Path $k) {{ Set-ItemProperty -Path $k -Name DisplayVersion -Value {ver} }}\r\n}}\r\n\
-         Start-Process -FilePath $exe\r\n",
+         if ($ok) {{\r\n  foreach ($k in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProverkaZadaniy', 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProverkaZadaniy')) {{ if (Test-Path $k) {{ Set-ItemProperty -Path $k -Name DisplayVersion -Value {ver} }} }}\r\n}}\r\n\
+         # запуск через проводник — без прав администратора, даже если скрипт их получил\r\n\
+         Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $exe + '\"')\r\n",
         exe = ps_quote(&exe.to_string_lossy()),
         new = ps_quote(&new_exe.to_string_lossy()),
         pid = pid,
@@ -144,11 +145,33 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| format!("не удалось запустить обновление: {}", e))?;
+        // программа стоит в Program Files (установка для всех): заменить файл можно только с правами администратора
+        let writable = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("proverka-update-test.tmp")))
+            .map(|t| {
+                let ok = std::fs::write(&t, b"x").is_ok();
+                let _ = std::fs::remove_file(&t);
+                ok
+            })
+            .unwrap_or(true);
+        if writable {
+            std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script])
+                .creation_flags(0x08000000)
+                .spawn()
+                .map_err(|e| format!("не удалось запустить обновление: {}", e))?;
+        } else {
+            let inner = format!("Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"'", script.replace('\'', "''"));
+            let st = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &inner])
+                .creation_flags(0x08000000)
+                .status()
+                .map_err(|e| format!("не удалось запустить обновление: {}", e))?;
+            if !st.success() {
+                return Err("Для обновления нужны права администратора: приложение установлено для всех пользователей. Подтвердите запрос Windows или скачайте установщик со страницы проекта.".into());
+            }
+        }
     }
     #[cfg(not(windows))]
     {

@@ -49,9 +49,34 @@ fn safe_component(s: &str) -> String {
 /// «..», абсолютные пути и диски не допускаются.
 pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
     let data = std::fs::read(zip_path).map_err(|e| format!("не удалось открыть архив: {}", e))?;
-    let z = ZipArchive::open(&data)?;
+    unzip_bytes(&data, dest, 0)
+}
+
+/// Слишком длинное имя файла укорачиваем (Windows и программы для doc/pdf не любят пути длиннее 260
+/// знаков); часть с ФИО и номером студента и расширение сохраняются.
+fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((a, b)) if b.len() <= 6 && !a.is_empty() => (a, format!(".{}", b)),
+        _ => (name, String::new()),
+    };
+    let keep = stem.find("_assignsubmission_").map(|i| {
+        let tail = &stem[i + "_assignsubmission_".len()..];
+        i + "_assignsubmission_".len() + tail.find('_').map(|j| j + 1).unwrap_or(tail.len())
+    }).unwrap_or(0);
+    let head: String = stem[..keep].to_string();
+    let room = max.saturating_sub(head.chars().count() + ext.chars().count() + 1).max(8);
+    let rest: String = stem[keep..].chars().take(room).collect();
+    format!("{}{}~{}", head, rest.trim_end(), ext)
+}
+
+fn unzip_bytes(data: &[u8], dest: &Path, depth: usize) -> Result<usize, String> {
+    let z = ZipArchive::open(data)?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let mut n = 0;
+    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for name in z.names() {
         if name.ends_with('/') {
             continue;
@@ -60,7 +85,7 @@ pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
         let mut ok = true;
         for c in Path::new(&name.replace('\\', "/")).components() {
             match c {
-                Component::Normal(x) => rel.push(safe_component(&x.to_string_lossy())),
+                Component::Normal(x) => rel.push(short_name(&safe_component(&x.to_string_lossy()), 120)),
                 Component::CurDir => {}
                 _ => ok = false,
             }
@@ -69,7 +94,30 @@ pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
             continue;
         }
         let Some(bytes) = z.read(name) else { continue };
-        let out = dest.join(&rel);
+        let mut out = dest.join(&rel);
+        // два файла с одинаковым именем (после замены запрещённых знаков) — оба сохраняем
+        if used.contains(&out) || out.exists() {
+            let stem = out.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = out.extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
+            for k in 2..1000 {
+                let alt = out.with_file_name(format!("{} ({}){}", stem, k, ext));
+                if !used.contains(&alt) && !alt.exists() {
+                    out = alt;
+                    break;
+                }
+            }
+        }
+        used.insert(out.clone());
+        // архив внутри ответа студента (zip с работой) — распаковываем рядом, в папку с тем же именем
+        if depth < 2 && name.to_lowercase().ends_with(".zip") && bytes.starts_with(b"PK") {
+            let sub = out.with_extension("");
+            if let Ok(k) = unzip_bytes(&bytes, &sub, depth + 1) {
+                if k > 0 {
+                    n += k;
+                    continue;
+                }
+            }
+        }
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -121,9 +169,17 @@ fn rank(path: &str) -> i32 {
 
 /// Находит ответы студентов в распакованной папке Moodle.
 pub fn collect(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>) {
+    let (subs, skipped, _) = collect_ex(root, supported);
+    (subs, skipped)
+}
+
+/// То же, плюс студенты, у которых в ответе нет ни одного файла, который можно проверить
+/// (только .rar, .7z, видео и т. п.): их нельзя терять молча.
+pub fn collect_ex(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>, Vec<(String, Vec<String>)>) {
     let mut files = Vec::new();
     walk(root, &mut files, 0);
     let mut by: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut other: HashMap<String, Vec<String>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
     for f in files {
@@ -143,17 +199,20 @@ pub fn collect(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>
         if !by.contains_key(&key) {
             order.push(key.clone());
         }
-        let e = by.entry(key).or_insert_with(|| (student.clone(), Vec::new()));
+        let e = by.entry(key.clone()).or_insert_with(|| (student.clone(), Vec::new()));
         if supported.contains(&ext.as_str()) {
             e.1.push(path);
         } else {
+            other.entry(key.clone()).or_default().push(f.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
             skipped.push(rel.to_string_lossy().to_string());
         }
     }
     let mut subs = Vec::new();
+    let mut empty = Vec::new();
     for key in order {
         let (student, mut paths) = by.remove(&key).unwrap_or_default();
         if paths.is_empty() {
+            empty.push((student, other.remove(&key).unwrap_or_default()));
             continue;
         }
         let participant = key.rsplit('|').next().unwrap_or("").to_string();
@@ -168,7 +227,8 @@ pub fn collect(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>
         subs.push(Submission { student, participant, main, extra: paths });
     }
     subs.sort_by(|a, b| a.student.cmp(&b.student));
-    (subs, skipped)
+    empty.sort();
+    (subs, skipped, empty)
 }
 
 // ------------------------------------------------------------------ таблица оценок (CSV)
@@ -893,6 +953,37 @@ pub fn ics_items(text: &str, tz_sec: i64) -> Vec<IcsItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_keeps_every_student() {
+        use super::super::zip::ZipWriter;
+        let mut inner = ZipWriter::new();
+        inner.add("Отчёт.txt", "текст отчёта".as_bytes());
+        let inner = inner.finish();
+        let mut z = ZipWriter::new();
+        z.add("Лесовиков Иван_1001_assignsubmission_file_Работа.txt", "работа".as_bytes());
+        z.add("Ручейкова Анна_1002_assignsubmission_file_Работа.zip", &inner);
+        z.add("Пескарёв Денис_1003_assignsubmission_file_Работа.rar", b"Rar!");
+        let long = format!("Облачкина Мария_1004_assignsubmission_file_{}.txt", "очень длинное имя файла ".repeat(10));
+        z.add(&long, "ответ".as_bytes());
+        z.add("Облачкина Мария_1004_assignsubmission_file_A:B.txt", "1".as_bytes());
+        z.add("Облачкина Мария_1004_assignsubmission_file_A_B.txt", "2".as_bytes());
+        let dir = std::env::temp_dir().join(format!("md-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let zp = dir.with_extension("zip");
+        std::fs::write(&zp, z.finish()).unwrap();
+        let n = unzip(&zp.to_string_lossy(), &dir).unwrap();
+        assert_eq!(n, 6);
+        let (subs, _, empty) = collect_ex(&dir, &["txt", "docx"]);
+        let names: Vec<&str> = subs.iter().map(|s| s.student.as_str()).collect();
+        assert_eq!(names, ["Лесовиков Иван", "Облачкина Мария", "Ручейкова Анна"]);
+        assert!(subs[2].main.ends_with("Отчёт.txt"));
+        assert_eq!(subs[1].extra.len(), 2); // A_B.txt и «A_B (2).txt» — оба на месте
+        assert!(subs.iter().all(|s| super::super::core::file_name(&s.main).chars().count() <= 120));
+        assert_eq!(empty, vec![("Пескарёв Денис".to_string(), vec!["Пескарёв Денис_1003_assignsubmission_file_Работа.rar".to_string()])]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&zp);
+    }
 
     #[test]
     fn gradebook_subcodes_and_decimals() {

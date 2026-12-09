@@ -100,7 +100,8 @@ const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 
 const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(size_hint.max(1024));
+    // подсказка размера из архива может быть ошибочной — не резервируем гигабайты заранее
+    let mut out: Vec<u8> = Vec::with_capacity(size_hint.clamp(1024, 64 << 20));
     let mut br = BitReader::new(data);
     loop {
         let last = br.bits(1)?;
@@ -218,6 +219,42 @@ fn u16le(b: &[u8], o: usize) -> usize {
     }
     u16::from_le_bytes([b[o], b[o + 1]]) as usize
 }
+fn u64le(b: &[u8], o: usize) -> usize {
+    if o + 8 > b.len() {
+        return 0;
+    }
+    u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]) as usize
+}
+
+/// ZIP64: настоящие размеры и смещение — в доп. поле 0x0001, если в заголовке стоит 0xFFFFFFFF
+/// (так пишут архивы Moodle 4 и большие архивы).
+fn zip64_fix(extra: &[u8], usz: &mut usize, csize: &mut usize, off: Option<&mut usize>) {
+    let mut i = 0;
+    while i + 4 <= extra.len() {
+        let id = u16le(extra, i);
+        let sz = u16le(extra, i + 2);
+        if id == 1 {
+            let mut q = i + 4;
+            let end = (i + 4 + sz).min(extra.len());
+            if *usz == 0xFFFF_FFFF && q + 8 <= end {
+                *usz = u64le(extra, q);
+                q += 8;
+            }
+            if *csize == 0xFFFF_FFFF && q + 8 <= end {
+                *csize = u64le(extra, q);
+                q += 8;
+            }
+            if let Some(o) = off {
+                if *o == 0xFFFF_FFFF && q + 8 <= end {
+                    *o = u64le(extra, q);
+                }
+            }
+            return;
+        }
+        i += 4 + sz;
+    }
+}
+
 fn u32le(b: &[u8], o: usize) -> usize {
     if o + 4 > b.len() {
         return 0;
@@ -331,22 +368,31 @@ impl<'a> ZipArchive<'a> {
         }
         let mut entries = Vec::new();
         if let Some(e) = eocd {
-            let count = u16le(data, e + 10);
+            let mut count = u16le(data, e + 10);
             let mut p = u32le(data, e + 16);
+            // ZIP64: число записей и начало каталога — в отдельной записи перед EOCD
+            if (count == 0xFFFF || p == 0xFFFF_FFFF) && e >= 20 && &data[e - 20..e - 16] == b"PK\x06\x07" {
+                let z = u64le(data, e - 12);
+                if z + 56 <= data.len() && &data[z..z + 4] == b"PK\x06\x06" {
+                    count = u64le(data, z + 32).min(1_000_000);
+                    p = u64le(data, z + 48);
+                }
+            }
             for _ in 0..count {
                 if p + 46 > data.len() || &data[p..p + 4] != b"PK\x01\x02" {
                     break;
                 }
                 let method = u16le(data, p + 10) as u16;
-                let csize = u32le(data, p + 20);
-                let usz = u32le(data, p + 24);
+                let mut csize = u32le(data, p + 20);
+                let mut usz = u32le(data, p + 24);
                 let nlen = u16le(data, p + 28);
                 let elen = u16le(data, p + 30);
                 let clen = u16le(data, p + 32);
-                let off = u32le(data, p + 42);
+                let mut off = u32le(data, p + 42);
                 let flags = u16le(data, p + 8);
                 let raw = &data[p + 46..(p + 46 + nlen).min(data.len())];
                 let extra = &data[(p + 46 + nlen).min(data.len())..(p + 46 + nlen + elen).min(data.len())];
+                zip64_fix(extra, &mut usz, &mut csize, Some(&mut off));
                 let name = decode_name(raw, flags, extra);
                 let mtime = dos_time(u16le(data, p + 12), u16le(data, p + 14));
                 let crc = u32le(data, p + 16) as u32;
@@ -362,13 +408,14 @@ impl<'a> ZipArchive<'a> {
                     break;
                 }
                 let method = u16le(data, p + 8) as u16;
-                let csize = u32le(data, p + 18);
-                let usz = u32le(data, p + 22);
+                let mut csize = u32le(data, p + 18);
+                let mut usz = u32le(data, p + 22);
                 let nlen = u16le(data, p + 26);
                 let elen = u16le(data, p + 28);
                 let flags = u16le(data, p + 6);
                 let raw = &data[p + 30..(p + 30 + nlen).min(data.len())];
                 let extra = &data[(p + 30 + nlen).min(data.len())..(p + 30 + nlen + elen).min(data.len())];
+                zip64_fix(extra, &mut usz, &mut csize, None);
                 let name = decode_name(raw, flags, extra);
                 let mtime = dos_time(u16le(data, p + 10), u16le(data, p + 12));
                 let crc = u32le(data, p + 14) as u32;
@@ -397,7 +444,10 @@ impl<'a> ZipArchive<'a> {
         let nlen = u16le(d, p + 26);
         let elen = u16le(d, p + 28);
         let st = p + 30 + nlen + elen;
-        let end = (st + e.csize).min(d.len());
+        if st > d.len() {
+            return None;
+        }
+        let end = st.saturating_add(e.csize).min(d.len());
         let raw = &d[st..end];
         match e.method {
             0 => Some(raw.to_vec()),
@@ -688,5 +738,26 @@ mod time_tests {
     fn dos() {
         // 2024-03-15 10:20:30
         assert_eq!(super::dos_time((10 << 11) | (20 << 5) | 15, (44 << 9) | (3 << 5) | 15), 1710498030);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip64_sizes() {
+        let mut ex = vec![1u8, 0, 24, 0];
+        for v in [5000u64, 3000, 77] {
+            ex.extend_from_slice(&v.to_le_bytes());
+        }
+        let (mut u, mut c, mut o) = (0xFFFF_FFFFusize, 0xFFFF_FFFFusize, 0xFFFF_FFFFusize);
+        zip64_fix(&ex, &mut u, &mut c, Some(&mut o));
+        assert_eq!((u, c, o), (5000, 3000, 77));
+        let (mut u, mut c) = (10usize, 0xFFFF_FFFFusize);
+        let mut ex = vec![1u8, 0, 8, 0];
+        ex.extend_from_slice(&42u64.to_le_bytes());
+        zip64_fix(&ex, &mut u, &mut c, None);
+        assert_eq!((u, c), (10, 42));
     }
 }
