@@ -42,6 +42,26 @@ const CAPTURE_JS: &str = r#"(function () {
 })();"#;
 
 impl HttpClient for UreqClient {
+    fn request_cancellable(
+        &self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HttpResponse, String> {
+        use std::sync::atomic::Ordering;
+        if url.starts_with("http://") && engine::llm::local_http_address(url) {
+            let url = if url.starts_with("http://localhost:") || url.starts_with("http://localhost/") || url == "http://localhost" {
+                url.replacen("http://localhost", "http://127.0.0.1", 1)
+            } else {
+                url.to_string()
+            };
+            return engine::http::StdHttp.request_cancellable(method, &url, headers, body, timeout_s, cancel);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(engine::http::CANCELLED.into());
+        }
+        let response = self.request(method, url, headers, body, timeout_s);
+        if cancel.load(Ordering::Acquire) { Err(engine::http::CANCELLED.into()) } else { response }
+    }
+
     /// Страница с защитой от роботов или на JavaScript: открываем в отдельном
     /// невидимом для преподавателя окне WebView2 (за пределами экрана, без значка
     /// на панели задач) и забираем текст, как его видит человек.
@@ -103,7 +123,7 @@ impl HttpClient for UreqClient {
             .or(snaps.last())
             .cloned()
             .ok_or("страница не загрузилась за отведённое время")?;
-        Ok(RenderedPage { url: best.0, title: best.1, text: best.2 })
+        Ok(RenderedPage { title: best.1, text: best.2 })
     }
 
     /// Ссылки из работ студентов: без автоматических переадресаций (каждую
@@ -113,7 +133,9 @@ impl HttpClient for UreqClient {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(timeout_s.max(5)))
+            .timeout(Duration::from_secs(timeout_s.max(5)))
             .redirects(0)
+            .try_proxy_from_env(!engine::llm::local_http_address(url))
             .build();
         let mut req = agent
             .get(url)
@@ -144,24 +166,24 @@ impl HttpClient for UreqClient {
     }
 
     fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64) -> Result<HttpResponse, String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(8))
+        let local = engine::llm::local_http_address(url);
+        let mut agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(if local { 3 } else { 8 }))
             .timeout_read(Duration::from_secs(timeout_s.max(5)))
             .timeout_write(Duration::from_secs(60))
-            .build();
-        // Windows сначала пробует IPv6 (::1) и ждёт ~2 с на каждом отказе, а LM Studio,
-        // Ollama и llama-server слушают 127.0.0.1 — поэтому localhost подменяем сразу.
-        let url = url.replacen("://localhost:", "://127.0.0.1:", 1).replacen("://localhost/", "://127.0.0.1/", 1);
-        let url = url.as_str();
-        let local = url.contains("://127.0.0.1") || url.contains("://[::1]");
-        let agent = if local {
-            ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(3))
-                .timeout_read(Duration::from_secs(timeout_s.max(5)))
-                .timeout_write(Duration::from_secs(60))
-                .build()
+            .timeout(Duration::from_secs(timeout_s.max(5).saturating_add(60)))
+            .redirects(0);
+        if local {
+            agent = agent.try_proxy_from_env(false);
+        }
+        let agent = agent.build();
+        // Локальные серверы на Windows обычно слушают IPv4.
+        let local_url;
+        let url = if url.starts_with("http://localhost:") || url.starts_with("http://localhost/") {
+            local_url = url.replacen("http://localhost", "http://127.0.0.1", 1);
+            local_url.as_str()
         } else {
-            agent
+            url
         };
         let mut req = agent.request(method, url);
         for (k, v) in headers {
@@ -240,14 +262,11 @@ async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // для программы удаления: копия всех данных перед удалением (`--backup-data <путь без расширения>`)
+    // Копия перед удалением, без запуска приложения и изменения исходных данных.
     if let Some(i) = args.iter().position(|a| a == "--backup-data") {
-        let base = args.get(i + 1).cloned().unwrap_or_default();
-        if base.trim().is_empty() {
-            std::process::exit(2);
-        }
-        let core = Core::new(engine::core::default_data_dir(), Arc::new(UreqClient), Arc::new(|_: &str, _: String| {}));
-        let code = if engine::transfer::backup_all(&core, &base).is_ok() { 0 } else { 1 };
+        let base = args.get(i + 1).filter(|path| !path.trim().is_empty());
+        let Some(base) = base else { std::process::exit(2) };
+        let code = if engine::transfer::backup_all(base).is_ok() { 0 } else { 1 };
         std::process::exit(code);
     }
     // для программы удаления: стереть данные этого пользователя (`--wipe-data`)
@@ -284,12 +303,14 @@ fn main() {
                 if event == "run_state" {
                     if let Ok(j) = engine::json::parse(&payload) {
                         tray_progress(&j);
-                        refresh_tray(&handle);
                     }
                 }
-                if event == "settings_saved" {
-                    refresh_tray(&handle);
-                    return;
+                if matches!(event, "run_state" | "settings_saved") {
+                    let app = handle.clone();
+                    let _ = handle.run_on_main_thread(move || refresh_tray(&app));
+                    if event == "settings_saved" {
+                        return;
+                    }
                 }
                 // уведомление Windows — если включено и (по настройке) окно не перед глазами
                 if event == "notify" {
@@ -418,6 +439,7 @@ fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Что показывает значок в трее о текущей проверке.
 struct TrayInfo {
+    run_id: i64,
     running: bool,
     done: i64,
     total: i64,
@@ -425,24 +447,28 @@ struct TrayInfo {
     last: String,
 }
 
-static TRAY: std::sync::Mutex<TrayInfo> = std::sync::Mutex::new(TrayInfo { running: false, done: 0, total: 0, started: None, last: String::new() });
+static TRAY: std::sync::Mutex<TrayInfo> = std::sync::Mutex::new(TrayInfo { run_id: 0, running: false, done: 0, total: 0, started: None, last: String::new() });
 
 /// Запомнить ход проверки из события `run_state`.
 fn tray_progress(j: &engine::json::Json) {
     let mut t = TRAY.lock().unwrap_or_else(|e| e.into_inner());
+    t.run_id = j.get("run_id").i64_or(t.run_id);
+    t.done = j.get("done").i64_or(t.done);
+    t.total = j.get("total").i64_or(t.total);
     let running = j.get("running").bool_or(false);
     if running {
         if !t.running || t.started.is_none() {
             t.started = Some(std::time::Instant::now());
         }
-        t.done = j.get("done").i64_or(t.done);
-        t.total = j.get("total").i64_or(t.total);
     } else if t.running {
-        let total = j.get("total").i64_or(t.total);
-        t.last = if j.get("cancelled").bool_or(false) {
-            format!("проверка остановлена: {} из {}", t.done, total)
+        t.last = if !j.get("error").str_or("").is_empty() {
+            format!("сбой проверки: {} из {}", t.done, t.total)
+        } else if j.get("paused").bool_or(false) {
+            format!("проверка на паузе: {} из {}", t.done, t.total)
+        } else if j.get("cancelled").bool_or(false) {
+            format!("проверка остановлена: {} из {}", t.done, t.total)
         } else {
-            format!("проверка завершена: {} из {}", total, total)
+            format!("проверка завершена: {} из {}", t.done, t.total)
         };
         t.started = None;
     }
@@ -559,7 +585,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         "stop" => {
             if let Some(core) = app.try_state::<Arc<Core>>() {
                 let core = core.inner().clone();
-                let _ = engine::api::dispatch(&core, "cancel_check", "{}");
+                let run_id = TRAY.lock().unwrap_or_else(|e| e.into_inner()).run_id;
+                let payload = engine::json::Json::obj().with("run_id", run_id).to_string();
+                let _ = tauri::async_runtime::spawn_blocking(move || engine::api::dispatch(&core, "cancel_check", &payload));
             }
         }
         "sound" => {

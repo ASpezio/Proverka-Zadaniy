@@ -13,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct Submission {
     pub student: String,
-    pub participant: String,
     /// главный файл (его и проверяем)
     pub main: String,
     /// остальные файлы студента
@@ -48,8 +47,9 @@ fn safe_component(s: &str) -> String {
 /// Распаковывает zip в папку `dest`. Пути внутри архива проверяются:
 /// «..», абсолютные пути и диски не допускаются.
 pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
-    let data = std::fs::read(zip_path).map_err(|e| format!("не удалось открыть архив: {}", e))?;
-    unzip_bytes(&data, dest, 0)
+    let data = super::zip::read_file(zip_path)?;
+    let mut remaining = super::zip::MAX_ARCHIVE;
+    unzip_bytes(&data, dest, 0, &mut remaining)
 }
 
 /// Слишком длинное имя файла укорачиваем (Windows и программы для doc/pdf не любят пути длиннее 260
@@ -72,8 +72,9 @@ fn short_name(name: &str, max: usize) -> String {
     format!("{}{}~{}", head, rest.trim_end(), ext)
 }
 
-fn unzip_bytes(data: &[u8], dest: &Path, depth: usize) -> Result<usize, String> {
+fn unzip_bytes(data: &[u8], dest: &Path, depth: usize, remaining: &mut usize) -> Result<usize, String> {
     let z = ZipArchive::open(data)?;
+    *remaining = remaining.checked_sub(z.unpacked_size).ok_or("ZIP: превышен общий лимит распаковки Moodle")?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let mut n = 0;
     let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -93,7 +94,7 @@ fn unzip_bytes(data: &[u8], dest: &Path, depth: usize) -> Result<usize, String> 
         if !ok || rel.as_os_str().is_empty() {
             continue;
         }
-        let Some(bytes) = z.read(name) else { continue };
+        let Some(bytes) = z.read_exact(name) else { continue };
         let mut out = dest.join(&rel);
         // два файла с одинаковым именем (после замены запрещённых знаков) — оба сохраняем
         if used.contains(&out) || out.exists() {
@@ -111,7 +112,7 @@ fn unzip_bytes(data: &[u8], dest: &Path, depth: usize) -> Result<usize, String> 
         // архив внутри ответа студента (zip с работой) — распаковываем рядом, в папку с тем же именем
         if depth < 2 && name.to_lowercase().ends_with(".zip") && bytes.starts_with(b"PK") {
             let sub = out.with_extension("");
-            if let Ok(k) = unzip_bytes(&bytes, &sub, depth + 1) {
+            if let Ok(k) = unzip_bytes(&bytes, &sub, depth + 1, remaining) {
                 if k > 0 {
                     n += k;
                     continue;
@@ -167,12 +168,6 @@ fn rank(path: &str) -> i32 {
     }
 }
 
-/// Находит ответы студентов в распакованной папке Moodle.
-pub fn collect(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>) {
-    let (subs, skipped, _) = collect_ex(root, supported);
-    (subs, skipped)
-}
-
 /// То же, плюс студенты, у которых в ответе нет ни одного файла, который можно проверить
 /// (только .rar, .7z, видео и т. п.): их нельзя терять молча.
 pub fn collect_ex(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<String>, Vec<(String, Vec<String>)>) {
@@ -215,7 +210,6 @@ pub fn collect_ex(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<Stri
             empty.push((student, other.remove(&key).unwrap_or_default()));
             continue;
         }
-        let participant = key.rsplit('|').next().unwrap_or("").to_string();
         // главный — документ «старшего» формата, из них самый большой;
         // текст ответа (onlinetext) берём, только если файлов нет
         paths.sort_by_key(|p| (rank(p), std::cmp::Reverse(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))));
@@ -224,7 +218,7 @@ pub fn collect_ex(root: &Path, supported: &[&str]) -> (Vec<Submission>, Vec<Stri
             paths.sort_by_key(|p| (rank(p), p.to_lowercase()));
         }
         let main = paths.remove(0);
-        subs.push(Submission { student, participant, main, extra: paths });
+        subs.push(Submission { student, main, extra: paths });
     }
     subs.sort_by(|a, b| a.student.cmp(&b.student));
     empty.sort();
@@ -577,7 +571,8 @@ pub struct Imported {
 
 /// Разбор таблицы Moodle: «таблица оценок» задания (одна работа, нужен `code`)
 /// или экспорт журнала оценок курса (столбцы «Задание: …»).
-pub fn import_grades(rows: &[Vec<String>], code: &str) -> Result<Vec<Imported>, String> {
+#[cfg(test)]
+fn import_grades(rows: &[Vec<String>], code: &str) -> Result<Vec<Imported>, String> {
     import_grades_as(rows, code, "auto")
 }
 
@@ -758,12 +753,14 @@ pub fn header_base(h: &str) -> String {
 }
 
 /// CSV для «Оценки → Импорт → Файл CSV» в Moodle: почта, ФИО и по столбцу на работу.
-pub fn export_gradebook(students: &[(String, String)], codes: &[String], grade: &dyn Fn(&str, &str) -> Option<f64>) -> String {
+#[cfg(test)]
+fn export_gradebook(students: &[(String, String)], codes: &[String], grade: &dyn Fn(&str, &str) -> Option<f64>) -> String {
     export_gradebook_full(students, codes, grade, None, ';')
 }
 
 /// То же, с отзывами (столбец «<работа> (отзыв)» сразу после оценки) и выбором разделителя.
-pub fn export_gradebook_full(students: &[(String, String)], codes: &[String], grade: &dyn Fn(&str, &str) -> Option<f64>, feedback: Option<&dyn Fn(&str, &str) -> String>, sep: char) -> String {
+#[cfg(test)]
+fn export_gradebook_full(students: &[(String, String)], codes: &[String], grade: &dyn Fn(&str, &str) -> Option<f64>, feedback: Option<&dyn Fn(&str, &str) -> String>, sep: char) -> String {
     export_gradebook_named(students, &codes.iter().map(|c| (c.clone(), String::new(), 5.0)).collect::<Vec<_>>(), grade, feedback, sep)
 }
 
@@ -970,6 +967,7 @@ mod tests {
         z.add("Облачкина Мария_1004_assignsubmission_file_A_B.txt", "2".as_bytes());
         let dir = std::env::temp_dir().join(format!("md-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        super::super::vault::init_slot(&dir);
         let zp = dir.with_extension("zip");
         std::fs::write(&zp, z.finish()).unwrap();
         let n = unzip(&zp.to_string_lossy(), &dir).unwrap();

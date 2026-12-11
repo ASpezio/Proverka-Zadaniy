@@ -10,9 +10,12 @@ use super::llm::{self, Provider};
 use super::mcp::{self, McpClient};
 use super::report;
 use super::settings;
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+fn request_run_id(p: &Json) -> Option<u64> {
+    p.get("run_id").as_f64().map(|n| n as u64)
+}
 
 pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String, String> {
     let p = if payload.trim().is_empty() { Json::obj() } else { json::parse(payload)? };
@@ -63,11 +66,17 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "import_all",
     "update_apply",
     "rubric_set",
+    "pause_discard",
+    "vault_unlock",
 ];
 
 pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — изменения недоступны. Дождитесь окончания или нажмите «Остановить».";
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
+    let _transition = (LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
+        "start_check" | "resume_check" | "trial_start" | "set_settings" |
+        "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
+    )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
     if core.running.load(Ordering::SeqCst) {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
@@ -533,7 +542,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     ws.works.iter().find(|w| w.id == id).and_then(|w| w.pending_pdf.get(si.max(0.0) as usize).cloned())
                 }
                 .ok_or("файл не найден")?;
-                let data = super::vault::read(&path).map_err(|e| e.to_string())?;
+                let data = super::vault::read_document(&path).map_err(|e| e.to_string())?;
                 return Ok(Json::obj().with("b64", b64(&data)).with("name", super::core::file_name(&path).as_str()));
             }
             let path = {
@@ -544,7 +553,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
             }
             .ok_or("файл не найден")?;
-            let b = super::vault::read(&path).map_err(|e| e.to_string())?;
+            let b = super::vault::read_document(&path).map_err(|e| e.to_string())?;
             Ok(Json::obj().with("b64", b64(&b)))
         }
 
@@ -566,15 +575,34 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let new = p.get("settings").clone();
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
-                *st = settings::merge(&st.clone(), &new);
-                // списки заменяем целиком (merge их не сливает поэлементно)
-                for k in ["providers", "caps", "custom_markers"] {
+                let mut next = settings::merge(&st, &new);
+                settings::discard_protected_credentials(&mut next);
+                if let Some(opaque) = st.get("protected_service_credentials").as_str() {
+                    next.set("protected_service_credentials", opaque);
+                }
+                if !new.get("providers").is_null() {
+                    let saved = st.get("providers").as_arr();
+                    let providers = new.get("providers").as_arr().iter()
+                        .map(|p| settings::provider_with_saved_key(p, saved)).collect();
+                    next.set("providers", Json::Arr(providers));
+                }
+                for k in ["caps", "custom_markers"] {
                     if !new.get(k).is_null() {
-                        st.set(k, new.get(k).clone());
+                        next.set(k, new.get(k).clone());
                     }
                 }
+                if !new.get("moodle_ws").is_null() {
+                    let mut moodle = next.get("moodle_ws").clone();
+                    if moodle.get("url") != st.get("moodle_ws").get("url")
+                        && new.get("moodle_ws").get("token").is_null()
+                    {
+                        moodle.set("token", "");
+                        next.set("moodle_ws", moodle);
+                    }
+                }
+                core.write_settings_file(&next)?;
+                *st = next;
             }
-            core.save_settings();
             // оболочка обновляет меню трея (звук, вид прогресса)
             (core.emit)("settings_saved", "{}".to_string());
             // маркеры влияют на наборы заданий
@@ -593,31 +621,32 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 core.refinalize_all();
                 core.save_session();
             }
-            Ok(core.settings())
+            Ok(core.public_settings())
         }
 
         "reset_settings" => {
-            *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::defaults();
-            core.save_settings();
-            Ok(core.settings())
+            let defaults = settings::defaults();
+            core.write_settings_file(&defaults)?;
+            *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = defaults;
+            Ok(core.public_settings())
         }
 
         "list_models" => {
-            let prov = Provider::from_json(p.get("provider"));
+            let prov = request_provider(core, p.get("provider"));
             let models = llm::list_models(core.http.as_ref(), &prov)?;
             Ok(Json::obj().with("models", models))
         }
 
         "provider_info" => {
             // контекст: загруженный и максимальный (для LM Studio — по всем моделям)
-            let prov = Provider::from_json(p.get("provider"));
+            let prov = request_provider(core, p.get("provider"));
             let info = if prov.kind == "lmstudio" { ctx_info_json(core, &prov) } else { Json::arr() };
             let current = grader::detect_context(core, &prov);
             Ok(Json::obj().with("models", info).with("current_ctx", current).with("kind", prov.kind.as_str()))
         }
 
         "lmstudio_reload" => {
-            let prov = Provider::from_json(p.get("provider"));
+            let prov = request_provider(core, p.get("provider"));
             let ctx = p.get("ctx").i64_or(16384).clamp(1024, 1_048_576);
             if prov.model.is_empty() {
                 return Err("Сначала выберите модель".into());
@@ -628,7 +657,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         "test_provider" => {
-            let prov = Provider::from_json(p.get("provider"));
+            let prov = request_provider(core, p.get("provider"));
             Ok(grader::test_provider(core, &prov))
         }
 
@@ -683,79 +712,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if ids.is_empty() {
                 return Err("Нет работ для проверки".into());
             }
-            if grader::active_provider(core).map(|p| p.model.is_empty()).unwrap_or(true) {
-                return Err("Не выбрана модель — откройте раздел «Модель» и выберите её".into());
-            }
-            // «проверить заново»: не брать результаты прошлых проверок
-            core.no_cache.store(p.get("fresh").bool_or(false), Ordering::SeqCst);
-            let c = core.clone();
-            let n = ids.len();
-            std::thread::spawn(move || grader::run(c, ids));
-            Ok(Json::obj().with("started", true).with("count", n))
+            grader::start(core, ids, p.get("fresh").bool_or(false), false)
         }
 
-        // снять работы с идущей проверки: из очереди — сразу, проверяемую — прервать
-        "dequeue" => {
-            let ids = p.get("ids").str_list();
-            let mut removed = 0;
-            for id in &ids {
-                let was_queued = {
-                    let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let before = q.len();
-                    q.retain(|x| x != id);
-                    before != q.len()
-                };
-                let st = {
-                    let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                    ws.outcomes.get(id).map(|o| (o.status.clone(), o.grade.is_some())).unwrap_or_default()
-                };
-                if was_queued {
-                    super::grader::emit_progress(core, id, if st.1 { "done" } else { "pending" }, "removed", "Снята с проверки");
-                    removed += 1;
-                } else if st.0 == "running" {
-                    core.dropped.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
-                    removed += 1;
-                } else {
-                    continue;
-                }
-                let t = core.run_total.load(Ordering::SeqCst);
-                core.run_total.store(t.saturating_sub(1), Ordering::SeqCst);
-            }
-            Ok(Json::obj().with("removed", removed).with("total", core.run_total.load(Ordering::SeqCst)))
-        }
-
-        // добавить работы в идущую проверку
-        "enqueue" => {
-            if !core.running.load(Ordering::SeqCst) {
-                return Err("Проверка не идёт".into());
-            }
-            let ids = p.get("ids").str_list();
-            let mut added = 0;
-            for id in ids {
-                let busy = {
-                    let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                    let exists = ws.works.iter().any(|w| w.id == id);
-                    !exists || ws.outcomes.get(&id).map(|o| o.status == "queued" || o.status == "running").unwrap_or(false)
-                };
-                if busy {
-                    continue;
-                }
-                core.dropped.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                core.queue.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
-                super::grader::emit_progress(core, &id, "queued", "queue", "");
-                core.run_total.fetch_add(1, Ordering::SeqCst);
-                added += 1;
-            }
-            Ok(Json::obj().with("added", added).with("total", core.run_total.load(Ordering::SeqCst)))
-        }
-
-        "cancel_check" => {
-            core.cancel.store(true, Ordering::SeqCst);
-            Ok(Json::obj().with("ok", true))
-        }
+        "dequeue" => grader::dequeue(core, &p.get("ids").str_list(), request_run_id(&p)),
+        "enqueue" => grader::enqueue(core, p.get("ids").str_list(), request_run_id(&p)),
+        "cancel_check" => grader::stop(core, request_run_id(&p), false),
 
         // пробный прогон: 3–5 уже оценённых работ заново текущей моделью, без сохранения
         "trial_start" => {
+            let _queue = core.queue.lock().unwrap_or_else(|e| e.into_inner());
             if core.running.load(Ordering::SeqCst) {
                 return Err("Сейчас идёт проверка — пробный прогон можно запустить после неё".into());
             }
@@ -774,39 +740,25 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 grader::TRIAL.store(false, Ordering::SeqCst);
                 return Err("Не выбрана модель — откройте раздел «Модель» и выберите её".into());
             }
+            core.cancel.store(false, Ordering::SeqCst);
             let c = core.clone();
             let n = ids.len();
-            std::thread::spawn(move || grader::trial(c, ids));
+            if let Err(e) = std::thread::Builder::new().name("grader-trial".into()).spawn(move || grader::trial(c, ids)) {
+                grader::TRIAL.store(false, Ordering::SeqCst);
+                return Err(format!("Не удалось запустить пробный прогон: {}", e));
+            }
             Ok(Json::obj().with("started", true).with("count", n))
         }
 
         "trial_stop" => {
+            let _queue = core.queue.lock().unwrap_or_else(|e| e.into_inner());
             if grader::TRIAL.load(Ordering::SeqCst) {
                 core.cancel.store(true, Ordering::SeqCst);
             }
             Ok(Json::obj().with("ok", true))
         }
 
-        // пауза: начатые работы доделываются, остальные ждут «Продолжить» (и после перезапуска)
-        "pause_check" => {
-            if !core.running.load(Ordering::SeqCst) {
-                return Err("Проверка сейчас не идёт".into());
-            }
-            core.pause.store(true, Ordering::SeqCst);
-            {
-                let q = core.queue.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                // сразу в сессию: если закрыть приложение, не дожидаясь, очередь не потеряется
-                let mut list: Vec<String> = ws.outcomes.iter().filter(|(_, o)| o.status == "running").map(|(k, _)| k.clone()).collect();
-                list.sort_by_key(|k| ws.works.iter().position(|w| &w.id == k).unwrap_or(usize::MAX));
-                list.extend(q);
-                ws.paused = list;
-                ws.paused_fresh = core.no_cache.load(Ordering::SeqCst);
-            }
-            core.save_session();
-            let n = core.ws.lock().unwrap_or_else(|e| e.into_inner()).paused.len();
-            Ok(Json::obj().with("ok", true).with("left", n))
-        }
+        "pause_check" => grader::stop(core, request_run_id(&p), true),
 
         // видеопамять и обычная скорость модели (для карточки скорости)
         "perf_info" => {
@@ -824,29 +776,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         "resume_check" => {
-            if core.running.load(Ordering::SeqCst) {
-                return Err("Проверка уже идёт".into());
+            if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
+                return Err("Очередь на паузе уже изменилась".into());
             }
-            let ids: Vec<String> = {
-                let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                ws.paused.iter().filter(|id| ws.works.iter().any(|w| &w.id == *id)).cloned().collect()
-            };
-            if ids.is_empty() {
-                core.ws.lock().unwrap_or_else(|e| e.into_inner()).paused.clear();
-                return Err("Нет работ на паузе".into());
-            }
-            if grader::active_provider(core).map(|p| p.model.is_empty()).unwrap_or(true) {
-                return Err("Не выбрана модель — откройте раздел «Модель» и выберите её".into());
-            }
-            let fresh = core.ws.lock().unwrap_or_else(|e| e.into_inner()).paused_fresh;
-            core.no_cache.store(fresh, Ordering::SeqCst);
-            let c = core.clone();
-            let n = ids.len();
-            std::thread::spawn(move || grader::run(c, ids));
-            Ok(Json::obj().with("started", true).with("count", n))
+            grader::start(core, Vec::new(), false, true)
         }
 
         "pause_discard" => {
+            if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
+                return Err("Очередь на паузе уже изменилась".into());
+            }
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 ws.paused.clear();
@@ -879,6 +818,14 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     o.apply_violation_override();
                     if o.status != "done" && o.override_violation != "" && o.override_violation != "none" && o.checked_at == 0 {
                         o.checked_at = super::core::now_s();
+                    }
+                }
+                let manual = (o.override_grade, o.override_comment.clone(), o.override_violation.clone());
+                if let Some(original) = ws.run_originals.get_mut(&id) {
+                    if original.is_some() || manual.0.is_some() || !manual.1.is_empty() || !manual.2.is_empty() {
+                        let original = original.get_or_insert_with(Outcome::default);
+                        (original.override_grade, original.override_comment, original.override_violation) = manual;
+                        original.apply_violation_override();
                     }
                 }
             }
@@ -1178,7 +1125,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 st.set("llama", l);
             }
             core.save_settings();
-            core.cancel.store(false, Ordering::SeqCst);
+            core.llama_cancel.store(false, Ordering::SeqCst);
             let started = super::llamacpp::start(core, &models, &opts)?;
             super::llamacpp::register(core, &started, opts.ctx);
             core.log(&format!("llama.cpp: запущено моделей — {}", started.len()));
@@ -1217,13 +1164,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let kind = p.get("kind").str_or("");
             let model = p.get("model").str_or("");
             let id = super::localsrv::ensure_provider(core, &kind, if model.is_empty() { None } else { Some(model.as_str()) }, p.get("activate").bool_or(true));
-            Ok(Json::obj().with("id", id).with("settings", core.settings().clone()))
+            Ok(Json::obj().with("id", id).with("settings", core.public_settings()))
         }
 
         "llama_stop" => {
-            core.cancel.store(true, Ordering::SeqCst);
+            core.llama_cancel.store(true, Ordering::SeqCst);
             let n = super::llamacpp::stop_all();
-            core.cancel.store(false, Ordering::SeqCst);
             Ok(Json::obj().with("stopped", n))
         }
 
@@ -1397,7 +1343,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let rows: Vec<Vec<String>> = if !p.get("rows").as_arr().is_empty() {
                 p.get("rows").as_arr().iter().map(|r| r.as_arr().iter().map(|c| c.str_or("")).collect()).collect()
             } else {
-                let bytes = super::vault::read(&path).map_err(|e| format!("не удалось открыть файл: {}", e))?;
+                let bytes = super::vault::read_document(&path).map_err(|e| format!("не удалось открыть файл: {}", e))?;
                 super::moodle::table_rows(&path, &bytes)
             };
             let list = super::moodle::import_grades_as(&rows, &p.get("code").str_or(""), &p.get("prefer").str_or("auto"))?;
@@ -1550,9 +1496,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 .with("userid", info.get("userid").f64_or(0.0));
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
-                st.set("moodle_ws", conf);
+                let mut next = st.clone();
+                next.set("moodle_ws", conf);
+                core.write_settings_file(&next)?;
+                *st = next;
             }
-            core.save_settings();
             core.log(&format!("Moodle: подключено к «{}» как {}", info.get("sitename").str_or(""), info.get("fullname").str_or("")));
             Ok(core.state_json())
         }
@@ -1561,9 +1509,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
                 let url = st.get("moodle_ws").get("url").clone();
-                st.set("moodle_ws", Json::obj().with("url", url).with("token", "").with("site", "").with("user", "").with("userid", 0));
+                let mut next = st.clone();
+                next.set("moodle_ws", Json::obj().with("url", url).with("token", "").with("site", "").with("user", "").with("userid", 0));
+                core.write_settings_file(&next)?;
+                *st = next;
             }
-            core.save_settings();
             Ok(core.state_json())
         }
 
@@ -2523,7 +2473,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if !super::docx::is_image(&path) {
                 return Err("Это не изображение".into());
             }
-            let b = super::vault::read(&path).map_err(|e| e.to_string())?;
+            let b = super::vault::read_document(&path).map_err(|e| e.to_string())?;
             Ok(Json::obj().with("b64", b64(&b)).with("mime", super::docx::image_mime(&path)).with("name", super::core::file_name(&path).as_str()))
         }
         "schedule_plan" => {
@@ -2543,7 +2493,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 if path.is_empty() {
                     return Err("Выберите файл графика".into());
                 }
-                let bytes = super::vault::read(&path).map_err(|e| format!("не удалось прочитать файл: {}", e))?;
+                let bytes = super::vault::read_document(&path).map_err(|e| format!("не удалось прочитать файл: {}", e))?;
                 sc::read_file(&path, &bytes)?
             };
             let o = sc::Opts {
@@ -2809,7 +2759,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 if path.is_empty() {
                     return Err("Выберите файл со списком".into());
                 }
-                let bytes = super::vault::read(&path).map_err(|e| format!("Не удалось открыть файл: {}", e))?;
+                let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть файл: {}", e))?;
                 if super::docx::is_image(&path) {
                     let mime = super::docx::image_mime(&path).to_string();
                     (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, b64(&bytes))], true)?, "фото".to_string())
@@ -3725,10 +3675,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "journal_import_xlsx" => {
             // готовый журнал из Excel (оценки, посещаемость) — в журнал группы; dry — только сводка
             let path = p.get("path").str_or("");
-            let bytes = std::fs::read(&path).map_err(|e| format!("не удалось прочитать файл: {}", e))?;
             if !path.to_lowercase().ends_with(".xlsx") {
                 return Err("Нужен файл Excel (.xlsx). Старый .xls сохраните как .xlsx.".into());
             }
+            let bytes = super::vault::read_document(&path).map_err(|e| format!("не удалось прочитать файл: {}", e))?;
             let o = super::jimport::Opts {
                 marks: p.get("marks").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect(),
                 group: p.get("group").str_or(""),
@@ -4391,7 +4341,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let locked = super::vault::is_locked();
             if found.is_empty() && !locked {
                 if core.running.load(Ordering::SeqCst) {
-                    core.cancel.store(true, Ordering::SeqCst);
+                    let _ = grader::stop(core, None, false);
                 }
                 core.save_session();
                 core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
@@ -4401,7 +4351,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 return Ok(Json::obj().with("watch", true).with("present", "").with("locked_now", true).with("state", core.state_json()));
             }
             // без пароля данные открываются, как только файл ключа снова на месте
-            if !found.is_empty() && locked && m.pw.is_none() && super::vault::ABSENT.load(Ordering::SeqCst) && super::vault::unlock("", &found).is_ok() {
+            if !core.running.load(Ordering::SeqCst) && !found.is_empty() && locked && m.pw.is_none() && super::vault::ABSENT.load(Ordering::SeqCst) && super::vault::unlock("", &found).is_ok() {
                 super::vault::ABSENT.store(false, Ordering::SeqCst);
                 core.reload_after_unlock();
                 return Ok(Json::obj().with("watch", true).with("present", found.as_str()).with("unlocked_now", true).with("state", core.state_json()));
@@ -4426,7 +4376,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "doc_view" => {
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
-            let bytes = super::vault::read(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
+            let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
             let mut m = super::docview::model(&path, &bytes)?;
             let kind = super::docview::kind_of(&path);
             let ro = std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(true);
@@ -4443,7 +4393,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // правки из окна просмотра → файл (или «Сохранить как»); исходник — в резервную копию
             let path = p.get("path").str_or("");
             let out = p.get("out").str_or("");
-            let bytes = super::vault::read(&path).map_err(|e| e.to_string())?;
+            let bytes = super::vault::read_document(&path).map_err(|e| e.to_string())?;
             // PDF правится в интерфейсе (pdf-lib) и приходит готовым файлом
             let given = p.get("b64").str_or("");
             let new = if !given.is_empty() {
@@ -4471,7 +4421,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "doc_restore" => {
             let path = p.get("path").str_or("");
             let backup = p.get("backup").str_or("");
-            let b = super::vault::read(&backup).map_err(|e| e.to_string())?;
+            let b = super::vault::read_document(&backup).map_err(|e| e.to_string())?;
             write_like(&path, &b).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&backup);
             core.refresh_file(&path);
@@ -4493,7 +4443,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 /// Записать файл так же, как он лежал: зашифрованный (папка данных) — зашифрованным,
 /// обычный (работа студента в своей папке) — как есть.
 fn write_like(path: &str, data: &[u8]) -> std::io::Result<()> {
-    let sealed = std::fs::read(path).map(|b| super::vault::is_sealed(&b)).unwrap_or(false);
+    use std::io::Read;
+    let sealed = match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut prefix = Vec::new();
+            file.take(4).read_to_end(&mut prefix)?;
+            super::vault::is_sealed(&prefix)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     if sealed {
         super::vault::write(path, data)
     } else {
@@ -5100,6 +5059,11 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
     out
 }
 
+fn request_provider(core: &Core, provider: &Json) -> Provider {
+    let settings = core.settings();
+    Provider::from_json(&settings::provider_with_saved_key(provider, settings.get("providers").as_arr()))
+}
+
 /// Код пакета переноса: введённый, из файла ключа или ключ этих данных (тот же компьютер).
 fn pack_code(p: &Json) -> Result<String, String> {
     let kf = p.get("key_file").str_or("");
@@ -5199,10 +5163,7 @@ pub fn b64(data: &[u8]) -> String {
     out
 }
 
-#[allow(dead_code)]
-fn _unused(_: HashMap<String, String>) {}
-
-/// Сводная таблица журнала: группы → студенты → оценки по работам.
+/// График занятий для предварительного просмотра.
 fn sched_json(sch: &super::schedule::Schedule) -> Json {
     let rows = Json::Arr(sch.rows.iter().map(|r| Json::obj().with("date", r.date.as_str()).with("kind", r.kind.as_str()).with("nums", r.nums.as_str()).with("topic", r.topic.as_str()).with("hours", r.hours.as_str()).with("part", r.part)).collect());
     Json::obj()
@@ -5223,7 +5184,6 @@ fn sched_of(s: &Json) -> super::schedule::Schedule {
         semester: if s.get("semester").str_or("").is_empty() { sem } else { s.get("semester").str_or("") },
         head,
         rows: s.get("rows").as_arr().iter().map(|r| super::schedule::Row { date: r.get("date").str_or(""), kind: r.get("kind").str_or(""), nums: r.get("nums").str_or(""), topic: r.get("topic").str_or(""), hours: r.get("hours").str_or(""), part: r.get("part").i64_or(0).max(0) as usize }).filter(|r| r.date.len() == 10).collect(),
-        notes: Vec::new(),
         parts: s.get("parts").str_list(),
     }
 }

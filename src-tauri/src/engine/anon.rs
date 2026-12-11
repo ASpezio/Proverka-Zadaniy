@@ -69,10 +69,6 @@ impl Anon {
         self.people.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.people.is_empty()
-    }
-
     /// Кто из людей назван этим словом: фамилия (1-е слово) — сама по себе,
     /// имя и отчество — только рядом с другим словом того же человека.
     fn who(&self, word: &str, prev: Option<usize>, next_word: Option<&str>) -> Option<usize> {
@@ -357,14 +353,14 @@ pub fn mask_people(text: &str) -> String {
 /// Почта → [почта], телефон (10+ цифр) → [телефон].
 pub fn mask_contacts(text: &str) -> String {
     let mut out = String::new();
-    for (k, part) in text.split(' ').enumerate() {
-        if k > 0 {
-            out.push(' ');
-        }
-        let core = part.trim_matches(|c: char| ",;:()<>«»\"'".contains(c));
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end_matches(char::is_whitespace);
+        let suffix = &part[word.len()..];
+        let core = word.trim_matches(|c: char| ".,;:()[]<>«»\"'|".contains(c));
         if let Some(at) = core.find('@') {
-            if at > 0 && core[at..].contains('.') && !core.contains(char::is_whitespace) {
-                out.push_str(&part.replace(core, "[почта]"));
+            if at > 0 && core[at..].contains('.') {
+                out.push_str(&word.replacen(core, "[почта]", 1));
+                out.push_str(suffix);
                 continue;
             }
         }
@@ -413,7 +409,7 @@ mod tests {
     #[test]
     fn replaces_and_restores() {
         let a = Anon::new(&["Лесовикова Марфа Ильинична".to_string(), "Громобоев Тихон".to_string()]);
-        let t = "Файл: Лесовикова_МИ_вар3.docx\nВыполнила: Лесовикова Марфа Ильинична, гр. 31\nПроверил Громобоева работу? Нет, у Громобоева Т. другой вариант. Марфа — молодец. Почта marfa.l@example.org, тел. +7 (912) 345-67-89";
+        let t = "Файл: Лесовикова_МИ_вар3.docx\nВыполнила: Лесовикова Марфа Ильинична, гр. 31\nПроверил Громобоева работу? Нет, у Громобоева Т. другой вариант. Марфа — молодец. Почта marfa.l@example.org, тел. +1 (202) 555-0142";
         let r = a.apply(t);
         assert!(!r.contains("Лесовиков"), "{}", r);
         assert!(!r.contains("Громобоев"), "{}", r);

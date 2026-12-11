@@ -1,6 +1,49 @@
 //! ZIP-контейнеры (docx, odt, xlsx): чтение (stored + deflate) и запись (stored).
 //! Включает собственный декодер DEFLATE (RFC 1951) — без внешних библиотек.
 
+pub const MAX_ENTRY: usize = 128 << 20;
+pub const MAX_ARCHIVE: usize = 512 << 20;
+const MAX_ENTRIES: usize = 100_000;
+
+/// Имя записи в переносимом архиве или относительный путь к ресурсу UI.
+pub fn relative_path(name: &str) -> Option<std::path::PathBuf> {
+    let mut path = std::path::PathBuf::new();
+    if name.len() > 4096 {
+        return None;
+    }
+    for (depth, part) in name.split('/').enumerate() {
+        if depth >= 64 || part.is_empty() || part.ends_with(['.', ' '])
+            || part.chars().any(|c| c.is_control() || r#"\:<>"|?*"#.contains(c))
+        {
+            return None;
+        }
+        let base = part.split('.').next()?.trim_end().to_ascii_uppercase();
+        if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|prefix| {
+                base.strip_prefix(prefix).is_some_and(|s| matches!(s, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
+        {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
+}
+
+pub fn read_file(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_ARCHIVE as u64 {
+        return Err("ZIP: слишком большой файл".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ARCHIVE as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_ARCHIVE {
+        return Err("ZIP: слишком большой файл".into());
+    }
+    Ok(bytes)
+}
+
 // ------------------------------------------------------------------ INFLATE
 
 struct BitReader<'a> {
@@ -18,12 +61,7 @@ impl<'a> BitReader<'a> {
     fn need(&mut self, n: u32) -> Result<(), String> {
         while self.nbits < n {
             if self.pos >= self.data.len() {
-                // допускаем «хвост» из нулей — некоторые архиваторы обрезают
-                if self.nbits + 32 < n {
-                    return Err("deflate: неожиданный конец данных".into());
-                }
-                self.nbits += 8;
-                continue;
+                return Err("deflate: неожиданный конец данных".into());
             }
             self.bit |= (self.data[self.pos] as u32) << self.nbits;
             self.pos += 1;
@@ -61,6 +99,13 @@ impl Huffman {
             counts[l as usize] += 1;
         }
         counts[0] = 0;
+        let mut free = 1i32;
+        for &count in &counts[1..] {
+            free = free * 2 - i32::from(count);
+            if free < 0 {
+                return Err("deflate: переполненное дерево кодов".into());
+            }
+        }
         let mut offs = [0u16; 16];
         for i in 1..16 {
             offs[i] = offs[i - 1] + counts[i - 1];
@@ -99,9 +144,11 @@ const LEXT: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3,
 const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
-    // подсказка размера из архива может быть ошибочной — не резервируем гигабайты заранее
-    let mut out: Vec<u8> = Vec::with_capacity(size_hint.clamp(1024, 64 << 20));
+pub fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected > MAX_ENTRY {
+        return Err("ZIP: слишком большая запись".into());
+    }
+    let mut out = Vec::with_capacity(expected.min(1 << 20));
     let mut br = BitReader::new(data);
     loop {
         let last = br.bits(1)?;
@@ -110,7 +157,10 @@ pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
             0 => {
                 br.align();
                 let len = br.bits(16)? as usize;
-                let _nlen = br.bits(16)?;
+                let nlen = br.bits(16)? as u16;
+                if nlen != !(len as u16) || len > expected - out.len() {
+                    return Err("deflate: неверный размер блока".into());
+                }
                 // после выравнивания буфер битов пуст, читаем байты напрямую
                 for _ in 0..len {
                     out.push(br.bits(8)? as u8);
@@ -123,7 +173,7 @@ pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
                 }
                 let lit = Huffman::new(&l)?;
                 let dist = Huffman::new(&[5u8; 30])?;
-                codes(&mut br, &mut out, &lit, &dist)?;
+                codes(&mut br, &mut out, &lit, &dist, expected)?;
             }
             2 => {
                 let hlit = br.bits(5)? as usize + 257;
@@ -150,12 +200,11 @@ pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
                             }
                             let prev = lens[i - 1];
                             let r = 3 + br.bits(2)? as usize;
-                            for _ in 0..r {
-                                if i < lens.len() {
-                                    lens[i] = prev;
-                                    i += 1;
-                                }
+                            if r > lens.len() - i {
+                                return Err("deflate: лишние длины кодов".into());
                             }
+                            lens[i..i + r].fill(prev);
+                            i += r;
                         }
                         17 => {
                             let r = 3 + br.bits(3)? as usize;
@@ -167,10 +216,12 @@ pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
                         }
                     }
                 }
-                lens.truncate(hlit + hdist);
+                if i != lens.len() || lens[256] == 0 {
+                    return Err("deflate: неверное дерево кодов".into());
+                }
                 let lit = Huffman::new(&lens[..hlit])?;
                 let dist = Huffman::new(&lens[hlit..])?;
-                codes(&mut br, &mut out, &lit, &dist)?;
+                codes(&mut br, &mut out, &lit, &dist, expected)?;
             }
             _ => return Err("deflate: неверный тип блока".into()),
         }
@@ -178,13 +229,19 @@ pub fn inflate(data: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
             break;
         }
     }
+    if out.len() != expected || br.pos != data.len() {
+        return Err("deflate: неверный размер записи".into());
+    }
     Ok(out)
 }
 
-fn codes(br: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> Result<(), String> {
+fn codes(br: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman, expected: usize) -> Result<(), String> {
     loop {
         let sym = lit.decode(br)?;
         if sym < 256 {
+            if out.len() == expected {
+                return Err("deflate: превышен размер записи".into());
+            }
             out.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
@@ -194,6 +251,9 @@ fn codes(br: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -
                 return Err("deflate: плохая длина".into());
             }
             let len = LBASE[s] as usize + br.bits(LEXT[s] as u32)? as usize;
+            if len > expected - out.len() {
+                return Err("deflate: превышен размер записи".into());
+            }
             let ds = dist.decode(br)? as usize;
             if ds >= 30 {
                 return Err("deflate: плохое расстояние".into());
@@ -345,10 +405,15 @@ fn dos_time(time: usize, date: usize) -> u64 {
 pub struct ZipArchive<'a> {
     data: &'a [u8],
     pub entries: Vec<ZipEntry>,
+    pub unpacked_size: usize,
+    by_name: Vec<usize>,
 }
 
 impl<'a> ZipArchive<'a> {
     pub fn open(data: &'a [u8]) -> Result<ZipArchive<'a>, String> {
+        if data.len() > MAX_ARCHIVE {
+            return Err("ZIP: слишком большой файл".into());
+        }
         if data.len() < 22 || &data[0..2] != b"PK" {
             return Err("файл не является ZIP-архивом (docx/odt)".into());
         }
@@ -373,14 +438,14 @@ impl<'a> ZipArchive<'a> {
             // ZIP64: число записей и начало каталога — в отдельной записи перед EOCD
             if (count == 0xFFFF || p == 0xFFFF_FFFF) && e >= 20 && &data[e - 20..e - 16] == b"PK\x06\x07" {
                 let z = u64le(data, e - 12);
-                if z + 56 <= data.len() && &data[z..z + 4] == b"PK\x06\x06" {
-                    count = u64le(data, z + 32).min(1_000_000);
+                if z <= data.len().saturating_sub(56) && data.len() >= 56 && &data[z..z + 4] == b"PK\x06\x06" {
+                    count = u64le(data, z + 32);
                     p = u64le(data, z + 48);
                 }
             }
             for _ in 0..count {
-                if p + 46 > data.len() || &data[p..p + 4] != b"PK\x01\x02" {
-                    break;
+                if p.checked_add(46).is_none_or(|end| end > e) || &data[p..p + 4] != b"PK\x01\x02" {
+                    return Err("ZIP: повреждён каталог".into());
                 }
                 let method = u16le(data, p + 10) as u16;
                 let mut csize = u32le(data, p + 20);
@@ -390,22 +455,29 @@ impl<'a> ZipArchive<'a> {
                 let clen = u16le(data, p + 32);
                 let mut off = u32le(data, p + 42);
                 let flags = u16le(data, p + 8);
-                let raw = &data[p + 46..(p + 46 + nlen).min(data.len())];
-                let extra = &data[(p + 46 + nlen).min(data.len())..(p + 46 + nlen + elen).min(data.len())];
+                let end = p + 46 + nlen + elen + clen;
+                if end > e {
+                    return Err("ZIP: повреждён каталог".into());
+                }
+                let raw = &data[p + 46..p + 46 + nlen];
+                let extra = &data[p + 46 + nlen..p + 46 + nlen + elen];
                 zip64_fix(extra, &mut usz, &mut csize, Some(&mut off));
                 let name = decode_name(raw, flags, extra);
                 let mtime = dos_time(u16le(data, p + 12), u16le(data, p + 14));
                 let crc = u32le(data, p + 16) as u32;
                 entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: off, crc, mtime });
-                p += 46 + nlen + elen + clen;
+                p = end;
             }
         }
-        if entries.is_empty() {
+        if eocd.is_none() {
             // запасной путь: сканируем локальные заголовки
             let mut p = 0;
             while p + 30 <= data.len() {
                 if &data[p..p + 4] != b"PK\x03\x04" {
                     break;
+                }
+                if entries.len() == MAX_ENTRIES {
+                    return Err("ZIP: слишком много записей".into());
                 }
                 let method = u16le(data, p + 8) as u16;
                 let mut csize = u32le(data, p + 18);
@@ -420,14 +492,27 @@ impl<'a> ZipArchive<'a> {
                 let mtime = dos_time(u16le(data, p + 10), u16le(data, p + 12));
                 let crc = u32le(data, p + 14) as u32;
                 entries.push(ZipEntry { name, method, csize, usize_: usz, local_off: p, crc, mtime });
-                p += 30 + nlen + elen + csize;
+                p = (p + 30 + nlen + elen).checked_add(csize).filter(|end| *end <= data.len())
+                    .ok_or("ZIP: обрезанная запись")?;
             }
         }
-        Ok(ZipArchive { data, entries })
+        let mut unpacked_size = 0;
+        for entry in &entries {
+            if entry.usize_ > MAX_ENTRY || entry.usize_ > MAX_ARCHIVE - unpacked_size {
+                return Err("ZIP: превышен лимит распаковки".into());
+            }
+            unpacked_size += entry.usize_;
+        }
+        let mut by_name: Vec<usize> = (0..entries.len()).collect();
+        by_name.sort_unstable_by(|a, b| entries[*a].name.cmp(&entries[*b].name));
+        if by_name.windows(2).any(|p| entries[p[0]].name == entries[p[1]].name) {
+            return Err("ZIP: имя записи повторяется".into());
+        }
+        Ok(ZipArchive { data, entries, unpacked_size, by_name })
     }
 
     pub fn mtime(&self, name: &str) -> u64 {
-        self.entries.iter().find(|e| e.name == name).map(|e| e.mtime).unwrap_or(0)
+        self.find_exact(name).map(|e| e.mtime).unwrap_or(0)
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -435,43 +520,45 @@ impl<'a> ZipArchive<'a> {
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
-        let e = self.entries.iter().find(|e| e.name == name || e.name.eq_ignore_ascii_case(name))?;
-        let d = self.data;
-        let p = e.local_off;
-        if p + 30 > d.len() || &d[p..p + 4] != b"PK\x03\x04" {
-            return None;
-        }
-        let nlen = u16le(d, p + 26);
-        let elen = u16le(d, p + 28);
-        let st = p + 30 + nlen + elen;
-        if st > d.len() {
-            return None;
-        }
-        let end = st.saturating_add(e.csize).min(d.len());
-        let raw = &d[st..end];
-        match e.method {
-            0 => Some(raw.to_vec()),
-            8 => inflate(raw, e.usize_).ok(),
-            _ => None,
-        }
+        let e = self.find_exact(name)
+            .or_else(|| self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)))?;
+        self.read_entry(e)
     }
 
-    /// Сжатые данные части как есть — для переупаковки без пересжатия:
-    /// (метод, CRC, размер без сжатия, данные).
-    pub fn raw(&self, name: &str) -> Option<(u16, u32, usize, &'a [u8])> {
-        let e = self.entries.iter().find(|e| e.name == name)?;
+    pub fn read_exact(&self, name: &str) -> Option<Vec<u8>> {
+        self.read_entry(self.find_exact(name)?)
+    }
+
+    fn find_exact(&self, name: &str) -> Option<&ZipEntry> {
+        let i = self.by_name.binary_search_by(|i| self.entries[*i].name.as_str().cmp(name)).ok()?;
+        self.entries.get(self.by_name[i])
+    }
+
+    fn read_entry(&self, e: &ZipEntry) -> Option<Vec<u8>> {
+        let raw = self.entry_data(e)?;
+        let bytes = match e.method {
+            0 if raw.len() == e.usize_ => raw.to_vec(),
+            8 => inflate(raw, e.usize_).ok()?,
+            _ => return None,
+        };
+        (crc32(&bytes) == e.crc).then_some(bytes)
+    }
+
+    fn entry_data(&self, e: &ZipEntry) -> Option<&'a [u8]> {
         let d = self.data;
         let p = e.local_off;
-        if p + 30 > d.len() || &d[p..p + 4] != b"PK\x03\x04" || u16le(d, p + 6) & 8 != 0 && e.crc == 0 {
+        let header = d.get(p..p.checked_add(30)?)?;
+        if &header[..4] != b"PK\x03\x04" || u16le(header, 6) & 1 != 0 || u16le(header, 8) != e.method as usize {
             return None;
         }
-        let nlen = u16le(d, p + 26);
-        let elen = u16le(d, p + 28);
-        let st = p + 30 + nlen + elen;
-        if st + e.csize > d.len() {
-            return None;
-        }
-        Some((e.method, e.crc, e.usize_, &d[st..st + e.csize]))
+        let st = p + 30 + u16le(header, 26) + u16le(header, 28);
+        d.get(st..st.checked_add(e.csize)?)
+    }
+
+    /// Сжатые данные части как есть — для переупаковки без пересжатия.
+    pub fn raw(&self, name: &str) -> Option<(u16, u32, usize, &'a [u8])> {
+        let e = self.find_exact(name)?;
+        Some((e.method, e.crc, e.usize_, self.entry_data(e)?))
     }
 
     pub fn read_string(&self, name: &str) -> Option<String> {
@@ -759,5 +846,44 @@ mod tests {
         ex.extend_from_slice(&42u64.to_le_bytes());
         zip64_fix(&ex, &mut u, &mut c, None);
         assert_eq!((u, c), (10, 42));
+    }
+}
+
+#[cfg(test)]
+mod archive_limits_tests {
+    use super::*;
+
+    #[test]
+    fn enforces_declared_size_and_integrity() {
+        let plain = b"example document";
+        let packed = deflate(plain);
+        assert_eq!(inflate(&packed, plain.len()).unwrap(), plain);
+        assert!(inflate(&packed[..packed.len() - 1], plain.len()).is_err());
+        assert!(inflate(&packed, plain.len() - 1).is_err());
+        assert!(inflate(&packed, MAX_ENTRY + 1).is_err());
+
+        let mut writer = ZipWriter::new();
+        writer.add("good.txt", plain);
+        writer.add_entry("wrong-crc.txt", 0, crc32(plain) ^ 1, plain.len(), plain);
+        writer.add_entry("wrong-size.txt", 0, crc32(plain), plain.len() + 1, plain);
+        let bytes = writer.finish();
+        let archive = ZipArchive::open(&bytes).unwrap();
+        assert_eq!(archive.read_exact("good.txt").unwrap(), plain);
+        assert!(archive.read_exact("wrong-crc.txt").is_none());
+        assert!(archive.read_exact("wrong-size.txt").is_none());
+    }
+
+    #[test]
+    fn rejects_excessive_declared_output_and_ambiguous_names() {
+        let mut writer = ZipWriter::new();
+        for n in 0..=MAX_ARCHIVE / MAX_ENTRY {
+            writer.add_entry(&format!("part-{}", n), 8, 0, MAX_ENTRY, &[]);
+        }
+        assert!(ZipArchive::open(&writer.finish()).is_err());
+
+        let mut writer = ZipWriter::new();
+        writer.add_str("same.txt", "a");
+        writer.add_str("same.txt", "b");
+        assert!(ZipArchive::open(&writer.finish()).is_err());
     }
 }

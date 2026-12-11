@@ -460,16 +460,18 @@ pub fn meta_evidence(metas: &[super::meta::FileMeta], word_count: usize, task_lo
     for m in metas {
         sc.file_meta.push(m.summary());
         if let Some(g) = m.generator() {
-            let (weight, what) = if !g.is_ai && template_gens.contains(&g.label) {
-                ("weak", format!("Файл «{}» создан программой {} — как и файл задания: вероятно, студент заполнял ваш шаблон", m.file, g.label))
+            let what = if !g.is_ai && template_gens.contains(&g.label) {
+                format!("Файл «{}» создан программой {} — как и файл задания", m.file, g.label)
             } else if g.is_ai {
-                ("strong", format!("В свойствах файла «{}» указана нейросеть: {} ({})", m.file, g.label, g.field))
-            } else if !g.edited_after {
-                ("strong", format!("Файл «{}» создан не в Word/Excel, а программой: {} ({}) — так получаются документы, которые сгенерировала нейросеть или скрипт, а студент только сдал", m.file, g.label, g.field))
+                format!("В свойствах файла «{}» указана нейросеть {} ({})", m.file, g.label, g.field)
             } else {
-                ("medium", format!("Файл «{}» создан программой {} ({}), потом его открыли и сохранили — «{}». Возможно, документ сгенерирован, а затем поправлен; если это ваш шаблон, признак не важен", m.file, g.label, g.field, m.last_by))
+                format!("В свойствах файла «{}» указана программа {} ({})", m.file, g.label, g.field)
             };
-            sc.evidence.push(Evidence { kind: "meta".into(), weight: weight.into(), what, snippet: String::new() });
+            sc.evidence.push(Evidence {
+                kind: "meta".into(), weight: "weak".into(),
+                what: format!("{}. Это сведения о файле, происхождение текста требует отдельной проверки.", what),
+                snippet: String::new(),
+            });
         }
         if let Some(t) = m.total_time {
             if t <= 2 && word_count >= 300 && m.file.to_lowercase().contains(".doc") {
@@ -564,7 +566,6 @@ pub struct PlagPair {
     pub a: usize,
     pub b: usize,
     pub score: f64,
-    pub common: usize,
 }
 
 const K: usize = 6;
@@ -655,7 +656,7 @@ pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Ve
             let inter = a.intersection(b).count();
             let s = inter as f64 / m as f64;
             if s >= threshold {
-                res.push(PlagPair { a: i, b: j, score: s, common: inter });
+                res.push(PlagPair { a: i, b: j, score: s });
             }
         }
     }

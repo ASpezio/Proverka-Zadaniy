@@ -2,7 +2,6 @@
 //! зависимостей, поэтому собирается и тестируется отдельно от оболочки Tauri
 //! (см. tools/devserver).
 
-#![allow(dead_code)]
 
 pub mod api;
 pub mod assign;

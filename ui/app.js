@@ -16,6 +16,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // показывают её сами, подробнее — здесь их нет, иначе сообщений два
 const UNDO_LABEL = { remove: "Удалено", clear: "Список очищен", merge_works: "Работы объединены" };
 
+let devSession;
+async function devHeaders() {
+  if (!devSession) {
+    const response = await fetch("/dev-session", { headers: { "X-Proverka-Client": "devserver" } });
+    if (!response.ok) throw new Error("Сеанс стенда недоступен");
+    devSession = (await response.json()).token;
+  }
+  return { "X-Proverka-Session": devSession, "Content-Type": "application/json" };
+}
+
 async function api(method, payload = {}) {
   // часовой пояс компьютера: даты в ведомости и время сдачи из архивов Moodle
   payload = { ...payload, tz: -new Date().getTimezoneOffset() };
@@ -24,13 +34,15 @@ async function api(method, payload = {}) {
     const res = await TAURI.core.invoke("api", { method, payload: JSON.stringify(payload) });
     j = JSON.parse(res);
   } else {
-    const r = await fetch("/api/" + method, { method: "POST", body: JSON.stringify(payload) });
+    const r = await fetch("/api/" + method, { method: "POST", headers: await devHeaders(), body: JSON.stringify(payload) });
     j = await r.json();
     if (!r.ok) throw j.error || "Ошибка";
   }
   if (method === "open_path" && j && j.copy) toast("Открыта расшифрованная копия файла: правки в ней в приложение не попадут, копия удалится при следующем запуске");
   const undoable = UNDO_LABEL[method] || (method === "journal_roster" && !(payload.names || []).length ? "Список группы удалён" : "");
   if (undoable) setTimeout(() => toast(`${undoable}.`, "ok", { label: "Отменить", run: undoLast }), 350);
+  if (j?.works && j.run_seq != null) j = syncRunSnapshot(j);
+  if (j?.state?.works && j.state.run_seq != null) j.state = syncRunSnapshot(j.state);
   return j;
 }
 
@@ -60,7 +72,8 @@ async function devPoll() {
   if (TAURI) return;
   for (;;) {
     try {
-      const r = await fetch("/events");
+      const r = await fetch("/events", { headers: await devHeaders() });
+      if (!r.ok) { devSession = null; throw new Error("Сеанс стенда недоступен"); }
       const list = await r.json();
       for (const ev of list) (devHandlers[ev.event] || []).forEach((cb) => cb(JSON.parse(ev.payload)));
     } catch (e) { await sleep(1500); }
@@ -299,7 +312,8 @@ const S = {
   jMode: (() => { try { return localStorage.getItem("jMode") || "grades"; } catch (e) { return "grades"; } })(),
   view: "tasks",
   state: null,
-  run: { running: false, done: 0, total: 0, started: 0 },
+  run: { id: 0, seq: -1, snapshotSeq: -1, running: false, done: 0, total: 0, started: 0,
+    progress: new Map(), workTokens: new Map(), tokenSeq: -1, terminalId: 0 },
   mcpLog: [],
   detect: null,
   models: {},
@@ -330,6 +344,53 @@ async function refresh() {
   updateRail();
 }
 
+function updateRunState(r) {
+  const run = S.run;
+  if (r.run_id < run.id || r.run_seq <= run.seq) return false;
+  const changed = run.running !== r.running || run.id !== r.run_id;
+  if (r.run_id !== run.id || !r.running) {
+    run.stopping = false;
+    run.pausing = false;
+    run.started = 0;
+  }
+  const controlsChanged = (r.pausing && !run.pausing) || (r.stopping && !run.stopping);
+  if (r.running && r.pausing) run.pausing = true;
+  if (r.running && r.stopping) run.stopping = true;
+  if (r.run_id !== run.id && r.run_seq >= run.tokenSeq) run.tok = { in: 0, out: 0 };
+  Object.assign(run, { id: r.run_id, seq: r.run_seq, running: r.running, done: r.done, total: r.total });
+  if (r.running && !run.started) { run.started = Date.now(); loadPerf(); }
+  if (changed) {
+    applyLock();
+  }
+  if (changed || controlsChanged) renderRunBtn();
+  updateProgress();
+  return true;
+}
+
+function syncRunSnapshot(st) {
+  const run = S.run;
+  const seq = st.run_seq;
+  if (seq < run.snapshotSeq) return { ...st, ...run.snapshot };
+  run.snapshotSeq = seq;
+  updateRunState({ run_id: st.run_id, run_seq: seq, running: st.running, done: st.run_done, total: st.run_total,
+    pausing: st.pausing, stopping: st.stopping });
+  if (seq >= run.tokenSeq) {
+    run.tokenSeq = seq;
+    run.tok = { in: st.run_tokens_in, out: st.run_tokens_out };
+  }
+  for (const w of st.works) {
+    const p = run.progress.get(w.id);
+    if (p?.run_seq > seq) Object.assign(w.outcome, { status: p.status, phase: p.phase, message: p.message });
+    const t = run.workTokens.get(w.id);
+    if (t?.run_seq > seq) Object.assign(w.outcome, { tokens_in: t.work_in, tokens_out: t.work_out });
+  }
+  for (const records of [run.progress, run.workTokens]) {
+    for (const [id, event] of records) if (event.run_seq <= seq) records.delete(id);
+  }
+  run.snapshot = st;
+  return st;
+}
+
 /** Копирование в буфер: если WebView не дал доступ — запасной способ через выделение текста */
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; } catch (_) {}
@@ -348,7 +409,8 @@ async function saveSettings(patch, quiet = true) {
     S.state.settings = st;
     updateRail();
     if (!quiet) toast("Настройки сохранены");
-  } catch (e) { toast(String(e), "err"); }
+    return true;
+  } catch (e) { toast(String(e), "err"); return false; }
 }
 
 // ---------------------------------------------------------------- мелочи интерфейса
@@ -3007,7 +3069,7 @@ function renderDoubleCheck() {
     S.dcLoaded = true;
     S.ctxInfo = S.ctxInfo || {};
     const provs = (settings().providers || []).filter((p) => p.base_url || p.kind === "anthropic");
-    Promise.all(provs.filter((p) => p.kind !== "anthropic" || p.api_key).map(async (p) => {
+    Promise.all(provs.filter((p) => p.kind !== "anthropic" || p.has_api_key).map(async (p) => {
       try { const r = await api("list_models", { provider: p }); S.models[p.id] = r.models; } catch (e) { /* сервер выключен */ }
       if (p.kind === "lmstudio") { try { const i = await api("provider_info", { provider: p }); S.ctxInfo[p.id] = i.models || []; } catch (e) { /* нет */ } }
     })).then(() => {
@@ -3051,7 +3113,7 @@ function editProvider(id) {
       <label class="field"><span>Название</span><input class="input" data-f="name" value="${esc(p.name)}"></label>
       <label class="field"><span>Адрес сервера</span><input class="input" data-f="base_url" value="${esc(p.base_url)}"></label>
     </div>
-    ${local ? "" : `<label class="field" style="margin-top:12px"><span>Ключ API</span><input class="input" type="password" data-f="api_key" value="${esc(p.api_key || "")}" placeholder="sk-…"></label>`}
+    ${local ? "" : `<label class="field" style="margin-top:12px"><span>Ключ API</span><input class="input" type="password" data-f="api_key" autocomplete="new-password" placeholder="${p.has_api_key ? "Ключ сохранён" : "Введите ключ"}"></label>${p.has_api_key ? `<button class="btn ghost sm" id="removeApiKey">Удалить ключ</button>` : ""}`}
     <div class="grid2" style="margin-top:12px;grid-template-columns:1fr auto">
       <label class="field"><span>Модель</span>
         <input class="input" data-f="model" list="modelList" value="${esc(p.model || "")}" placeholder="${local ? "нажмите «Найти модели»" : "например gpt-4o-mini"}">
@@ -3078,13 +3140,27 @@ function editProvider(id) {
     const all = (settings().providers || []).map((x) => {
       if (x.id !== id) return x;
       const n = { ...x };
-      $$("#provEdit [data-f]").forEach((el) => { n[el.dataset.f] = fieldVal(el); });
+      $$("#provEdit [data-f]").forEach((el) => {
+        if (el.dataset.f !== "api_key" || el.value.trim()) n[el.dataset.f] = fieldVal(el);
+      });
       return n;
     });
-    await saveSettings({ providers: all });
+    if (await saveSettings({ providers: all })) {
+      const field = $('#provEdit [data-f="api_key"]');
+      const current = (settings().providers || []).find((x) => x.id === id);
+      if (field) {
+        field.value = "";
+        field.placeholder = current?.has_api_key ? "Ключ сохранён" : "Введите ключ";
+      }
+      if (!!current?.has_api_key !== !!$("#removeApiKey")) editProvider(id);
+    }
     renderProviders();
     renderDoubleCheck();
   };
+  $("#removeApiKey")?.addEventListener("click", async () => {
+    const providers = (settings().providers || []).map((x) => x.id === id ? { ...x, api_key: "" } : x);
+    if (await saveSettings({ providers })) editProvider(id);
+  });
   $$("#provEdit [data-f]").forEach((el) => (el.onchange = upd));
   $$("[data-pickm]").forEach((b) => (b.onclick = async () => { $('[data-f="model"]').value = b.dataset.pickm; await upd(); toast("Модель выбрана: " + b.dataset.pickm); }));
   $("#loadModels").onclick = async () => {
@@ -3440,7 +3516,7 @@ function renderRunBtn() {
       w.innerHTML = `<button class="run-btn stop stopping" id="runBtn" disabled><span class="pen"><span class="spinner"></span></span>Останавливаю…</button>`;
       return;
     }
-    if (S.run.pausing || S.state?.pausing) {
+    if (S.run.pausing || (S.state?.run_id === S.run.id && S.state.pausing)) {
       w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="run-btn stop stopping" disabled><span class="pen"><span class="spinner"></span></span>Пауза: доделываю начатые работы…</button>
         <span class="small muted">Остальные подождут кнопки «Продолжить» — можно и после перезапуска приложения.</span></div>`;
       return;
@@ -3450,16 +3526,27 @@ function renderRunBtn() {
       <button class="btn lock-ok" id="runPick" title="Добавить работы в идущую проверку">Добавить работы…</button></div>`;
     $("#runPick").onclick = () => openPickWorks();
     $("#runPause").onclick = async () => {
+      const run_id = S.run.id;
       S.run.pausing = true;
       renderRunBtn();
-      try { const r = await api("pause_check"); toast(`Пауза: доделываю начатые, ещё ${r.left} подождут «Продолжить»`); }
-      catch (e) { S.run.pausing = false; renderRunBtn(); toast(String(e), "err"); }
+      try {
+        const r = await api("pause_check", { run_id });
+        if (S.run.id === run_id && S.run.running) toast(`Пауза: доделываю начатые, ещё ${r.left} подождут «Продолжить»`);
+      } catch (e) {
+        if (S.run.id === run_id) { S.run.pausing = false; renderRunBtn(); }
+        toast(String(e), "err");
+      }
     };
     $("#runBtn").onclick = async () => {
       if (S.run.stopping) return;
+      const run_id = S.run.id;
       S.run.stopping = true;
       renderRunBtn();
-      try { await api("cancel_check"); } catch (e) { toast(String(e), "err"); }
+      try { await api("cancel_check", { run_id }); }
+      catch (e) {
+        if (S.run.id === run_id) { S.run.stopping = false; renderRunBtn(); }
+        toast(String(e), "err");
+      }
     };
   } else {
     // какую группу и какое задание проверять (тот же выбор — в фильтрах очереди)
@@ -3481,11 +3568,14 @@ function renderRunBtn() {
       w.innerHTML = `<div class="paused-box"><div><b>Проверка на паузе.</b> Осталось работ: ${paused.length}.</div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px"><button class="run-btn" id="runResume"><span class="pen">${ICON.pen}</span>Продолжить проверку</button>
         <button class="btn ghost" id="runDiscard" title="Забыть очередь на паузе — проверить потом как обычно">Не продолжать</button></div></div>`;
-      $("#runResume").onclick = async () => {
-        try { await api("resume_check"); S.run.running = true; S.run.done = 0; S.run.total = paused.length; applyLock(); renderRunBtn(); }
-        catch (e) { toast(String(e), "err"); }
+      $("#runResume").onclick = resumeCheck;
+      $("#runDiscard").onclick = async () => {
+        try {
+          S.state = await api("pause_discard", { run_id: S.run.id });
+          renderRunBtn();
+          if (VIEWS[S.view]) VIEWS[S.view]($("#view"));
+        } catch (e) { toast(String(e), "err"); }
       };
-      $("#runDiscard").onclick = async () => { S.state = await api("pause_discard"); renderRunBtn(); if (VIEWS[S.view]) VIEWS[S.view]($("#view")); };
       return;
     }
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3640,8 +3730,8 @@ async function checkWorks(ids) {
   if (!ids?.length) return;
   if (S.run.running) {
     try {
-      const r = await api("enqueue", { ids });
-      S.run.total = r.total; updateProgress();
+      const r = await api("enqueue", { ids, run_id: S.run.id });
+      updateRunState(r);
       toast(r.added ? `Добавлено в проверку: ${r.added}` : "Эти работы уже в очереди");
       scheduleRefresh();
     } catch (e) { toast(String(e), "err"); }
@@ -3653,8 +3743,8 @@ async function checkWorks(ids) {
 /** Снять работы с идущей проверки (проверяемую — прервать). Прежняя оценка остаётся. */
 async function dequeueWorks(ids) {
   try {
-    const r = await api("dequeue", { ids });
-    S.run.total = r.total; updateProgress();
+    const r = await api("dequeue", { ids, run_id: S.run.id });
+    updateRunState(r);
     toast(r.removed ? `Снято с проверки: ${r.removed}` : "Эти работы не в очереди");
     scheduleRefresh();
   } catch (e) { toast(String(e), "err"); }
@@ -3724,12 +3814,17 @@ async function startCheck(ids, onlyUnchecked = false, fresh = false) {
   try {
     await extractPdfs();
     const r = await api("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh });
-    S.run = { running: true, done: 0, total: r.count, started: Date.now(), tok: { in: 0, out: 0 } };
+    updateRunState(r);
+    if (S.run.id !== r.run_id || !S.run.running) return;
     SND.play("start");
-    S.mcpLog = []; S.speed.list = []; mlBadge();
     if (S.view !== "check") go("check"); else { renderRunBtn(); renderSpeed(); }
     toast(`Проверяю работ: ${r.count}`);
   } catch (e) { toast(String(e), "err"); }
+}
+
+async function resumeCheck() {
+  try { updateRunState(await api("resume_check", { run_id: S.run.id })); }
+  catch (e) { toast(String(e), "err"); }
 }
 
 const PHASE = { queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
@@ -3910,19 +4005,30 @@ function scheduleRefresh() {
 onEvent("settings_changed", async () => { try { await refresh(); } catch (e) { /* не страшно */ } renderSetState(); });
 
 onEvent("tokens", (t) => {
-  S.run.tok = { in: t.run_in, out: t.run_out };
-  const w = works().find((x) => x.id === t.work_id);
-  if (w) { w.outcome.tokens_in = t.work_in; w.outcome.tokens_out = t.work_out; }
+  const run = S.run;
+  if (t.run_id < run.id || t.run_seq <= run.snapshotSeq) return;
+  if (t.run_seq > run.tokenSeq) {
+    run.tokenSeq = t.run_seq;
+    run.tok = { in: t.run_in, out: t.run_out };
+  }
+  if (t.run_seq > (run.workTokens.get(t.work_id)?.run_seq ?? -1)) {
+    run.workTokens.set(t.work_id, t);
+    const w = works().find((x) => x.id === t.work_id);
+    if (w) { w.outcome.tokens_in = t.work_in; w.outcome.tokens_out = t.work_out; }
+  }
   renderTokens();
 });
 onEvent("progress", (p) => {
+  const run = S.run;
+  if (p.run_id < run.id || p.run_seq <= run.snapshotSeq || p.run_seq <= (run.progress.get(p.work_id)?.run_seq ?? -1)) return;
+  run.progress.set(p.work_id, p);
   const w = works().find((x) => x.id === p.work_id);
   if (w) {
     w.outcome.status = p.status;
     w.outcome.phase = p.phase;
     w.outcome.message = p.message;
   }
-  if (p.status === "done") {
+  if (p.status === "done" && !["removed", "stopped", "paused"].includes(p.phase)) {
     const m = /оценка\s+(\d(?:,5)?)/.exec(p.message || "");
     SND.play("checked", m ? +m[1].replace(",", ".") : 0);
   }
@@ -3936,25 +4042,19 @@ onEvent("progress", (p) => {
   }
 });
 onEvent("run_state", (r) => {
-  const was = S.run.running;
-  S.run.running = r.running;
-  if (was !== r.running) applyLock();
-  if (r.total != null) S.run.total = r.total;
-  if (r.done != null) S.run.done = r.done;
-  if (r.running && !S.run.started) { S.run.started = Date.now(); loadPerf(); }
+  updateRunState(r);
+  if (r.run_id !== S.run.id) return;
   updateRail();
-  updateProgress();
-  if (!r.running) {
+  if (!r.running && !S.run.running && r.run_id > S.run.terminalId) {
+    S.run.terminalId = r.run_id;
     if (r.tokens_in != null) S.lastTok = { in: r.tokens_in, out: r.tokens_out };
     renderTokens();
-    S.run.started = 0;
-    S.run.stopping = false;
-    S.run.pausing = false;
     loadPerf();
     if (r.cancelled) toast("Проверка остановлена");
     if (r.paused) {
-      toast(`Проверка на паузе: осталось ${r.left}. Продолжить можно в любой момент — кнопка на шаге «Проверка»`, "ok", { label: "Продолжить", run: async () => { try { await api("resume_check"); } catch (e) { toast(String(e), "err"); } } });
-      api("state").then((st) => { S.state = st; renderRunBtn(); updateRail(); }).catch(() => {});
+      toast(`Проверка на паузе: осталось ${r.left}. Продолжить можно в любой момент — кнопка на шаге «Проверка»`, "ok", {
+        label: "Продолжить", run: () => { if (S.run.id === r.run_id && !S.run.running) resumeCheck(); }
+      });
     }
     renderRunBtn();
     scheduleRefresh();
@@ -3964,8 +4064,9 @@ onEvent("run_state", (r) => {
       toast("Проверка завершена", "ok", { label: "Открыть ведомость", run: () => go("report") });
       // после штампа — окно решений по работам с признаками ИИ
       setTimeout(async () => {
+        if (S.run.id !== r.run_id) return;
         try { S.state = await api("state"); updateRail(); } catch (e) { return; }
-        if (pendingAi().length && !$("#aiModal")) openAiDecide();
+        if (S.run.id === r.run_id && pendingAi().length && !$("#aiModal")) openAiDecide();
       }, 1700);
     }
   }
@@ -4438,7 +4539,7 @@ function importedHtml(x) {
 
 // ---------------------------------------------------------------- Moodle напрямую (веб-службы)
 const mwsConf = () => settings().moodle_ws || {};
-const mwsOn = () => !!mwsConf().token;
+const mwsOn = () => !!mwsConf().has_token;
 async function mwsCourses(fresh) { if (!S.mwsCourses || fresh) S.mwsCourses = (await api("moodle_ws_courses")).courses; return S.mwsCourses; }
 async function mwsCourse(id) { S.mwsC = S.mwsC || {}; if (!S.mwsC[id]) S.mwsC[id] = await api("moodle_ws_course", { course: id }); return S.mwsC[id]; }
 
@@ -4474,7 +4575,7 @@ async function mwsPicker(box, { assign = false, onGroup = null } = {}) {
 function mwsSettingsHtml() {
   const c = mwsConf();
   return `<h3>Moodle напрямую</h3>
-    ${c.token ? `<div class="ev"><span class="w ok"></span><div>Подключено: <b>${esc(c.site || c.url)}</b>${c.user ? ` — ${esc(c.user)}` : ""}<small>${esc(c.url)}</small></div></div>
+    ${c.has_token ? `<div class="ev"><span class="w ok"></span><div>Подключено: <b>${esc(c.site || c.url)}</b>${c.user ? ` — ${esc(c.user)}` : ""}<small>${esc(c.url)}</small></div></div>
       <div class="section-actions"><button class="btn sm" id="mwsCheck">Проверить</button><button class="btn sm ghost danger" id="mwsOff">Отключить</button></div>`
     : `<p class="small muted" style="margin:0">Ответы студентов скачиваются без архива, оценки и отзывы загружаются в журнал и отправляются обратно в задания одной кнопкой. Нужны включённые на сайте веб-службы — у большинства Moodle они уже работают для мобильного приложения.</p>
       <label class="field"><span>Адрес сайта Moodle</span><input class="input" id="mwsUrl" value="${esc(c.url || "")}" placeholder="https://moodle.college.ru"></label>
@@ -8311,6 +8412,12 @@ async function withProgress(title, fn, openPath) {
     const path = (r && r.path) || openPath;
     $("#pgBody", m).innerHTML = `<div class="pg-done"><span class="w">✓</span><span>Готово за ${secs} с</span></div>${path ? `<p class="small muted" style="word-break:break-all;margin:8px 0 0">${esc(path)}</p>` : ""}${r && r.note ? `<p class="small" style="margin:8px 0 0">${esc(r.note)}</p>` : ""}`;
     $("#pgFoot", m).innerHTML = `${path ? `<button class="btn ghost" id="pgDir">Показать в папке</button><button class="btn" id="pgOpen">Открыть</button>` : ""}<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
+    if (r?.packageCode) {
+      $("#pgBody", m).insertAdjacentHTML("beforeend", `<p>Сохраните код пакета отдельно от файла. Он понадобится при импорте.</p>
+        <div class="wt-text" style="font-family:var(--mono,monospace)">${esc(r.packageCode)}</div>`);
+      $("#pgFoot", m).insertAdjacentHTML("afterbegin", '<button class="btn" id="pgCopyCode">Копировать код</button>');
+      $("#pgCopyCode", m).onclick = () => copyText(r.packageCode);
+    }
     $("#pgOk", m).onclick = close;
     $("#pgOpen", m)?.addEventListener("click", () => { api("open_path", { path }).catch((e) => toast(String(e), "err")); close(); });
     $("#pgDir", m)?.addEventListener("click", () => { api("open_path", { path, select: true }).catch((e) => toast(String(e), "err")); close(); });
@@ -8886,7 +8993,7 @@ async function openExport() {
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(680px,100%)">
     <div class="modal-head"><h2>Экспорт</h2></div>
     <div class="modal-body" style="display:grid;gap:8px;max-height:70vh;overflow:auto">
-      <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Работы, журнал и результаты — персональные данные: файл шифруется ключом этих данных, на другом компьютере его откроет файл ключа или код восстановления (Настройки → Приватность и шифрование).</p>
+      <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Если включено шифрование данных или выбрана выгрузка ключей API, вы получите отдельный код для этого пакета. Сохраните его отдельно от файла.</p>
       ${part("session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ, решения «ИИ?» и «нужен взгляд» — чтобы продолжить проверку на другом устройстве", true)}
       <div class="exp-items" data-for="session">${combos.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllW" checked><span><b>все работы</b> (${ws.length})</span></label></div>
         ${combos.map((c, i) => `<label class="idea"><input type="checkbox" class="cbx" data-combo="${i}" checked><span>${esc(c.g)} — ${esc(setShort(c.k))}: работ ${c.paths.length}${c.done < c.paths.length ? `, не проверено ${c.paths.length - c.done}` : ""}</span></label>`).join("")}` : `<span class="small muted">Работ нет</span>`}</div>
@@ -8937,7 +9044,7 @@ async function openExport() {
     await withProgress("Выгрузка данных", async (step) => {
       step("Готовлю выгрузку…", null);
       const r = await api("export_all", { path, parts });
-      return { path: r.path, note: `Размер: ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${r.code ? ". Зашифровано ключом этих данных — на другом компьютере понадобится файл ключа или код восстановления." : ""}` };
+      return { path: r.path, note: `Размер ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ`, packageCode: r.package_code };
     }, path);
   } catch (e) { toast(String(e), "err"); }
 }
@@ -8945,9 +9052,9 @@ async function openExport() {
 /** Файл переноса зашифрован другим ключом: файл ключа того компьютера или код. */
 function askPackKey(msg) {
   return new Promise((resolve) => {
-    const md = simpleModal("Файл переноса зашифрован", `<p style="margin-top:0">${esc(String(msg).replace(/^PACK_CODE:?\s*/, "") || "Файл зашифрован ключом другого компьютера.")}</p>
+    const md = simpleModal("Файл переноса зашифрован", `<p style="margin-top:0">${esc(String(msg).replace(/^PACK_CODE:?\s*/, "") || "Введите код пакета. Для прежних пакетов и автокопий подойдёт ключ исходного хранилища.")}</p>
       <div class="section-actions"><button class="btn primary" id="pkFile">Выбрать файл ключа…</button></div>
-      <label class="field" style="margin-top:12px"><span>…или код восстановления того компьютера</span><input class="input" id="pkCode" placeholder="XXXX-XXXX-XXXX-…" autocomplete="off" spellcheck="false"></label>`,
+      <label class="field" style="margin-top:12px"><span>Код пакета или код восстановления для автокопии</span><input class="input" id="pkCode" placeholder="XXXX-XXXX-XXXX-…" autocomplete="off" spellcheck="false"></label>`,
       { width: 540, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn" id="pkGo">Открыть кодом</button>` });
     let done = false;
     const fin = (v) => { done = true; md.close(); resolve(v); };
@@ -9424,7 +9531,7 @@ async function showNewRecovery(pw, removed) {
   try { c = (await api("vault_code", { password: pw })).code; } catch (e) { return; }
   const md = simpleModal("Новый код восстановления", `<p style="margin-top:0">Ключ шифрования сменён — <b>старый код и старые файлы ключа больше не подходят</b>. Запишите новый код и храните отдельно от компьютера: им открываются данные, если забыли пароль.</p>
     <div class="wt-text" style="font-family:var(--mono,monospace);font-size:16px;letter-spacing:.04em;text-align:center">${esc(c)}</div>
-    ${removed ? `<p class="small">Файл ключа в «Документах» заменён новым, <b>защищённым паролем</b>: ${esc(removed)}. Скопируйте его на флешку — кнопка ниже сохранит ещё одну копию куда скажете.</p>` : `<p class="small"><b>Сохраните новый файл ключа</b> (кнопка ниже) — на флешку или в надёжное место. Он защищён паролем: без пароля данные не открывает.</p>`}
+    ${removed ? `<p class="small">Новый файл ключа <b>защищён паролем</b> и сохранён здесь: ${esc(removed)}. Скопируйте его на флешку — кнопка ниже сохранит ещё одну копию куда скажете.</p>` : `<p class="small"><b>Сохраните новый файл ключа</b> (кнопка ниже) — на флешку или в надёжное место. Он защищён паролем: без пароля данные не открывает.</p>`}
     <p class="small muted">Старые файлы ключа и старый код больше не подходят — их можно удалить.</p>`,
     { width: 580, foot: `<button class="btn" id="nrCopy">Копировать</button><button class="btn" id="nrSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Записал(а)</button>` });
   $("#nrCopy", md.el).onclick = () => copyText(c);
@@ -9841,6 +9948,10 @@ function dvOrig(root) {
   return m;
 }
 
+// Значения из документов допускаются в CSS только в ожидаемом формате.
+const dvColor = (value) => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : "";
+const dvAlign = (value) => ["left", "right", "center", "justify"].includes(value) ? value : "";
+
 function dvText(t) {
   return esc(t).replace(/\n/g, "<br>");
 }
@@ -9964,19 +10075,19 @@ function dvShapesHtml(sh, scale = 1) {
     const w = Math.max(0, it.w), h = Math.max(0, it.h);
     const tf = [it.rot ? `rotate(${it.rot}deg)` : "", it.fh ? "scaleX(-1)" : "", it.fv ? "scaleY(-1)" : ""].filter(Boolean).join(" ");
     const box = `left:${it.x}px;top:${it.y}px;width:${w}px;height:${h}px${tf ? `;transform:${tf}` : ""}`;
-    if (it.k === "img") return `<img class="dv-sh" style="${box}" src="${it.src}" alt="">`;
+    if (it.k === "img") return `<img class="dv-sh" style="${box}" src="${esc(it.src)}" alt="">`;
     const sw = it.stroke ? Math.max(0.5, it.sw || 1) : 0;
     const dash = it.dash ? ` stroke-dasharray="${/dot/i.test(it.dash) ? `${sw} ${sw * 2}` : `${sw * 4} ${sw * 3}`}"` : "";
     let geo, defs = "";
     if (it.k === "line") {
       const id = `dvm${++DV_SH_ID}`;
-      if (it.he) defs += `<marker id="${id}s" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 Z" fill="${it.stroke || "#000"}"/></marker>`;
-      if (it.te) defs += `<marker id="${id}e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="${it.stroke || "#000"}"/></marker>`;
+      if (it.he) defs += `<marker id="${id}s" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 Z" fill="${dvColor(it.stroke) || "#000"}"/></marker>`;
+      if (it.te) defs += `<marker id="${id}e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="${dvColor(it.stroke) || "#000"}"/></marker>`;
       geo = `<line x1="0" y1="0" x2="${w}" y2="${h}"${it.he ? ` marker-start="url(#${id}s)"` : ""}${it.te ? ` marker-end="url(#${id}e)"` : ""}/>`;
     } else geo = dvGeom(it.k, w, h);
-    const svg = it.fill || it.stroke ? `<svg class="dv-sh-g" width="${Math.max(w, 1)}" height="${Math.max(h, 1)}" overflow="visible">${defs ? `<defs>${defs}</defs>` : ""}<g fill="${it.k === "line" ? "none" : it.fill || "none"}" stroke="${it.stroke || "none"}" stroke-width="${sw}"${dash}>${geo}</g></svg>` : "";
+    const svg = it.fill || it.stroke ? `<svg class="dv-sh-g" width="${Math.max(w, 1)}" height="${Math.max(h, 1)}" overflow="visible">${defs ? `<defs>${defs}</defs>` : ""}<g fill="${it.k === "line" ? "none" : dvColor(it.fill) || "none"}" stroke="${dvColor(it.stroke) || "none"}" stroke-width="${sw}"${dash}>${geo}</g></svg>` : "";
     const pad = it.pad || [5, 10, 5, 10];
-    const txt = it.txt?.length ? `<span class="dv-sh-t" style="padding:${pad.map((v) => `${v}px`).join(" ")};justify-content:${it.va === "ctr" ? "center" : it.va === "b" ? "flex-end" : "flex-start"};color:${it.tc || "#000"}">${it.txt.map((l) => `<span class="dv-sh-l" style="text-align:${l.jc === "center" ? "center" : l.jc === "right" || l.jc === "end" ? "right" : l.jc === "both" ? "justify" : "left"}${l.sz ? `;font-size:${(l.sz * 1.333 * scale).toFixed(1)}px` : ""}${l.color ? `;color:${l.color}` : ""}${l.b ? ";font-weight:700" : ""}${l.i ? ";font-style:italic" : ""}${l.u ? ";text-decoration:underline" : ""}">${esc(l.t) || "&nbsp;"}</span>`).join("")}</span>` : "";
+    const txt = it.txt?.length ? `<span class="dv-sh-t" style="padding:${pad.map((v) => `${v}px`).join(" ")};justify-content:${it.va === "ctr" ? "center" : it.va === "b" ? "flex-end" : "flex-start"};color:${dvColor(it.tc) || "#000"}">${it.txt.map((l) => `<span class="dv-sh-l" style="text-align:${l.jc === "center" ? "center" : l.jc === "right" || l.jc === "end" ? "right" : l.jc === "both" ? "justify" : "left"}${l.sz ? `;font-size:${(l.sz * 1.333 * scale).toFixed(1)}px` : ""}${l.color ? `;color:${dvColor(l.color)}` : ""}${l.b ? ";font-weight:700" : ""}${l.i ? ";font-style:italic" : ""}${l.u ? ";text-decoration:underline" : ""}">${esc(l.t) || "&nbsp;"}</span>`).join("")}</span>` : "";
     return `<span class="dv-sh" style="${box}">${svg}${txt}</span>`;
   }).join("");
   return `<span class="dv-shp" style="width:${W}px;height:${H}px">${items}</span>`;
@@ -10015,6 +10126,32 @@ function dvPlaceFloats(page, M) {
   }
 }
 
+function dvDrawWord(body, st, markDirty) {
+  const M = st.M, w = M.page.w;
+  if (st.wordPage?.model !== M || st.wordPage.paper.parentNode !== body) {
+    body.innerHTML = `<div class="dv-paper"><div class="dv-page" style="width:${w}px;min-height:${Math.round(w * 1.414)}px;padding:56px ${M.page.mr}px 72px ${M.page.ml}px;${M.page.sz ? `font-size:${(M.page.sz * 1.333).toFixed(1)}px` : ""}">${dvBlocks(M.blocks) || `<p class="muted">Документ пустой.</p>`}</div></div>`;
+    const page = $(".dv-page", body), paper = $(".dv-paper", body);
+    if (M.page.font) page.style.fontFamily = `${JSON.stringify(M.page.font)}, 'Times New Roman', serif`;
+    st.orig = dvOrig(page);
+    const layout = () => {
+      if (paper.parentNode !== body) return;
+      page.style.paddingBottom = "72px";
+      dvPlaceFloats(page, M);
+      paper.style.height = `${page.offsetHeight * st.zoom}px`;
+    };
+    st.wordPage = { model: M, page, paper, layout };
+    $$("img", page).forEach((im) => { if (!im.complete) im.addEventListener("load", layout, { once: true }); });
+    document.fonts?.ready?.then(layout);
+    page.addEventListener("input", () => { markDirty(); layout(); });
+  }
+  const { page, paper, layout } = st.wordPage;
+  paper.style.width = `${w * st.zoom}px`;
+  page.style.transform = `scale(${st.zoom})`;
+  page.contentEditable = String(st.edit && !st.saving);
+  page.spellcheck = st.edit;
+  requestAnimationFrame(layout);
+}
+
 function dvRunHtml(r, pi, scale = 1) {
   if (r.shapes) {
     const inner = dvShapesHtml(r.shapes, scale);
@@ -10024,7 +10161,7 @@ function dvRunHtml(r, pi, scale = 1) {
   if (r.smart) return dvSmartHtml(r.smart);
   if (r.img) {
     const w = Math.min(r.img.w || 200, 2000), h = r.img.h || "";
-    return r.img.src ? `<img src="${r.img.src}" alt="" style="width:${w}px;${h ? `height:${h}px;` : ""}max-width:100%;height:auto">` : `<span class="dv-noimg" contenteditable="false">рисунок ${esc(r.img.name || "")}</span>`;
+    return r.img.src ? `<img src="${esc(r.img.src)}" alt="" style="width:${w}px;${h ? `height:${h}px;` : ""}max-width:100%;height:auto">` : `<span class="dv-noimg" contenteditable="false">рисунок ${esc(r.img.name || "")}</span>`;
   }
   let s = dvText(r.t || "");
   if (r.s) s = `<s>${s}</s>`;
@@ -10032,9 +10169,9 @@ function dvRunHtml(r, pi, scale = 1) {
   if (r.i) s = `<i>${s}</i>`;
   if (r.b) s = `<b>${s}</b>`;
   const css = [];
-  if (r.color && !r.hidden) css.push(`color:${r.color}`);
+  if (r.color && !r.hidden) css.push(`color:${dvColor(r.color)}`);
   if (r.sz && !r.hidden) css.push(`font-size:${(r.sz * 1.333 * scale).toFixed(1)}px`);
-  if (r.bg) css.push(`background:${r.bg}`);
+  if (r.bg) css.push(`background:${dvColor(r.bg)}`);
   if (r.hl && r.hl !== "none") css.push(`background:${({ yellow: "#fff59d", green: "#c8f7c5", cyan: "#b2ebf2", magenta: "#f8bbd0", blue: "#bbdefb", red: "#ffcdd2", lightGray: "#e0e0e0", darkGray: "#9e9e9e" })[r.hl] || "#fff59d"}`);
   const cls = [r.hidden ? "dv-hid" : "", r.math ? "dv-math" : "", r.box ? "dv-box" : "", r.va === "superscript" ? "dv-sup" : r.va === "subscript" ? "dv-sub" : ""].filter(Boolean).join(" ");
   return `<span data-rp="${pi}:${r.r ?? -1}"${cls ? ` class="${cls}"` : ""}${css.length ? ` style="${css.join(";")}"` : ""}${r.hidden ? ` title="Скрытый текст (белый, крошечный или «скрытый»): студент его не видит"` : ""}>${s}</span>`;
@@ -10042,7 +10179,7 @@ function dvRunHtml(r, pi, scale = 1) {
 
 function dvParaHtml(b, tag = "p", scale = 1) {
   const css = [];
-  if (b.align) css.push(`text-align:${b.align}`);
+  if (b.align) css.push(`text-align:${dvAlign(b.align)}`);
   if (b.ind) css.push(`margin-left:${b.ind}px`);
   if (b.first) css.push(`text-indent:${b.first}px`);
   const runs = (b.runs || []).map((r) => dvRunHtml(r, b.pi, scale)).join("");
@@ -10096,7 +10233,7 @@ function placeDrawings(sh, body, sheets = []) {
     const el = document.createElement("div");
     el.className = `dv-dobj dv-d-${d.kind}`;
     el.style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px`;
-    el.innerHTML = d.kind === "img" ? (d.src ? `<img src="${d.src}" alt="${esc(d.name || "")}">` : `<span class="dv-noimg">рисунок ${esc(d.name || "")}</span>`)
+    el.innerHTML = d.kind === "img" ? (d.src ? `<img src="${esc(d.src)}" alt="${esc(d.name || "")}">` : `<span class="dv-noimg">рисунок ${esc(d.name || "")}</span>`)
       : d.kind === "chart" ? dvChartSvg(dvChartFill(d.chart, sheets, sh), w, h) : `<div class="dv-dtext">${esc(d.text || "")}</div>`;
     el.title = d.kind === "img" ? `Рисунок ${d.name || ""}` : d.kind === "chart" ? `Диаграмма${d.chart?.title ? ` «${d.chart.title}»` : ""}` : "Надпись";
     layer.appendChild(el);
@@ -10130,14 +10267,14 @@ function dvTable(t) {
   const width = t.pct ? `${t.pct}%` : `${Math.round(t.w || total) || 0}px`;
   const css = [`width:${width === "0px" ? "100%" : width}`, "max-width:100%"];
   if (t.ind > 0) css.push(`margin-left:${t.ind}px`, `max-width:calc(100% - ${t.ind}px)`);
-  return `<table class="dv-tbl" style="${css.join(";")}">${cols ? `<colgroup>${cols}</colgroup>` : ""}<tbody>${rows.map((r) => `<tr>${r.filter((c) => !c.skip).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.bg ? ` style="background:${c.bg}"` : ""}>${dvBlocks(c.blocks || []) || "<p class=\"dv-p\" data-pi=\"-1\"><br></p>"}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  return `<table class="dv-tbl" style="${css.join(";")}">${cols ? `<colgroup>${cols}</colgroup>` : ""}<tbody>${rows.map((r) => `<tr>${r.filter((c) => !c.skip).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.bg ? ` style="background:${dvColor(c.bg)}"` : ""}>${dvBlocks(c.blocks || []) || "<p class=\"dv-p\" data-pi=\"-1\"><br></p>"}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 }
 
 function dvPptParas(paras, scale) {
   return (paras || []).map((p) => {
     const sz = p.sz || 18;
     const css = [`font-size:${(sz * scale).toFixed(1)}px`];
-    if (p.align) css.push(`text-align:${p.align}`);
+    if (p.align) css.push(`text-align:${dvAlign(p.align)}`);
     if (p.lvl) css.push(`margin-left:${(p.lvl * 24 * scale).toFixed(0)}px`);
     const runs = (p.runs || []).map((r) => dvRunHtml({ ...r, sz: r.sz ? r.sz * 0.75 : null }, p.pi, scale)).join("");
     const li = p.list ? `<span class="dv-li" contenteditable="false">${esc(p.list)}</span>` : "";
@@ -10149,21 +10286,21 @@ function dvSlide(s, M, width) {
   const scale = width / (M.wpt || 960);
   const shapes = s.shapes.map((sh) => {
     const box = `left:${sh.x}%;top:${sh.y}%;width:${sh.w}%;height:${sh.h}%`;
-    if (sh.t === "pic") return sh.src ? `<img class="dv-shape" src="${sh.src}" style="${box};object-fit:fill" alt="">` : `<div class="dv-shape dv-obj" style="${box}">рисунок</div>`;
+    if (sh.t === "pic") return sh.src ? `<img class="dv-shape" src="${esc(sh.src)}" style="${box};object-fit:fill" alt="">` : `<div class="dv-shape dv-obj" style="${box}">рисунок</div>`;
     if (sh.t === "obj") return `<div class="dv-shape dv-obj" style="${box}">объект (диаграмма, SmartArt)</div>`;
     if (sh.t === "tbl") {
       const tw = (sh.cols || []).reduce((a, b) => a + b, 0) || 1;
-      return `<div class="dv-shape" style="${box}"><table class="dv-tbl dv-ptbl"><colgroup>${(sh.cols || []).map((w) => `<col style="width:${(w / tw * 100).toFixed(2)}%">`).join("")}</colgroup><tbody>${sh.rows.map((r) => `<tr>${r.filter((c) => !c.merged).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rspan > 1 ? ` rowspan="${c.rspan}"` : ""}${c.fill ? ` style="background:${c.fill}"` : ""}><div class="dv-txt">${dvPptParas(c.paras, scale)}</div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+      return `<div class="dv-shape" style="${box}"><table class="dv-tbl dv-ptbl"><colgroup>${(sh.cols || []).map((w) => `<col style="width:${(w / tw * 100).toFixed(2)}%">`).join("")}</colgroup><tbody>${sh.rows.map((r) => `<tr>${r.filter((c) => !c.merged).map((c) => `<td${c.span > 1 ? ` colspan="${c.span}"` : ""}${c.rspan > 1 ? ` rowspan="${c.rspan}"` : ""}${c.fill ? ` style="background:${dvColor(c.fill)}"` : ""}><div class="dv-txt">${dvPptParas(c.paras, scale)}</div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
     }
     const css = [box];
-    if (sh.fill) css.push(`background:${sh.fill}`);
-    if (sh.line) css.push(`border:${Math.max(1, scale * 1.5).toFixed(1)}px solid ${sh.line}`);
+    if (sh.fill) css.push(`background:${dvColor(sh.fill)}`);
+    if (sh.line) css.push(`border:${Math.max(1, scale * 1.5).toFixed(1)}px solid ${dvColor(sh.line)}`);
     if (sh.geom === "ellipse") css.push("border-radius:50%");
     else if (sh.geom === "roundRect") css.push("border-radius:10%");
     const just = sh.anchor === "ctr" ? "center" : sh.anchor === "b" ? "flex-end" : "flex-start";
-    return `<div class="dv-shape${sh.ph ? ` dv-ph-${sh.ph}` : ""}" style="${css.join(";")};justify-content:${just}">${sh.paras ? `<div class="dv-txt">${dvPptParas(sh.paras, scale)}</div>` : ""}</div>`;
+    return `<div class="dv-shape${["title", "ctrTitle"].includes(sh.ph) ? ` dv-ph-${sh.ph}` : ""}" style="${css.join(";")};justify-content:${just}">${sh.paras ? `<div class="dv-txt">${dvPptParas(sh.paras, scale)}</div>` : ""}</div>`;
   }).join("");
-  return `<div class="dv-slide" style="width:${width}px;height:${(width * M.ratio).toFixed(0)}px;${s.bg ? `background:${s.bg}` : ""}">${shapes}</div>`;
+  return `<div class="dv-slide" style="width:${width}px;height:${(width * M.ratio).toFixed(0)}px;${s.bg ? `background:${dvColor(s.bg)}` : ""}">${shapes}</div>`;
 }
 
 async function openDocView(path, { title = "" } = {}) {
@@ -10187,8 +10324,10 @@ async function openDocView(path, { title = "" } = {}) {
   };
   document.addEventListener("keydown", key, true);
   const close = async () => {
+    if (st.saving) return;
     if (st.dirty && !(await askConfirm("Изменения не сохранены. Закрыть без сохранения?", { ok: "Закрыть", cancel: "Вернуться" }))) return;
     document.removeEventListener("keydown", key, true);
+    window.removeEventListener("resize", resize);
     m.classList.remove("on"); setTimeout(() => m.remove(), 250);
   };
   $("#dvClose", m).onclick = close;
@@ -10207,7 +10346,7 @@ async function openDocView(path, { title = "" } = {}) {
 
   const drawTools = () => {
     const M = st.M; if (!M) return;
-    const fmt = st.edit && (M.kind === "docx" || M.kind === "pptx");
+    const fmt = st.edit && !st.saving && (M.kind === "docx" || M.kind === "pptx");
     tools.innerHTML = `${M.editable ? `<button class="btn sm ${st.edit ? "primary" : ""}" id="dvEdit" title="Править текст прямо здесь">${st.edit ? "Правка включена" : "Править"}</button>` : M.kind === "docx" || M.kind === "xlsx" || M.kind === "pptx" ? `<span class="small muted">файл только для чтения</span>` : ""}
       ${fmt ? `<span class="dv-fmt"><button class="btn sm ghost" data-cmd="bold" title="Жирный (Ctrl+B)"><b>Ж</b></button><button class="btn sm ghost" data-cmd="italic" title="Курсив (Ctrl+I)"><i>К</i></button><button class="btn sm ghost" data-cmd="underline" title="Подчёркнутый (Ctrl+U)"><u>Ч</u></button><button class="btn sm ghost" data-cmd="strikeThrough" title="Зачёркнутый"><s>З</s></button><button class="btn sm ghost" data-cmd="undo" title="Отменить (Ctrl+Z)">↶</button><button class="btn sm ghost" data-cmd="redo" title="Повторить (Ctrl+Y)">↷</button></span>` : ""}
       ${st.edit && M.kind === "pdf" ? `<span class="dv-fmt">${[["sel", "↖", "Выбрать, двигать (Delete — удалить)"], ["pen", "✎", "Ручка"], ["text", "T", "Надпись: щёлкните по месту на странице"], ["hl", "▮", "Маркер — выделить фрагмент"], ["wo", "▭", "Замазка — закрыть текст белым"]].map(([k, ic, t]) => `<button class="btn sm ${st.pdf.tool === k ? "primary" : "ghost"}" data-ptool="${k}" title="${t}">${ic}</button>`).join("")}</span>
@@ -10218,6 +10357,7 @@ async function openDocView(path, { title = "" } = {}) {
       ${M.kind !== "xlsx" && M.kind !== "csv" ? `<span class="dv-zoom"><button class="btn sm ghost" id="dvZm" title="Мельче">−</button><span class="small">${Math.round(st.zoom * 100)}%</span><button class="btn sm ghost" id="dvZp" title="Крупнее">+</button></span>` : ""}
       ${M.editable ? `<button class="btn sm primary" id="dvSave" ${st.dirty ? "" : "disabled"}>Сохранить</button><button class="btn sm ghost" id="dvSaveAs" ${st.dirty ? "" : "disabled"} title="Сохранить исправленную копию, исходный файл не трогать">Сохранить как…</button>` : ""}`;
     $("#dvEdit", tools)?.addEventListener("click", () => {
+      if (st.saving) return;
       st.edit = !st.edit;
       if (st.M.kind === "pdf" && st.pdf.doc) { drawTools(); body.classList.toggle("dv-editing", st.edit); drawPdf(); return; }
       if (st.edit && (st.M.kind === "code" || st.M.kind === "html")) st.codeTab = "code";
@@ -10250,19 +10390,8 @@ async function openDocView(path, { title = "" } = {}) {
     drawTools();
     body.classList.toggle("dv-showhid", st.hid);
     body.classList.toggle("dv-editing", st.edit);
-    if (M.kind === "docx") {
-      const w = M.page.w;
-      body.innerHTML = `<div class="dv-paper" style="width:${w * st.zoom}px"><div class="dv-page" style="width:${w}px;min-height:${Math.round(w * 1.414)}px;padding:56px ${M.page.mr}px 72px ${M.page.ml}px;transform:scale(${st.zoom});${M.page.font ? `font-family:'${esc(M.page.font)}','Times New Roman',serif;` : ""}${M.page.sz ? `font-size:${(M.page.sz * 1.333).toFixed(1)}px` : ""}" ${st.edit ? `contenteditable="true" spellcheck="true"` : ""}>${dvBlocks(M.blocks) || `<p class="muted">Документ пустой.</p>`}</div></div>`;
-      const page = $(".dv-page", body);
-      const place = () => dvPlaceFloats(page, M);
-      requestAnimationFrame(place);
-      $$("img", page).forEach((im) => im.complete || im.addEventListener("load", place, { once: true }));
-      document.fonts?.ready?.then(place);
-      // высота обёртки под масштаб
-      requestAnimationFrame(() => { $(".dv-paper", body).style.height = `${page.offsetHeight * st.zoom}px`; });
-      st.orig = dvOrig(page);
-      page.addEventListener("input", () => { markDirty(); $(".dv-paper", body).style.height = `${page.offsetHeight * st.zoom}px`; });
-    } else if (M.kind === "pptx") drawSlides();
+    if (M.kind === "docx") dvDrawWord(body, st, markDirty);
+    else if (M.kind === "pptx") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
     else if (M.kind === "code" || M.kind === "html") drawCode();
     else if (M.kind === "pdf") drawPdf();
@@ -10361,14 +10490,8 @@ async function openDocView(path, { title = "" } = {}) {
     const sh = M.sheets[st.sheet];
     if (!sh) { body.innerHTML = `<p class="muted">В книге нет листов.</p>`; return; }
     const ch = (st.cells[st.sheet] ||= {});
-    const covered = new Set(), spans = {};
-    for (const ref of sh.merges) {
-      const [a, b] = ref.split(":"); if (!b) continue;
-      const pa = xlPos(a), pb = xlPos(b);
-      spans[a] = { cs: pb.c - pa.c + 1, rs: pb.r - pa.r + 1 };
-      for (let r = pa.r; r <= pb.r; r++) for (let c = pa.c; c <= pb.c; c++) if (r !== pa.r || c !== pa.c) covered.add(xlRef(c, r));
-    }
     const limit = st.rowsShown || Math.min(sh.rows, 400);
+    const { covered, spans } = xlPreviewMerges(sh.merges, sh.cols, limit, sh.heights);
     const head = `<tr><th class="dv-corner"></th>${sh.widths.map((w, c) => `<th style="width:${w}px;min-width:${w}px;max-width:${w}px">${xlCol(c)}</th>`).join("")}</tr>`;
     let rows = "";
     for (let r = 1; r <= limit; r++) {
@@ -10377,7 +10500,7 @@ async function openDocView(path, { title = "" } = {}) {
       rows += `<tr${hh ? ` style="height:${hh}px"` : ""}><th data-xr="${r}">${r}</th>`;
       for (let c = 0; c < sh.cols; c++) {
         const ref = xlRef(c, r);
-        if (covered.has(ref)) continue;
+        if (covered[(r - 1) * sh.cols + c] === 2) continue;
         const cell = sh.cells[ref];
         const sp = spans[ref];
         const style = cell?.s != null ? M.styles[cell.s] || {} : {};
@@ -10388,9 +10511,9 @@ async function openDocView(path, { title = "" } = {}) {
         const css = [];
         if (style.b) css.push("font-weight:700");
         if (style.i) css.push("font-style:italic");
-        if (style.color) css.push(`color:${style.color}`);
-        if (style.bg) css.push(`background:${style.bg}`);
-        const al = style.align && style.align !== "general" ? (style.align === "centerContinuous" ? "center" : style.align) : num ? "right" : "";
+        if (dvColor(style.color)) css.push(`color:${dvColor(style.color)}`);
+        if (dvColor(style.bg)) css.push(`background:${dvColor(style.bg)}`);
+        const al = (style.align === "centerContinuous" ? "center" : dvAlign(style.align)) || (num ? "right" : "");
         if (al) css.push(`text-align:${al}`);
         if (style.wrap) css.push("white-space:pre-wrap");
         rows += `<td data-ref="${ref}"${sp ? ` colspan="${sp.cs}" rowspan="${sp.rs}"` : ""} class="${changed ? "dv-chg" : ""}${cell?.f ? " dv-fx" : ""}"${css.length ? ` style="${css.join(";")}"` : ""}>${esc(v || "")}</td>`;
@@ -10686,7 +10809,7 @@ async function openDocView(path, { title = "" } = {}) {
     return btoa(bin);
   };
 
-  const save = async (as = false) => {
+  const writeEdits = async (as) => {
     const M = st.M;
     let edits = [];
     if (M.kind === "docx") edits = dvParaEdits($(".dv-page", body), st.orig);
@@ -10717,11 +10840,27 @@ async function openDocView(path, { title = "" } = {}) {
         toast(r.refreshed ? "Сохранено. Текст работы в приложении обновлён — при необходимости проверьте её заново." : "Сохранено", "ok", r.backup ? { label: "Отменить", run: async () => { await api("doc_restore", { path, backup: r.backup }); toast("Файл возвращён как был"); if (m.isConnected) load(); } } : null);
         if (r.refreshed) { S.state = await api("state"); updateRail(); }
       }
-      if (!out) { st.pedits = {}; st.pdf = { ...st.pdf, anns: {}, rot: {}, del: new Set(), vps: [], doc: null, sel: null }; await load(); } else { st.dirty = false; drawTools(); }
+      if (!out) { st.pedits = {}; st.pdf = { ...st.pdf, anns: {}, rot: {}, del: new Set(), vps: [], doc: null, sel: null }; await load(); }
+      else if (M.kind !== "docx") { st.dirty = false; drawTools(); }
     } catch (e) { toast(String(e), "err"); }
   };
 
-  window.addEventListener("resize", () => { if (m.isConnected && st.M?.kind === "pptx") { if (st.edit) collectSlide(); drawSlides(); } });
+  const save = async (as = false) => {
+    if (st.saving || !st.M) return;
+    if (st.M.kind !== "docx") return writeEdits(as);
+    st.saving = true;
+    dvDrawWord(body, st, markDirty);
+    drawTools();
+    try { await writeEdits(as); }
+    finally {
+      st.saving = false;
+      if (st.wordPage.paper.parentNode === body) dvDrawWord(body, st, markDirty);
+      drawTools();
+    }
+  };
+
+  const resize = () => { if (m.isConnected && st.M?.kind === "pptx") { if (st.edit) collectSlide(); drawSlides(); } };
+  window.addEventListener("resize", resize);
   load();
 }
 
@@ -10758,6 +10897,37 @@ function xlPos(ref) {
   const m = /^([A-Z]+)(\d+)$/i.exec(ref) || [null, "A", "1"];
   let c = 0; for (const ch of m[1].toUpperCase()) c = c * 26 + ch.charCodeAt(0) - 64;
   return { c: c - 1, r: +m[2] };
+}
+
+function xlPreviewMerges(merges, cols, rows, heights) {
+  const covered = new Uint8Array(cols * rows), spans = {};
+  const visible = [0];
+  for (let r = 1; r <= rows; r++) visible[r] = visible[r - 1] + (heights[r] === 0 ? 0 : 1);
+  let budget = covered.length * 2;
+  for (const ref of merges) {
+    const pair = /^([a-z]{1,3}[1-9]\d{0,6}):([a-z]{1,3}[1-9]\d{0,6})$/i.exec(ref);
+    if (!pair) continue;
+    const first = xlPos(pair[1]), last = xlPos(pair[2]);
+    const right = Math.min(last.c, cols - 1), bottom = Math.min(last.r, rows);
+    if (right < first.c || bottom < first.r || heights[first.r] === 0) continue;
+    const cs = right - first.c + 1, rs = visible[bottom] - visible[first.r - 1];
+    if (cs === 1 && rs === 1) continue;
+    budget -= cs * (bottom - first.r + 1);
+    if (budget < 0) break;
+    let overlaps = false;
+    for (let r = first.r; r <= bottom && !overlaps; r++) {
+      const start = (r - 1) * cols + first.c;
+      overlaps = covered.subarray(start, start + cs).some((cell) => cell !== 0);
+    }
+    if (overlaps) continue;
+    for (let r = first.r; r <= bottom; r++) {
+      const start = (r - 1) * cols + first.c;
+      covered.fill(2, start, start + cs);
+    }
+    covered[(first.r - 1) * cols + first.c] = 1;
+    spans[xlRef(first.c, first.r)] = { cs, rs };
+  }
+  return { covered, spans };
 }
 
 // «Открыть в приложении» — любой элемент с data-view-doc
@@ -10799,7 +10969,6 @@ document.addEventListener("click", (e) => {
   applyPerfUi();
   setupDragDrop();
   const st = S.state;
-  S.run.running = st.running;
   const first = !st.tasks.length ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
   go(first);
   splashDone();
@@ -10809,10 +10978,11 @@ document.addEventListener("click", (e) => {
   document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && (S.state?.vault_pw || S.vault?.mode === "file")) { e.preventDefault(); lockNow(); } });
   applyVaultUi();
   // новая установка: окно с основными настройками (в браузере для проверки — с ?firstrun)
-  const firstRun = !st.vault_locked && settings().onboarded === false && (TAURI || /firstrun/.test(location.search));
+  if (st.session_recovery_failed) toast("Не удалось восстановить сессию. Сохранение сессии и очистка файлов приостановлены.", "err");
+  const firstRun = !st.vault_locked && !st.session_recovery_failed && settings().onboarded === false && (TAURI || /firstrun/.test(location.search));
   if (firstRun) setTimeout(() => openFirstRun(), 500);
   if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
-  else if (!st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
+  else if (!st.session_recovery_failed && !st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
   api("app_info").then((info) => {
     const b = info.build || "";

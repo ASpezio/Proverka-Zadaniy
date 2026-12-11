@@ -66,9 +66,9 @@ pub fn head_date(h: &str, start_year: i64) -> Option<(String, String)> {
 }
 
 /// Блоки всех листов книги.
-pub fn blocks(bytes: &[u8], start_year: i64) -> Vec<Block> {
+fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64) -> Vec<Block> {
     let mut out = Vec::new();
-    for (sheet, rows) in super::schedule::xlsx_all(bytes) {
+    for (sheet, rows) in sheets {
         let mut i = 0;
         let mut last_text = String::new();
         while i < rows.len() {
@@ -182,9 +182,9 @@ fn suggest(roster: &[String], name: &str) -> String {
 
 /// Что значат «•» и «*» по пояснениям в книге («• - «2» за ИИ или списывание»,
 /// «* — „2“ за нарушение (ИИ или списывание)»): ai | plagiarism | mixed.
-pub fn legend_marks(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+fn legend_marks(sheets: &[(String, Vec<Vec<String>>)]) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    for (_, rows) in super::schedule::xlsx_all(bytes) {
+    for (_, rows) in sheets {
         for r in rows {
             for cell in r {
                 if cell.chars().filter(|c| c.is_alphabetic()).count() < 4 {
@@ -225,11 +225,13 @@ fn mark_of(s: &str) -> &'static str {
 
 /// Разобрать (и при `apply` — записать) книгу. Возвращает сводку по группам.
 pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64, now: u64) -> Result<Json, String> {
-    let bl = blocks(bytes, start_year);
+    let sheets = super::docview::xlsx_table_rows(bytes)?;
+    let bl = blocks(&sheets, start_year);
     if bl.is_empty() {
         return Err("В файле не нашлось таблицы со столбцом «Студент» или «ФИО».".into());
     }
-    let legend = legend_marks(bytes);
+    let legend = legend_marks(&sheets);
+    drop(sheets);
     let meaning = |sym: &str| -> String {
         if sym.is_empty() {
             return String::new();
@@ -529,6 +531,34 @@ mod tests {
         assert_eq!(cell_grade("2•"), Some(2.0));
         assert_eq!(cell_grade("4,5*"), Some(4.5));
         assert_eq!(cell_grade("+"), None);
+    }
+
+    #[test]
+    fn imports_rows_after_preview_limit_and_preserves_cell_text() {
+        use super::super::report::{xlsx_pages, XBlock, XPage};
+        let mut rows = vec![vec!["Грушин Олег".into(), "3".into()]; 510];
+        rows.push(vec!["Сливкина Ада".into(), "4,5".into()]);
+        let book = xlsx_pages(&[XPage {
+            name: "Журнал «сети»".into(), widths: vec![30, 30], frozen: 1,
+            blocks: vec![XBlock {
+                title: "Журнал Т-1".into(),
+                heads: vec!["Студент".into(), "Вычисления | C: сложение\nи округление".into()],
+                rows, fills: vec![],
+            }],
+        }]);
+        let sheets = super::super::docview::xlsx_table_rows(&book).unwrap();
+        let blocks = blocks(&sheets, 2026);
+        assert_eq!(blocks[0].sheet, "Журнал «сети»");
+        assert_eq!(blocks[0].heads[1], "Вычисления | C: сложение\nи округление");
+        assert_eq!(blocks[0].rows.len(), 511);
+
+        let dir = std::env::temp_dir().join(format!("pv-jimport-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal = Journal::load(&dir);
+        let opts = Opts { group: "Т-1".into(), add_students: true, grades: true, ..Default::default() };
+        run(&mut journal, &book, &opts, true, 2026, 1).unwrap();
+        assert!(journal.entries.iter().any(|e| e.student == "Сливкина Ада" && e.grade == Some(4.5)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

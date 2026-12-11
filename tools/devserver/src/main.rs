@@ -4,12 +4,14 @@
 //!   devserver mcp                                    — MCP-сервер по stdio
 
 #[path = "../../../src-tauri/src/engine/mod.rs"]
-#[allow(dead_code)]
 mod engine;
 
 use engine::core::Core;
 use engine::json::Json;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -66,100 +68,255 @@ fn check(core: &Arc<Core>, tasks: &str, works: &str) {
     }
 }
 
+const MAX_HEADERS: u64 = 16 * 1024;
+const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+
+struct Server {
+    core: Arc<Core>,
+    ui: PathBuf,
+    authority: String,
+    token: String,
+    queue: Queue,
+}
+
 fn serve(core: Arc<Core>, port: &str, ui: &str, queue: Queue) {
     let l = TcpListener::bind(format!("127.0.0.1:{}", port)).expect("bind");
-    eprintln!("devserver: http://127.0.0.1:{}  (ui: {})", port, ui);
-    for s in l.incoming().flatten() {
-        let core = core.clone();
-        let ui = ui.to_string();
-        let queue = queue.clone();
+    let authority = l.local_addr().expect("local_addr").to_string();
+    let ui = Path::new(ui).canonicalize().expect("папка интерфейса");
+    let server = Arc::new(Server { core, ui, authority, token: engine::crypto::to_code(&engine::crypto::random(32).expect("системный генератор случайных чисел")), queue });
+    eprintln!("devserver: http://{}  (ui: {})", server.authority, server.ui.display());
+    for mut stream in l.incoming().flatten() {
+        if stream.set_read_timeout(Some(Duration::from_secs(10))).is_err()
+            || stream.set_write_timeout(Some(Duration::from_secs(5))).is_err()
+        {
+            continue;
+        }
+        if Arc::strong_count(&server) > MAX_CONNECTIONS {
+            let _ = error(&mut stream, "503 Service Unavailable", "Слишком много соединений");
+            continue;
+        }
+        let server = Arc::clone(&server);
         std::thread::spawn(move || {
-            let _ = handle(s, core, &ui, queue);
+            let _ = handle(stream, &server);
         });
     }
 }
 
-fn handle(mut s: TcpStream, core: Arc<Core>, ui: &str, queue: Queue) -> std::io::Result<()> {
-    let mut r = BufReader::new(s.try_clone()?);
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let (method, path) = (parts[0].to_string(), parts[1].to_string());
-    let mut len = 0usize;
-    loop {
-        let mut h = String::new();
-        r.read_line(&mut h)?;
-        if h.trim().is_empty() {
-            break;
-        }
-        if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    let body = String::from_utf8_lossy(&body).to_string();
-    let (status, ctype, out): (u16, &str, Vec<u8>) = if method == "POST" && path.starts_with("/api/") {
-        let m = &path[5..];
-        let c = core.clone();
-        let m2 = m.to_string();
-        match std::thread::spawn(move || engine::api::dispatch(&c, &m2, &body)).join() {
-            Ok(Ok(j)) => (200, "application/json", j.into_bytes()),
-            Ok(Err(e)) => (400, "application/json", Json::obj().with("error", e).to_string().into_bytes()),
-            Err(_) => (500, "application/json", b"{\"error\":\"panic\"}".to_vec()),
-        }
-    } else if path.starts_with("/events") {
-        let (m, cv) = &*queue;
-        let mut v = m.lock().unwrap_or_else(|e| e.into_inner());
-        if v.is_empty() {
-            let (g, _) = cv.wait_timeout(v, std::time::Duration::from_secs(20)).unwrap();
-            v = g;
-        }
-        let items: Vec<Json> = v.drain(..).collect();
-        (200, "application/json", Json::Arr(items).to_string().into_bytes())
-    } else {
-        let rel = path.split('?').next().unwrap_or("/").trim_start_matches('/');
-        let rel = if rel.is_empty() { "index.html" } else { rel };
-        let rel = percent_decode(rel);
-        let p = std::path::Path::new(ui).join(&rel);
-        match std::fs::read(&p) {
-            Ok(b) => {
-                let ct = match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                    "html" => "text/html; charset=utf-8",
-                    "js" | "mjs" => "text/javascript; charset=utf-8",
-                    "css" => "text/css; charset=utf-8",
-                    "svg" => "image/svg+xml",
-                    "png" => "image/png",
-                    "woff2" => "font/woff2",
-                    _ => "application/octet-stream",
-                };
-                (200, ct, b)
-            }
-            Err(_) => (404, "text/plain", b"not found".to_vec()),
-        }
-    };
-    write!(s, "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", status, ctype, out.len())?;
-    s.write_all(&out)?;
-    Ok(())
+struct Request {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+fn read_request(reader: &mut impl BufRead) -> Result<Request, &'static str> {
+    let mut head = reader.take(MAX_HEADERS);
+    let mut line = String::new();
+    head.read_line(&mut line).map_err(|_| "Не удалось прочитать запрос")?;
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    let [method, target, "HTTP/1.1"] = fields.as_slice() else {
+        return Err("Неверная строка запроса");
+    };
+    if !target.starts_with('/') || target.starts_with("//") {
+        return Err("Недопустимый адрес запроса");
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let path = target.split('?').next().unwrap_or_default().to_string();
+    let method = method.to_string();
+    let mut headers = HashMap::new();
+    loop {
+        line.clear();
+        let n = head.read_line(&mut line).map_err(|_| "Не удалось прочитать заголовки")?;
+        if n == 0 || !line.ends_with("\r\n") {
+            return Err("Обрезанные или слишком большие заголовки");
+        }
+        if line == "\r\n" {
+            break;
+        }
+        let (key, value) = line.split_once(':').ok_or("Недопустимый заголовок")?;
+        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || headers.insert(key.to_ascii_lowercase(), value.trim().to_string()).is_some()
+        {
+            return Err("Недопустимый или повторный заголовок");
+        }
+    }
+    Ok(Request { method, path, headers })
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
+    fn from_origin(&self, authority: &str) -> bool {
+        self.header("host") == Some(authority)
+            && self.header("origin").is_none_or(|origin| origin == format!("http://{}", authority))
+    }
+
+    fn authorized(&self, token: &str) -> bool {
+        self.header("x-proverka-session") == Some(token)
+    }
+
+    fn body_length(&self) -> Result<usize, (&'static str, &'static str)> {
+        if self.header("transfer-encoding").is_some() {
+            return Err(("400 Bad Request", "Неподдерживаемый способ передачи"));
+        }
+        let len = self.header("content-length").unwrap_or("0").parse::<usize>()
+            .map_err(|_| ("400 Bad Request", "Неверный размер запроса"))?;
+        if len > MAX_BODY {
+            return Err(("413 Content Too Large", "Слишком большой запрос"));
+        }
+        Ok(len)
+    }
+}
+
+fn handle(mut stream: TcpStream, server: &Server) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let request = match read_request(&mut reader) {
+        Ok(request) => request,
+        Err(message) => return error(&mut stream, "400 Bad Request", message),
+    };
+    if !request.from_origin(&server.authority) {
+        return error(&mut stream, "403 Forbidden", "Запрос пришёл с другого адреса");
+    }
+    let len = match request.body_length() {
+        Ok(len) => len,
+        Err((status, message)) => return error(&mut stream, status, message),
+    };
+    if request.method == "GET" && len != 0 {
+        return error(&mut stream, "400 Bad Request", "GET не принимает тело запроса");
+    }
+    if request.method == "GET" && request.path == "/dev-session" {
+        if request.header("x-proverka-client") != Some("devserver") {
+            return error(&mut stream, "403 Forbidden", "Сеанс запрашивается из интерфейса стенда");
+        }
+        let json = Json::obj().with("token", server.token.as_str()).to_string();
+        return respond(&mut stream, "200 OK", "application/json", json.as_bytes());
+    }
+    if request.path.starts_with("/api/") || request.path == "/events" {
+        if !request.authorized(&server.token) {
+            return error(&mut stream, "403 Forbidden", "Нет ключа сеанса стенда");
+        }
+        if request.path == "/events" && request.method == "GET" {
+            let (m, cv) = &*server.queue;
+            let mut queue = m.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_empty() {
+                queue = cv.wait_timeout(queue, Duration::from_secs(20)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            let items = std::mem::take(&mut *queue);
+            drop(queue);
+            return respond(&mut stream, "200 OK", "application/json", Json::Arr(items).to_string().as_bytes());
+        }
+        if let Some(method) = request.path.strip_prefix("/api/").filter(|_| request.method == "POST") {
+            if request.header("content-type").and_then(|v| v.split(';').next()).map(str::trim) != Some("application/json") {
+                return error(&mut stream, "415 Unsupported Media Type", "Ожидается application/json");
+            }
+            let mut body = Vec::new();
+            if reader.take(len as u64).read_to_end(&mut body)? != len {
+                return error(&mut stream, "400 Bad Request", "Тело запроса обрезано");
+            }
+            let Ok(body) = std::str::from_utf8(&body) else {
+                return error(&mut stream, "400 Bad Request", "Ожидается UTF-8");
+            };
+            return match engine::api::dispatch(&server.core, method, body) {
+                Ok(json) => respond(&mut stream, "200 OK", "application/json", json.as_bytes()),
+                Err(message) => error(&mut stream, "400 Bad Request", &message),
+            };
+        }
+        return error(&mut stream, "405 Method Not Allowed", "Метод запроса не поддерживается");
+    }
+    if request.method != "GET" {
+        return error(&mut stream, "405 Method Not Allowed", "Метод запроса не поддерживается");
+    }
+    let Some(path) = static_path(&server.ui, &request.path) else {
+        return error(&mut stream, "404 Not Found", "Файл не найден");
+    };
+    let ctype = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => respond(&mut stream, "200 OK", ctype, &bytes),
+        Err(_) => error(&mut stream, "404 Not Found", "Файл не найден"),
+    }
+}
+
+fn error(stream: &mut impl Write, status: &str, message: &str) -> io::Result<()> {
+    let json = Json::obj().with("error", message).to_string();
+    respond(stream, status, "application/json", json.as_bytes())
+}
+
+fn respond(stream: &mut impl Write, status: &str, ctype: &str, bytes: &[u8]) -> io::Result<()> {
+    write!(stream, "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", status, ctype, bytes.len())?;
+    stream.write_all(bytes)
+}
+
+fn static_path(root: &Path, path: &str) -> Option<PathBuf> {
+    let rel = path.strip_prefix('/')?;
+    let decoded = percent_decode(if rel.is_empty() { "index.html" } else { rel })?;
+    let relative = engine::zip::relative_path(&decoded)?;
+    let file = root.join(relative).canonicalize().ok()?;
+    (file.starts_with(root) && file.is_file()).then_some(file)
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = s.as_bytes().iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(*bytes.next()?).to_digit(16)?;
+            let lo = char::from(*bytes.next()?).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_checks_origin_session_and_resource_limits() {
+        let authority = "127.0.0.1:8765";
+        let input = b"POST /api/state HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nX-Proverka-Session: test\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader = &input[..];
+        let mut request = read_request(&mut reader).unwrap();
+        assert_eq!(reader, b"{}");
+        assert!(request.from_origin(authority));
+        assert!(request.authorized("test"));
+        assert!(!request.authorized("different-session"));
+        assert_eq!(request.body_length().unwrap(), 2);
+
+        request.headers.insert("origin".into(), "http://example.test".into());
+        assert!(!request.from_origin(authority));
+        request.headers.remove("origin");
+        assert!(!request.from_origin("127.0.0.1:8790"));
+        request.headers.insert("content-length".into(), (MAX_BODY + 1).to_string());
+        assert_eq!(request.body_length().unwrap_err().0, "413 Content Too Large");
+        let oversized = format!("GET / HTTP/1.1\r\nHost: {}\r\nX-Long: {}\r\n\r\n", authority, "a".repeat(MAX_HEADERS as usize));
+        assert!(read_request(&mut oversized.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn static_files_are_served_from_the_ui_directory() {
+        let base = std::env::temp_dir().join(format!("pv-dev-paths-{}", std::process::id()));
+        let root = base.join("ui");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "fixture").unwrap();
+        std::fs::write(base.join("outside.txt"), "fixture").unwrap();
+        let root = root.canonicalize().unwrap();
+        assert!(static_path(&root, "/").unwrap().ends_with("index.html"));
+        assert!(static_path(&root, "/missing.txt").is_none());
+        assert!(engine::zip::relative_path("../outside.txt").is_none());
+        assert_eq!(percent_decode("Office%20preview.js").unwrap(), "Office preview.js");
+        assert!(percent_decode("broken%").is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

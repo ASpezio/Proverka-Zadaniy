@@ -54,20 +54,6 @@ fn media_count(zip: &ZipArchive, dir: &str) -> usize {
     zip.names().iter().filter(|n| n.starts_with(dir) && !n.ends_with('/')).count()
 }
 
-/// Весь текст из <a:t>/<t> внутри фрагмента XML.
-fn texts(xml: &str, tag: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for tok in xml_iter(xml) {
-        match tok {
-            Tok::Tag(t) if ln(t.name) == tag => inside = !t.closing && !t.self_closing,
-            Tok::Text(s) if inside => out.push_str(&decode_entities(s)),
-            _ => {}
-        }
-    }
-    out
-}
-
 // ------------------------------------------------------------------ диаграммы, SmartArt, фигуры
 
 /// Связи части документа: «word/document.xml» → «word/_rels/document.xml.rels».
@@ -1294,15 +1280,42 @@ mod tests {
 
 #[cfg(test)]
 mod rich_tests {
-    // ручная проверка на файлах из /tmp/claude-0/t5 (генерируются скриптом)
+    use super::super::{docx, zip::ZipWriter};
+
     #[test]
-    #[ignore]
     fn rich_files() {
-        for f in ["rich.docx", "chart.pptx", "chart.xlsx"] {
-            let p = format!("/tmp/claude-0/t5/{}", f);
-            let b = std::fs::read(&p).unwrap();
-            let e = super::super::docx::extract(&p, &b);
-            println!("===== {} (images {})\n{}\n", f, e.images, e.visible());
+        const CHART: &str = r#"<c:chartSpace><c:chart><c:title><a:t>Продажи за месяц</a:t></c:title><c:plotArea>
+<c:barChart><c:ser><c:cat><c:strLit><c:pt idx="0"><c:v>Январь</c:v></c:pt></c:strLit></c:cat>
+<c:val><c:numLit><c:pt idx="0"><c:v>42</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart>
+</c:plotArea></c:chart></c:chartSpace>"#;
+        const REL: &str = r#"<Relationships><Relationship Id="chart" Target="../charts/chart1.xml"/></Relationships>"#;
+
+        let mut word = ZipWriter::new();
+        word.add_str("word/document.xml", r#"<w:document><w:body><w:p><w:r><w:t>Отчёт Word</w:t></w:r>
+<w:r><w:drawing><c:chart r:id="chart"/></w:drawing></w:r></w:p></w:body></w:document>"#);
+        word.add_str("word/_rels/document.xml.rels", &REL.replace("../charts/", "charts/"));
+        word.add_str("word/charts/chart1.xml", CHART);
+
+        let mut slides = ZipWriter::new();
+        slides.add_str("ppt/slides/slide1.xml", r#"<p:sld><a:p><a:r><a:t>Отчёт PowerPoint</a:t></a:r></a:p><c:chart r:id="chart"/></p:sld>"#);
+        slides.add_str("ppt/slides/_rels/slide1.xml.rels", REL);
+        slides.add_str("ppt/charts/chart1.xml", CHART);
+
+        let mut book = ZipWriter::new();
+        book.add_str("xl/workbook.xml", r#"<workbook><sheets><sheet name="Продажи" r:id="rId1"/></sheets></workbook>"#);
+        book.add_str("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#);
+        book.add_str("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Отчёт Excel</t></is></c></row></sheetData></worksheet>"#);
+        book.add_str("xl/charts/chart1.xml", CHART);
+
+        for (file, bytes, label) in [
+            ("chart.docx", word.finish(), "Отчёт Word"),
+            ("chart.pptx", slides.finish(), "Отчёт PowerPoint"),
+            ("chart.xlsx", book.finish(), "Отчёт Excel"),
+        ] {
+            let visible = docx::extract(file, &bytes).visible();
+            for expected in [label, "Продажи за месяц", "гистограмма", "Январь", "42"] {
+                assert!(visible.contains(expected), "{file}: нет «{expected}» в {visible}");
+            }
         }
     }
 }

@@ -341,7 +341,7 @@ mod tests {
     fn archive_and_calibration() {
         let dir = std::env::temp_dir().join(format!("proverka-hist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        super::super::vault::init_slot(&dir);
         let text = "Протокол TCP обеспечивает надёжную доставку данных с подтверждением и повторной передачей потерянных сегментов, а UDP работает без установления соединения и подходит для потокового видео и голосовой связи, где задержка важнее потерь. Маска подсети 255.255.255.0 означает сеть на 254 узла, широковещательный адрес заканчивается на 255, адрес сети на ноль.";
         let sh: Vec<u64> = super::super::detect::shingle_set(text).into_iter().collect();
         let e = ArcEntry { code: "ПР3".into(), group: "ИС-11".into(), student: "Ирискова Злата".into(), date: 1_730_000_000, hash: "aa".into(), shingles: sh.clone(), ..Default::default() };

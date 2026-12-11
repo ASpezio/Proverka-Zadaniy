@@ -301,7 +301,7 @@ pub fn start(core: &Core, models: &[String], o: &StartOpts) -> Result<Vec<(Strin
         // ждём загрузки модели (с медленного диска большая модель грузится минуты)
         let t0 = Instant::now();
         loop {
-            if core.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            if core.llama_cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 stop_all();
                 return Err("Запуск остановлен".into());
             }

@@ -81,6 +81,7 @@ pub struct Generator {
     /// в каком свойстве нашлось и что там написано
     pub field: String,
     /// после генерации файл правили в Word/Excel (есть «кто изменил» и это человек)
+    #[cfg_attr(not(test), allow(dead_code, reason = "Признак отдельно проверяется тестами метаданных"))]
     pub edited_after: bool,
 }
 
@@ -185,12 +186,6 @@ impl FileMeta {
         }
     }
 
-    /// Все люди, указанные в файле (автор, кто изменил, авторы примечаний).
-    pub fn people(&self) -> Vec<String> {
-        let mut v: Vec<String> = vec![self.creator.clone(), self.last_by.clone()];
-        v.extend(self.comments.iter().map(|(a, _)| a.clone()));
-        v.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
-    }
 }
 
 fn word_in(hay: &str, w: &str) -> bool {

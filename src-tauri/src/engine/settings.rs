@@ -156,3 +156,161 @@ pub fn merge(base: &Json, saved: &Json) -> Json {
         (b, _) => b.clone(),
     }
 }
+
+const SEALED_SERVICES: &str = "protected_service_credentials";
+
+pub fn same_provider(a: &Json, b: &Json) -> bool {
+    use super::llm::{http_origin, Provider};
+    let (a, b) = (Provider::from_json(a), Provider::from_json(b));
+    let origin = http_origin(&a.base_url);
+    a.id == b.id && a.kind == b.kind && origin.is_some() && origin == http_origin(&b.base_url)
+}
+
+/// В запросе из интерфейса отсутствие поля означает «оставить сохранённый ключ».
+pub fn provider_with_saved_key(provider: &Json, saved: &[Json]) -> Json {
+    let mut provider = provider.clone();
+    provider.remove("has_api_key");
+    if provider.get("api_key").is_null() {
+        if let Some(previous) = saved.iter().find(|row| same_provider(row, &provider)) {
+            provider.set("api_key", previous.get("api_key").str_or(""));
+        }
+    }
+    provider
+}
+
+fn public_value(value: &Json) -> Json {
+    match value {
+        Json::Obj(fields) => {
+            let mut result = Json::obj();
+            for (key, value) in fields {
+                match key.as_str() {
+                    "api_key" => result.set("has_api_key", !value.str_or("").is_empty()),
+                    "token" => result.set("has_token", !value.str_or("").is_empty()),
+                    SEALED_SERVICES | "has_api_key" | "has_token" => {}
+                    _ => result.set(key, public_value(value)),
+                }
+            }
+            result
+        }
+        Json::Arr(items) => Json::Arr(items.iter().map(public_value).collect()),
+        value => value.clone(),
+    }
+}
+
+pub fn public(st: &Json) -> Json {
+    public_value(st)
+}
+
+fn service_credentials(st: &Json) -> Json {
+    let providers: Vec<Json> = st.get("providers").as_arr().iter()
+        .filter(|p| !p.get("api_key").str_or("").is_empty())
+        .map(|p| {
+            let mut row = Json::obj();
+            for key in ["id", "kind", "base_url", "api_key"] {
+                row.set(key, p.get(key).clone());
+            }
+            row
+        })
+        .collect();
+    let moodle = st.get("moodle_ws");
+    Json::obj().with("providers", Json::Arr(providers))
+        .with("moodle_ws", Json::obj().with("url", moodle.get("url").clone()).with("token", moodle.get("token").clone()))
+}
+
+pub fn has_credentials(st: &Json) -> bool {
+    st.get("providers").as_arr().iter().any(|p| !p.get("api_key").str_or("").is_empty())
+        || !st.get("moodle_ws").get("token").str_or("").is_empty()
+}
+
+pub fn disk_settings(st: &Json) -> Result<Json, String> {
+    let mut disk = public(st);
+    // Вне Windows devserver использует секреты только до завершения процесса.
+    if cfg!(windows) {
+        if has_credentials(st) {
+            let secrets = service_credentials(st).to_string();
+            let bytes = super::crypto::protect_key(secrets.as_bytes())
+                .ok_or("Windows не удалось защитить ключи служб")?;
+            disk.set(SEALED_SERVICES, super::vault::hex(&bytes));
+        } else if let Some(opaque) = st.get(SEALED_SERVICES).as_str() {
+            // Сохраняем копию DPAPI, если её открыли под другой учётной записью.
+            disk.set(SEALED_SERVICES, opaque);
+        }
+    }
+    Ok(disk)
+}
+
+pub fn open_disk_settings(mut st: Json) -> Json {
+    if !cfg!(windows) {
+        st.remove(SEALED_SERVICES);
+        return st;
+    }
+    let Some(blob) = st.get(SEALED_SERVICES).as_str() else { return st };
+    let Some(secrets) = super::crypto::unprotect_key(&super::vault::unhex(blob))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| super::json::parse(&text).ok())
+    else { return st };
+
+    let rows = st.get("providers").as_arr().iter().map(|p| {
+        provider_with_saved_key(p, secrets.get("providers").as_arr())
+    }).collect();
+    st.set("providers", Json::Arr(rows));
+    let mut moodle = st.get("moodle_ws").clone();
+    let saved = secrets.get("moodle_ws");
+    if !moodle.get("url").str_or("").is_empty() && moodle.get("url").str_or("") == saved.get("url").str_or("") {
+        moodle.set("token", saved.get("token").str_or(""));
+        st.set("moodle_ws", moodle);
+    }
+    st.remove(SEALED_SERVICES);
+    st
+}
+
+pub fn discard_protected_credentials(st: &mut Json) {
+    st.remove(SEALED_SERVICES);
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    fn provider(url: &str) -> Json {
+        Json::obj().with("id", "example").with("kind", "openai").with("base_url", url)
+    }
+
+    #[test]
+    fn reuses_known_credentials_only_for_the_same_service() {
+        let saved = [provider("https://models.example.test/v1").with("api_key", "fixture-provider-secret")];
+        let keep = provider_with_saved_key(&provider("https://MODELS.example.test:443/v2"), &saved);
+        assert_eq!(keep.get("api_key").as_str(), Some("fixture-provider-secret"));
+        for url in ["https://other.example.test/v1", "http://models.example.test/v1", "https://models.example.test:8443/v1"] {
+            assert!(provider_with_saved_key(&provider(url), &saved).get("api_key").is_null());
+        }
+        let clear = provider("https://models.example.test/v1").with("api_key", "");
+        assert_eq!(provider_with_saved_key(&clear, &saved).get("api_key").as_str(), Some(""));
+        let another = provider("https://models.example.test/v1").with("kind", "anthropic");
+        assert!(provider_with_saved_key(&another, &saved).get("api_key").is_null());
+    }
+
+    #[test]
+    fn settings_file_and_ui_exclude_plaintext_credentials() {
+        let services = Json::obj()
+            .with("providers", Json::Arr(vec![provider("https://models.example.test/v1").with("api_key", "fixture-provider-secret")]))
+            .with("moodle_ws", Json::obj().with("url", "https://moodle.example.test").with("token", "fixture-moodle-secret"));
+        let public = public(&services);
+        assert!(public.get("providers").as_arr()[0].get("has_api_key").bool_or(false));
+        assert!(public.get("moodle_ws").get("has_token").bool_or(false));
+        assert!(!public.to_string().contains("fixture-"));
+
+        let disk = disk_settings(&services).unwrap();
+        assert!(!disk.to_string().contains("fixture-"));
+        assert!(!self::public(&disk).to_string().contains(SEALED_SERVICES));
+        if cfg!(windows) {
+            assert!(has_credentials(&open_disk_settings(disk.clone())));
+            let changed = disk.with("providers", Json::Arr(vec![provider("https://other.example.test/v1")]));
+            let opened = open_disk_settings(changed);
+            assert!(opened.get("providers").as_arr()[0].get("api_key").str_or("").is_empty());
+            assert_eq!(opened.get("moodle_ws").get("token").as_str(), Some("fixture-moodle-secret"));
+        } else {
+            assert!(!has_credentials(&open_disk_settings(disk)));
+        }
+    }
+}

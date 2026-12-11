@@ -30,7 +30,8 @@ pub fn wanted(settings: &Json, kind: &str) -> bool {
 }
 
 /// Только когда окно свёрнуто или не в фокусе (по умолчанию — да).
-pub fn only_background(settings: &Json) -> bool {
+#[cfg(test)]
+fn only_background(settings: &Json) -> bool {
     settings.get("notify").get("only_background").bool_or(true)
 }
 

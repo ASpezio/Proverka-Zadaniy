@@ -138,7 +138,6 @@ pub fn clip(s: &str, max_chars: usize) -> String {
 /// head — обрезать конец; headtail — оставить начало и конец; dense — убрать лишние
 /// пробелы, пустые и повторяющиеся строки, потом обрезать; spread — равные куски
 /// по всей работе (каждое задание попадёт хотя бы началом).
-pub const COMPRESS_MODES: &[&str] = &["dense", "head", "headtail", "spread", "summary"];
 
 pub fn compress(s: &str, max_chars: usize, mode: &str) -> String {
     if s.chars().count() <= max_chars {

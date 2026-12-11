@@ -5,6 +5,8 @@
 
 use super::http::HttpClient;
 use super::json::{self, Json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -44,6 +46,59 @@ pub struct Provider {
     pub retries: u32,
 }
 
+/// Разбираем только HTTP(S)-адреса без пользовательской части и неоднозначных разделителей.
+pub fn http_origin(url: &str) -> Option<(String, String, u16)> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let (ip, suffix) = ip.split_once(']')?;
+        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() { default_port } else { suffix.strip_prefix(':')?.parse().ok()? };
+        (ip.to_string(), port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, default_port),
+        };
+        if host.is_empty() || host.split('.').any(|label| label.is_empty()
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return None;
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    Some((scheme, host, port))
+}
+
+/// Сохраняем исходные данные только для явно локальных адресов.
+pub fn local_http_address(url: &str) -> bool {
+    use std::net::IpAddr;
+    let Some((_, host, _)) = http_origin(url) else { return false };
+    let private_v4 = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => private_v4(ip),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            || ip.to_ipv4_mapped().is_some_and(private_v4),
+        Err(_) => host == "localhost",
+    }
+}
+
+pub fn check_credential_transport(url: &str) -> Result<(), String> {
+    match http_origin(url) {
+        Some((scheme, _, _)) if scheme == "https" || local_http_address(url) => Ok(()),
+        _ => Err("Для отправки ключа или пароля внешнему серверу нужен действительный HTTPS-адрес".into()),
+    }
+}
+
 impl Provider {
     pub fn from_json(j: &Json) -> Provider {
         let kind = j.get("kind").str_or("lmstudio");
@@ -69,7 +124,7 @@ impl Provider {
             max_tokens: j.get("max_tokens").i64_or(3000),
             num_ctx: j.get("num_ctx").i64_or(if local { 8192 } else { 100000 }),
             structured: j.get("structured").bool_or(local),
-            timeout_s: j.get("timeout_s").i64_or(if local { 600 } else { 180 }).max(10) as u64,
+            timeout_s: j.get("timeout_s").i64_or(if local { 600 } else { 180 }).clamp(10, 86_400) as u64,
             no_think: j.get("no_think").bool_or(local),
             top_p: opt_f(j, "top_p"),
             top_k: opt_f(j, "top_k").map(|v| v as i64),
@@ -101,21 +156,7 @@ impl Provider {
     /// llama.cpp, LM Studio) по адресу этого компьютера или локальной сети. Всё
     /// остальное — облако или сервер в интернете: туда только обезличенные данные.
     pub fn is_private(&self) -> bool {
-        if !self.is_local() {
-            return false;
-        }
-        let u = self.base_url.trim().to_lowercase();
-        let host = u.split("://").nth(1).unwrap_or(&u).split(['/', '?']).next().unwrap_or("");
-        let host = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host) };
-        if host.is_empty() || host == "localhost" || host == "::1" || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".localhost") {
-            return true;
-        }
-        let o: Vec<u8> = host.split('.').filter_map(|x| x.parse().ok()).collect();
-        if o.len() == 4 {
-            return o[0] == 127 || o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 169 && o[1] == 254);
-        }
-        // имя без точки — компьютер локальной сети
-        !host.contains('.')
+        self.is_local() && local_http_address(&self.base_url)
     }
     pub fn is_local(&self) -> bool {
         matches!(self.kind.as_str(), "ollama" | "llamacpp" | "lmstudio")
@@ -179,7 +220,7 @@ pub struct ChatResult {
 pub enum LlmError {
     ToolsUnsupported(String),
     /// Запрос не помещается в контекст модели (n_ctx, prompt_tokens — если сервер их сообщил)
-    Context { n_ctx: Option<i64>, prompt_tokens: Option<i64>, raw: String },
+    Context { n_ctx: Option<i64>, prompt_tokens: Option<i64> },
     Other(String),
 }
 
@@ -202,16 +243,28 @@ fn short(s: &str) -> String {
     t.replace('\n', " ")
 }
 
+fn credential_error(text: &str, secret: &str) -> String {
+    if secret.trim().is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(secret.trim(), "[ключ API]")
+    }
+}
+
 /// Список доступных моделей.
 pub fn list_models(http: &dyn HttpClient, p: &Provider) -> Result<Vec<String>, String> {
+    if !p.api_key.trim().is_empty() {
+        check_credential_transport(&p.base_url)?;
+    }
     let url = match p.kind.as_str() {
         "ollama" => format!("{}/api/tags", p.base_url),
         "anthropic" => format!("{}/v1/models?limit=100", p.base_url),
         _ => format!("{}/models", p.base_url),
     };
-    let r = http.request("GET", &url, &p.headers(), None, 15)?;
-    if r.status >= 400 {
-        return Err(format!("HTTP {}: {}", r.status, short(&r.body)));
+    let r = http.request("GET", &url, &p.headers(), None, 15)
+        .map_err(|e| credential_error(&e, &p.api_key))?;
+    if r.status >= 300 {
+        return Err(format!("HTTP {}: {}", r.status, short(&credential_error(&r.body, &p.api_key))));
     }
     let j = json::parse(&r.body).map_err(|e| format!("ответ не JSON: {}", e))?;
     let mut out: Vec<String> = Vec::new();
@@ -292,38 +345,50 @@ fn opt_f(j: &Json, k: &str) -> Option<f64> {
 }
 
 pub fn chat(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
+    chat_cancellable(http, p, msgs, tools, schema, &AtomicBool::new(false))
+}
+
+struct ChatTransport<'a> {
+    http: &'a dyn HttpClient,
+    cancel: &'a AtomicBool,
+}
+
+impl ChatTransport<'_> {
+    fn wait(&self, ms: u64) -> Result<(), LlmError> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(LlmError::Other(super::http::CANCELLED.into()));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+}
+
+pub fn chat_cancellable(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>, cancel: &AtomicBool) -> Result<ChatResult, LlmError> {
+    let transport = ChatTransport { http, cancel };
     if p.model.trim().is_empty() {
         return Err(LlmError::Other("не выбрана модель".into()));
     }
-    // своя инструкция для этой модели — к системной
-    let with_extra: Vec<Msg>;
-    let msgs = if !p.system_extra.trim().is_empty() {
-        with_extra = msgs
-            .iter()
-            .enumerate()
-            .map(|(i, m)| match m {
-                Msg::System(s) if i == 0 => Msg::System(format!("{}\n\n{}", s, p.system_extra.trim())),
-                other => other.clone(),
-            })
-            .collect();
-        &with_extra[..]
-    } else {
-        msgs
-    };
     // повтор при сетевой ошибке (не при ответе сервера об ошибке)
     let mut attempt = 0;
     loop {
-        match chat_once(http, p, msgs, tools, schema) {
+        transport.wait(0)?;
+        match chat_once(&transport, p, msgs, tools, schema) {
             Err(LlmError::Other(e)) if attempt < p.retries && (e.contains("соедин") || e.contains("onnect") || e.contains("timed out") || e.contains("таймаут") || e.contains("reset")) => {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(1500 * attempt as u64));
+                transport.wait(1500 * attempt as u64)?;
             }
             r => return r,
         }
     }
 }
 
-fn chat_once(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
+fn chat_once(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
     // «/no_think» в системной инструкции отключает длинные рассуждения у Qwen3, Nemotron и др.
     let patched: Vec<Msg>;
     let msgs = if p.no_think {
@@ -340,20 +405,24 @@ fn chat_once(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef
         msgs
     };
     match p.kind.as_str() {
-        "ollama" => chat_ollama(http, p, msgs, tools, schema),
-        "anthropic" => chat_anthropic(http, p, msgs, tools),
-        _ => chat_openai(http, p, msgs, tools, schema),
+        "ollama" => chat_ollama(transport, p, msgs, tools, schema),
+        "anthropic" => chat_anthropic(transport, p, msgs, tools),
+        _ => chat_openai(transport, p, msgs, tools, schema),
     }
 }
 
-fn send(http: &dyn HttpClient, p: &Provider, url: &str, body: &Json, with_tools: bool) -> Result<Json, LlmError> {
+fn send(transport: &ChatTransport<'_>, p: &Provider, url: &str, body: &Json, with_tools: bool) -> Result<Json, LlmError> {
+    let secret = p.api_key.trim();
+    if !secret.is_empty() {
+        check_credential_transport(url).map_err(LlmError::Other)?;
+    }
     let b = body.to_string();
     let mut last_err = String::new();
     for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1500 * attempt));
-        }
-        match http.request("POST", url, &p.headers(), Some(&b), p.timeout_s) {
+        transport.wait(1500 * attempt)?;
+        let response = transport.http.request_cancellable("POST", url, &p.headers(), Some(&b), p.timeout_s, transport.cancel);
+        transport.wait(0)?;
+        match response {
             Ok(r) => {
                 if r.status >= 400 {
                     if let Some(e) = context_error(&r.body) {
@@ -361,20 +430,20 @@ fn send(http: &dyn HttpClient, p: &Provider, url: &str, body: &Json, with_tools:
                     }
                 }
                 if r.status == 429 || r.status >= 500 {
-                    last_err = format!("HTTP {}: {}", r.status, short(&r.body));
+                    last_err = format!("HTTP {}: {}", r.status, short(&credential_error(&r.body, secret)));
                     continue;
                 }
-                if r.status >= 400 {
+                if r.status >= 300 {
                     let low = r.body.to_lowercase();
                     if with_tools && (low.contains("tool") || low.contains("function")) {
-                        return Err(LlmError::ToolsUnsupported(short(&r.body)));
+                        return Err(LlmError::ToolsUnsupported(short(&credential_error(&r.body, secret))));
                     }
-                    return Err(LlmError::Other(format!("HTTP {}: {}", r.status, short(&r.body))));
+                    return Err(LlmError::Other(format!("HTTP {}: {}", r.status, short(&credential_error(&r.body, secret)))));
                 }
-                return json::parse(&r.body).map_err(|e| LlmError::Other(format!("ответ модели не JSON: {} — {}", e, short(&r.body))));
+                return json::parse(&r.body).map_err(|e| LlmError::Other(format!("ответ модели не JSON: {} — {}", e, short(&credential_error(&r.body, secret)))));
             }
             Err(e) => {
-                last_err = e;
+                last_err = credential_error(&e, secret);
                 // таймаут чтения повторять бессмысленно — модель просто долго думает
                 if last_err.contains("timed out") || last_err.contains("тайм") {
                     break;
@@ -429,12 +498,12 @@ pub fn context_error(body: &str) -> Option<LlmError> {
         .or_else(|| num_after(&l, "prompt is too long: "))
         .or_else(|| num_after(&l, "prompt has "))
         .or_else(|| num_after(&l, "the first "));
-    Some(LlmError::Context { n_ctx, prompt_tokens, raw: short(body) })
+    Some(LlmError::Context { n_ctx, prompt_tokens })
 }
 
 // ------------------------------------------------------------------ OpenAI-совместимые
 
-fn chat_openai(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
+fn chat_openai(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
     let mut m = Json::arr();
     for x in msgs {
         match x {
@@ -529,13 +598,13 @@ fn chat_openai(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolD
         );
     }
     let url = format!("{}/chat/completions", p.base_url);
-    let r = match send(http, p, &url, &body, !tools.is_empty()) {
+    let r = match send(transport, p, &url, &body, !tools.is_empty()) {
         // некоторые серверы не знают response_format — повторяем без него
         Err(LlmError::Other(e)) if body.get("response_format").as_obj().len() > 0 && (e.contains("response_format") || e.contains("json_schema")) => {
             if let Json::Obj(items) = &mut body {
                 items.retain(|(k, _)| k != "response_format");
             }
-            send(http, p, &url, &body, false)?
+            send(transport, p, &url, &body, false)?
         }
         other => other?,
     };
@@ -566,7 +635,7 @@ fn chat_openai(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolD
 
 // ------------------------------------------------------------------ Ollama
 
-fn chat_ollama(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
+fn chat_ollama(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
     let mut m = Json::arr();
     for x in msgs {
         match x {
@@ -635,7 +704,7 @@ fn chat_ollama(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolD
     } else if let (Some(s), true) = (schema, p.structured) {
         body.set("format", s.clone());
     }
-    let r = send(http, p, &format!("{}/api/chat", p.base_url), &body, !tools.is_empty())?;
+    let r = send(transport, p, &format!("{}/api/chat", p.base_url), &body, !tools.is_empty())?;
     let msg = r.get("message");
     let mut res = ChatResult {
         content: msg.get("content").str_or(""),
@@ -657,7 +726,7 @@ fn chat_ollama(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolD
 
 // ------------------------------------------------------------------ Anthropic
 
-fn chat_anthropic(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef]) -> Result<ChatResult, LlmError> {
+fn chat_anthropic(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools: &[ToolDef]) -> Result<ChatResult, LlmError> {
     let mut system = String::new();
     let mut out: Vec<(String, Json)> = Vec::new(); // (role, content-blocks array)
     let push_block = |role: &str, block: Json, out: &mut Vec<(String, Json)>| {
@@ -733,7 +802,7 @@ fn chat_anthropic(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[To
         }
         body.set("tools", t);
     }
-    let r = send(http, p, &format!("{}/v1/messages", p.base_url), &body, !tools.is_empty())?;
+    let r = send(transport, p, &format!("{}/v1/messages", p.base_url), &body, !tools.is_empty())?;
     let mut res = ChatResult {
         truncated: r.get("stop_reason").str_or("") == "max_tokens",
         tokens_in: r.get("usage").get("input_tokens").i64_or(0),
@@ -772,5 +841,24 @@ mod tests {
             _ => panic!("не распознано"),
         }
         assert!(context_error(r#"{"error":"model not found"}"#).is_none());
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_local_addresses_allow_unmasked_requests() {
+        let model = |address: &str| Provider::from_json(&Json::obj().with("kind", "ollama").with("base_url", address));
+        for address in ["http://localhost:11434", "http://192.168.10.11:11434", "http://[::1]:11434", "http://[fd00::1]:11434"] {
+            assert!(model(address).is_private(), "{address}");
+        }
+        for address in ["http://[2001:db8::1]:11434", "http://machine.lan:11434",
+            "https://models.example.test", "http://[::ffff:192.0.2.1]", "http://example.test:bad"] {
+            assert!(!model(address).is_private(), "{address}");
+        }
+        let cloud = Provider::from_json(&Json::obj().with("kind", "openai").with("base_url", "http://127.0.0.1"));
+        assert!(!cloud.is_private());
     }
 }

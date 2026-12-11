@@ -453,23 +453,18 @@ Section "un.Сохранить копию данных в «Документы»
     IntCmp $1 99 0 name_loop
   ${EndIf}
   DetailPrint "Сохраняю копию данных…"
+  ClearErrors
   ExecWait '"$INSTDIR\${EXE}" --backup-data "$BackupPath"' $0
-  ${If} ${FileExists} "$BackupPath.proverka"
-    DetailPrint "Копия данных: $BackupPath.proverka"
-    ${IfNot} ${Silent}
-      MessageBox MB_ICONINFORMATION "Копия данных сохранена:$\r$\n$BackupPath.proverka$\r$\n$\r$\nЕё можно загрузить после установки: «Настройки → Перенос: экспорт и импорт → Импорт…». Если было включено шифрование, понадобится код восстановления или файл ключа."
-    ${EndIf}
-  ${ElseIf} ${FileExists} "$BackupPath\*.*"
-    DetailPrint "Копия папки данных: $BackupPath"
-    ${IfNot} ${Silent}
-      MessageBox MB_ICONINFORMATION "Данные закрыты паролем, поэтому сохранена копия всей папки данных:$\r$\n$BackupPath$\r$\n$\r$\nЧтобы вернуть: «Настройки → О программе → Сменить папку» и выбрать эту папку (понадобится пароль)."
-    ${EndIf}
-  ${Else}
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+  ${OrIfNot} ${FileExists} "$BackupPath\Состав копии.txt"
     DetailPrint "Копию данных сохранить не удалось (код $0)"
-    ${IfNot} ${Silent}
-      MessageBox MB_YESNO|MB_ICONEXCLAMATION "Не удалось сохранить копию данных. Продолжить удаление (данные будут удалены без копии)?" IDYES +2
-      Abort "Удаление прервано: копия данных не сохранена."
-    ${EndIf}
+    SetErrorLevel 1
+    Abort "Удаление прервано: копия данных не сохранена."
+  ${EndIf}
+  DetailPrint "Копия данных: $BackupPath"
+  ${IfNot} ${Silent}
+    MessageBox MB_ICONINFORMATION "Копия данных сохранена:$\r$\n$BackupPath$\r$\n$\r$\nПорядок восстановления указан в файле «Состав копии.txt»."
   ${EndIf}
   ${If} $UnAll == 1
     SetShellVarContext all
@@ -499,23 +494,8 @@ Section "un.Удалить все данные: задания, работы, ж
   RMDir /r "$APPDATA\proverka"
   RMDir /r "$APPDATA\ru.pspu.proverka"
   RMDir /r "$LOCALAPPDATA\${AUMID}"
+  ; Другие профили не входят в резервную копию текущего пользователя.
   ${If} $UnAll == 1
-    ; установка для всех: данные остальных пользователей компьютера
-    StrCpy $R0 0
-    loop_profiles:
-      EnumRegKey $R1 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" $R0
-      StrCmp $R1 "" profiles_done
-      IntOp $R0 $R0 + 1
-      ReadRegStr $R2 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$R1" "ProfileImagePath"
-      ExpandEnvStrings $R2 $R2
-      StrCmp $R2 "" loop_profiles
-      ${If} ${FileExists} "$R2\AppData\Roaming\proverka\*.*"
-        DetailPrint "Удаляю данные: $R2\AppData\Roaming\proverka"
-        RMDir /r "$R2\AppData\Roaming\proverka"
-      ${EndIf}
-      RMDir /r "$R2\AppData\Local\${AUMID}"
-      Goto loop_profiles
-    profiles_done:
     SetShellVarContext all
   ${EndIf}
 SectionEnd

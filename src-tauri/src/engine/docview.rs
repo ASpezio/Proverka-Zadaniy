@@ -32,10 +32,24 @@ pub enum Node {
     Text(String),
 }
 
-pub fn tree(xml: &str) -> El {
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XML_NODES: usize = 1_000_000;
+
+fn root(xml: &str) -> El {
+    El { name: String::new(), attrs: String::new(), start: 0, end: xml.len(), open_end: 0, self_closing: false, kids: vec![] }
+}
+
+fn tree(xml: &str) -> El {
+    checked_tree(xml).unwrap_or_else(|_| root(xml))
+}
+
+fn checked_tree(xml: &str) -> Result<El, String> {
     let base = xml.as_ptr() as usize;
-    let mut stack: Vec<El> = vec![El { name: String::new(), attrs: String::new(), start: 0, end: xml.len(), open_end: 0, self_closing: false, kids: vec![] }];
-    for tok in xml_iter(xml) {
+    let mut stack = vec![root(xml)];
+    for (count, tok) in xml_iter(xml).enumerate() {
+        if count == MAX_XML_NODES {
+            return Err("XML: превышен лимит элементов".into());
+        }
         match tok {
             Tok::Text(t) => {
                 if let Some(top) = stack.last_mut() {
@@ -59,6 +73,9 @@ pub fn tree(xml: &str) -> El {
                         }
                     }
                 } else {
+                    if stack.len() > MAX_XML_DEPTH {
+                        return Err("XML: превышена допустимая глубина вложенности".into());
+                    }
                     let e = El { name: t.name.to_string(), attrs: t.raw.to_string(), start: name_off - 1, end: gt, open_end: gt, self_closing: t.self_closing, kids: vec![] };
                     if t.self_closing {
                         stack.last_mut().unwrap().kids.push(Node::El(e));
@@ -74,7 +91,7 @@ pub fn tree(xml: &str) -> El {
         e.end = xml.len();
         stack.last_mut().unwrap().kids.push(Node::El(e));
     }
-    stack.pop().unwrap()
+    Ok(stack.pop().unwrap())
 }
 
 impl El {
@@ -147,7 +164,7 @@ pub fn esc(s: &str) -> String {
 
 fn whiteish(hex: &str) -> bool {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() != 6 {
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0);
@@ -251,7 +268,6 @@ const RPR_ORDER: &[&str] = &[
 ];
 
 struct DocxCtx<'a> {
-    xml: &'a str,
     rels: HashMap<String, String>,
     styles: HashMap<String, (String, bool)>,
     style_num: HashMap<String, (String, String)>,
@@ -419,7 +435,7 @@ fn dml_color(holder: Option<&El>, theme: &HashMap<String, String>) -> Option<Str
             _ => continue,
         };
         let base = base?;
-        if base.len() != 6 {
+        if base.len() != 6 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let p = |i: usize| u8::from_str_radix(&base[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
@@ -1092,12 +1108,12 @@ fn docx_nums(zip: &ZipArchive) -> HashMap<(String, String), (String, String, u32
 pub fn docx_model(bytes: &[u8]) -> Result<Json, String> {
     let zip = ZipArchive::open(bytes)?;
     let xml = zip.read_string("word/document.xml").ok_or("В файле нет word/document.xml — это не документ Word")?;
-    let t = tree(&xml);
+    let t = checked_tree(&xml)?;
     let body = t.path(&["document", "body"]).ok_or("Не найдено тело документа")?;
     let mut paras = Vec::new();
     para_list(body, "p", "tc", &mut paras);
     let pi: HashMap<usize, usize> = paras.iter().enumerate().map(|(i, (e, _))| (e.start, i)).collect();
-    let mut ctx = DocxCtx { xml: &xml, rels: rels(&zip, "word/_rels/document.xml.rels"), styles: docx_styles(&zip), style_num: docx_style_nums(&zip), nums: docx_nums(&zip), counters: HashMap::new(), pi, media: Media { zip: &zip, budget: 30 << 20, cache: HashMap::new() }, theme: theme_colors(&zip) };
+    let mut ctx = DocxCtx { rels: rels(&zip, "word/_rels/document.xml.rels"), styles: docx_styles(&zip), style_num: docx_style_nums(&zip), nums: docx_nums(&zip), counters: HashMap::new(), pi, media: Media { zip: &zip, budget: 30 << 20, cache: HashMap::new() }, theme: theme_colors(&zip) };
     let blocks = docx_blocks(&mut ctx, body);
     // страница: ширина и поля последнего раздела (twips → px)
     let mut page = Json::obj().with("w", 794.0).with("ml", 113.0).with("mr", 57.0);
@@ -1246,11 +1262,11 @@ fn docx_rebuild(xml: &str, p: &El, alone: bool, copies: &[Json], ctx: &DocxCtx) 
 pub fn docx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
     let zip = ZipArchive::open(bytes)?;
     let xml = zip.read_string("word/document.xml").ok_or("В файле нет word/document.xml")?;
-    let t = tree(&xml);
+    let t = checked_tree(&xml)?;
     let body = t.path(&["document", "body"]).ok_or("Не найдено тело документа")?;
     let mut paras = Vec::new();
     para_list(body, "p", "tc", &mut paras);
-    let ctx = DocxCtx { xml: &xml, rels: HashMap::new(), styles: docx_styles(&zip), style_num: HashMap::new(), nums: HashMap::new(), counters: HashMap::new(), pi: HashMap::new(), media: Media { zip: &zip, budget: 0, cache: HashMap::new() }, theme: HashMap::new() };
+    let ctx = DocxCtx { rels: HashMap::new(), styles: docx_styles(&zip), style_num: HashMap::new(), nums: HashMap::new(), counters: HashMap::new(), pi: HashMap::new(), media: Media { zip: &zip, budget: 0, cache: HashMap::new() }, theme: HashMap::new() };
     let mut parts = Vec::new();
     for e in edits.as_arr() {
         let i = e.get("pi").f64_or(-1.0);
@@ -1299,16 +1315,16 @@ pub fn col_letters(mut n: usize) -> String {
 
 /// «AB12» → (столбец с 0, строка с 1).
 pub fn cell_pos(r: &str) -> Option<(usize, usize)> {
-    let letters: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits: String = r[letters.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    if letters.is_empty() || digits.is_empty() {
+    let split = r.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
+    let (letters, digits) = r.split_at(split);
+    if letters.is_empty() || letters.len() > 3 || digits.is_empty()
+        || !digits.bytes().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
-    let mut c = 0usize;
-    for ch in letters.to_ascii_uppercase().bytes() {
-        c = c * 26 + (ch - b'A' + 1) as usize;
-    }
-    Some((c - 1, digits.parse().ok()?))
+    let col = letters.bytes().fold(0usize, |n, ch| n * 26 + usize::from(ch.to_ascii_uppercase() - b'A' + 1));
+    let row = digits.parse::<usize>().ok()?;
+    (col <= 16_384 && (1..=1_048_576).contains(&row)).then_some((col - 1, row))
 }
 
 fn x_styles(zip: &ZipArchive) -> Vec<XStyle> {
@@ -1334,17 +1350,18 @@ fn x_styles(zip: &ZipArchive) -> Vec<XStyle> {
             if let Some((b, i, c)) = fonts.get(font) {
                 s.b = *b;
                 s.i = *i;
-                if c.len() == 8 && !c.ends_with("000000") {
+                if c.len() == 8 && c.bytes().all(|b| b.is_ascii_hexdigit()) && !c.ends_with("000000") {
                     s.color = format!("#{}", &c[2..]);
                 }
             }
             if let Some(f) = fills.get(xf.num("fillId") as usize) {
-                if f.len() == 8 && f != "FFFFFFFF" {
+                if f.len() == 8 && f.bytes().all(|b| b.is_ascii_hexdigit()) && f != "FFFFFFFF" {
                     s.bg = format!("#{}", &f[2..]);
                 }
             }
             if let Some(a) = xf.kid("alignment") {
-                s.align = a.attr("horizontal").unwrap_or_default();
+                s.align = a.attr("horizontal").filter(|v| matches!(v.as_str(),
+                    "general" | "left" | "center" | "right" | "fill" | "justify" | "centerContinuous" | "distributed")).unwrap_or_default();
                 s.wrap = a.attr("wrapText").map(|v| v == "1" || v == "true").unwrap_or(false);
             }
             let id = xf.num("numFmtId") as u32;
@@ -1424,6 +1441,9 @@ fn general(v: f64) -> String {
 
 /// Дата Excel (серийное число) → «дд.мм.гггг[ чч:мм]».
 fn serial_date(v: f64, time: bool) -> String {
+    if !(0.0..2_958_466.0).contains(&v) {
+        return general(v);
+    }
     let days = v.floor() as i64;
     // 25569 — 1970-01-01; Excel считает 1900 високосным, для дат после марта 1900 это не важно
     let secs = (days - 25569) * 86400;
@@ -1517,12 +1537,13 @@ struct XBook {
     sheets: Vec<(String, String, bool)>, // имя, путь части, скрыт
     shared: Vec<String>,
     styles: Vec<XStyle>,
+    date_1904: bool,
 }
 
 fn x_book(zip: &ZipArchive) -> Result<XBook, String> {
     let wb = zip.read_string("xl/workbook.xml").ok_or("В файле нет xl/workbook.xml — это не книга Excel")?;
     let r = rels(zip, "xl/_rels/workbook.xml.rels");
-    let t = tree(&wb);
+    let t = checked_tree(&wb)?;
     let mut list = Vec::new();
     t.all("sheet", &mut list);
     let sheets = list
@@ -1534,23 +1555,101 @@ fn x_book(zip: &ZipArchive) -> Result<XBook, String> {
         .collect();
     let mut shared = Vec::new();
     if let Some(ss) = zip.read_string("xl/sharedStrings.xml") {
-        let st = tree(&ss);
+        let st = checked_tree(&ss)?;
         if let Some(sst) = st.kid("sst") {
             for si in sst.kids_named("si") {
-                // фонетика (rPh) — не текст ячейки
-                let mut s = String::new();
-                for k in si.els() {
-                    match k.local() {
-                        "t" => s.push_str(&k.text()),
-                        "r" => s.push_str(&k.kid("t").map(|x| x.text()).unwrap_or_default()),
-                        _ => {}
-                    }
-                }
-                shared.push(s);
+                shared.push(x_string(si));
             }
         }
     }
-    Ok(XBook { sheets, shared, styles: x_styles(zip) })
+    let date_1904 = t.path(&["workbook", "workbookPr"]).and_then(|e| e.attr("date1904"))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+    Ok(XBook { sheets, shared, styles: x_styles(zip), date_1904 })
+}
+
+fn x_string(element: &El) -> String {
+    let mut value = String::new();
+    for child in element.els() {
+        let text = match child.local() {
+            "t" => Some(child),
+            "r" => child.kid("t"),
+            _ => None,
+        };
+        if let Some(text) = text {
+            value.push_str(&text.text());
+        }
+    }
+    value
+}
+
+/// Фактические строки листов для импорта. Формулы читаются по сохранённому
+/// значению, числа сохраняют точность, даты учитывают систему дат книги.
+pub(super) fn xlsx_table_rows(bytes: &[u8]) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
+    const MAX_CELLS: usize = 1_000_000;
+    const MAX_TEXT_BYTES: usize = 64 << 20;
+    let zip = ZipArchive::open(bytes)?;
+    let book = x_book(&zip)?;
+    let mut sheets = Vec::new();
+    let mut remaining_cells = MAX_CELLS;
+    let mut remaining_bytes = MAX_TEXT_BYTES;
+    for (name, path, _) in &book.sheets {
+        let xml = zip.read_string(path).ok_or_else(|| format!("Не удалось прочитать лист «{}»", name))?;
+        let tree = checked_tree(&xml)?;
+        let mut rows = Vec::new();
+        if let Some(data) = tree.path(&["worksheet", "sheetData"]) {
+            let mut last_row = 0usize;
+            for row in data.kids_named("row") {
+                let row_attr = row.attr("r");
+                let row_number = match row_attr.as_deref() {
+                    Some(r) => r.parse::<usize>().ok(),
+                    None => row.kid("c").and_then(|c| c.attr("r")).and_then(|r| cell_pos(&r)).map(|(_, r)| r)
+                        .or_else(|| last_row.checked_add(1)),
+                }.filter(|n| (1..=1_048_576).contains(n) && *n > last_row)
+                    .ok_or_else(|| format!("Неверный номер строки на листе «{}»", name))?;
+                last_row = row_number;
+                let mut values = Vec::new();
+                let mut next_col = 0;
+                for cell in row.kids_named("c") {
+                    let col = match cell.attr("r") {
+                        Some(r) => cell_pos(&r).filter(|(_, rn)| *rn == row_number).map(|(col, _)| col),
+                        None => Some(next_col),
+                    }.filter(|col| *col < 16_384 && *col >= next_col)
+                        .ok_or_else(|| format!("Неверный адрес ячейки в строке {} листа «{}»", row_number, name))?;
+                    next_col = col + 1;
+
+                    let kind = cell.attr("t").unwrap_or_default();
+                    let value = if kind.is_empty() || kind == "n" {
+                        let raw = cell.kid("v").map(|v| v.text()).unwrap_or_default();
+                        let style = book.styles.get(cell.num("s") as usize);
+                        match (raw.trim().parse::<f64>(), style) {
+                            (Ok(n), Some(style)) if style.fmt == "date" =>
+                                serial_date(n + if book.date_1904 { 1462.0 } else { 0.0 }, false),
+                            _ => raw,
+                        }
+                    } else if kind == "d" {
+                        cell.kid("v").map(|v| v.text().split('T').next().unwrap_or("").to_string()).unwrap_or_default()
+                    } else {
+                        x_display(cell, &book).0
+                    };
+                    let value = value.trim();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    remaining_cells = remaining_cells.checked_sub(next_col - values.len())
+                        .ok_or("В книге слишком много ячеек для импорта журнала")?;
+                    remaining_bytes = remaining_bytes.checked_sub(value.len())
+                        .ok_or("В книге слишком много текста для импорта журнала")?;
+                    values.resize_with(next_col - 1, String::new);
+                    values.push(value.to_owned());
+                }
+                if !values.is_empty() {
+                    rows.push(values);
+                }
+            }
+        }
+        sheets.push((name.clone(), rows));
+    }
+    Ok(sheets)
 }
 
 fn x_display(c: &El, book: &XBook) -> (String, String, bool) {
@@ -1563,7 +1662,7 @@ fn x_display(c: &El, book: &XBook) -> (String, String, bool) {
     let shared_dep = f.map(|x| ftext.is_empty() && x.attr("t").as_deref() == Some("shared")).unwrap_or(false);
     let shown = match t.as_str() {
         "s" => book.shared.get(v.trim().parse::<usize>().unwrap_or(usize::MAX)).cloned().unwrap_or_default(),
-        "inlineStr" => c.kid("is").map(|x| x.text()).unwrap_or_default(),
+        "inlineStr" => c.kid("is").map(x_string).unwrap_or_default(),
         "b" => if v.trim() == "1" { "ИСТИНА".into() } else { "ЛОЖЬ".into() },
         "e" | "str" => v.clone(),
         _ => match v.trim().parse::<f64>() {
@@ -1858,7 +1957,7 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
     let mut sheets = Vec::new();
     for (name, path, hidden) in &book.sheets {
         let Some(xml) = zip.read_string(path) else { continue };
-        let t = tree(&xml);
+        let t = checked_tree(&xml)?;
         let Some(ws) = t.kid("worksheet") else { continue };
         let mut widths: HashMap<usize, f64> = HashMap::new();
         let def_w = ws.kid("sheetFormatPr").map(|f| f.num("defaultColWidth")).filter(|w| *w > 0.0).unwrap_or(8.43);
@@ -2042,10 +2141,10 @@ fn drop_attr(open: &str, key: &str) -> String {
     }
 }
 
-fn xlsx_sheet_save(xml: &str, cells: &Json, styles: &[XStyle]) -> String {
-    let t = tree(xml);
-    let Some(ws) = t.kid("worksheet") else { return xml.to_string() };
-    let Some(sd) = ws.kid("sheetData") else { return xml.to_string() };
+fn xlsx_sheet_save(xml: &str, cells: &Json, styles: &[XStyle]) -> Result<String, String> {
+    let t = checked_tree(xml)?;
+    let Some(ws) = t.kid("worksheet") else { return Ok(xml.to_string()) };
+    let Some(sd) = ws.kid("sheetData") else { return Ok(xml.to_string()) };
     // правки по строкам: строка → [(столбец, адрес, значение)]
     let mut by_row: std::collections::BTreeMap<usize, Vec<(usize, String, String)>> = std::collections::BTreeMap::new();
     if let Json::Obj(m) = cells {
@@ -2117,7 +2216,7 @@ fn xlsx_sheet_save(xml: &str, cells: &Json, styles: &[XStyle]) -> String {
             parts.push((p, p, s));
         }
     }
-    splice(xml, parts)
+    Ok(splice(xml, parts))
 }
 
 pub fn xlsx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
@@ -2131,7 +2230,7 @@ pub fn xlsx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
         }
         let Some((_, path, _)) = book.sheets.get(i as usize) else { continue };
         let Some(xml) = zip.read_string(path) else { continue };
-        ch.insert(path.clone(), xlsx_sheet_save(&xml, &e.get("cells"), &book.styles).into_bytes());
+        ch.insert(path.clone(), xlsx_sheet_save(&xml, &e.get("cells"), &book.styles)?.into_bytes());
     }
     if ch.is_empty() {
         return Ok(bytes.to_vec());
@@ -2230,7 +2329,7 @@ struct PCtx<'a> {
 }
 
 fn a_color(e: Option<&El>) -> String {
-    e.and_then(|f| f.kid("solidFill")).and_then(|s| s.kid("srgbClr")).and_then(|c| c.attr("val")).map(|v| format!("#{}", v)).unwrap_or_default()
+    e.and_then(|f| f.kid("solidFill")).and_then(|s| s.kid("srgbClr")).and_then(|c| c.attr("val")).filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(|v| format!("#{}", v)).unwrap_or_default()
 }
 
 fn a_paras(ctx: &PCtx, body: &El, def_sz: f64) -> Vec<Json> {
@@ -2341,7 +2440,7 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                     "body" | "obj" => 20.0,
                     _ => 18.0,
                 };
-                if !ptype.is_empty() {
+                if matches!(ptype.as_str(), "title" | "ctrTitle") {
                     j.set("ph", ptype.as_str());
                 }
                 if let Some(tb) = e.kid("txBody") {
@@ -2422,7 +2521,7 @@ struct PDeck {
 fn p_deck(zip: &ZipArchive) -> Result<PDeck, String> {
     let pres = zip.read_string("ppt/presentation.xml").ok_or("В файле нет ppt/presentation.xml — это не презентация")?;
     let r = rels(zip, "ppt/_rels/presentation.xml.rels");
-    let t = tree(&pres);
+    let t = checked_tree(&pres)?;
     let p = t.kid("presentation").ok_or("Не найдена презентация")?;
     let (cw, ch) = p.kid("sldSz").map(|s| (s.num("cx"), s.num("cy"))).unwrap_or((12192000.0, 6858000.0));
     let mut slides = Vec::new();
@@ -2455,7 +2554,7 @@ pub fn pptx_model(bytes: &[u8]) -> Result<Json, String> {
         let (ldir, lrp) = rels_path(&layout_path);
         let master_path = rels(&zip, &lrp).values().find(|t| t.contains("slideMaster")).map(|t| resolve(&ldir, t)).unwrap_or_default();
         let master_xml = zip.read_string(&master_path).unwrap_or_default();
-        let t = tree(&xml);
+        let t = checked_tree(&xml)?;
         let mut ps = Vec::new();
         t.all("p", &mut ps);
         let ps: Vec<&El> = ps.into_iter().filter(|e| e.name.starts_with("a:") || e.name == "p").collect();
@@ -2569,7 +2668,7 @@ pub fn pptx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
         }
         let Some(path) = deck.slides.get(i as usize) else { continue };
         let Some(xml) = zip.read_string(path) else { continue };
-        let t = tree(&xml);
+        let t = checked_tree(&xml)?;
         let mut list: Vec<(&El, bool)> = Vec::new();
         para_list(&t, "p", "txBody", &mut list);
         let list: Vec<(&El, bool)> = list.into_iter().filter(|(e, _)| e.name.starts_with("a:") || e.name == "p").collect();
@@ -2780,6 +2879,50 @@ pub fn save(path: &str, bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn journal_cells_preserve_cached_values_and_excel_dates() {
+        let mut zip = ZipWriter::new();
+        zip.add_str("xl/workbook.xml", r#"<workbook><workbookPr date1904="1"/><sheets><sheet name="Журнал" r:id="r1"/></sheets></workbook>"#);
+        zip.add_str("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>"#);
+        zip.add_str("xl/styles.xml", r#"<styleSheet><cellXfs><xf numFmtId="14"/><xf numFmtId="1"/></cellXfs></styleSheet>"#);
+        zip.add_str("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData>
+            <row r="1"><c r="A1" s="0"><v>1</v></c><c r="C1" s="1"><f>9/2</f><v>4.5</v></c><c r="D1" t="d"><v>2026-10-23T00:00:00</v></c></row>
+            </sheetData></worksheet>"#);
+        let sheets = xlsx_table_rows(&zip.finish()).unwrap();
+        assert_eq!(sheets[0].1[0], ["02.01.1904", "", "4.5", "2026-10-23"]);
+        assert_eq!(cell_pos("XFD1048576"), Some((16_383, 1_048_576)));
+        for reference in ["XFE1", "A0", "B4extra", "A1048577"] {
+            assert!(cell_pos(reference).is_none());
+        }
+    }
+
+    #[test]
+    fn viewer_rejects_excessive_xml_depth() {
+        let nested = |n| format!("{}{}", "<part>".repeat(n), "</part>".repeat(n));
+        assert!(checked_tree(&nested(MAX_XML_DEPTH)).is_ok());
+        let mut zip = ZipWriter::new();
+        zip.add_str("word/document.xml", &nested(MAX_XML_DEPTH + 1));
+        assert!(docx_model(&zip.finish()).unwrap_err().contains("глубина"));
+    }
+
+    #[test]
+    fn office_styles_only_keep_supported_values() {
+        let mut zip = ZipWriter::new();
+        zip.add_str("xl/styles.xml", r#"<styleSheet><fonts><font><color rgb="й12abcd"/></font></fonts>
+            <cellXfs><xf><alignment horizontal="unsupported"/></xf><xf><alignment horizontal="centerContinuous"/></xf></cellXfs>
+            </styleSheet>"#);
+        let bytes = zip.finish();
+        let styles = x_styles(&ZipArchive::open(&bytes).unwrap());
+        assert!(styles[0].align.is_empty());
+        assert!(styles[0].color.is_empty());
+        assert_eq!(styles[1].align, "centerContinuous");
+        let xml = r#"<shape><solidFill><srgbClr val="unsupported"/></solidFill></shape>"#;
+        assert!(a_color(tree(xml).kid("shape")).is_empty());
+        let xml = r#"<shape><solidFill><srgbClr val="cc5577"/></solidFill></shape>"#;
+        assert_eq!(a_color(tree(xml).kid("shape")), "#cc5577");
+    }
+
     use super::*;
 
     fn docx_with(body: &str) -> Vec<u8> {
