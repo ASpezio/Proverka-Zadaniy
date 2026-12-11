@@ -2270,6 +2270,9 @@ impl Core {
         let mut reasons: Vec<String> = Vec::new();
         let mut violation = String::new();
         let mut review: Vec<String> = Vec::new();
+        if llm.get("rubric_incomplete").bool_or(false) {
+            review.push("Рубрика заполнена не полностью или неоднозначно. Проверьте критерии и оценку модели.".into());
+        }
         let g = |x: f64| fmt_grade(x);
 
         // ограничения «максимум»
@@ -2572,6 +2575,7 @@ impl Core {
             // критерии рубрики (пороги оценок — нет: оценка по ним пересчитывается без новой проверки)
             let items = self.settings().get("rubrics").get(&set.id).get("items").clone();
             if !items.as_arr().is_empty() {
+                parts.push("rubric-v2".into());
                 parts.push(items.to_string());
             }
         }
@@ -2694,6 +2698,7 @@ impl Core {
             o.llm.set("rubric_total", llm.get("rubric_total").clone());
             o.llm.set("rubric_max", llm.get("rubric_max").clone());
             o.llm.set("rubric_grade", llm.get("rubric_grade").clone());
+            o.llm.set("rubric_incomplete", llm.get("rubric_incomplete").clone());
         } else if !o.llm.get("rubric").is_null() {
             // рубрику убрали — снова оценка модели
             if let Some(mg) = o.llm.get("model_grade").as_f64() {
@@ -2703,6 +2708,8 @@ impl Core {
             }
             o.llm.set("rubric", Json::Null);
             o.llm.set("rubric_grade", Json::Null);
+            o.llm.set("rubric_incomplete", false);
+            llm.set("rubric_incomplete", false);
         }
         let v = self.finalize(&w, &scan, &llm, &pinfo, &o.ai_decision);
         o.plag = pinfo.list;
@@ -2710,7 +2717,7 @@ impl Core {
         o.reasons = v.reasons;
         o.set_auto_violation(v.violation);
         o.ai_suspect = v.suspect;
-        o.review.retain(|r| !r.starts_with("Есть признаки ИИ — нужно ваше решение"));
+        o.review.retain(|r| !r.starts_with("Есть признаки ИИ — нужно ваше решение") && !r.starts_with("Рубрика заполнена"));
         for r in v.review {
             if !o.review.contains(&r) {
                 o.review.insert(0, r);
@@ -3824,14 +3831,24 @@ impl Rubric {
             return false;
         }
         let given = llm.get("rubric").as_arr().to_vec();
-        let low = |s: &str| s.to_lowercase().replace('ё', "е");
+        let low = |s: &str| s.trim().to_lowercase().replace('ё', "е");
+        // По позиции сопоставляем только полный ответ без названий. Иначе пропуск
+        // одного критерия сдвинет баллы или один ответ будет использован дважды.
+        let names: Vec<_> = given.iter().map(|x| low(&x.get("name").str_or(""))).collect();
+        let positional = given.len() == self.items.len() && names.iter().all(String::is_empty);
         let mut out: Vec<Json> = Vec::new();
         let mut total = 0.0;
         let mut answered = 0;
         for (i, c) in self.items.iter().enumerate() {
-            // по названию, иначе по порядку
-            let g = given.iter().find(|x| low(&x.get("name").str_or("")) == low(&c.name)).or_else(|| given.get(i));
-            let pts = g.and_then(|x| x.get("points").as_f64().or_else(|| x.get("points").str_or("").replace(',', ".").parse::<f64>().ok()));
+            let key = low(&c.name);
+            let g = if positional {
+                given.get(i)
+            } else if self.items.iter().filter(|x| low(&x.name) == key).count() == 1 && names.iter().filter(|n| **n == key).count() == 1 {
+                names.iter().position(|n| n == &key).map(|pos| &given[pos])
+            } else {
+                None
+            };
+            let pts = g.and_then(|x| x.get("points").as_f64().or_else(|| x.get("points").str_or("").replace(',', ".").parse::<f64>().ok())).filter(|v| v.is_finite());
             if pts.is_some() {
                 answered += 1;
             }
@@ -3846,8 +3863,15 @@ impl Rubric {
                 None => out.push(Json::obj().with("name", c.name.as_str()).with("max", c.max).with("points", Json::Null).with("comment", cm.as_str())),
             }
         }
-        if answered == 0 {
-            // модель рубрику не заполнила — оценку не трогаем, но покажем пустую рубрику
+        let incomplete = answered != self.items.len();
+        llm.set("rubric_incomplete", incomplete);
+        if incomplete {
+            // Не подменяем оценку модели суммой части баллов, в том числе при пересчёте.
+            if llm.get("merged_grade").is_null() {
+                if let Some(grade) = llm.get("model_grade").as_f64() {
+                    llm.set("grade", grade);
+                }
+            }
             llm.set("rubric", Json::Arr(out));
             llm.set("rubric_total", Json::Null);
             llm.set("rubric_max", self.total_max());
@@ -3871,6 +3895,29 @@ impl Rubric {
 #[cfg(test)]
 mod rubric_tests {
     use super::*;
+
+    #[test]
+    fn rubric_missing_duplicate_and_reordered() {
+        let r = Rubric::from_json(&json::parse(r#"{"items":[{"name":"А","max":5},{"name":"Б","max":5}]}"#).unwrap());
+        for rows in [
+            r#"[]"#, r#"[{"name":"Б","points":5}]"#, r#"[{"name":"А","points":0}]"#,
+            r#"[{"name":"А","points":5},{"name":"А","points":1},{"name":"Б","points":3}]"#,
+            r#"[{"name":"А","points":3},{"name":"В","points":5}]"#, r#"[{"points":4}]"#,
+        ] {
+            let mut answer = Json::obj().with("grade", 4).with("rubric", json::parse(rows).unwrap());
+            for _ in 0..2 {
+                r.apply(&mut answer, true);
+                assert!(answer.get("rubric_incomplete").bool_or(false));
+                assert!(answer.get("rubric_total").is_null());
+                assert_eq!(answer.get("grade").as_f64(), Some(4.0));
+            }
+        }
+        let mut answer = json::parse(r#"{"grade":5,"rubric":[{"name":"Б","points":5},{"name":"А","points":0}]}"#).unwrap();
+        r.apply(&mut answer, true);
+        assert_eq!(answer.get("rubric_total").as_f64(), Some(5.0));
+        assert_eq!(answer.get("rubric").as_arr()[0].get("points").as_f64(), Some(0.0));
+        assert!(!answer.get("rubric_incomplete").bool_or(true));
+    }
 
     #[test]
     fn rubric_grade() {

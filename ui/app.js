@@ -370,7 +370,7 @@ function updateRunState(r) {
 function syncRunSnapshot(st) {
   const run = S.run;
   const seq = st.run_seq;
-  if (seq < run.snapshotSeq) return { ...st, ...run.snapshot };
+  if (seq < run.snapshotSeq) return { ...st, ...run.snapshot, added_ids: st.added_ids, errors: st.errors };
   run.snapshotSeq = seq;
   updateRunState({ run_id: st.run_id, run_seq: seq, running: st.running, done: st.run_done, total: st.run_total,
     pausing: st.pausing, stopping: st.stopping });
@@ -718,7 +718,7 @@ function applyLock() {
     const head = $(".page-head", v);
     const div = document.createElement("div");
     div.className = "lock-banner";
-    div.innerHTML = `<div class="spinner"></div><div><b>Нейросеть проверяет работы — редактирование недоступно.</b> Смотреть всё можно, а изменить задания, работы и настройки получится после окончания проверки или после кнопки «Остановить».</div>`;
+    div.innerHTML = `<div class="spinner"></div><div><b>Идёт проверка.</b> Новые файлы работ попадут в конец очереди. Изменить задания, загруженные работы и настройки можно после остановки.</div>`;
     if (head) head.after(div); else v.prepend(div);
   } else if (!lock && old) old.remove();
 }
@@ -823,11 +823,11 @@ function updateRail() {
 }
 
 // ---------------------------------------------------------------- загрузка файлов
-async function addPaths(kind, paths) {
+async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
   if (!paths.length) return;
   const before = kind === "tasks" ? S.state.tasks.length : S.state.works.length;
   try {
-    if (isLocked()) { toast("Нейросеть сейчас проверяет работы — добавлять файлы можно после окончания", "err"); return; }
+    if (kind === "tasks" && isLocked()) { toast("Задания можно добавить после окончания проверки", "err"); return; }
     if (kind === "works" && !(await ensureAddGroup())) { toast("Работы не добавлены: не выбрана группа", "err"); return; }
     const slow = setTimeout(() => toast("Читаю файлы… В большой папке это может занять до минуты"), 700);
     let st;
@@ -836,20 +836,27 @@ async function addPaths(kind, paths) {
     S.state = st;
     updateRail();
     const after = kind === "tasks" ? st.tasks.length : st.works.length;
-    const added = after - before;
+    const added = kind === "works" ? st.added_ids.length : after - before;
     if (st.errors?.length) toast(`Не удалось прочитать ${st.errors.length} файл(ов): ` + st.errors.slice(0, 3).join("; ") + (st.errors.length > 3 ? "…" : ""), "err");
     if (added > 0) SND.play("add");
     toast(added > 0 ? `Добавлено файлов: ${added}` : "Новых файлов не найдено (повторы пропущены)", added > 0 ? "ok" : "err");
     await extractPdfs();
-    if (S.view === (kind === "tasks" ? "tasks" : "works")) VIEWS[S.view]($("#view"), { fresh: added });
+    if (kind === "works" && runId != null && added) {
+      // Не запускать новую проверку, если при выборе файлов прежняя очередь закрылась.
+      await enqueueWorks(st.added_ids, runId);
+    }
+    if (S.view === kind) { VIEWS[S.view]($("#view"), { fresh: added }); applyLock(); }
+    else if (S.view === "check") syncCheckScope();
   } catch (e) { toast(String(e), "err"); }
 }
 
 // PDF и фото готовятся в окне приложения: текст PDF (pdf.js); страницы сканов
 // и большие фото — в JPEG, их потом распознаёт модель с поддержкой изображений
 let PREP = null;
-function extractPdfs() {
-  if (!PREP) PREP = prepareFiles().finally(() => { PREP = null; });
+async function extractPdfs() {
+  // Новая партия может загрузиться во время подготовки предыдущей.
+  while (PREP) await PREP;
+  PREP = prepareFiles().finally(() => { PREP = null; });
   return PREP;
 }
 
@@ -989,7 +996,7 @@ async function shrinkImage(bytes, name) {
 async function prepareFiles() {
   const pdfs = [
     ...S.state.works.filter((w) => w.needs_pdf).map((w) => ({ id: w.id, name: w.name, work: true })),
-    ...S.state.tasks.filter((t) => t.needs_pdf).map((t) => ({ id: t.id, name: t.name, work: false })),
+    ...S.state.tasks.filter((t) => !isLocked() && t.needs_pdf).map((t) => ({ id: t.id, name: t.name, work: false })),
   ];
   const photos = S.state.works.filter((w) => w.prep?.length);
   const extraPdfs = S.state.works.filter((w) => w.pdf_sources?.length);
@@ -1077,19 +1084,20 @@ async function prepareFiles() {
 function dropzone(kind, title, hint) {
   const target = kind === "tasks"
     ? `<select class="select input" id="addScope" title="Для кого эти задания" style="width:auto">${scopeOptions(S.addScope, { allLabel: "Для всех групп" })}</select>`
-    : `<select class="select input ${S.addGroup == null ? "need" : ""}" id="addGroup" title="В какую группу добавить работы" style="width:auto">${addGroupOptions(S.addGroup)}</select>`;
-  return `<div class="dropzone" data-kind="${kind}">
+    : `<select class="select input lock-ok ${S.addGroup == null ? "need" : ""}" id="addGroup" title="В какую группу добавить работы" style="width:auto">${addGroupOptions(S.addGroup)}</select>`;
+  return `<div class="dropzone ${kind === "works" ? "lock-ok" : ""}" data-kind="${kind}">
     <div class="dz-icon"><i></i><i></i><i></i></div>
     <div class="dz-text"><b>${esc(title)}</b><span>${esc(hint)}</span></div>
     <div class="dz-actions">${target}
-      <button class="btn" data-pick="${kind}" data-dir="0">${ICON.file}Файлы</button>
-      <button class="btn primary" data-pick="${kind}" data-dir="1">${ICON.folder}Папка</button>
+      <button class="btn ${kind === "works" ? "lock-ok" : ""}" data-pick="${kind}" data-dir="0">${ICON.file}Файлы</button>
+      <button class="btn primary ${kind === "works" ? "lock-ok" : ""}" data-pick="${kind}" data-dir="1">${ICON.folder}Папка</button>
     </div></div>`;
 }
 function bindPick(root) {
   $$("[data-pick]", root).forEach((b) => (b.onclick = async () => {
+    const runId = S.run.running ? S.run.id : null;
     if (b.dataset.pick === "works" && !(await ensureAddGroup())) return;
-    addPaths(b.dataset.pick, await pickFiles({ directory: b.dataset.dir === "1" }));
+    addPaths(b.dataset.pick, await pickFiles({ directory: b.dataset.dir === "1" }), runId);
   }));
   const sc = $("#addScope", root); if (sc) sc.onchange = (e) => (S.addScope = e.target.value);
   const gr = $("#addGroup", root); if (gr) bindAddGroup(gr);
@@ -1106,7 +1114,7 @@ function addGroupOptions(cur) {
 async function createGroupAsk() {
   const name = ((await askText("Новая группа", "", "Например, ИТ-21")) || "").trim();
   if (!name) return null;
-  if (!groupsList().some((g) => g.name === name)) {
+  if (!isLocked() && !groupsList().some((g) => g.name === name)) {
     try { S.state = await api("group_save", { name, program: "" }); updateRail(); toast(`Группа «${name}» создана`, "ok"); }
     catch (e) { toast(String(e), "err"); return null; }
   }
@@ -1154,7 +1162,6 @@ function setupDragDrop() {
       $$(".dropzone").forEach((d) => d.classList.add("hot"));
     } else if (t === "drop") {
       veil.classList.remove("on");
-      if (isLocked()) { $$(".dropzone").forEach((d) => d.classList.remove("hot")); toast("Нейросеть сейчас проверяет работы — добавлять файлы можно после окончания", "err"); return; }
       $$(".dropzone").forEach((d) => d.classList.remove("hot"));
       addPaths(kind, ev.payload.paths || []);
     } else {
@@ -1582,7 +1589,7 @@ VIEWS.works = (v, opts = {}) => {
   }
   $("#wg")?.addEventListener("change", (e) => { F.wGroup = e.target.value; re(); });
   $$("[data-ws]", v).forEach((c) => (c.onclick = () => { F.wStatus = c.dataset.ws; re(); }));
-  $$("tr.row", v).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest("select,button,input")) openWork(tr.dataset.id); }));
+  $$("tr.row", v).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest("select,button,input")) openWork(tr.dataset.id, shown.map((w) => w.id)); }));
   $$("[data-code-w]", v).forEach((s) => (s.onchange = async () => { try { S.state = await api("set_work_assignment", { id: s.dataset.codeW, code: s.value }); re(); } catch (e) { toast(String(e), "err"); } }));
   $$("[data-del-w]", v).forEach((b) => (b.onclick = async () => { try { S.state = await api("remove", { kind: "works", id: b.dataset.delW }); SND.play("delete"); updateRail(); re(); } catch (e) { toast(String(e), "err"); } }));
   $$(".row .cbx", v).forEach((c) => (c.onchange = () => { c.checked ? S.sel.add(c.dataset.id) : S.sel.delete(c.dataset.id); renderBulk(); }));
@@ -2274,7 +2281,9 @@ async function openWorkTask(id, which) {
   draw();
 }
 
-async function openWork(id) {
+async function openWork(id, order = works().map((w) => w.id)) {
+  const pos = order.indexOf(id);
+  const next = pos < 0 ? null : order[pos + 1];
   const w = await api("work", { id });
   const o = w.outcome;
   o.ai_evidence = textItems(o.ai_evidence);
@@ -2286,6 +2295,7 @@ async function openWork(id) {
   const hl = highlightWork(w.text || "", ev, llm, o);
   const text = hl.html;
   openDrawer(`
+    ${pos >= 0 ? `<div class="small muted">Работа ${pos + 1} из ${order.length}</div>` : ""}
     <h2>${esc(w.student_in_roster ? w.student : w.name)}</h2>
     <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • вариант ${w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан"} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${esc(w.path)}</div>
     ${w.assignment_id ? `<div class="wd-task section-actions" style="margin:-8px 0 14px"><button class="btn ghost sm lock-ok" data-wtask="task" title="Условие задания, которое решал студент">Условие${w.variant || w.variant_checked ? ` варианта ${esc(w.variant || w.variant_checked)}` : ""} (${esc(w.assignment)})</button>${w.assignment_has_key ? `<button class="btn ghost sm lock-ok" data-wtask="key" title="Ответы к этому варианту">Ответы${w.variant || w.variant_checked ? ` к варианту ${esc(w.variant || w.variant_checked)}` : ""}</button>` : ""}</div>` : ""}
@@ -2300,8 +2310,8 @@ async function openWork(id) {
     ${(llm.opinions?.length ? llm.opinions : llm.second_opinion ? [llm.second_opinion] : []).map((op, k) => `<div class="ev"><span class="w weak"></span><div>Модель ${k + 2} (${esc(op.model)}) поставила «${fmtG(op.grade)}»${op.ai_detected ? `, подозревает ИИ (${Math.round((op.ai_confidence > 1 ? op.ai_confidence / 100 : op.ai_confidence || 0) * 100)} %)` : ""}.${op.summary ? `<small>${esc(op.summary)}</small>` : ""}</div></div>`).join("")}
     ${o.reasons?.length ? `<h3 class="sec">Применённые правила</h3>${o.reasons.map((r) => `<div class="ev"><span class="w strong"></span><div>${esc(r)}</div></div>`).join("")}` : ""}
     ${llm.rubric?.length ? `<h3 class="sec">Рубрика${llm.rubric_total != null ? ` — ${fmtG(llm.rubric_total)} из ${fmtG(llm.rubric_max)} баллов` : ""}</h3>
-      <table class="tp-table rub-table"><tbody>${llm.rubric.map((c) => `<tr><td>${esc(c.name)}</td><td class="rub-pts"><b>${llm.rubric_total != null ? fmtG(c.points) : "—"}</b> из ${fmtG(c.max)}</td><td class="small">${esc(c.comment || "")}</td></tr>`).join("")}</tbody></table>
-      <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. Пороги и критерии — кнопка «Рубрика» на карточке задания.` : "Модель не поставила баллы по критериям — оценка её собственная. Проверьте работу заново."}</div>` : ""}
+      <table class="tp-table rub-table"><tbody>${llm.rubric.map((c) => `<tr><td>${esc(c.name)}</td><td class="rub-pts"><b>${c.points != null ? fmtG(c.points) : "—"}</b> из ${fmtG(c.max)}</td><td class="small">${esc(c.comment || "")}</td></tr>`).join("")}</tbody></table>
+      <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. Пороги и критерии — кнопка «Рубрика» на карточке задания.` : "Рубрика неполная. Итог по баллам не рассчитан. Проверьте оценку модели."}</div>` : ""}
     ${llm.tasks?.length ? `<h3 class="sec">Разбор по заданиям</h3>${llm.tasks.map((t) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${esc(t.comment)}</span></div>`).join("")}` : ""}
     ${(llm.errors || []).length ? `<h3 class="sec">Ошибки</h3><ul>${llm.errors.map((e, k) => `<li>${esc(e)}${hl.errIds[k] ? ` <a href="#" class="to-mark" data-mark="${hl.errIds[k]}">показать в тексте</a>` : ""}</li>`).join("")}</ul>` : ""}
     <h3 class="sec">Признаки ИИ и списывания <span class="count">${ev.length + (w.plag || []).length + (w.archive_hits || []).length}</span></h3>
@@ -2350,7 +2360,8 @@ async function openWork(id) {
     <p class="small muted" style="margin:6px 0 0">Если ваша оценка отличается от оценки проверки, приложение запомнит это как пример и в следующих проверках этого задания покажет нейросети похожие случаи — она начнёт оценивать в вашей манере. Комментарий («почему») делает пример понятнее.</p>
     <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap">
       <button class="btn primary" id="ovrSave">Сохранить</button>
-      <button class="btn" id="recheck">${ICON.refresh}Проверить заново</button>
+      <button class="btn" id="ovrNext" title="Ctrl + Enter">${next ? "Сохранить и следующая →" : "Сохранить и завершить"}</button>
+      <button class="btn" id="recheck">${ICON.refresh}${S.run.running ? "Добавить в очередь" : "Проверить заново"}</button>
       <button class="btn" id="viewFile" title="Посмотреть и поправить прямо в приложении">${ICON.eye}Открыть файл</button>
       <button class="btn ghost" id="openFile" title="Открыть в Word, Excel или другой программе">${ICON.file}В программе</button>
       <button class="btn ghost" id="showPrompt">Что получает нейросеть</button>
@@ -2382,11 +2393,27 @@ async function openWork(id) {
   let viol = o.override_violation || "";
   $$("#ovrViol [data-v]").forEach((b) => (b.onclick = () => { viol = b.dataset.v; $$("#ovrViol button").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }); }));
   $("#wdFresh")?.addEventListener("click", () => { closeDrawer(); startCheck([id], false, true); });
-  $("#ovrSave").onclick = async () => {
-    S.state = await api("set_override", { id, grade: sel, comment: $("#ovrComment").value, violation: viol });
-    toast("Оценка сохранена"); updateRail(); closeDrawer(); if (VIEWS[S.view]) VIEWS[S.view]($("#view"));
+  const save = $("#ovrSave"), advance = $("#ovrNext");
+  const saveGrade = async (move) => {
+    if (save.disabled) return;
+    save.disabled = advance.disabled = true;
+    try {
+      S.state = await api("set_override", { id, grade: sel, comment: $("#ovrComment").value, violation: viol });
+      toast("Оценка сохранена");
+      updateRail();
+      const view = $("#view"), top = view.scrollTop;
+      if (VIEWS[S.view]) await VIEWS[S.view](view);
+      view.scrollTop = top;
+      applyLock();
+      if (!save.isConnected || !$("#drawer").classList.contains("on")) return;
+      if (move && next) await openWork(next, order);
+      else closeDrawer();
+    } catch (e) { toast(String(e), "err"); }
+    finally { save.disabled = advance.disabled = false; }
   };
-  $("#recheck").onclick = () => { closeDrawer(); startCheck([id]); };
+  save.onclick = () => saveGrade(false);
+  advance.onclick = () => saveGrade(true);
+  $("#recheck").onclick = () => { closeDrawer(); checkWorks([id]); };
   $("#openFile").onclick = () => api("open_path", { path: w.path });
   $("#viewFile").onclick = () => openDocView(w.path, { title: w.student_in_roster ? `${w.student} — ${w.name}` : w.name });
   $$("[data-open-path]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.openPath, select: a.dataset.select === "1" }); }));
@@ -2502,7 +2529,12 @@ function openDrawer(html) {
 function closeDrawer() { $("#drawer").classList.remove("on"); $("#drawerBackdrop").classList.remove("on"); }
 $("#drawerClose").onclick = closeDrawer;
 $("#drawerBackdrop").onclick = closeDrawer;
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawer();
+  if (e.key !== "Enter" || !e.ctrlKey || e.shiftKey || e.altKey || e.isComposing || e.repeat || e.defaultPrevented) return;
+  const next = $("#drawer.on #ovrNext");
+  if (next && !$(".modal-veil.on, .dv-veil")) { e.preventDefault(); next.click(); }
+});
 
 // ---------------------------------------------------------------- 3. Нейросеть и MCP
 VIEWS.model = async (v) => {
@@ -3508,6 +3540,43 @@ function bindCaps() {
   $$("#caps [data-c-del]").forEach((b) => (b.onclick = () => { b.closest(".cap").remove(); save(); }));
 }
 
+const READY_REASONS = {
+  files: "Нет обязательных файлов", variant: "Проверьте вариант", assignment: "Проверьте задание",
+  student: "Студент не найден", prep: "Файл ещё не готов",
+};
+function readinessIssues(w) {
+  const reasons = [];
+  if (w.missing_files?.length) reasons.push("files");
+  if (w.variant_notes?.length || (!w.variant && sets().find((s) => s.id === w.assignment_id)?.variant_count > 1)) reasons.push("variant");
+  if (w.assignment_foreign || !w.assignment_id) reasons.push("assignment");
+  if (!w.student_in_roster && (groupsList().some((g) => g.name === w.group && g.roster > 0) || !w.student || w.student === "не определён")) reasons.push("student");
+  if (w.needs_pdf || w.prep?.length || w.pdf_sources?.length || w.notes?.some((n) => /Не удалось прочитать PDF|В PDF нет ни текста/.test(n))) reasons.push("prep");
+  return reasons;
+}
+
+function renderReadiness(box, candidates) {
+  if (!candidates.length) return;
+  const rows = candidates.map((w) => ({ id: w.id, issues: readinessIssues(w) }));
+  const ready = rows.filter((x) => !x.issues.length).map((x) => x.id);
+  const counts = Object.entries(READY_REASONS).map(([k, label]) => {
+    const n = rows.filter((x) => x.issues.includes(k)).length;
+    return n ? `<button class="btn sm" data-issue="${k}">${label} · ${n}</button>` : "";
+  }).join("");
+  box.insertAdjacentHTML("beforeend", `<div class="readiness">
+    <b>Готовы к проверке · ${ready.length} из ${rows.length}</b>
+    ${counts ? `<button class="btn sm primary" id="runReady" ${ready.length ? "" : "disabled"}>Проверить готовые (${ready.length})</button>
+    <div class="small muted">Выберите причину, чтобы увидеть работы в очереди. Обычный запуск включает и работы с предупреждениями.</div>${counts}` : ""}
+  </div>`);
+  $("#runReady", box)?.addEventListener("click", () => checkWorks(ready));
+  $$("[data-issue]", box).forEach((b) => b.onclick = () => {
+    S.qf = { st: "all", q: "", issue: b.dataset.issue, issueIds: new Set(rows.filter((x) => x.issues.includes(b.dataset.issue)).map((x) => x.id)) };
+    S.qOpen = {};
+    renderQueueFilters();
+    renderQueue();
+    $("#qFilters")?.scrollIntoView({ block: "nearest" });
+  });
+}
+
 function renderRunBtn() {
   const w = $("#runBtnWrap");
   if (!w) return;
@@ -3521,9 +3590,12 @@ function renderRunBtn() {
         <span class="small muted">Остальные подождут кнопки «Продолжить» — можно и после перезапуска приложения.</span></div>`;
       return;
     }
+    if ($("#runPause", w)) return;
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="run-btn stop" id="runBtn"><span class="pen">${ICON.stop}</span>Остановить</button>
       <button class="btn lock-ok" id="runPause" title="Доделать начатые работы и остановиться. Остальные продолжатся по кнопке «Продолжить» — в том числе после перезапуска приложения">Пауза</button>
-      <button class="btn lock-ok" id="runPick" title="Добавить работы в идущую проверку">Добавить работы…</button></div>`;
+      <button class="btn lock-ok" id="runPick" title="Добавить загруженные работы в идущую проверку">Выбрать из списка…</button></div>
+      ${dropzone("works", "Добавить в очередь", "Выберите файлы или папку. Повторы будут пропущены.")}`;
+    bindPick(w);
     $("#runPick").onclick = () => openPickWorks();
     $("#runPause").onclick = async () => {
       const run_id = S.run.id;
@@ -3585,6 +3657,7 @@ function renderRunBtn() {
       ${left && left < ws.length ? `<button class="btn" id="runAll">Перепроверить ${what}</button>` : ""}
       <button class="btn" id="runPick" ${ws.length ? "" : "disabled"}>Выбрать работы…</button>
       ${settings().cache_results !== false && ws.some((x) => x.outcome.status === "done") ? `<button class="btn ghost sm" id="runFresh" title="Работы без изменений обычно не проверяются заново — берётся прошлый результат. Эта кнопка заставит нейросеть проверить всё ещё раз">Проверить заново без кэша</button>` : ""}</div>`;
+    renderReadiness(w, left ? ws.filter((x) => x.outcome.status !== "done") : ws);
     $("#runGroup")?.addEventListener("change", (e) => { S.checkGroup = e.target.value; syncCheckScope(); });
     $("#runSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
     $("#runBtn").onclick = () => (left && left < ws.length ? startCheck(leftIds, false) : scoped ? startCheck(ws.map((x) => x.id), false) : startCheck(null, false));
@@ -3725,19 +3798,23 @@ function renderMlStats() {
     ${top.length ? `<div class="ml-tools">${top.map(([t, n]) => `<span class="chip"><code>${esc(t)}</code> ×${n}</span>`).join("")}</div>` : ""}`;
 }
 
-/** Проверить выбранные работы: если проверка уже идёт — добавить их в очередь. */
+async function enqueueWorks(ids, runId) {
+  try {
+    const r = await api("enqueue", { ids, run_id: runId });
+    updateRunState(r);
+    toast(r.added ? `Добавлено в очередь: ${r.added}` : r.waiting ? "Файлы ещё готовятся" : "Эти работы уже в очереди");
+    if (r.waiting) toast(`Не добавлены до завершения подготовки: ${r.waiting}`, "err");
+    scheduleRefresh();
+  } catch (e) { toast(String(e) + ". Работы доступны на шаге «Работы студентов».", "err"); }
+}
+
+/** Проверить выбранные работы или добавить их в текущую очередь. */
 async function checkWorks(ids) {
   if (!ids?.length) return;
-  if (S.run.running) {
-    try {
-      const r = await api("enqueue", { ids, run_id: S.run.id });
-      updateRunState(r);
-      toast(r.added ? `Добавлено в проверку: ${r.added}` : "Эти работы уже в очереди");
-      scheduleRefresh();
-    } catch (e) { toast(String(e), "err"); }
-  } else {
-    await startCheck(ids, false);
-  }
+  if (!S.run.running) return startCheck(ids);
+  const runId = S.run.id;
+  await extractPdfs();
+  await enqueueWorks(ids, runId);
 }
 
 /** Снять работы с идущей проверки (проверяемую — прервать). Прежняя оценка остаётся. */
@@ -3811,12 +3888,19 @@ function openPickWorks() {
 }
 
 async function startCheck(ids, onlyUnchecked = false, fresh = false) {
+  if (ids && !ids.length) return;
   try {
     await extractPdfs();
     const r = await api("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh });
     updateRunState(r);
     if (S.run.id !== r.run_id || !S.run.running) return;
     SND.play("start");
+    if (S.qf?.issue) {
+      delete S.qf.issue;
+      delete S.qf.issueIds;
+      renderQueueFilters();
+      renderQueue();
+    }
     if (S.view !== "check") go("check"); else { renderRunBtn(); renderSpeed(); }
     toast(`Проверяю работ: ${r.count}`);
   } catch (e) { toast(String(e), "err"); }
@@ -3840,13 +3924,14 @@ function renderQueueFilters() {
   const setsIn = [...new Set(ws.filter((w) => !S.qf.group || w.group === S.qf.group).map(setKey))];
   const groupsIn = [...new Set(ws.map((w) => w.group).filter(Boolean))];
   if (!ws.length) { box.innerHTML = ""; return; }
-  box.innerHTML = `<div class="group-tabs" role="tablist">${QF_ST.map(([k, t]) => `<button data-qst="${k}" class="${S.qf.st === k ? "on" : ""}">${t}</button>`).join("")}</div>
+  box.innerHTML = `${S.qf.issue ? `<button class="btn sm" id="clearIssue">${esc(READY_REASONS[S.qf.issue])} ✕</button>` : ""}<div class="group-tabs" role="tablist">${QF_ST.map(([k, t]) => `<button data-qst="${k}" class="${S.qf.st === k ? "on" : ""}">${t}</button>`).join("")}</div>
     <div class="q-f-row">
       ${setsIn.length > 1 ? `<select class="select input" id="qfSet" aria-label="Работа"><option value="">все задания</option>${setsIn.map((c) => `<option value="${esc(c)}" ${S.qf.set === c ? "selected" : ""}>${esc(c === "__none" ? "без задания" : setTitle(c))}</option>`).join("")}</select>` : ""}
       ${groupsIn.length > 1 ? `<select class="select input" id="qfGroup" aria-label="Группа"><option value="">все группы</option>${groupsIn.map((g) => `<option ${S.qf.group === g ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>` : ""}
       <input class="input" id="qfQ" placeholder="Поиск: фамилия или файл" value="${esc(S.qf.q)}">
     </div>`;
-  $$("[data-qst]", box).forEach((b) => (b.onclick = () => { S.qf.st = b.dataset.qst; renderQueueFilters(); renderQueue(); }));
+  $("#clearIssue", box)?.addEventListener("click", () => { delete S.qf.issue; renderQueueFilters(); renderQueue(); });
+  $$("[data-qst]", box).forEach((b) => (b.onclick = () => { delete S.qf.issue; S.qf.st = b.dataset.qst; renderQueueFilters(); renderQueue(); }));
   $("#qfSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
   $("#qfGroup")?.addEventListener("change", (e) => { S.checkGroup = e.target.value; syncCheckScope(); });
   $("#qfQ").oninput = (e) => { S.qf.q = e.target.value; renderQueue(); };
@@ -3861,6 +3946,7 @@ function setShort(k) {
 }
 /** Выбор группы/задания на шаге «Проверка»: кнопки запуска и очередь — согласно. */
 function syncCheckScope() {
+  if (S.qf) { delete S.qf.issue; delete S.qf.issueIds; }
   S.filters.rSet = S.checkSet || ""; // ведомость покажет то же задание
   renderRunBtn();
   renderQueueFilters();
@@ -3882,6 +3968,7 @@ function setTitle(id) {
 function qfMatch(w) {
   const f = S.qf || { st: "all" }, o = w.outcome, s = o.status;
   if (!inCheckScope(w)) return false;
+  if (f.issue && !f.issueIds.has(w.id)) return false;
   if (f.q) {
     const q = f.q.toLowerCase();
     if (![w.name, w.student, w.group, ...(w.sources || [])].some((x) => (x || "").toLowerCase().includes(q))) return false;
@@ -3932,7 +4019,8 @@ function renderQueue() {
     }).join("");
   $$("[data-qsec]", q).forEach((b) => (b.onclick = () => { const k = b.dataset.qsec; S.qOpen[k] = S.qOpen[k] === false; renderQueue(); }));
   $$("[data-qmore]", q).forEach((b) => (b.onclick = () => { S.qMore[b.dataset.qmore] = true; renderQueue(); }));
-  $$(".q-item", q).forEach((el) => (el.onclick = (e) => { if (!e.target.closest(".q-btn") && Date.now() - (S.qBtnAt || 0) > 600) openWork(el.dataset.id); }));
+  S.queueOrder = [...sections.values()].flat().map((w) => w.id);
+  $$(".q-item", q).forEach((el) => (el.onclick = (e) => { if (!e.target.closest(".q-btn") && Date.now() - (S.qBtnAt || 0) > 600) openWork(el.dataset.id, S.queueOrder); }));
   // очередь перерисовывается на каждом шаге проверки — кнопки ловим на нажатии, на самом контейнере
   q.onpointerdown = (e) => {
     const b = e.target.closest("[data-deq],[data-enq]");
@@ -3948,10 +4036,11 @@ function queueItem(w) {
   const o = w.outcome, s = o.status;
   const state = s === "running" ? `<div class="spinner"></div>` : s === "done" || o.override_grade ? gradeSvg(o.final_grade, "q" + w.id, "sm") : s === "error" ? `<span class="chip bad">!</span>` : `<span class="muted small">${s === "queued" ? "…" : ""}</span>`;
   const phase = s === "running" ? (o.message || PHASE[o.phase] || "") : s === "error" ? o.message : s === "done" ? (o.violation === "ai" ? "Использование ИИ" : o.violation === "plagiarism" ? "Списывание" : (o.llm?.summary || "проверено")) : s === "queued" ? "в очереди" : "не проверена";
+  const issues = S.qf?.issue ? readinessIssues(w).map((k) => READY_REASONS[k]).join(" · ") : "";
   const when = s === "done" && o.checked_at ? `<span class="q-when" title="Проверка закончилась${o.tokens_in || o.tokens_out ? `; токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}">${esc(fmtWhen(o.checked_at))}</span>` : "";
   return `<div class="q-item ${s}" data-id="${w.id}" style="cursor:pointer">
     <div class="q-state">${state}</div>
-    <div style="min-width:0"><div class="q-name">${esc(w.group ? w.group + " / " : "")}${esc(w.name)}</div><div class="q-phase">${when}${esc(phase)}</div></div>
+    <div style="min-width:0"><div class="q-name">${esc(w.group ? w.group + " / " : "")}${esc(w.name)}</div><div class="q-phase">${when}${esc(issues || phase)}</div></div>
     <div class="q-act">${S.run.running ? (s === "queued" || s === "running" ? `<button class="q-btn lock-ok" data-deq="${w.id}" title="Снять с проверки${s === "running" ? " (прервать)" : ""}" aria-label="Снять с проверки">✕</button>` : `<button class="q-btn lock-ok" data-enq="${w.id}" title="Добавить в проверку" aria-label="Добавить в проверку">+</button>`) : ""}${o.violation && s === "done" ? `<span class="chip solid-bad">${o.violation === "ai" ? "ИИ" : "списано"}</span>` : ""}${o.review?.length && s === "done" ? `<span class="chip look" title="${esc(o.review.join("\n"))}">взгляд</span>` : ""}</div></div>`;
 }
 function updateProgress() {
@@ -4038,7 +4127,7 @@ onEvent("progress", (p) => {
     if (el && w) el.outerHTML = queueItem(w);
     else renderQueue();
     const nel = $(`.q-item[data-id="${CSS.escape(p.work_id)}"]`);
-    if (nel) nel.onclick = () => openWork(p.work_id);
+    if (nel) nel.onclick = () => openWork(p.work_id, S.queueOrder);
   }
 });
 onEvent("run_state", (r) => {
@@ -4310,7 +4399,7 @@ VIEWS.report = async (v) => {
     $$("[data-count]").forEach((el) => countUp(el, +el.dataset.count, 900, +(el.dataset.dec || 0)));
   });
   $$(".filters [data-f]").forEach((c) => (c.onclick = () => { S.reportFilter = c.dataset.f; VIEWS.report(v); }));
-  $$("tr.row", v).forEach((tr) => (tr.onclick = () => tr.dataset.id && openWork(tr.dataset.id)));
+  $$("tr.row", v).forEach((tr) => (tr.onclick = () => tr.dataset.id && openWork(tr.dataset.id, rows.map((r) => r.id).filter(Boolean))));
 };
 
 async function exportReport(fmt) {

@@ -97,9 +97,12 @@ fn run_event(core: &Core, event: Json) -> Json {
 #[derive(Default)]
 pub struct RunQueue {
     pending: VecDeque<String>,
+    // Интерфейс может подготовить PDF и фото только у новых, ещё не поставленных в очередь работ.
+    pub preparing: HashSet<String>,
     active: HashSet<String>,
     dropped: HashSet<String>,
     accepting: bool,
+    completed: HashSet<String>,
     pub done: usize,
     pub total: usize,
     failed: bool,
@@ -139,6 +142,7 @@ fn queue_work(core: &Core, queue: &mut RunQueue, id: String) {
         ws.run_originals.insert(id.clone(), original);
     }
     emit_progress(core, &id, "queued", "queue", "");
+    queue.preparing.remove(&id);
     queue.pending.push_back(id);
     queue.total += 1;
 }
@@ -163,15 +167,23 @@ pub fn enqueue(core: &Core, ids: Vec<String>, run_id: Option<u64>) -> Result<Jso
         return Err("Очередь уже закрыта для новых работ".into());
     }
     let mut added = 0;
+    let mut waiting = 0;
     for id in ids {
-        if queue.active.contains(&id) || queue.pending.contains(&id)
-            || !core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter().any(|w| w.id == id) {
+        if queue.active.contains(&id) || queue.pending.contains(&id) {
             continue;
+        }
+        {
+            let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(w) = ws.works.iter().find(|w| w.id == id) else { continue };
+            if (w.needs_pdf && w.visible.is_empty() && w.pages.is_empty()) || !w.pending_pdf.is_empty() || w.pages.iter().any(|p| !p.ready) {
+                waiting += 1;
+                continue;
+            }
         }
         queue_work(core, &mut queue, id);
         added += 1;
     }
-    Ok(queue.emit(core, Json::obj()).with("added", added))
+    Ok(queue.emit(core, Json::obj()).with("added", added).with("waiting", waiting))
 }
 
 pub fn dequeue(core: &Core, ids: &[String], run_id: Option<u64>) -> Result<Json, String> {
@@ -852,7 +864,8 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         }
     }
     let second: Vec<Provider> = checkers.into_iter().map(|(_, p)| p).collect();
-    // облако + обезличивание: один список меток на всю проверку
+    // После дозагрузки работ нужно включить новых авторов в обезличивание.
+    let initial_count = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.len();
     let any_cloud = !provider.is_private() || second.iter().any(|s| !s.is_private());
     let anon = if any_cloud { anon_for(&core) } else { None };
     if let Some(a) = &anon {
@@ -891,10 +904,10 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         let waited = waited.clone();
         let provider = provider.clone();
         let second = second.clone();
-        let anon = anon.clone();
+        let mut anon = anon.clone();
+        let mut author_count = initial_count;
         let worker = std::thread::Builder::new().name(format!("grader-{}", t + 1)).spawn(move || loop {
             let core = &worker_core;
-            set_anon(anon.clone());
             let next = {
                 let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
                 if !q.accepting { break; }
@@ -907,6 +920,14 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
             let mut cached = false;
             let mut copied = None;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if any_cloud {
+                    let count = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.len();
+                    if count != author_count {
+                        anon = anon_for(core);
+                        author_count = count;
+                    }
+                    set_anon(anon.clone());
+                }
                 if should_stop(&core) {
                     return Some(Err(STOPPED.into()));
                 }
@@ -1054,6 +1075,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
             q.failed |= failed;
             if !dropped && !stopped {
                 q.done += 1;
+                q.completed.insert(wid.clone());
             }
             q.emit(&core, Json::obj());
             drop(q);
@@ -1111,6 +1133,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     core.backup_daily();
     // уведомления Windows: итог проверки, ошибки, решения по ИИ
     if !cancelled {
+        let ids = core.queue.lock().unwrap_or_else(|e| e.into_inner()).completed.clone();
         let (ok, errs, ai) = {
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let ok = ids.iter().filter(|i| ws.outcomes.get(*i).map(|o| o.status == "done").unwrap_or(false)).count();
@@ -2398,6 +2421,36 @@ mod tests {
             }
             Ok(verdict())
         }
+    }
+
+    #[test]
+    fn import_during_recheck_only_prepares_new_files() {
+        let (entered, wait) = mpsc::channel();
+        let (release, blocker) = mpsc::channel();
+        let model = Arc::new(BlockingModel { entered, release: Mutex::new(blocker), calls: AtomicUsize::new(0) });
+        let (core, ids, rx) = fixture("append-files", model, |_, _| {});
+        let call = |method: &str, p: Json| super::super::api::dispatch(&core, method, &p.to_string()).and_then(|r| json::parse(&r));
+        core.ws.lock().unwrap().outcomes.insert(ids[0].clone(), Outcome { grade: Some(4.0), status: "done".into(), ..Outcome::default() });
+        let run = start(&core, vec![ids[0].clone()], true, false).unwrap();
+        wait.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(call("add_paths", Json::obj().with("kind", "tasks")).is_err());
+        assert!(call("set_pdf_text", Json::obj().with("id", ids[0].clone())).is_err());
+        let path = core.data_dir.join("ПР1 Вариант 1 Новиков.txt");
+        std::fs::write(&path, "Новый ответ студента").unwrap();
+        let files = Json::obj().with("kind", "works").with("paths", vec![path.to_string_lossy().into_owned()]);
+        let added = call("add_paths", files.clone()).unwrap().get("added_ids").str_list();
+        assert_eq!(added.len(), 1);
+        assert!(call("add_paths", files).unwrap().get("added_ids").str_list().is_empty());
+        let params = Json::obj().with("run_id", run.get("run_id").clone()).with("ids", added.clone());
+        assert_eq!(call("enqueue", params.clone()).unwrap().get("added").i64_or(0), 1);
+        assert_eq!(call("enqueue", params).unwrap().get("added").i64_or(-1), 0);
+        assert!(call("set_pages", Json::obj().with("id", added[0].clone())).is_err());
+        release.send(()).unwrap();
+        let end = finished(&rx);
+        assert_eq!(end.get("total").i64_or(0), 2);
+        assert_eq!(end.get("done").i64_or(0), 2);
+        assert_eq!(core.ws.lock().unwrap().outcomes[&added[0]].status, "done");
+        std::fs::remove_dir_all(&core.data_dir).unwrap();
     }
 
     #[test]

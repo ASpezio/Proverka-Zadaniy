@@ -74,7 +74,7 @@ pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяе
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     let _transition = (LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
-        "start_check" | "resume_check" | "trial_start" | "set_settings" |
+        "start_check" | "resume_check" | "trial_start" | "enqueue" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
     if core.running.load(Ordering::SeqCst) {
@@ -83,7 +83,13 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             let s = p.get("settings");
             s.as_obj().iter().any(|(k, _)| !matches!(k.as_str(), "theme" | "look_style" | "font_ui" | "font_head" | "font_size" | "sound" | "sound_volume" | "sound_pack" | "animations" | "tray" | "notify" | "updates" | "ui" | "custom_themes" | "custom_styles" | "custom_fonts" | "llama" | "teacher" | "programs" | "journal_auto" | "sound_events" | "journal_opts" | "csv_encoding" | "csv_sep" | "subjects" | "reminders" | "backup" | "perf"))
         };
-        if LOCKED_WHILE_RUNNING.contains(&method) || settings_lock {
+        let append = match method {
+            "add_paths" => p.get("kind").str_or("works") == "works",
+            "set_pdf_text" | "set_pages" | "set_pdf_images" | "set_source_text" | "set_page_image" =>
+                core.queue.lock().unwrap_or_else(|e| e.into_inner()).preparing.contains(&p.get("id").str_or("")),
+            _ => false,
+        };
+        if (LOCKED_WHILE_RUNNING.contains(&method) && !append) || settings_lock {
             return Err(LOCK_MESSAGE.into());
         }
     }
@@ -152,9 +158,16 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "add_paths" => {
             let kind = p.get("kind").str_or("works");
             let paths = p.get("paths").str_list();
+            let before: std::collections::HashSet<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner())
+                .works.iter().map(|w| w.id.clone()).collect();
             let errors = if kind == "tasks" { core.add_tasks(&paths, None, &p.get("scope").str_or("")) } else { core.add_works(&paths, None, &p.get("group").str_or("")) };
+            let added: Vec<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter()
+                .filter(|w| !before.contains(&w.id)).map(|w| w.id.clone()).collect();
+            if core.running.load(Ordering::SeqCst) {
+                core.queue.lock().unwrap_or_else(|e| e.into_inner()).preparing.extend(added.iter().cloned());
+            }
             core.compute_plagiarism();
-            Ok(core.state_json().with("errors", errors))
+            Ok(core.state_json().with("errors", errors).with("added_ids", added))
         }
 
         "remove" => {
@@ -435,10 +448,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         t.marked = super::text::tidy(&text);
                         t.notes.push("Текст извлечён из PDF; скрытые ловушки в PDF не определяются — загрузите .docx".into());
                     }
+                    core.rebuild_sets(&mut ws);
                 }
-                let mut w2 = std::mem::take(&mut *ws);
-                core.rebuild_sets(&mut w2);
-                *ws = w2;
             }
             core.compute_plagiarism();
             Ok(Json::obj().with("ok", true))

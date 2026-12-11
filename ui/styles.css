@@ -608,7 +608,10 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 .lock-banner .spinner { flex: none; }
 .lock-banner b { color: var(--uv); }
 [data-dark] .lock-banner b { color: var(--uv-glow); }
-.view.locked .dropzone, .view.locked input:not(.lock-ok), .view.locked select, .view.locked textarea, .view.locked .switch, .view.locked .prov,
+.readiness { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.readiness .muted { flex-basis: 100%; }
+#runBtnWrap .dropzone { margin-top: 12px; }
+.view.locked .dropzone:not(.lock-ok), .view.locked input:not(.lock-ok), .view.locked select:not(.lock-ok), .view.locked textarea, .view.locked .switch, .view.locked .prov,
 .view.locked .mode-tabs, .view.locked .btn:not(.lock-ok), .view.locked .group-tabs button.edit, .view.locked [data-del-w], .view.locked [data-del-task] {
   pointer-events: none; opacity: .45; filter: saturate(.6);
 }
