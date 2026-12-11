@@ -1123,10 +1123,15 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         (paused && !ws.paused.is_empty(), q.failed)
     };
     let cancelled = core.cancel.load(Ordering::SeqCst) || paused;
+    let mut journal_error = String::new();
     if !cancelled && core.settings().get("journal_auto").bool_or(false) {
-        let n = core.journal_add_current();
-        if n > 0 {
-            core.log(&format!("В журнал группы записано оценок: {}", n));
+        match core.journal_add_current() {
+            Ok(n) if n > 0 => core.log(&format!("В журнал группы записано оценок: {}", n)),
+            Ok(_) => {}
+            Err(e) => {
+                core.log(&e);
+                journal_error = e;
+            }
         }
     }
     core.save_session();
@@ -1164,7 +1169,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     let q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
     core.running.store(false, Ordering::SeqCst);
     q.emit(&core, Json::obj().with("finished", !cancelled && !failed).with("cancelled", cancelled && !paused)
-        .with("paused", paused).with("left", n_left).with("tokens_in", ti).with("tokens_out", to)
+        .with("journal_error", journal_error).with("paused", paused).with("left", n_left).with("tokens_in", ti).with("tokens_out", to)
         .with("error", if failed { "Некоторые работы не удалось проверить из-за сбоя рабочего потока" } else { "" }));
 }
 

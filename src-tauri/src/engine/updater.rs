@@ -140,7 +140,7 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
         return Err("Сначала скачайте обновление".into());
     }
     core.save_session();
-    core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+    core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
     core.save_settings();
     #[cfg(windows)]
     {

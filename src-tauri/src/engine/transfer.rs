@@ -314,7 +314,9 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     }
     busy(core, "Сохраняю текущие данные", 0, 0);
     core.save_session();
-    core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+    if parts.journal {
+        core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
+    }
     core.save_settings();
     let dd = core.data_dir.clone();
     let dd_s = dd.to_string_lossy().to_string();
@@ -380,7 +382,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     }
     if parts.journal {
         busy(core, "Добавляю журнал и архив", 0, 0);
-        let mut text = super::vault::read_to_string(dd.join("journal.json")).unwrap_or_else(|_| "{}".into());
+        let mut text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
         if let Some(g) = &parts.groups {
             text = journal_only(&json::parse(&text).unwrap_or(Json::Null), g).pretty();
         }
@@ -634,7 +636,15 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
             import_target(&dd, &rel, false)?;
         }
     }
-    core.snapshot("импорт из файла");
+    // В старых пакетах без флага journal могут быть только работы.
+    let journal_present = m.get("parts").get("journal").bool_or(z.names().contains(&"journal.json"));
+    let incoming_journal = if want.journal && has.journal && journal_present {
+        let text = z.read_string("journal.json").ok_or("В пакете не найден журнал")?;
+        Some(super::journal::Journal::parse_document(&text)?)
+    } else {
+        None
+    };
+    core.snapshot("импорт из файла")?;
     let mut done: Vec<&str> = Vec::new();
     // Файлы работ всегда изолируются в новой папке импорта.
     if let Some(session) = session {
@@ -660,17 +670,15 @@ pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, 
         write_import(&dd, Path::new("session.json"), session.to_string().as_bytes(), true)?;
         done.push("работы и результаты");
     }
-    if want.journal && has.journal {
-        if let Some(t) = z.read_string("journal.json") {
-            let t = if want.merge_journal.unwrap_or(want.merge) {
-                let cur = super::vault::read_to_string(dd.join("journal.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
-                journal_merge(&cur, &json::parse(&t).unwrap_or(Json::Null)).pretty()
-            } else {
-                t
-            };
-            write_import(&dd, Path::new("journal.json"), t.as_bytes(), true)?;
-            done.push("журнал групп");
-        }
+    if let Some(incoming) = incoming_journal {
+        let doc = if want.merge_journal.unwrap_or(want.merge) {
+            let text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
+            journal_merge(&super::journal::Journal::parse_document(&text)?, &incoming)
+        } else {
+            incoming
+        };
+        write_import(&dd, Path::new("journal.json"), doc.pretty().as_bytes(), true)?;
+        done.push("журнал групп");
     }
     let unpack = |section: &str| -> Result<usize, String> {
         let prefix = format!("data/{}/", section);

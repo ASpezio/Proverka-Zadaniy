@@ -939,7 +939,7 @@ impl Core {
 
     /// Раз в день — копия сессии, журнала и настроек в `backups/ГГГГ-ММ-ДД`; хранятся последние 10.
     pub fn backup_daily(&self) {
-        if self.restoring.load(Ordering::SeqCst) {
+        if self.restoring.load(Ordering::SeqCst) || self.journal.lock().unwrap_or_else(|e| e.into_inner()).read_error.is_some() {
             return;
         }
         let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
@@ -978,7 +978,6 @@ impl Core {
             return Ok(None);
         }
         self.save_session();
-        self.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
         let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
         super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
@@ -1031,13 +1030,17 @@ impl Core {
         if !dir.is_dir() {
             return Err("копия не найдена".into());
         }
-        self.snapshot(&format!("восстановление копии от {}", name));
+        if dir.join("journal.json").try_exists().map_err(|e| e.to_string())? {
+            Journal::try_load(&dir)?;
+        }
+        self.snapshot(&format!("восстановление копии от {}", name))?;
         for f in Self::SAVED_FILES {
             if dir.join(f).exists() {
                 super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f)).map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
             }
         }
         self.reload_from_disk();
+        self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         if self.restoring.load(Ordering::SeqCst) {
             return Err("сессию из копии не удалось восстановить".into());
         }
@@ -1045,19 +1048,30 @@ impl Core {
     }
 
     /// Снимок перед удалением: «Отменить» возвращает именно это состояние.
-    pub fn snapshot(&self, what: &str) {
+    pub fn snapshot(&self, what: &str) -> Result<(), String> {
         if self.restoring.load(Ordering::SeqCst) {
-            return;
+            return Ok(());
+        }
+        {
+            // Для восстановления из копии сохраняем даже нечитаемый исходный файл без изменений.
+            let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            if j.read_error.is_none() {
+                j.save()?;
+            }
         }
         self.save_session();
         let dir = self.data_dir.join("undo");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        self.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
-        for f in Self::SAVED_FILES {
-            let _ = super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("Не удалось обновить копию для отмены: {}", e))?;
         }
-        let _ = std::fs::write(dir.join("what.txt"), what);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку для отмены: {}", e))?;
+        for f in Self::SAVED_FILES {
+            if self.data_dir.join(f).try_exists().map_err(|e| e.to_string())? {
+                super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f))
+                    .map_err(|e| format!("Не удалось сделать копию {} для отмены: {}", f, e))?;
+            }
+        }
+        std::fs::write(dir.join("what.txt"), what).map_err(|e| format!("Не удалось сохранить описание отмены: {}", e))
     }
 
     /// Удалить из папки `moodle` файлы, которые больше не нужны ни одной работе
@@ -1154,6 +1168,7 @@ impl Core {
     /// Вернуть состояние до последнего удаления. Возвращает, что было отменено.
     pub fn undo(&self) -> Result<String, String> {
         let dir = self.data_dir.join("undo");
+        Journal::try_load(&dir)?;
         let what = std::fs::read_to_string(dir.join("what.txt")).map_err(|_| "Отменять нечего".to_string())?;
         for f in Self::SAVED_FILES {
             if dir.join(f).exists() {
@@ -1162,6 +1177,7 @@ impl Core {
             }
         }
         self.reload_from_disk();
+        self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         if self.restoring.load(Ordering::SeqCst) {
             return Err("сессию из копии не удалось восстановить".into());
         }
@@ -3103,7 +3119,13 @@ impl Core {
                 .map(|(a, b, s)| Json::obj().with("a", a.as_str()).with("b", b.as_str()).with("score", (s * 100.0).round()))
                 .collect(),
         );
+        let (read_error, save_error) = {
+            let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            (j.read_error.clone(), j.save_error.clone())
+        };
         Json::obj()
+            .with("journal_read_error", read_error)
+            .with("journal_save_error", save_error)
             .with("tasks", tasks)
             .with("sets", sets)
             .with("works", works)
@@ -3409,13 +3431,14 @@ impl Core {
     }
 
     /// Записывает текущие оценки в журнал группы. Возвращает число записей.
-    pub fn journal_add_current(&self) -> usize {
+    pub fn journal_add_current(&self) -> Result<usize, String> {
         self.journal_add_scoped("", "")
     }
 
     /// Записывает в журнал оценки только части работ: `group` — группа или направление
     /// («» — все), `set` — задание (id набора, «__none» — без задания, «» — любое).
-    pub fn journal_add_scoped(&self, group: &str, set: &str) -> usize {
+    pub fn journal_add_scoped(&self, group: &str, set: &str) -> Result<usize, String> {
+        self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = Vec::new();
         let mut topics: Vec<(String, String, String, String)> = Vec::new();
@@ -3481,15 +3504,8 @@ impl Core {
         }
         // сроки сдачи (Moodle, «Срок сдачи…») — в календарь журнала, если там ещё пусто
         let picked: Vec<String> = ws.works.iter().filter(|w| (group.is_empty() || w.group == group || self.program_of(&w.group) == group || (group == "Без группы" && w.group.trim().is_empty())) && super::report::set_matches(self, &ws, w, set)).map(|w| w.id.clone()).collect();
-        if !picked.is_empty() {
-            self.deadlines_to_journal(&ws, &picked, false);
-        }
+        let deadlines = if picked.is_empty() { Vec::new() } else { self.journal_deadlines(&ws, &picked) };
         drop(ws);
-        super::history::cal_add(&self.data_dir, cal);
-        let added = super::history::arc_add(&self.data_dir, arc);
-        if added > 0 {
-            self.log(&format!("Архив прошлых лет: добавлено работ {}", added));
-        }
         let n = entries.len();
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         for e in entries {
@@ -3499,14 +3515,30 @@ impl Core {
             j.ensure_group(&g);
             j.touch_topic(&g, &c, "", &t, &sub);
         }
-        j.save();
-        n
+        Self::apply_deadlines(&mut j, deadlines, false);
+        j.save()?;
+        drop(j);
+        super::history::cal_add(&self.data_dir, cal);
+        let added = super::history::arc_add(&self.data_dir, arc);
+        if added > 0 {
+            self.log(&format!("Архив прошлых лет: добавлено работ {}", added));
+        }
+        Ok(n)
     }
 
-    /// Сроки сдачи работ — в календарь журнала группы (срок темы «группа + задание»).
-    /// `ids` — только эти работы (пусто — все); `overwrite` — заменить уже указанный в
-    /// журнале срок (преподаватель только что задал срок), иначе — только пустой.
-    pub fn deadlines_to_journal(&self, ws: &Workspace, ids: &[String], overwrite: bool) -> usize {
+    /// Сроки из Moodle или введённые вручную обновляются сразу. При переносе
+    /// ведомости записываем их вместе с оценками одной атомарной операцией.
+    pub fn deadlines_to_journal(&self, ws: &Workspace, ids: &[String]) -> Result<(), String> {
+        let deadlines = self.journal_deadlines(ws, ids);
+        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        j.ensure_readable()?;
+        if Self::apply_deadlines(&mut j, deadlines, true) {
+            j.save()?;
+        }
+        Ok(())
+    }
+
+    fn journal_deadlines(&self, ws: &Workspace, ids: &[String]) -> Vec<(String, String, String)> {
         let tz = super::report::TZ_MIN.load(Ordering::Relaxed) * 60;
         // группа + задание → самый частый срок у её работ
         let mut by: BTreeMap<(String, String), BTreeMap<u64, usize>> = BTreeMap::new();
@@ -3515,12 +3547,17 @@ impl Core {
             let g = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
             *by.entry((g, set.code.clone())).or_default().entry(w.deadline).or_default() += 1;
         }
-        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        let mut n = 0;
-        for ((g, code), m) in by {
-            let Some((&dl, _)) = m.iter().max_by_key(|(_, c)| **c) else { continue };
+        by.into_iter().filter_map(|((g, code), m)| {
+            let (&dl, _) = m.iter().max_by_key(|(_, c)| **c)?;
             let loc = dl as i64 + tz;
             let s = format!("{}T{:02}:{:02}", ymd(loc), loc.rem_euclid(86400) / 3600, loc.rem_euclid(3600) / 60);
+            Some((g, code, s))
+        }).collect()
+    }
+
+    fn apply_deadlines(j: &mut Journal, deadlines: Vec<(String, String, String)>, overwrite: bool) -> bool {
+        let mut changed = false;
+        for (g, code, s) in deadlines {
             let mut t = j.topic(&g, &code);
             if t.deadline == s || (!t.deadline.is_empty() && !overwrite) {
                 continue;
@@ -3528,12 +3565,9 @@ impl Core {
             t.deadline = s;
             j.ensure_group(&g);
             j.set_topic(&g, &code, t);
-            n += 1;
+            changed = true;
         }
-        if n > 0 {
-            j.save();
-        }
-        n
+        changed
     }
 
     /// Срок сдачи работы: свой (из Moodle или «Срок сдачи…») или из календаря журнала группы.

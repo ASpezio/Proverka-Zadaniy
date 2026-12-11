@@ -397,6 +397,9 @@ pub struct GroupInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
+    /// Ошибка открытия запрещает запись. После ошибки записи изменения остаются в памяти.
+    pub read_error: Option<String>,
+    pub save_error: Option<String>,
     pub path: PathBuf,
     pub groups: Vec<GroupInfo>,
     /// группа → список студентов (порядок = номер варианта, если так принято)
@@ -495,72 +498,109 @@ impl Journal {
     }
 
     pub fn load(dir: &Path) -> Journal {
-        let path = dir.join("journal.json");
-        let mut j = Journal { path: path.clone(), variant_is_number: true, ..Default::default() };
-        if let Some(doc) = super::vault::read_to_string(&path).ok().and_then(|s| json::parse(&s).ok()) {
-            for (g, list) in doc.get("rosters").as_obj() {
-                j.rosters.insert(g.clone(), list.str_list());
-            }
-            j.entries = doc.get("entries").as_arr().iter().map(Entry::from_json).collect();
-            j.variant_is_number = doc.get("variant_is_number").bool_or(true);
-            for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails), ("aliases", &mut j.aliases)] {
-                for (g, m) in doc.get(key).as_obj() {
-                    let map: BTreeMap<String, String> = m.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
-                    if !map.is_empty() {
-                        target.insert(g.clone(), map);
-                    }
-                }
-            }
-            for (g, m) in doc.get("topics").as_obj() {
-                let map: BTreeMap<String, Topic> = m.as_obj().iter().map(|(k, v)| (k.clone(), Topic::from_json(v))).collect();
-                if !map.is_empty() {
-                    j.topics.insert(g.clone(), map);
-                }
-            }
-            for (g, list) in doc.get("averages").as_obj() {
-                let v: Vec<(String, Vec<String>)> = list.as_arr().iter().map(|a| (a.get("name").str_or(""), a.get("codes").str_list())).filter(|(n, c)| !n.is_empty() && !c.is_empty()).collect();
-                if !v.is_empty() {
-                    j.averages.insert(g.clone(), v);
-                }
-            }
-            for (g, list) in doc.get("calcs").as_obj() {
-                let v: Vec<Calc> = list.as_arr().iter().map(Calc::from_json).filter(|c| !c.name.is_empty() && !c.expr.is_empty()).collect();
-                if !v.is_empty() {
-                    j.calcs.insert(g.clone(), v);
-                }
-            }
-            j.sem_periods = doc.get("semester_periods").as_arr().iter().map(SemPeriod::from_json).filter(|x| !x.name.is_empty() && x.start.len() == 10 && x.end.len() == 10).collect();
-            for (g, list) in doc.get("lessons").as_obj() {
-                let mut v: Vec<Lesson> = list.as_arr().iter().map(Lesson::from_json).filter(|l| l.date.len() == 10).collect();
-                v.sort_by(|a, b| a.date.cmp(&b.date));
-                if !v.is_empty() {
-                    j.lessons.insert(g.clone(), v);
-                }
-            }
-            for (g, m) in doc.get("attendance").as_obj() {
-                let mut gm: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-                for (st, d) in m.as_obj() {
-                    let dm: BTreeMap<String, String> = d.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
-                    if !dm.is_empty() {
-                        gm.insert(st.clone(), dm);
-                    }
-                }
-                if !gm.is_empty() {
-                    j.attend.insert(g.clone(), gm);
-                }
-            }
-            j.groups = doc
-                .get("groups")
-                .as_arr()
-                .iter()
-                .map(|g| GroupInfo { name: g.get("name").str_or(""), program: g.get("program").str_or(""), note: g.get("note").str_or("") })
-                .filter(|g| !g.name.is_empty())
-                .collect();
-        }
-        j
+        Self::try_load(dir).unwrap_or_else(|error| Journal {
+            read_error: Some(error), path: dir.join("journal.json"), ..Default::default()
+        })
     }
 
-    pub fn save(&self) {
+    pub fn parse_document(text: &str) -> Result<Json, String> {
+        let doc = json::parse(text)?;
+        if !matches!(doc.get("entries"), Json::Arr(rows) if rows.iter().all(|row| matches!(row, Json::Obj(_)))) {
+            return Err("нет корректного списка оценок".into());
+        }
+        for (key, value) in doc.as_obj() {
+            let valid = match key.as_str() {
+                "groups" | "semester_periods" => matches!(value, Json::Arr(_)),
+                "rosters" | "topics" | "lessons" | "attendance" | "averages" | "calcs" |
+                "assigned" | "teams" | "emails" | "aliases" => matches!(value, Json::Obj(_)),
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("повреждён раздел «{}»", key));
+            }
+        }
+        Ok(doc)
+    }
+
+    pub fn try_load(dir: &Path) -> Result<Journal, String> {
+        let path = dir.join("journal.json");
+        let mut j = Journal { path: path.clone(), variant_is_number: true, ..Default::default() };
+        let text = match super::vault::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(j),
+            Err(e) => return Err(format!("Не удалось открыть журнал: {}", e)),
+        };
+        let doc = Self::parse_document(&text).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
+        for (g, list) in doc.get("rosters").as_obj() {
+            j.rosters.insert(g.clone(), list.str_list());
+        }
+        j.entries = doc.get("entries").as_arr().iter().map(Entry::from_json).collect();
+        j.variant_is_number = doc.get("variant_is_number").bool_or(true);
+        for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails), ("aliases", &mut j.aliases)] {
+            for (g, m) in doc.get(key).as_obj() {
+                let map: BTreeMap<String, String> = m.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
+                if !map.is_empty() {
+                    target.insert(g.clone(), map);
+                }
+            }
+        }
+        for (g, m) in doc.get("topics").as_obj() {
+            let map: BTreeMap<String, Topic> = m.as_obj().iter().map(|(k, v)| (k.clone(), Topic::from_json(v))).collect();
+            if !map.is_empty() {
+                j.topics.insert(g.clone(), map);
+            }
+        }
+        for (g, list) in doc.get("averages").as_obj() {
+            let v: Vec<(String, Vec<String>)> = list.as_arr().iter().map(|a| (a.get("name").str_or(""), a.get("codes").str_list())).filter(|(n, c)| !n.is_empty() && !c.is_empty()).collect();
+            if !v.is_empty() {
+                j.averages.insert(g.clone(), v);
+            }
+        }
+        for (g, list) in doc.get("calcs").as_obj() {
+            let v: Vec<Calc> = list.as_arr().iter().map(Calc::from_json).filter(|c| !c.name.is_empty() && !c.expr.is_empty()).collect();
+            if !v.is_empty() {
+                j.calcs.insert(g.clone(), v);
+            }
+        }
+        j.sem_periods = doc.get("semester_periods").as_arr().iter().map(SemPeriod::from_json).filter(|x| !x.name.is_empty() && x.start.len() == 10 && x.end.len() == 10).collect();
+        for (g, list) in doc.get("lessons").as_obj() {
+            let mut v: Vec<Lesson> = list.as_arr().iter().map(Lesson::from_json).filter(|l| l.date.len() == 10).collect();
+            v.sort_by(|a, b| a.date.cmp(&b.date));
+            if !v.is_empty() {
+                j.lessons.insert(g.clone(), v);
+            }
+        }
+        for (g, m) in doc.get("attendance").as_obj() {
+            let mut gm: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            for (st, d) in m.as_obj() {
+                let dm: BTreeMap<String, String> = d.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
+                if !dm.is_empty() {
+                    gm.insert(st.clone(), dm);
+                }
+            }
+            if !gm.is_empty() {
+                j.attend.insert(g.clone(), gm);
+            }
+        }
+        j.groups = doc
+            .get("groups")
+            .as_arr()
+            .iter()
+            .map(|g| GroupInfo { name: g.get("name").str_or(""), program: g.get("program").str_or(""), note: g.get("note").str_or("") })
+            .filter(|g| !g.name.is_empty())
+            .collect();
+        Ok(j)
+    }
+
+    pub fn ensure_readable(&self) -> Result<(), String> {
+        if let Some(error) = &self.read_error {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.ensure_readable()?;
         let mut ro = Json::obj();
         for (g, l) in &self.rosters {
             ro.set(g, l.clone());
@@ -631,7 +671,10 @@ impl Journal {
                 Json::Arr(self.groups.iter().map(|g| Json::obj().with("name", g.name.as_str()).with("program", g.program.as_str()).with("note", g.note.as_str())).collect()),
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
-        let _ = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes());
+        let result = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes())
+            .map_err(|e| format!("Не удалось сохранить журнал: {}. Изменения остались в памяти. Повторите запись до выхода из программы.", e));
+        self.save_error = result.as_ref().err().cloned();
+        result
     }
 
     /// Тема группы (пустая, если не задана).
@@ -1281,6 +1324,41 @@ pub fn surname_from_file(file_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_journal_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("pv-bad-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.json");
+        for bad in ["{", "null", "[]", r#"{"entries":false}"#, r#"{"entries":[],"rosters":[]}"#] {
+            std::fs::write(&path, bad).unwrap();
+            let mut j = Journal::load(&dir);
+            assert!(j.read_error.is_some());
+            assert!(j.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_write_preserves_previous_file_and_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("pv-retry-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = Journal::try_load(&dir).unwrap();
+        j.ensure_group("Т-1");
+        j.save().unwrap();
+        let tmp = dir.join("journal.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        j.ensure_group("Т-2");
+        assert!(j.save().is_err());
+        assert!(j.save_error.is_some());
+        assert_eq!(Journal::try_load(&dir).unwrap().groups.len(), 1);
+        std::fs::remove_dir(tmp).unwrap();
+        j.save().unwrap();
+        assert!(j.save_error.is_none());
+        assert_eq!(Journal::try_load(&dir).unwrap().groups.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn makeup_marks() {

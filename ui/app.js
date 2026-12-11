@@ -30,20 +30,65 @@ async function api(method, payload = {}) {
   // часовой пояс компьютера: даты в ведомости и время сдачи из архивов Moodle
   payload = { ...payload, tz: -new Date().getTimezoneOffset() };
   let j;
-  if (TAURI) {
-    const res = await TAURI.core.invoke("api", { method, payload: JSON.stringify(payload) });
-    j = JSON.parse(res);
-  } else {
-    const r = await fetch("/api/" + method, { method: "POST", headers: await devHeaders(), body: JSON.stringify(payload) });
-    j = await r.json();
-    if (!r.ok) throw j.error || "Ошибка";
+  try {
+    if (TAURI) {
+      const res = await TAURI.core.invoke("api", { method, payload: JSON.stringify(payload) });
+      j = JSON.parse(res);
+    } else {
+      const r = await fetch("/api/" + method, { method: "POST", headers: await devHeaders(), body: JSON.stringify(payload) });
+      j = await r.json();
+      if (!r.ok) throw j.error || "Ошибка";
+    }
+  } catch (e) {
+    // Команда могла изменить журнал в памяти, но не записать его на диск.
+    if (method !== "state" && /Не удалось (сохранить|открыть) журнал/.test(String(e))) {
+      try { await refresh(); } catch (_) {}
+    }
+    throw e;
   }
   if (method === "open_path" && j && j.copy) toast("Открыта расшифрованная копия файла: правки в ней в приложение не попадут, копия удалится при следующем запуске");
   const undoable = UNDO_LABEL[method] || (method === "journal_roster" && !(payload.names || []).length ? "Список группы удалён" : "");
   if (undoable) setTimeout(() => toast(`${undoable}.`, "ok", { label: "Отменить", run: undoLast }), 350);
   if (j?.works && j.run_seq != null) j = syncRunSnapshot(j);
   if (j?.state?.works && j.state.run_seq != null) j.state = syncRunSnapshot(j.state);
+  if (j?.works && j.run_seq != null) journalWarning(j);
+  else if (j?.state?.works && j.state.run_seq != null) journalWarning(j.state);
+  else if ($("#journalWarning") && method.startsWith("journal_")) await refresh();
   return j;
+}
+
+function journalWarning(st) {
+  const error = st.journal_read_error || st.journal_save_error;
+  const old = $("#journalWarning");
+  if (st.vault_locked || !error) { old?.remove(); return; }
+  if (old?.dataset.error === error) return;
+  old?.remove();
+  const box = document.createElement("div");
+  box.id = "journalWarning";
+  box.className = "toast err";
+  box.setAttribute("role", "alert");
+  box.dataset.error = error;
+  box.innerHTML = `<span class="t-dot"></span><div>${esc(error)}
+    ${st.journal_read_error ? "Запись заблокирована, исходный файл сохранён." : ""}
+    <div class="section-actions"><button class="btn sm" id="journalRetry">${st.journal_read_error ? "Прочитать снова" : "Повторить запись"}</button>
+    ${st.journal_read_error ? '<button class="btn sm" id="journalCopies">Резервные копии</button>' : ""}</div></div>`;
+  $("#toasts").appendChild(box);
+  $("#journalRetry", box).onclick = async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      S.state = await api("journal_retry");
+      S.journal = null;
+      updateRail();
+      if (S.view === "journal") await VIEWS.journal($("#view"));
+      toast(st.journal_read_error ? "Журнал открыт" : "Журнал сохранён");
+    } catch (err) { toast(String(err), "err"); }
+    finally { button.disabled = false; }
+  };
+  $("#journalCopies", box)?.addEventListener("click", async () => {
+    await openSettings();
+    $("#bkList")?.scrollIntoView({ block: "center" });
+  });
 }
 
 /** Вернуть состояние до последнего удаления. */
@@ -4148,6 +4193,7 @@ onEvent("run_state", (r) => {
     renderRunBtn();
     scheduleRefresh();
     if (r.error) toast(r.error, "err");
+    if (r.journal_error) toast(r.journal_error, "err");
     if (r.finished) {
       celebrate();
       toast("Проверка завершена", "ok", { label: "Открыть ведомость", run: () => go("report") });
@@ -4238,7 +4284,8 @@ function openAiDecide(ids) {
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); updateRail(); rerender(); };
   const decide = async (wids, decision) => {
     try {
-      S.state = await api("ai_decide", { ids: wids, decision });
+      const result = await api("ai_decide", { ids: wids, decision });
+      S.state = result;
       SND.play(decision === "two" ? "grade" : "toggle");
       for (const id of wids) {
         const c = m.querySelector(`[data-ai="${id}"]`);
@@ -4247,7 +4294,12 @@ function openAiDecide(ids) {
       setTimeout(() => {
         const left = m.querySelectorAll(".ai-card:not(.gone)").length;
         const el = $("#aiLeft"); if (el) el.textContent = left;
-        if (!left) { toast("Решения сохранены, ведомость и журнал обновлены"); close(); }
+        if (!left && m.classList.contains("on")) {
+          if (result.journal_error) toast("Решения приняты. Журнал не удалось обновить.", "err");
+          else if (result.journal_added > 0) toast(`Ведомость обновлена. Записей в журнале сохранено: ${result.journal_added}.`);
+          else toast("Ведомость обновлена. Журнал не изменён.", "ok", { label: "Открыть ведомость", run: () => go("report") });
+          close();
+        }
       }, 340);
     } catch (e) { toast(String(e), "err"); }
   };
@@ -5225,6 +5277,11 @@ async function openCalcs(group, focus) {
 }
 
 VIEWS.journal = async (v) => {
+  if (S.state?.journal_read_error && !S.state.vault_locked) {
+    v.innerHTML = emptyArt("Журнал недоступен", "Повторите чтение файла или восстановите журнал из резервной копии в настройках.");
+    journalWarning(S.state);
+    return;
+  }
   v.innerHTML = `<div class="page-head"><div>
       <h1 class="page-title">Журнал группы</h1>
       <p class="page-lead">Оценки за семестр по работам и тестам, свои столбцы (пропуски, посещения), календарь заданий. Оценки проверки попадают сюда кнопкой «Записать текущую проверку» — сами не записываются.</p>
@@ -9744,7 +9801,7 @@ setInterval(async () => {
       closeDrawer?.();
       showLockScreen();
       go(S.view);
-      showNotice?.({ title: "Данные закрыты", body: "Файла ключа нет на месте: флешку вынули или файл переместили" });
+      showNotice?.({ title: "Данные закрыты", body: r.journal_error ? "Файл ключа извлечён. Последние изменения журнала не удалось записать." : "Файла ключа нет на месте: флешку вынули или файл переместили" });
     } else if (r.unlocked_now) {
       S.state = r.state; S.journal = null;
       const ls = $("#lockScreen"); if (ls) { ls.classList.remove("on"); setTimeout(() => ls.remove(), 250); }
@@ -9900,8 +9957,9 @@ async function openSettings() {
     const fmtDay = (n) => n.split("-").reverse().join(".");
     ($("#bkList") || {}).innerHTML = list.length ? list.map((b) => `<div class="bk-row"><b>${esc(fmtDay(b.name))}</b><span class="small muted">работ: ${b.works}, оценок в журнале: ${b.journal}</span><button class="btn sm ghost" data-bk="${esc(b.name)}">Восстановить</button></div>`).join("") : `<p class="small muted">Копий пока нет.</p>`;
     $$("[data-bk]").forEach((x) => (x.onclick = async () => {
-      if (!(await askConfirm(`Вернуть работы, журнал и настройки к состоянию на ${fmtDay(x.dataset.bk)}? Текущее состояние можно будет вернуть кнопкой «Отменить».`))) return;
-      try { S.state = await api("backup_restore", { name: x.dataset.bk }); S.journal = null; updateRail(); closeDrawer(); go(S.view); toast(`Восстановлена копия от ${fmtDay(x.dataset.bk)}`, "ok", { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
+      const recovery = !!S.state?.journal_read_error;
+      if (!(await askConfirm(`Вернуть работы, журнал и настройки к состоянию на ${fmtDay(x.dataset.bk)}? ${recovery ? "Повреждённый журнал нельзя будет вернуть кнопкой «Отменить»." : "Текущее состояние можно будет вернуть кнопкой «Отменить»."}`))) return;
+      try { S.state = await api("backup_restore", { name: x.dataset.bk }); S.journal = null; updateRail(); closeDrawer(); go(S.view); toast(`Восстановлена копия от ${fmtDay(x.dataset.bk)}`, "ok", recovery ? null : { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
     }));
   };
   let bkDir = "";

@@ -74,7 +74,7 @@ pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяе
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     let _transition = (LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
-        "start_check" | "resume_check" | "trial_start" | "enqueue" | "set_settings" |
+        "start_check" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
     if core.running.load(Ordering::SeqCst) {
@@ -92,6 +92,9 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         if (LOCKED_WHILE_RUNNING.contains(&method) && !append) || settings_lock {
             return Err(LOCK_MESSAGE.into());
         }
+    }
+    if (method.starts_with("journal") && method != "journal_retry") || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
+        core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
     }
     // перед удалением запоминаем состояние — его вернёт «Отменить»
     let undoable = match method {
@@ -119,7 +122,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         _ => None,
     };
     if let Some(what) = undoable {
-        core.snapshot(what);
+        core.snapshot(what)?;
     }
     let res = handle_inner(core, method, &p);
     // удалили работы — распакованные из архивов Moodle файлы больше не нужны
@@ -146,9 +149,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         "backup_now" => {
-            let _ = std::fs::remove_dir_all(core.data_dir.join("backups").join(super::core::ymd(super::core::now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60)));
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
+            let _ = std::fs::remove_dir_all(core.data_dir.join("backups").join(super::core::ymd(super::core::now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60)));
             core.backup_daily();
             // и в свою папку — заново, даже если сегодня копия уже была
             let ext = core.backup_external(true);
@@ -279,7 +282,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
                 if changed {
-                    j.save();
+                    j.save()?;
                 }
             }
             core.compute_plagiarism();
@@ -358,7 +361,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         j.rosters.insert(name.clone(), names);
                     }
                 }
-                j.save();
+                j.save()?;
             }
             if !old.is_empty() && old != name {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,7 +389,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 j.delete_group(&name, p.get("entries").bool_or(false));
-                j.save();
+                j.save()?;
             }
             // работы этой группы в текущей проверке — иначе группа тут же вернётся в списки
             if p.get("works").bool_or(false) {
@@ -894,10 +897,15 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 core.refinalize(id)?;
             }
             core.save_session();
+            let mut added = 0;
+            let mut error = String::new();
             if core.settings().get("journal_auto").bool_or(false) {
-                core.journal_add_current();
+                match core.journal_add_current() {
+                    Ok(n) => added = n,
+                    Err(e) => error = e,
+                }
             }
-            Ok(core.state_json())
+            Ok(core.state_json().with("journal_added", added).with("journal_error", error))
         }
 
         "report_preview" => {
@@ -1308,7 +1316,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 // срок, указанный при импорте, — и в календарь журнала группы
                 if p.get("deadline").f64_or(0.0) > 0.0 {
                     let ids: Vec<String> = ws.works.iter().filter(|w| subs.iter().any(|s| s.main == w.path)).map(|w| w.id.clone()).collect();
-                    core.deadlines_to_journal(&ws, &ids, true);
+                    core.deadlines_to_journal(&ws, &ids)?;
                 }
             }
             // студентов — в список группы (журнал), если их там ещё нет
@@ -1323,7 +1331,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
                 if added > 0 {
-                    j.save();
+                    j.save()?;
                 }
             }
             core.save_session();
@@ -1474,7 +1482,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                     }
                 }
-                j.save();
+                j.save()?;
             }
             let mut v = journal_view(core, &p);
             v.set("imported", Json::obj().with("added", added).with("updated", updated).with("skipped", skipped).with("students", new_students).with("codes", codes).with("tests", tests).with("flagged", flagged).with("copied", copy_flagged).with("comments", comments).with("no_variant", no_variant).with("dup_names", seen_names.len()).with("dup_rows", dup_rows).with("group", group.as_str()));
@@ -1749,7 +1757,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
                 if !dry {
-                    j.save();
+                    j.save()?;
                 }
             }
             let mut r = if dry { Json::obj() } else { journal_view(core, &p) };
@@ -1936,7 +1944,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
                 if comments_saved > 0 {
-                    jm.save();
+                    jm.save()?;
                 }
             }
             // проверка: перечитать журнал оценок Moodle и сверить отправленное
@@ -2152,10 +2160,27 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 
         // ---------------------------------------------------------- журнал группы
         "journal" => Ok(journal_view(core, &p)),
+        "journal_retry" => {
+            if super::vault::is_locked_in(&core.data_dir) {
+                return Err("Сначала откройте хранилище".into());
+            }
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                if j.read_error.is_some() {
+                    if !j.path.is_file() {
+                        return Err("Не удалось открыть журнал: файл недоступен. Восстановите резервную копию.".into());
+                    }
+                    *j = super::journal::Journal::try_load(&core.data_dir)?;
+                } else if j.save_error.is_some() {
+                    j.save()?;
+                }
+            }
+            Ok(core.state_json())
+        }
 
         "journal_add" => {
             // only_group / only_set — записать только выбранную в ведомости группу и задание
-            let n = core.journal_add_scoped(&p.get("only_group").str_or(""), &p.get("only_set").str_or(""));
+            let n = core.journal_add_scoped(&p.get("only_group").str_or(""), &p.get("only_set").str_or(""))?;
             Ok(journal_view(core, &p).with("added", n))
         }
 
@@ -2208,7 +2233,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         target.insert(group.clone(), map);
                     }
                 }
-                j.save();
+                j.save()?;
             }
             core.refinalize_all();
             Ok(journal_view(core, &p))
@@ -2248,7 +2273,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 } else {
                     j.assigned.insert(group.clone(), cur);
                 }
-                j.save();
+                j.save()?;
                 n
             };
             core.refinalize_all();
@@ -2468,7 +2493,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
                 // и в календарь журнала группы: срок темы «группа + задание»
                 if at > 0 {
-                    core.deadlines_to_journal(&ws, &ids, true);
+                    core.deadlines_to_journal(&ws, &ids)?;
                 }
             }
             for id in &ids {
@@ -2533,7 +2558,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 // все даты графика (и лекции) — занятия для посещаемости
                 let ls: Vec<(String, String)> = p.get("lessons").as_arr().iter().map(|d| (d.get("date").str_or(""), d.get("note").str_or(""))).collect();
                 j.add_lessons(&group, &ls);
-                j.save();
+                j.save()?;
                 r
             };
             Ok(journal_view(core, &p).with("updated", u).with("created", c))
@@ -2864,7 +2889,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                     _ => return Err("Неизвестное действие".into()),
                 }
-                j.save();
+                j.save()?;
             }
             core.compute_plagiarism();
             Ok(journal_view(core, &p))
@@ -2905,7 +2930,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }),
                     None => j.entries.retain(|e| !(e.group == group && e.student == student && e.code == code)),
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -2956,7 +2981,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         _ => return Err("Неизвестное действие".into()),
                     }
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p).with("removed", n))
         }
@@ -2969,7 +2994,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 let codes = { let c = p.get("codes").str_list(); if c.is_empty() { j.codes_of(&group) } else { c } };
                 let n = j.fill_missing(&group, &codes, grade, super::core::now_s());
-                j.save();
+                j.save()?;
                 n
             };
             Ok(journal_view(core, &p).with("filled", n))
@@ -2986,7 +3011,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 } else {
                     j.averages.insert(group, list);
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3167,7 +3192,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             core.save_session();
             core.save_settings();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             let mut n = 0;
             if !(to.join("settings.json").exists() && p.get("use_existing").bool_or(false)) {
                 fn copy_dir(a: &std::path::Path, b: &std::path::Path, skip: &std::path::Path) -> usize {
@@ -3212,7 +3237,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // перезапуск приложения (после смены папки данных): сохранить всё, запустить заново и выйти
             core.save_session();
             core.save_settings();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -3260,7 +3285,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             std::fs::create_dir_all(&dest).map_err(|e| format!("Не удалось создать папку рядом с программой ({}): {}. Переносной режим работает, если программа лежит в папке, куда можно писать (например, на флешке).", dest.display(), e))?;
             core.save_session();
             core.save_settings();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             fn copy_dir(a: &std::path::Path, b: &std::path::Path) -> usize {
                 let _ = std::fs::create_dir_all(b);
                 let mut n = 0;
@@ -3568,7 +3593,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     Some(g) => j.entries.retain(|e| e.group != g),
                     None => j.entries.clear(),
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3580,10 +3605,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 return Err("Выберите группы".into());
             }
             let with_lessons = p.get("lessons").bool_or(false);
-            core.snapshot(&format!("удаление посещаемости: {}", groups.join(", ")));
+            core.snapshot(&format!("удаление посещаемости: {}", groups.join(", ")))?;
             let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
             let marks: usize = groups.iter().map(|g| j.clear_attendance(g, with_lessons)).sum();
-            j.save();
+            j.save()?;
             drop(j);
             core.log(&format!("Удалена посещаемость групп {}: отметок {}{}", groups.join(", "), marks, if with_lessons { ", занятия тоже" } else { "" }));
             Ok(Json::obj().with("marks", marks))
@@ -3619,7 +3644,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                     }
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3629,7 +3654,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 j.set_makeup_target(&g, &p.get("student").str_or(""), &p.get("date").str_or(""), &p.get("for").str_or(""));
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3648,7 +3673,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
                 let n = j.add_lessons(&g, &dates);
-                j.save();
+                j.save()?;
                 n
             };
             Ok(journal_view(core, &p).with("added", n))
@@ -3679,7 +3704,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         j.set_mark(&g, &m.get("student").str_or(""), &m.get("date").str_or(""), &m.get("mark").str_or(""));
                     }
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3722,7 +3747,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 let r = super::jimport::run(&mut j, &bytes, &o, !dry, start_year, super::core::now_s())?;
                 if !dry {
-                    j.save();
+                    j.save()?;
                 }
                 r
             };
@@ -3754,7 +3779,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         grades += j.copy_topic(&from, c, t, move_it);
                     }
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p).with("moved_topics", codes.len()).with("moved_groups", to.len()).with("grades", grades))
         }
@@ -3786,7 +3811,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         }
                     }
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3839,7 +3864,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     codes
                 };
                 let n: usize = all.iter().map(|c| j.delete_topic(&g, c)).sum();
-                j.save();
+                j.save()?;
                 n
             };
             Ok(journal_view(core, &p).with("removed", n))
@@ -3870,7 +3895,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 j.sem_periods = list;
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -3884,7 +3909,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     t.semester = sem.str_or("").trim().to_string();
                     j.set_topic(&g, code, t);
                 }
-                j.save();
+                j.save()?;
             }
             Ok(journal_view(core, &p))
         }
@@ -4274,10 +4299,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
         "vault_enable" => {
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             let code = super::vault::enable()?;
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             core.log("Шифрование данных включено");
             Ok(Json::obj().with("code", code))
         }
@@ -4286,10 +4311,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 return Err("Идёт проверка — выключить шифрование можно после неё".into());
             }
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             let n = super::vault::disable(&p.get("password").str_or(""))?;
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             core.log(&format!("Шифрование данных выключено (расшифровано файлов: {})", n));
             Ok(Json::obj().with("decrypted", n))
         }
@@ -4320,7 +4345,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             // перед сменой ключа — записать всё несохранённое старым ключом
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
             let (n, removed) = super::vault::set_password(&p.get("password").str_or(""), &p.get("old").str_or(""), &p.get("code").str_or(""), p.get("rekey").bool_or(true), p.get("autolock").f64_or(15.0).max(0.0) as u32)?;
             core.log(&format!("Пароль входа установлен{}", if n > 0 { format!(", ключ шифрования сменён (перешифровано файлов: {})", n) } else { String::new() }));
             Ok(Json::obj().with("rekeyed", n).with("replaced_key_file", removed))
@@ -4334,7 +4359,13 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 return Err("Идёт проверка — приложение заблокируется после неё".into());
             }
             core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+            {
+                let mut journal = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                // Если журнал не открылся, сохранять нечего. Блокировку это не отменяет.
+                if journal.read_error.is_none() {
+                    journal.save()?;
+                }
+            }
             super::vault::lock()?;
             core.forget_data();
             if super::vault::meta().mode == "file" && !super::vault::has_password() {
@@ -4355,11 +4386,15 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     let _ = grader::stop(core, None, false);
                 }
                 core.save_session();
-                core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+                // При извлечении ключа нельзя оставлять персональные данные открытыми.
+                let save = core.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
+                if let Err(e) = &save {
+                    core.log(e);
+                }
                 super::vault::lock_absent()?;
                 core.forget_data();
                 core.log("Файл ключа пропал (флешку вынули или файл перемещён) — данные закрыты");
-                return Ok(Json::obj().with("watch", true).with("present", "").with("locked_now", true).with("state", core.state_json()));
+                return Ok(Json::obj().with("watch", true).with("present", "").with("locked_now", true).with("journal_error", save.err()).with("state", core.state_json()));
             }
             // без пароля данные открываются, как только файл ключа снова на месте
             if !core.running.load(Ordering::SeqCst) && !found.is_empty() && locked && m.pw.is_none() && super::vault::ABSENT.load(Ordering::SeqCst) && super::vault::unlock("", &found).is_ok() {
@@ -5764,4 +5799,42 @@ fn moodle_ws_of(core: &Arc<Core>) -> Result<(super::moodle_ws::Ws, i64), String>
         return Err("Moodle не подключён: Настройки → «Moodle напрямую»".into());
     }
     Ok((ws, c.get("userid").f64_or(0.0) as i64))
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    #[test]
+    fn decision_reports_only_saved_journal_changes() {
+        let dir = std::env::temp_dir().join(format!("pv-journal-decision-{}", std::process::id()));
+        let core = Core::new(dir.clone(), Arc::new(super::super::http::StdHttp), Arc::new(|_, _| {}));
+        let path = dir.join("ПР1 Лесовиков.txt");
+        std::fs::write(&path, "Ответ на задание").unwrap();
+        core.add_works(&[path.to_string_lossy().into_owned()], None, "Т-1");
+        let id = core.ws.lock().unwrap().works[0].id.clone();
+        let decision = Json::obj().with("id", id.clone()).with("decision", "keep");
+        {
+            let mut ws = core.ws.lock().unwrap();
+            let o = ws.outcomes.get_mut(&id).unwrap();
+            o.status = "done".into();
+            o.llm = Json::obj().with("grade", 4);
+        }
+        let manual = handle(&core, "ai_decide", &decision).unwrap();
+        assert_eq!(manual.get("journal_added").as_f64(), Some(0.0));
+        core.settings.lock().unwrap().set("journal_auto", true);
+        let tmp = dir.join("journal.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let failed = handle(&core, "ai_decide", &decision).unwrap();
+        assert_eq!(failed.get("journal_added").as_f64(), Some(0.0));
+        assert!(!failed.get("journal_error").str_or("").is_empty());
+        assert!(handle(&core, "journal_add", &Json::obj()).is_err());
+        std::fs::remove_dir(tmp).unwrap();
+        let retry = handle(&core, "journal_retry", &Json::obj()).unwrap();
+        assert!(retry.get("journal_save_error").is_null());
+        let saved = handle(&core, "ai_decide", &decision).unwrap();
+        assert_eq!(saved.get("journal_added").as_f64(), Some(1.0));
+        assert_eq!(super::super::journal::Journal::try_load(&dir).unwrap().entries.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
