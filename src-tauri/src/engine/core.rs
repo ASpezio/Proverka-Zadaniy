@@ -37,7 +37,6 @@ pub struct Page {
     pub file: String,
     /// ключ кэша распознанного текста
     pub hash: u64,
-    pub size: u64,
     /// готово к отправке (маленькое или уже уменьшено)
     pub ready: bool,
 }
@@ -319,8 +318,6 @@ pub struct PlagInfo {
     pub penalize: bool,
     /// пояснение для ведомости (сколько одинаковых и кто зачтён)
     pub note: String,
-    /// сколько работ в группе одинаковых
-    pub size: usize,
 }
 
 #[derive(Default)]
@@ -338,6 +335,7 @@ pub struct Workspace {
     pub paused: Vec<String>,
     /// очередь на паузе была «без кэша» (Проверить заново без кэша)
     pub paused_fresh: bool,
+    pub run_originals: HashMap<String, Option<Outcome>>,
 }
 
 pub struct Core {
@@ -347,17 +345,17 @@ pub struct Core {
     pub ws: Mutex<Workspace>,
     pub settings: Mutex<Json>,
     pub running: AtomicBool,
+    pub run_transition: Mutex<()>,
     pub cancel: AtomicBool,
+    pub llama_cancel: AtomicBool,
     /// «Пауза»: новые работы из очереди не берутся, начатые доделываются
     pub pause: AtomicBool,
     /// текущая проверка идёт без кэша результатов («проверить заново»)
     pub no_cache: AtomicBool,
     /// очередь идущей проверки: в неё можно добавлять и убирать работы на ходу
-    pub queue: Mutex<Vec<String>>,
-    /// работы, снятые с проверки, пока нейросеть их проверяла
-    pub dropped: Mutex<std::collections::HashSet<String>>,
-    /// сколько работ в текущей проверке (меняется при добавлении и снятии)
-    pub run_total: std::sync::atomic::AtomicUsize,
+    pub queue: Mutex<super::grader::RunQueue>,
+    pub run_id: AtomicU64,
+    pub event_seq: AtomicU64,
     /// токены текущей проверки: отправлено модели / получено от неё
     pub run_tokens_in: std::sync::atomic::AtomicI64,
     pub run_tokens_out: std::sync::atomic::AtomicI64,
@@ -682,29 +680,41 @@ pub fn installer_data_dir() -> Option<PathBuf> {
 }
 
 /// Что лежит в папке данных (для удаления приложения, когда папка выбрана вручную и в ней может быть чужое).
+#[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
 pub const DATA_ENTRIES: &[&str] = &[
-    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "vault.json", "vault.json.tmp",
+    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
     "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы",
 ];
 
-/// Удаление приложения: стереть данные этого пользователя — стандартную папку целиком, перенесённую
-/// или выбранную при установке — только свои файлы (чужие не трогаем), файл ключа в «Документах».
-/// Возвращает, что удалено.
-pub fn wipe_user_data() -> Vec<String> {
-    let mut gone = Vec::new();
+/// Папки, содержимое которых удаляет программа удаления.
+#[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
+pub(super) fn uninstall_data_dirs() -> Vec<(PathBuf, bool)> {
     let std_dir = standard_data_dir();
-    let mut custom: Vec<PathBuf> = Vec::new();
-    if let Some(p) = moved_target(&std_dir) {
-        custom.push(p);
-    }
-    if let Some(exe) = std::env::current_exe().ok() {
-        if let Some(t) = exe.parent().and_then(|d| read_pointer(&d.join("data_location.txt"))) {
-            custom.push(PathBuf::from(t));
+    let mut dirs = vec![(std_dir.clone(), true), (std_dir.with_file_name("ru.pspu.proverka"), true)];
+    let moved = moved_target(&std_dir);
+    let installer = std::env::current_exe().ok().and_then(|exe| {
+        read_pointer(&exe.parent()?.join("data_location.txt")).map(PathBuf::from)
+    });
+    for path in moved.into_iter().chain(installer) {
+        if !dirs.iter().any(|(dir, _)| dir == &path) && path.is_dir()
+            && ["settings.json", "journal.json", "session.json"].iter().any(|name| path.join(name).exists())
+        {
+            dirs.push((path, false));
         }
     }
-    for d in custom {
-        if d == std_dir || !d.is_dir() || !d.join("settings.json").exists() && !d.join("journal.json").exists() && !d.join("session.json").exists() {
+    dirs
+}
+
+/// Удаление приложения: стандартные папки целиком, из выбранных вручную — только файлы приложения.
+#[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
+pub fn wipe_user_data() -> Vec<String> {
+    let mut gone = Vec::new();
+    for (d, whole) in uninstall_data_dirs() {
+        if whole {
+            if std::fs::remove_dir_all(&d).is_ok() {
+                gone.push(d.to_string_lossy().to_string());
+            }
             continue;
         }
         for e in DATA_ENTRIES {
@@ -717,10 +727,6 @@ pub fn wipe_user_data() -> Vec<String> {
         // папка опустела — убрать и её (если в ней что-то своё у пользователя — останется)
         let _ = std::fs::remove_dir(&d);
     }
-    if std_dir.is_dir() && std::fs::remove_dir_all(&std_dir).is_ok() {
-        gone.push(std_dir.to_string_lossy().to_string());
-    }
-    let _ = std::fs::remove_dir_all(std_dir.with_file_name("ru.pspu.proverka"));
     for k in super::vault::default_key_files() {
         if std::fs::remove_file(&k).is_ok() {
             gone.push(k.to_string_lossy().to_string());
@@ -826,11 +832,11 @@ impl Core {
         // шифрование персональных данных (152-ФЗ): ключ, расшифрованные копии, старые файлы
         super::vault::init(&data_dir);
         super::vault::clean_temp();
-        let migrated = super::vault::migrate(&data_dir);
         let saved = std::fs::read_to_string(data_dir.join("settings.json")).ok().map(|t| rewrite_old_dir(t, &data_dir)).and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
         // в сохранённом списке направлений ещё нет школы — добавляем один раз
+        let legacy_credentials = settings::has_credentials(&saved);
         let saved = {
-            let mut sv = saved;
+            let mut sv = settings::open_disk_settings(saved);
             if !sv.is_null() && !sv.get("programs_school").bool_or(false) {
                 let mut list = sv.get("programs").str_list();
                 if !list.is_empty() {
@@ -863,22 +869,27 @@ impl Core {
             ws: Mutex::new(Workspace::default()),
             settings: Mutex::new(st),
             running: AtomicBool::new(false),
-            queue: Mutex::new(Vec::new()),
-            dropped: Mutex::new(std::collections::HashSet::new()),
-            run_total: std::sync::atomic::AtomicUsize::new(0),
+            run_transition: Mutex::new(()),
+            queue: Mutex::new(super::grader::RunQueue::default()),
+            run_id: AtomicU64::new(0),
+            event_seq: AtomicU64::new(0),
             run_tokens_in: std::sync::atomic::AtomicI64::new(0),
             run_tokens_out: std::sync::atomic::AtomicI64::new(0),
             cancel: AtomicBool::new(false),
+            llama_cancel: AtomicBool::new(false),
             pause: AtomicBool::new(false),
             no_cache: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             restoring: AtomicBool::new(true),
             journal: Mutex::new(Journal::load(&data_dir_for_journal)),
         });
-        core.restore_session();
-        core.restoring.store(false, Ordering::SeqCst);
+        if legacy_credentials {
+            core.save_settings();
+        }
+        core.migrate_backup_credentials();
+        core.load_session();
         // где лежат данные сейчас — чтобы после переезда (другая буква флешки) поправить пути
-        if std::fs::read_to_string(core.data_dir.join("data_dir.txt")).map(|t| t.trim() != core.data_dir.to_string_lossy()).unwrap_or(true) {
+        if !core.restoring.load(Ordering::SeqCst) && std::fs::read_to_string(core.data_dir.join("data_dir.txt")).map(|t| t.trim() != core.data_dir.to_string_lossy()).unwrap_or(true) {
             core.save_session();
             core.save_settings();
             let _ = std::fs::write(core.data_dir.join("data_dir.txt"), core.data_dir.to_string_lossy().as_bytes());
@@ -886,12 +897,15 @@ impl Core {
         // правила оценки могли поменяться (новая версия, присоединённые файлы) —
         // пересчитываем итог уже проверенных работ по сохранённому ответу модели
         core.refinalize_all();
-        core.backup_daily();
-        // «Отменить» живёт до перезапуска: после него удалённые файлы Moodle уже не нужны
-        let _ = std::fs::remove_dir_all(core.data_dir.join("undo"));
-        core.cleanup_moodle();
-        if migrated > 0 {
-            core.log(&format!("Зашифровано файлов с персональными данными: {}", migrated));
+        if !core.restoring.load(Ordering::SeqCst) {
+            core.backup_daily();
+            // «Отменить» живёт до перезапуска: после него удалённые файлы Moodle уже не нужны
+            let _ = std::fs::remove_dir_all(core.data_dir.join("undo"));
+            core.cleanup_moodle();
+            let migrated = super::vault::migrate(&core.data_dir);
+            if migrated > 0 {
+                core.log(&format!("Зашифровано файлов с персональными данными: {}", migrated));
+            }
         }
         if super::vault::is_locked() {
             core.log("Данные зашифрованы, а ключ не открылся. Настройки → Приватность и шифрование → «Открыть данные».");
@@ -910,12 +924,13 @@ impl Core {
     }
 
     pub fn reload_after_unlock(&self) {
-        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         self.restoring.store(true, Ordering::SeqCst);
-        self.restore_session();
-        self.restoring.store(false, Ordering::SeqCst);
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
+        self.load_session();
         self.refinalize_all();
-        super::vault::migrate(&self.data_dir);
+        if !self.restoring.load(Ordering::SeqCst) {
+            super::vault::migrate(&self.data_dir);
+        }
     }
 
     // -------------------------------------------------------------- резервные копии и «Отменить»
@@ -924,13 +939,16 @@ impl Core {
 
     /// Раз в день — копия сессии, журнала и настроек в `backups/ГГГГ-ММ-ДД`; хранятся последние 10.
     pub fn backup_daily(&self) {
+        if self.restoring.load(Ordering::SeqCst) {
+            return;
+        }
         let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
         let root = self.data_dir.join("backups");
         let dir = root.join(&day);
         if !dir.exists() && Self::SAVED_FILES.iter().any(|f| self.data_dir.join(f).exists()) {
             let _ = std::fs::create_dir_all(&dir);
             for f in Self::SAVED_FILES {
-                let _ = std::fs::copy(self.data_dir.join(f), dir.join(f));
+                let _ = super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f));
             }
         }
         let mut days: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
@@ -962,7 +980,7 @@ impl Core {
         self.save_session();
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
         let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
-        super::transfer::export(self, &dest.to_string_lossy(), &parts)?;
+        super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.file_name().map(|n| { let n = n.to_string_lossy(); n.starts_with("Проверка заданий ") && n.ends_with(".proverka") }).unwrap_or(false)).collect())
@@ -994,13 +1012,12 @@ impl Core {
 
     /// Перечитать сессию, журнал и настройки с диска (после восстановления копии или «Отменить»).
     pub fn reload_from_disk(&self) {
+        self.restoring.store(true, Ordering::SeqCst);
         let saved = std::fs::read_to_string(self.data_dir.join("settings.json")).ok().and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::merge(&settings::defaults(), &saved);
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::merge(&settings::defaults(), &settings::open_disk_settings(saved));
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
-        self.restoring.store(true, Ordering::SeqCst);
-        self.restore_session();
-        self.restoring.store(false, Ordering::SeqCst);
+        self.load_session();
         self.compute_plagiarism();
         self.refinalize_all();
     }
@@ -1017,22 +1034,28 @@ impl Core {
         self.snapshot(&format!("восстановление копии от {}", name));
         for f in Self::SAVED_FILES {
             if dir.join(f).exists() {
-                std::fs::copy(dir.join(f), self.data_dir.join(f)).map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
+                super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f)).map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
             }
         }
         self.reload_from_disk();
+        if self.restoring.load(Ordering::SeqCst) {
+            return Err("сессию из копии не удалось восстановить".into());
+        }
         Ok(())
     }
 
     /// Снимок перед удалением: «Отменить» возвращает именно это состояние.
     pub fn snapshot(&self, what: &str) {
+        if self.restoring.load(Ordering::SeqCst) {
+            return;
+        }
         self.save_session();
         let dir = self.data_dir.join("undo");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).save();
         for f in Self::SAVED_FILES {
-            let _ = std::fs::copy(self.data_dir.join(f), dir.join(f));
+            let _ = super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f));
         }
         let _ = std::fs::write(dir.join("what.txt"), what);
     }
@@ -1051,7 +1074,7 @@ impl Core {
     /// Moodle, фото и страницы сканов (с распознанным текстом), импортированные файлы,
     /// задания с фото — и опустевшие папки. Файлы состояния для «Отменить» сохраняются.
     pub fn cleanup_files(&self) {
-        if super::vault::is_locked() {
+        if self.restoring.load(Ordering::SeqCst) || super::vault::is_locked_in(&self.data_dir) {
             return;
         }
         let mut keep: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -1134,11 +1157,15 @@ impl Core {
         let what = std::fs::read_to_string(dir.join("what.txt")).map_err(|_| "Отменять нечего".to_string())?;
         for f in Self::SAVED_FILES {
             if dir.join(f).exists() {
-                let _ = std::fs::copy(dir.join(f), self.data_dir.join(f));
+                super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f))
+                    .map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
         self.reload_from_disk();
+        if self.restoring.load(Ordering::SeqCst) {
+            return Err("сессию из копии не удалось восстановить".into());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(what)
     }
 
@@ -1256,7 +1283,7 @@ impl Core {
             (
                 ws.tasks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
                 ws.tasks.iter().filter(|t| ext_of(&t.path) != "pdf").map(|t| Path::new(&t.path).with_extension("").to_string_lossy().to_lowercase()).collect::<Vec<_>>(),
-                ws.tasks.iter().filter_map(|t| super::vault::read(&t.path).ok().map(|b| (fnv(&b), b.len()))).collect::<Vec<_>>(),
+                ws.tasks.iter().filter_map(|t| super::vault::read_document(&t.path).ok().map(|b| (fnv(&b), b.len()))).collect::<Vec<_>>(),
             )
         };
         // pdf пропускаем, если рядом есть docx/odt с тем же именем
@@ -1275,7 +1302,7 @@ impl Core {
             if ext_of(&p) == "pdf" && stems.contains(&Path::new(&p).with_extension("").to_string_lossy().to_lowercase()) {
                 continue;
             }
-            let bytes = match super::vault::read(&p) {
+            let bytes = match super::vault::read_document(&p) {
                 Ok(b) => b,
                 Err(e) => {
                     errors.push(format!("{}: {}", file_name(&p), e));
@@ -1416,7 +1443,7 @@ impl Core {
         let (mains, attach) = if auto_pages { group_pages(&files, paths) } else { (files, HashMap::new()) };
         let mut fresh: Vec<Work> = Vec::new();
         for p in mains {
-            let bytes = match super::vault::read(&p) {
+            let bytes = match super::vault::read_document(&p) {
                 Ok(b) => b,
                 Err(e) => {
                     errors.push(format!("{}: {}", file_name(&p), e));
@@ -1532,11 +1559,11 @@ impl Core {
         let hash = fnv(bytes);
         let cache = self.pages_dir().join(format!("{:016x}.jpg", hash));
         if cache.is_file() {
-            return Page { src: path.to_string(), file: cache.to_string_lossy().to_string(), hash, size: bytes.len() as u64, ready: true };
+            return Page { src: path.to_string(), file: cache.to_string_lossy().to_string(), hash, ready: true };
         }
         let ext = ext_of(path);
         let ready = bytes.len() as u64 <= PAGE_MAX_BYTES && ["jpg", "jpeg", "png", "webp"].contains(&ext.as_str());
-        Page { src: path.to_string(), file: path.to_string(), hash, size: bytes.len() as u64, ready }
+        Page { src: path.to_string(), file: path.to_string(), hash, ready }
     }
 
     /// Картинки, вставленные в документ (word/media, ppt/media, Pictures в .odt).
@@ -1574,7 +1601,7 @@ impl Core {
         for n in 1..=200 {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, n));
             let Ok(b) = super::vault::read(&f) else { break };
-            out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(&b), size: b.len() as u64, ready: true });
+            out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(&b), ready: true });
         }
         out
     }
@@ -1588,7 +1615,7 @@ impl Core {
         for (i, b) in images.iter().enumerate() {
             let f = dir.join(format!("{:016x}-pdfimg-{}.jpg", w.hash, i + 1));
             if super::vault::write(&f, b).is_ok() {
-                w.pages.push(Page { src: src.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
+                w.pages.push(Page { src: src.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
             }
         }
         w.images = total.max(images.len());
@@ -1607,7 +1634,7 @@ impl Core {
         for (i, b) in images.iter().enumerate() {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, i + 1));
             if super::vault::write(&f, b).is_ok() {
-                pages.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
+                pages.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
             }
         }
         let _ = std::fs::remove_file(dir.join(format!("{:016x}-{}.jpg", w.hash, images.len() + 1)));
@@ -1643,7 +1670,7 @@ impl Core {
             if *p == w.path || w.sources.contains(p) {
                 continue;
             }
-            let bytes = match super::vault::read(p) {
+            let bytes = match super::vault::read_document(p) {
                 Ok(b) => b,
                 Err(e) => {
                     w.notes.push(format!("Не удалось открыть «{}»: {}", file_name(p), e));
@@ -1713,12 +1740,12 @@ impl Core {
             w.marked = format!("{}{}{}", w.marked, head, t).trim().to_string();
         }
         if !images.is_empty() {
-            let key = super::vault::read(&p).map(|b| fnv(&b)).unwrap_or(w.hash ^ 0x5bd1e995);
+            let key = super::vault::read_document(&p).map(|b| fnv(&b)).unwrap_or(w.hash ^ 0x5bd1e995);
             let dir = self.pages_dir();
             for (i, b) in images.iter().enumerate() {
                 let f = dir.join(format!("{:016x}-{}.jpg", key, i + 1));
                 if super::vault::write(&f, b).is_ok() {
-                    w.pages.push(Page { src: p.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), size: b.len() as u64, ready: true });
+                    w.pages.push(Page { src: p.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
                 }
             }
             w.notes.push(format!("PDF «{}» без текста (скан): страниц — {}; текст распознаёт модель", name, images.len()));
@@ -1727,7 +1754,7 @@ impl Core {
     }
 
     pub fn transcript_cache(&self, hash: u64) -> PathBuf {
-        self.pages_dir().join(format!("{:016x}.txt", hash))
+        self.pages_dir().join(format!("{:016x}-ocr-v2.txt", hash))
     }
 
     fn load_cached_transcripts(&self, w: &mut Work) {
@@ -1737,8 +1764,8 @@ impl Core {
         let mut texts = Vec::new();
         for pg in &w.pages {
             match super::vault::read_to_string(self.transcript_cache(pg.hash)) {
-                Ok(t) => texts.push(t),
-                Err(_) => return,
+                Ok(t) if !t.trim().is_empty() => texts.push(t),
+                _ => return,
             }
         }
         apply_transcript(w, &texts);
@@ -2177,7 +2204,7 @@ impl Core {
         } else {
             (true, String::new())
         };
-        PlagInfo { list, penalize, note, size: n }
+        PlagInfo { list, penalize, note }
     }
 
     pub fn plag_for(&self, ws: &Workspace, id: &str) -> Vec<(String, f64)> {
@@ -2212,7 +2239,7 @@ impl Core {
                     let after = &rest[a + open.len_utf8()..];
                     let Some(b) = after.find(close) else { break };
                     let q = after[..b].trim();
-                    if q.chars().count() >= 3 {
+                    if !q.is_empty() {
                         quotes.push(q.to_string());
                     }
                     rest = &after[b + close.len_utf8()..];
@@ -2221,12 +2248,12 @@ impl Core {
             if quotes.is_empty() {
                 quotes.push(item.clone());
             }
-            match quotes.iter().find(|q| text::contains_phrase(&hay, q)) {
-                Some(q) => {
-                    let snip = text::snippet_around(&w.visible, q, 90).unwrap_or_default();
-                    ok.push((item.clone(), snip));
-                }
-                None => bad.push(item),
+            let meaningful = quotes.iter().find(|q| q.chars().count() >= 6 && text::norm(q).split_whitespace().count() >= 2);
+            if let Some(q) = meaningful.filter(|_| quotes.iter().all(|q| text::contains_phrase(&hay, q))) {
+                let snip = text::snippet_around(&w.visible, q, 90).unwrap_or_default();
+                ok.push((item, snip));
+            } else {
+                bad.push(item);
             }
         }
         (ok, bad)
@@ -2355,11 +2382,9 @@ impl Core {
         for e in scan.evidence.iter().filter(|e| e.kind == "author") {
             review.push(e.what.clone());
         }
-        // вывод модели засчитывается, только если её доводы есть в тексте
-        // или их подтверждает автоматическая проверка: маленькие модели любят
-        // «находить» в работе слова-ловушки, которых там нет
+        // Наличие признака автопроверки не подтверждает чужую цитату модели.
         let model_says = llm.get("ai_detected").bool_or(false);
-        let model_trusted = model_says && (!model_ok.is_empty() || !scan_signs.is_empty());
+        let model_trusted = model_says && !model_ok.is_empty();
         if model_says && !model_trusted {
             review.push(format!(
                 "Нейросеть заподозрила ИИ ({} %), но её доводы в тексте работы не найдены{} — вывод не учтён",
@@ -2394,13 +2419,16 @@ impl Core {
                 ai_reasons.push(format!("вывод нейросети (уверенность {} %){}", (conf * 100.0).round(), if ev.is_empty() { String::new() } else { format!(": {}", ev.join("; ")) }));
             }
             if pen.get("ai_multi").bool_or(true) {
-                let mut n: Vec<String> = scan_signs.iter().map(|e| e.what.clone()).collect();
-                if model_trusted {
-                    n.push(format!("вывод нейросети ({} %)", (conf * 100.0).round()));
-                }
+                // Один детектор может найти несколько фрагментов одной улики.
+                // Модель видит эти же улики, поэтому её вывод оценивается своим правилом.
+                let mut kinds = std::collections::HashSet::new();
+                let reasons: Vec<&str> = scan_signs.iter()
+                    .filter(|e| kinds.insert(if matches!(e.kind.as_str(), "marker" | "leak") { "trap" } else { e.kind.as_str() }))
+                    .map(|e| e.what.as_str())
+                    .collect();
                 let need = pen.get("ai_multi_count").i64_or(2).max(2) as usize;
-                if n.len() >= need && ai_reasons.is_empty() {
-                    ai_reasons.push(format!("найдено признаков: {} (порог {}): {}", n.len(), need, n.join("; ")));
+                if reasons.len() >= need && ai_reasons.is_empty() {
+                    ai_reasons.push(format!("найдено разных типов признаков: {} (порог {}): {}", reasons.len(), need, reasons.join("; ")));
                 }
             }
             if pen.get("injection").bool_or(true) && !inj.is_empty() {
@@ -2530,7 +2558,7 @@ impl Core {
     pub fn fingerprint(&self, ws: &Workspace, w: &Work) -> String {
         let mut parts: Vec<String> = vec!["cache-v1".into(), format!("{:x}", w.hash)];
         for src in &w.sources {
-            parts.push(super::vault::read(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
+            parts.push(super::vault::read_document(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
         }
         if let Some(set) = self.set_for_work(ws, w) {
             parts.push(set.id.clone());
@@ -2553,6 +2581,13 @@ impl Core {
         parts.push(st.get("mode").str_or("direct"));
         parts.push(st.get("double_check").to_string());
         parts.push(st.get("links").get("enabled").to_string());
+        if !w.pages.is_empty() {
+            parts.push("ocr-v2".into());
+            parts.extend(w.pages.iter().map(|page| format!("{:016x}", page.hash)));
+            parts.push(st.get("privacy").get("cloud_images").bool_or(false).to_string());
+            parts.push(st.get("media").to_string());
+        }
+
         // новые параметры — только если отличаются от прежнего поведения (старый кэш остаётся годным)
         let style = st.get("answer_style").str_or("full");
         if style != "full" {
@@ -2609,7 +2644,7 @@ impl Core {
             if o.llm.is_null() {
                 return false;
             }
-            o.status = "done".into();
+            o.status = if ws.run_originals.contains_key(wid) { "running" } else { "done" }.into();
             o.fingerprint = fp;
             if o.from_cache == 0 {
                 o.from_cache = o.checked_at.max(1);
@@ -2686,21 +2721,61 @@ impl Core {
 
     // -------------------------------------------------------------- сессия
 
+    pub fn public_settings(&self) -> Json {
+        settings::public(&self.settings())
+    }
+
+    pub(super) fn write_settings_file(&self, st: &Json) -> Result<(), String> {
+        let disk = settings::disk_settings(st)?.pretty();
+        super::vault::write_import_file(&self.data_dir.join("settings.json"), disk.as_bytes(), false)
+            .map_err(|e| format!("не удалось сохранить настройки: {}", e))
+    }
+
+    pub fn try_save_settings(&self) -> Result<(), String> {
+        let st = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_settings_file(&st)
+    }
+
     pub fn save_settings(&self) {
-        let s = self.settings().pretty();
-        let _ = std::fs::write(self.data_dir.join("settings.json"), s);
+        if let Err(e) = self.try_save_settings() {
+            self.log(&e);
+        }
+    }
+
+    fn migrate_backup_credentials(&self) {
+        let undo = self.data_dir.join("undo");
+        let backups = self.data_dir.join("backups");
+        let children = std::fs::read_dir(backups).into_iter().flatten().flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|entry| entry.path());
+        for dir in std::iter::once(undo).chain(children) {
+            let path = dir.join("settings.json");
+            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+                continue;
+            }
+            let Some(st) = std::fs::read_to_string(&path).ok().and_then(|text| json::parse(&text).ok()) else { continue };
+            if settings::has_credentials(&st) {
+                let result = settings::disk_settings(&st).and_then(|disk| {
+                    super::vault::write_import_file(&path, disk.pretty().as_bytes(), false).map_err(|e| e.to_string())
+                });
+                if let Err(e) = result {
+                    self.log(&format!("Не удалось защитить ключи в локальной копии настроек: {}", e));
+                }
+            }
+        }
     }
 
     pub fn save_session(&self) {
+        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         if self.restoring.load(Ordering::SeqCst) {
             return;
         }
-        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut tasks = Json::arr();
         for t in &ws.tasks {
             tasks.push(Json::obj().with("path", t.path.as_str()).with("kind", t.kind.as_str()).with("scope", t.scope.as_str()).with("code", t.code.as_str()));
         }
         let mut works = Json::arr();
+        let pause_order: HashMap<_, _> = ws.paused.iter().enumerate().map(|(i, id)| (id, i)).collect();
         for w in &ws.works {
             let mut o = Json::obj().with("path", w.path.as_str()).with("group", w.group.as_str()).with("assignment", w.assignment.clone());
             if !w.student.is_empty() {
@@ -2715,11 +2790,16 @@ impl Core {
             if w.submitted > 0 {
                 o.set("submitted", w.submitted);
             }
-            if ws.paused.contains(&w.id) {
+            if let Some(&order) = pause_order.get(&w.id) {
                 o.set("paused", true);
+                o.set("pause_order", order);
             }
-            if let Some(oc) = ws.outcomes.get(&w.id) {
-                if oc.status == "done" || oc.override_grade.is_some() {
+            let outcome = match ws.run_originals.get(&w.id) {
+                Some(original) => original.as_ref(),
+                None => ws.outcomes.get(&w.id),
+            };
+            if let Some(oc) = outcome {
+                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some() {
                     o.set("outcome", oc.to_json(&w.id, &w.path));
                 }
             }
@@ -2729,19 +2809,54 @@ impl Core {
         if !ws.paused.is_empty() && ws.paused_fresh {
             doc.set("paused_fresh", true);
         }
+        let result = super::vault::write_sealed_atomic(&self.data_dir.join("session.json"), doc.to_string().as_bytes());
         drop(ws);
-        let tmp = self.data_dir.join("session.json.tmp");
-        if super::vault::write(&tmp, doc.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, self.data_dir.join("session.json"));
+        if let Err(e) = result {
+            self.log(&format!("Не удалось сохранить сессию: {}", e));
         }
     }
 
-    fn restore_session(&self) {
-        let Some(text) = super::vault::read_to_string(self.data_dir.join("session.json")).ok() else { return };
+    fn load_session(&self) {
+        match self.restore_session() {
+            Ok(()) => self.restoring.store(false, Ordering::SeqCst),
+            Err(e) if !super::vault::is_locked_in(&self.data_dir) => self.log(&format!(
+                "Не удалось восстановить сессию: {}. Сохранение сессии и очистка файлов приостановлены.", e
+            )),
+            Err(_) => {}
+        }
+    }
+
+    fn restore_session(&self) -> Result<(), String> {
+        if super::vault::is_locked_in(&self.data_dir) {
+            return Err("хранилище закрыто".into());
+        }
+        let text = match super::vault::read_to_string(self.data_dir.join("session.json")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.data_dir.join("session.json.tmp").exists()
+                    || ["moodle", "imported", "pages", "tasks_text", "undo"].iter().any(|name| {
+                    match std::fs::read_dir(self.data_dir.join(name)) {
+                        Ok(mut entries) => entries.next().is_some(),
+                        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                    }
+                }) {
+                    return Err("файл сессии отсутствует, но сохранённые работы или страницы найдены".into());
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         // файлы из архивов Moodle лежали в старой папке данных `ru.pspu.proverka` — после переноса
         // пути в сессии указывают туда; заменяем на новую папку
         let text = rewrite_old_dir(text, &self.data_dir);
-        let Some(doc) = json::parse(&text).ok() else { return };
+        let doc = json::parse(&text)?;
+        for section in ["tasks", "works"] {
+            if !matches!(doc.get(section), Json::Arr(_))
+                || doc.get(section).as_arr().iter().any(|entry| entry.get("path").str_or("").is_empty())
+            {
+                return Err(format!("повреждён раздел «{}» файла сессии", section));
+            }
+        }
         let mut kinds: TaskMeta = HashMap::new();
         let mut tpaths = Vec::new();
         for t in doc.get("tasks").as_arr() {
@@ -2757,11 +2872,11 @@ impl Core {
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut deadlines: HashMap<String, u64> = HashMap::new();
         let mut submitted: HashMap<String, u64> = HashMap::new();
-        let mut paused: Vec<String> = Vec::new();
+        let mut paused = Vec::new();
         for w in doc.get("works").as_arr() {
             let p = w.get("path").str_or("");
             if w.get("paused").bool_or(false) {
-                paused.push(p.clone());
+                paused.push((w.get("pause_order").as_f64().map(|i| i as usize).unwrap_or(usize::MAX), p.clone()));
             }
             if let Some(d) = w.get("deadline").as_f64().filter(|d| *d > 0.0) {
                 deadlines.insert(p.clone(), d as u64);
@@ -2807,7 +2922,9 @@ impl Core {
                 repaired.push(w.path.clone());
             }
         }
-        ws.paused = ws.works.iter().filter(|w| paused.contains(&w.path)).map(|w| w.id.clone()).collect();
+        paused.sort_by_key(|(order, _)| *order);
+        let work_ids: HashMap<_, _> = ws.works.iter().map(|w| (&w.path, &w.id)).collect();
+        ws.paused = paused.iter().filter_map(|(_, path)| work_ids.get(path).map(|id| (*id).clone())).collect();
         ws.paused_fresh = doc.get("paused_fresh").bool_or(false);
         let ids: Vec<(String, String)> = ws.works.iter().map(|w| (w.id.clone(), w.path.clone())).collect();
         for (id, path) in ids {
@@ -2822,6 +2939,20 @@ impl Core {
                 ws.outcomes.insert(id, o);
             }
         }
+        let same_path = |a: &str, b: &str| Path::new(a) == Path::new(b)
+            || cfg!(windows) && a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
+        let managed = |path: &str| ["moodle", "imported", "pages", "tasks_text"].iter()
+            .any(|name| Path::new(path).starts_with(self.data_dir.join(name)));
+        if tpaths.iter().any(|path| managed(path) && !ws.tasks.iter().any(|t| same_path(&t.path, path)))
+            || wpaths.iter().any(|path| managed(path) && !ws.works.iter().any(|w| {
+                same_path(&w.path, path) || w.sources.iter().any(|src| same_path(src, path))
+            }))
+            || sources.iter().any(|(path, src)| src.iter().any(|source| managed(source)
+                && !ws.works.iter().any(|w| same_path(&w.path, path) && w.sources.iter().any(|p| same_path(p, source)))))
+        {
+            return Err("часть файлов из папки данных не удалось восстановить".into());
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------- снимки для интерфейса
@@ -2921,12 +3052,26 @@ impl Core {
             "archive_hits",
             Json::Arr(ws.archive_hits.get(&w.id).map(|v| v.iter().map(|(l, sc)| Json::obj().with("who", l.as_str()).with("score", *sc)).collect()).unwrap_or_default()),
         );
-        let oc = ws.outcomes.get(&w.id).cloned().unwrap_or_default();
-        o.set("outcome", oc.to_json(&w.id, &w.path));
+        let outcome = ws.outcomes.get(&w.id);
+        let finished = match ws.run_originals.get(&w.id) {
+            Some(original) => original.as_ref(),
+            None => outcome,
+        };
+        let mut data = finished.cloned().unwrap_or_default().to_json(&w.id, &w.path);
+        if let Some(live) = outcome.filter(|_| ws.run_originals.contains_key(&w.id)) {
+            data.set("status", live.status.as_str());
+            data.set("phase", live.phase.as_str());
+            data.set("message", live.message.as_str());
+            data.set("log", live.log.clone());
+            data.set("tokens_in", live.tokens_in);
+            data.set("tokens_out", live.tokens_out);
+        }
+        o.set("outcome", data);
         o
     }
 
     pub fn state_json(&self) -> Json {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut tasks = Json::arr();
         for t in &ws.tasks {
@@ -2955,14 +3100,22 @@ impl Core {
             .with("tasks", tasks)
             .with("sets", sets)
             .with("works", works)
-            .with("vault_locked", super::vault::is_locked())
+            .with("vault_locked", super::vault::is_locked_in(&self.data_dir))
+            .with("session_recovery_failed", self.restoring.load(Ordering::SeqCst) && !super::vault::is_locked_in(&self.data_dir))
             .with("vault_pw", super::vault::has_password())
             .with("vault_shown", super::vault::recovery_shown())
             .with("plag", plag)
             .with("running", self.running.load(Ordering::SeqCst))
+            .with("run_id", self.run_id.load(Ordering::SeqCst))
+            .with("run_seq", self.event_seq.load(Ordering::SeqCst))
+            .with("run_done", queue.done)
+            .with("run_total", queue.total)
+            .with("run_tokens_in", self.run_tokens_in.load(Ordering::SeqCst))
+            .with("run_tokens_out", self.run_tokens_out.load(Ordering::SeqCst))
             .with("pausing", self.pause.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))
+            .with("stopping", self.cancel.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))
             .with("paused", ws.paused.clone())
-            .with("settings", self.settings())
+            .with("settings", self.public_settings())
             .with("groups", self.groups_json(&ws))
             .with("data_dir", self.data_dir.to_string_lossy().to_string())
     }
@@ -3524,6 +3677,41 @@ impl Core {
 
 #[cfg(test)]
 mod data_dir_tests {
+
+    #[test]
+    fn failed_restore_preserves_session_and_managed_files() {
+        let dir = std::env::temp_dir().join(format!("pv-restore-{}-{}", std::process::id(), super::now_s()));
+        let works = dir.join("imported");
+        let work = works.join("Работа.txt");
+        let session = dir.join("session.json");
+        std::fs::create_dir_all(&works).unwrap();
+        std::fs::write(&work, "Вымышленная работа").unwrap();
+        let core = super::Core::new(dir.clone(), std::sync::Arc::new(super::super::http::StdHttp), std::sync::Arc::new(|_, _| {}));
+        assert!(core.restoring.load(std::sync::atomic::Ordering::SeqCst));
+        core.save_session();
+        assert!(!session.exists());
+        assert!(work.is_file());
+
+        for broken in ["{", "null", r#"{"tasks":[],"works":[{}]}"#] {
+            std::fs::write(&session, broken).unwrap();
+            core.reload_from_disk();
+            core.cleanup_files();
+            core.save_session();
+            assert_eq!(std::fs::read_to_string(&session).unwrap(), broken);
+            assert!(work.is_file());
+        }
+
+        let saved = super::Json::obj().with("tasks", super::Json::arr()).with("works",
+            super::Json::Arr(vec![super::Json::obj().with("path", work.to_string_lossy().as_ref())]));
+        std::fs::write(&session, saved.to_string()).unwrap();
+        core.reload_from_disk();
+        assert!(!core.restoring.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(core.ws.lock().unwrap().works.len(), 1);
+        core.cleanup_files();
+        assert!(work.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
     #[test]
     fn migrates_old_folder() {
@@ -3698,5 +3886,60 @@ mod rubric_tests {
         assert_eq!(llm.get("grade").as_f64(), Some(4.5));
         assert_eq!(llm.get("model_grade").as_f64(), Some(5.0));
         assert!(!Rubric::default().apply(&mut llm, true));
+    }
+}
+
+#[cfg(test)]
+mod ai_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn ai_multi_counts_independent_detectors_and_checks_model_quotes() {
+        let dir = std::env::temp_dir().join(format!("pv-ai-evidence-{}-{}", std::process::id(), now_s()));
+        let core = Core::new(dir.clone(), Arc::new(super::super::http::StdHttp), Arc::new(|_, _| {}));
+        let path = dir.join("Вариант 1.txt");
+        std::fs::write(&path, "Вариант 1. В примере приведён проверяемый фрагмент ответа.").unwrap();
+        core.add_works(&[path.to_string_lossy().into_owned()], None, "");
+        let work = core.ws.lock().unwrap().works[0].clone();
+        let mut penalties = core.settings().get("penalties").clone();
+        penalties.set("decide", "auto");
+        penalties.set("ai_markers", false);
+        penalties.set("ai_model", true);
+        core.settings.lock().unwrap().set("penalties", penalties.clone());
+        let evidence = |kind: &str, what: &str| detect::Evidence {
+            kind: kind.into(), weight: "medium".into(), what: what.into(), snippet: String::new(),
+        };
+        let mut scan = Scan::default();
+        scan.variant_in_name = Some("1".into());
+        scan.evidence = vec![evidence("marker", "маркер"), evidence("leak", "та же ловушка")];
+        let mut llm = Json::obj().with("grade", 5).with("completeness", 100)
+            .with("ai_detected", true).with("ai_confidence", 0.99)
+            .with("ai_evidence", vec!["«неподтверждённая цитата»".to_string()]);
+        let verdict = core.finalize(&work, &scan, &llm, &PlagInfo::default(), "");
+        assert!(verdict.violation.is_empty());
+        assert!(verdict.review.iter().any(|r| r.contains("не найдены")));
+
+        llm.set("ai_evidence", vec!["«проверяемый фрагмент» и «выдуманная фраза»".to_string()]);
+        assert!(Core::verify_model_evidence(&work, &llm).0.is_empty());
+        llm.set("ai_evidence", vec!["«проверяемый фрагмент»".to_string()]);
+        assert_eq!(core.finalize(&work, &scan, &llm, &PlagInfo::default(), "").violation, "ai");
+
+        penalties.set("ai_model", false);
+        core.settings.lock().unwrap().set("penalties", penalties);
+        assert!(core.finalize(&work, &scan, &llm, &PlagInfo::default(), "").violation.is_empty());
+        scan.evidence.push(evidence("placeholder", "отдельная заготовка"));
+        assert_eq!(core.finalize(&work, &scan, &llm, &PlagInfo::default(), "").violation, "ai");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ordinary_document_generator_does_not_count_as_ai_evidence() {
+        let meta = super::super::meta::FileMeta {
+            application: "Pandoc".to_string(), file: "Вариант 1.docx".to_string(), ..Default::default()
+        };
+        let mut scan = Scan::default();
+        detect::meta_evidence(&[meta], 200, "", &[], &mut scan);
+        assert_eq!(scan.evidence.len(), 1);
+        assert_eq!(scan.evidence[0].weight, "weak");
     }
 }

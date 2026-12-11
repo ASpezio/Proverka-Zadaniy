@@ -1,7 +1,7 @@
 //! Итоговая ведомость: DOCX (альбомный лист, таблица), XLSX и CSV.
 //! Файлы собираются вручную (OOXML в ZIP), без внешних библиотек.
 
-use super::core::{Core, Outcome, Work};
+use super::core::{Core, Outcome};
 use super::json::Json;
 use super::zip::ZipWriter;
 
@@ -517,11 +517,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-#[allow(dead_code)]
-pub fn work_label(w: &Work) -> String {
-    format!("{}/{}", w.group, w.name)
-}
-
 // ------------------------------------------------------------------ универсальные документы
 
 pub enum Block {
@@ -625,10 +620,6 @@ pub fn docx_blocks(title: &str, blocks: &[Block], landscape: bool) -> Vec<u8> {
     package_docx_img(title, &body, &images)
 }
 
-fn package_docx(title: &str, body: &str) -> Vec<u8> {
-    package_docx_img(title, body, &[])
-}
-
 fn package_docx_img(title: &str, body: &str, images: &[&[u8]]) -> Vec<u8> {
     let doc = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"><w:body>{}</w:body></w:document>",
@@ -653,26 +644,6 @@ fn package_docx_img(title: &str, body: &str, images: &[&[u8]]) -> Vec<u8> {
     }
     z.add_str("docProps/core.xml", &core_xml);
     z.finish()
-}
-
-/// Простой XLSX: заголовок + таблица; значения-числа пишутся как числа, «5»/«4»… раскрашиваются.
-pub fn xlsx_table(sheet: &str, title: &str, heads: &[String], rows: &[Vec<String>], widths: &[u32]) -> Vec<u8> {
-    let fills: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            r.iter()
-                .enumerate()
-                .map(|(c, v)| match v.trim().trim_end_matches('*').parse::<i64>().ok().filter(|g| (2..=5).contains(g) && c >= 2) {
-                    Some(5) => "C6EFCE".to_string(),
-                    Some(4) => "DDEBF7".to_string(),
-                    Some(3) => "FFEB9C".to_string(),
-                    Some(_) => "F8CBAD".to_string(),
-                    None => String::new(),
-                })
-                .collect()
-        })
-        .collect();
-    xlsx_table_ex(sheet, title, heads, rows, widths, &fills, 2)
 }
 
 /// XLSX с заливкой каждой клетки по `fills` (цвет из четырёх оценочных или ""), `frozen` — сколько столбцов закрепить.

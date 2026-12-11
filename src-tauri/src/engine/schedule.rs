@@ -31,7 +31,6 @@ pub struct Schedule {
     /// «1 семестр 2026/27», если указан в шапке
     pub semester: String,
     pub rows: Vec<Row>,
-    pub notes: Vec<String>,
     /// подписи таблиц: «Группа 1 — с 23.10.2026 по 04.12.2026 (пятница, 6 ч в неделю)»
     pub parts: Vec<String>,
 }
@@ -293,38 +292,6 @@ fn find_cols(head: &[String]) -> Option<Cols> {
     Some(Cols { date: Some(date), kind, nums, topic, hours })
 }
 
-/// Все листы книги Excel: (название листа, строки).
-pub fn xlsx_all(bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
-    let text = super::office::from_xlsx(bytes).marked;
-    let mut out: Vec<(String, Vec<Vec<String>>)> = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Лист «") {
-            out.push((rest.split('»').next().unwrap_or("").to_string(), Vec::new()));
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("Строка ") else { continue };
-        let Some(p) = rest.find(" — ") else { continue };
-        let mut row: Vec<String> = Vec::new();
-        for cell in rest[p + " — ".len()..].split(" | ") {
-            let Some(c) = cell.find(": ") else { continue };
-            let letters = &cell[..c];
-            if letters.is_empty() || !letters.chars().all(|x| x.is_ascii_uppercase()) {
-                continue;
-            }
-            let idx = letters.chars().fold(0usize, |a, x| a * 26 + (x as usize - 'A' as usize + 1)) - 1;
-            while row.len() <= idx {
-                row.push(String::new());
-            }
-            row[idx] = cell[c + 2..].trim().to_string();
-        }
-        if out.is_empty() {
-            out.push((String::new(), Vec::new()));
-        }
-        out.last_mut().unwrap().1.push(row);
-    }
-    out
-}
-
 /// Шапку ищем в первых строках; без шапки — угадываем колонку дат и самую «текстовую».
 fn rows_of_table(table: &[Vec<String>], start_year: i64, part: usize, sch: &mut Schedule) {
     let mut cols: Option<Cols> = None;
@@ -444,7 +411,7 @@ pub fn read_file(name: &str, bytes: &[u8]) -> Result<Schedule, String> {
         }
     } else if low.ends_with(".xlsx") || low.ends_with(".csv") || low.ends_with(".txt") || low.ends_with(".tsv") {
         let sheets: Vec<(String, Vec<Vec<String>>)> = if low.ends_with(".xlsx") {
-            xlsx_all(bytes)
+            super::docview::xlsx_table_rows(bytes)?
         } else if low.ends_with(".txt") && super::text::decode_bytes(bytes).contains(" | ") {
             vec![(String::new(), super::text::decode_bytes(bytes).lines().map(|l| l.split(" | ").map(|c| c.trim().to_string()).collect()).collect())]
         } else {
@@ -1272,6 +1239,26 @@ mod tests {
         assert!(keys_of("Итоговый тест", "", "test").contains(&"тест:итог".to_string()));
         let it = Item { kind: "test".into(), title: "Контроль за семестр".into(), ..Default::default() };
         assert!(item_keys(&it).contains(&"тест:итог".to_string()));
+    }
+
+    #[test]
+    fn xlsx_schedule_keeps_late_rows_and_cell_punctuation() {
+        use super::super::zip::ZipWriter;
+        let mut book = ZipWriter::new();
+        book.add_str("xl/workbook.xml", r#"<workbook><sheets><sheet name="Группа" r:id="rId1"/></sheets></workbook>"#);
+        book.add_str("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#);
+        let mut xml = String::from(r#"<worksheet><sheetData><row r="1">
+<c r="A1" t="inlineStr"><is><t>Дата</t></is></c><c r="B1" t="inlineStr"><is><t>Вид занятия</t></is></c>
+<c r="C1" t="inlineStr"><is><t>Тема</t></is></c></row>"#);
+        for r in 2..=510 {
+            xml.push_str(&format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>01.09.2026</t></is></c>
+<c r="B{r}" t="inlineStr"><is><t>Практика</t></is></c><c r="C{r}" t="inlineStr"><is><t>Тема {r} | пример</t></is></c></row>"#));
+        }
+        xml.push_str("</sheetData></worksheet>");
+        book.add_str("xl/worksheets/sheet1.xml", &xml);
+        let schedule = read_file("График.xlsx", &book.finish()).unwrap();
+        assert_eq!(schedule.rows.len(), 509);
+        assert_eq!(schedule.rows.last().unwrap().topic, "Тема 510 | пример");
     }
 
     #[test]

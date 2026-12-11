@@ -697,7 +697,9 @@ pub fn fetch_cached(http: &dyn HttpClient, url: &str) -> LinkDoc {
         }
     }
     let d = fetch(http, url);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(url.to_string(), (Instant::now(), d.clone()));
+    if !http.cancelled() {
+        CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(url.to_string(), (Instant::now(), d.clone()));
+    }
     d
 }
 
@@ -731,24 +733,43 @@ mod tests {
 
 #[cfg(test)]
 mod net_tests {
-    // запускается вручную: нужен тестовый сервер tools/… на 127.0.0.1:8898
+    use super::*;
+    use super::super::http::{HttpResponse, RawResponse};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct Step {
+        path: &'static str,
+        cookie: Option<&'static str>,
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+    }
+
+    struct Server(Mutex<VecDeque<Step>>);
+    impl HttpClient for Server {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+            Err("ожидался вызов get_raw".into())
+        }
+        fn get_raw(&self, url: &str, headers: &[(String, String)], _: usize, _: u64) -> Result<RawResponse, String> {
+            let step = self.0.lock().unwrap().pop_front().expect("лишний запрос");
+            assert_eq!(url, format!("http://192.0.2.1{}", step.path));
+            assert_eq!(headers.iter().find(|(k, _)| k == "Cookie").map(|(_, v)| v.as_str()), step.cookie);
+            let mut headers: Vec<_> = step.headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            headers.push(("content-type".into(), "text/plain; charset=utf-8".into()));
+            Ok(RawResponse { status: step.status, headers, body: "Технические характеристики процессора. Цена 9 999.".as_bytes().to_vec() })
+        }
+    }
+
     #[test]
-    #[ignore]
     fn shop_cookies_and_429() {
-        std::env::set_var("PROVERKA_ALLOW_LOCAL_LINKS", "1");
-        let h = super::super::http::StdHttp;
-        let d = super::fetch(&h, "http://127.0.0.1:8898/shop/1");
-        println!("shop: {:?} {:?} {}", d.error, d.title, d.text);
-        assert!(d.ok());
-        assert!(d.text.starts_with("Процессор") || d.text.contains("Цена 9 999"));
-        let d = super::fetch(&h, "http://127.0.0.1:8898/rl/1");
-        println!("rl: {:?} {}", d.error, d.text);
-        assert!(d.ok());
-        let d = super::fetch(&h, "http://127.0.0.1:8898/loop");
-        println!("loop: {:?}", d.error);
-        assert!(d.error.contains("по кругу"));
-        let d = super::fetch(&h, "http://127.0.0.1:8898/qrator");
-        println!("qrator: {:?}", d.error);
-        assert!(d.error.contains("401") && d.error.contains("браузер"));
+        let server = Server(Mutex::new(VecDeque::from([
+            Step { path: "/shop", cookie: None, status: 302, headers: &[("location", "/item"), ("set-cookie", "shop=ready; Path=/")] },
+            Step { path: "/item", cookie: Some("shop=ready"), status: 429, headers: &[("retry-after", "1")] },
+            Step { path: "/item", cookie: Some("shop=ready"), status: 200, headers: &[] },
+        ])));
+        let doc = fetch(&server, "http://192.0.2.1/shop");
+        assert!(doc.ok(), "{}", doc.error);
+        assert!(doc.text.contains("Цена 9 999"));
+        assert!(server.0.lock().unwrap().is_empty());
     }
 }

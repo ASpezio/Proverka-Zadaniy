@@ -2,46 +2,46 @@
 //! случайные байты от системы и защита ключа учётной записью Windows (DPAPI).
 
 /// Случайные байты от операционной системы.
-pub fn random(n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n];
+pub fn random(n: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; n];
+    random_fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn random_array<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    random_fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RANDOM_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn random_fill(bytes: &mut [u8]) -> Result<(), String> {
+    #[cfg(test)]
+    if RANDOM_UNAVAILABLE.get() {
+        return Err("системный генератор случайных чисел недоступен".into());
+    }
     #[cfg(windows)]
     {
         #[link(name = "bcrypt")]
         extern "system" {
             fn BCryptGenRandom(alg: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
         }
-        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
-        let st = unsafe { BCryptGenRandom(core::ptr::null_mut(), v.as_mut_ptr(), n as u32, 2) };
-        if st != 0 {
-            fallback_random(&mut v);
+        let len = u32::try_from(bytes.len()).map_err(|_| "слишком большой запрос к генератору")?;
+        if unsafe { BCryptGenRandom(core::ptr::null_mut(), bytes.as_mut_ptr(), len, 2) } != 0 {
+            return Err("системный генератор случайных чисел недоступен".into());
         }
     }
     #[cfg(not(windows))]
     {
         use std::io::Read;
-        if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut v)).is_err() {
-            fallback_random(&mut v);
-        }
+        std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(bytes))
+            .map_err(|e| format!("системный генератор случайных чисел недоступен: {}", e))?;
     }
-    v
-}
-
-/// Запасной источник (не должен понадобиться): время, адреса, счётчик — через SHA-256.
-fn fallback_random(v: &mut [u8]) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CTR: AtomicU64 = AtomicU64::new(0);
-    let mut seed = Vec::new();
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    seed.extend_from_slice(&t.to_le_bytes());
-    seed.extend_from_slice(&(v.as_ptr() as usize).to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    for (i, chunk) in v.chunks_mut(32).enumerate() {
-        let mut s = seed.clone();
-        s.extend_from_slice(&CTR.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        s.extend_from_slice(&(i as u64).to_le_bytes());
-        let h = sha256(&s);
-        chunk.copy_from_slice(&h[..chunk.len()]);
-    }
+    Ok(())
 }
 
 // ---------- SHA-256 ----------
@@ -300,9 +300,10 @@ fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
 }
 
 fn aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-    let block0 = chacha_block(key, 0, nonce);
+    let mut block0 = chacha_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&block0[..32]);
+    wipe(&mut block0);
     let mut mac = Vec::with_capacity(aad.len() + ct.len() + 48);
     mac.extend_from_slice(aad);
     mac.resize(mac.len().div_ceil(16) * 16, 0);
@@ -310,7 +311,9 @@ fn aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16]
     mac.resize(mac.len().div_ceil(16) * 16, 0);
     mac.extend_from_slice(&(aad.len() as u64).to_le_bytes());
     mac.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-    poly1305(&otk, &mac)
+    let tag = poly1305(&otk, &mac);
+    wipe(&mut otk);
+    tag
 }
 
 /// Зашифровать: шифротекст и 16 байт метки.
@@ -370,13 +373,19 @@ mod dpapi {
                 CryptUnprotectData(&inp, core::ptr::null_mut(), core::ptr::null(), core::ptr::null_mut(), core::ptr::null_mut(), UI_FORBIDDEN, &mut out)
             }
         };
+        super::wipe(&mut buf);
         if ok == 0 || out.pb.is_null() {
             return None;
         }
-        let v = unsafe { std::slice::from_raw_parts(out.pb, out.cb as usize).to_vec() };
-        unsafe {
+        let v = unsafe {
+            let buffer = std::slice::from_raw_parts_mut(out.pb, out.cb as usize);
+            let result = buffer.to_vec();
+            if !protect {
+                super::wipe(buffer);
+            }
             LocalFree(out.pb as *mut c_void);
-        }
+            result
+        };
         Some(v)
     }
     pub fn protect(d: &[u8]) -> Option<Vec<u8>> {
@@ -498,10 +507,18 @@ mod tests {
 
     #[test]
     fn codes() {
-        let k = random(32);
+        let k = random(32).unwrap();
         let c = to_code(&k);
         assert_eq!(from_code(&c, 32).unwrap(), k);
         assert_eq!(from_code(&c.to_lowercase().replace('-', " "), 32).unwrap(), k);
-        assert_ne!(random(16), random(16));
+        assert_ne!(random(16).unwrap(), random(16).unwrap());
     }
+}
+/// Очистить принадлежащий вызывающему буфер с секретом.
+pub(super) fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // Запись не должна исчезнуть при оптимизации после последнего чтения секрета.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }

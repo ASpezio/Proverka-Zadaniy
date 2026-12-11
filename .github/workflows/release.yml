@@ -7,10 +7,13 @@ on:
   push:
     branches: [main]
     paths-ignore: ["**.md"]
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # интерфейс: devserver + Chromium открывают все шаги, журнал, настройки и окна;
@@ -28,10 +31,14 @@ jobs:
 
       - name: Тесты ядра
         working-directory: tools/devserver
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo test --release
 
       - name: Сервер для интерфейса
         working-directory: tools/devserver
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo build --release
 
       - uses: actions/setup-node@v5
@@ -57,12 +64,36 @@ jobs:
           path: ui-shots/*.png
           if-no-files-found: ignore
 
+  windows-review:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            tools/devserver
+      - name: Тесты ядра на Windows
+        working-directory: tools/devserver
+        run: cargo test --release
+      - name: Проверка Tauri
+        working-directory: src-tauri
+        run: cargo check --release
+
   windows:
+    if: github.event_name != 'pull_request'
     needs: ui
     runs-on: windows-latest
+    permissions:
+      contents: write
     # подпись exe — только если в настройках репозитория есть сертификат
     # (Settings → Secrets → Actions: SIGN_PFX_BASE64 и SIGN_PFX_PASSWORD); без него сборка как обычно
     env:
+      RUSTFLAGS: -D warnings
       SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
       SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
     steps:
@@ -163,13 +194,16 @@ jobs:
           $data = Join-Path $env:APPDATA "proverka"
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           Set-Content -Path (Join-Path $data "journal.json") -Value '{"version":2,"groups":[{"name":"ТЕСТ-1"}],"rosters":{"ТЕСТ-1":["Лесовиков Иван"]}}' -Encoding UTF8
-          Start-Process (Join-Path $dir "Удалить.exe") -ArgumentList "/S", "_?=$dir" -Wait
+          $removed = Start-Process (Join-Path $dir "Удалить.exe") -ArgumentList "/S", "_?=$dir" -Wait -PassThru
+          if ($removed.ExitCode -ne 0) { throw "Ошибка программы удаления: $($removed.ExitCode)" }
           $exe = Join-Path $dir "Проверка заданий.exe"
           for ($i = 0; $i -lt 20 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path $exe) { throw "Программа удаления не удалила файлы" }
           if (Test-Path $data) { throw "Программа удаления не удалила данные $data" }
           $docs = [Environment]::GetFolderPath("MyDocuments")
-          $bak = Get-ChildItem $docs -Filter "Проверка заданий — копия данных*.proverka" -ErrorAction SilentlyContinue
+          $bak = Get-ChildItem $docs -Directory -Filter "Проверка заданий — копия данных*" -ErrorAction SilentlyContinue | Where-Object {
+            Test-Path (Join-Path $_.FullName "Данные-1/journal.json")
+          }
           if (-not $bak) { throw "Нет копии данных в «Документах»" }
           "Установщик (для одного пользователя): установка, копия данных и удаление прошли"
 

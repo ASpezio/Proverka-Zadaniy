@@ -631,10 +631,7 @@ impl Journal {
                 Json::Arr(self.groups.iter().map(|g| Json::obj().with("name", g.name.as_str()).with("program", g.program.as_str()).with("note", g.note.as_str())).collect()),
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
-        let tmp = self.path.with_extension("json.tmp");
-        if super::vault::write(&tmp, doc.pretty()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        let _ = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes());
     }
 
     /// Тема группы (пустая, если не задана).

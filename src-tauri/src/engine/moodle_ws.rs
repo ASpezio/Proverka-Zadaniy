@@ -69,6 +69,7 @@ fn moodle_error(j: &Json) -> Option<String> {
 /// Ключ по логину и паролю (служба мобильного приложения). Пароль никуда не сохраняется.
 pub fn get_token(http: &dyn HttpClient, base: &str, user: &str, pass: &str, service: &str) -> Result<String, String> {
     let url = format!("{}/login/token.php", normalize_base(base));
+    super::llm::check_credential_transport(&url)?;
     let body = format!("username={}&password={}&service={}", urlenc(user), urlenc(pass), urlenc(if service.is_empty() { "moodle_mobile_app" } else { service }));
     let h = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()), ("User-Agent".to_string(), "proverka-zadaniy".to_string())];
     let r = http.request("POST", &url, &h, Some(&body), 30).map_err(|e| format!("Не удалось связаться с Moodle: {}", e))?;
@@ -94,6 +95,7 @@ impl Ws {
             return Err("Подключение к Moodle не настроено: укажите адрес сайта и ключ".into());
         }
         let url = format!("{}/webservice/rest/server.php?moodlewsrestformat=json", self.base);
+        super::llm::check_credential_transport(&url)?;
         let mut body = format!("wstoken={}&wsfunction={}", urlenc(&self.token), urlenc(func));
         for (k, v) in params {
             body.push('&');
@@ -161,7 +163,7 @@ impl Ws {
                             let url = f.get("fileurl").str_or("");
                             let name = f.get("filename").str_or("");
                             if !url.is_empty() && !name.is_empty() && name != "." {
-                                files.push(MFile { name, url, size: f.get("filesize").f64_or(0.0) as u64, mtime: f.get("timemodified").f64_or(0.0) as u64 });
+                                files.push(MFile { name, url, mtime: f.get("timemodified").f64_or(0.0) as u64 });
                             }
                         }
                     }
@@ -186,10 +188,15 @@ impl Ws {
 
     /// Скачать файл ответа (ссылка webservice/pluginfile.php + ключ).
     pub fn download(&self, http: &dyn HttpClient, url: &str) -> Result<Vec<u8>, String> {
+        super::llm::check_credential_transport(url)?;
+        if super::llm::http_origin(url) != super::llm::http_origin(&self.base) {
+            return Err("Moodle указал файл на другом сервере — ключ доступа не передан".into());
+        }
         let u = if url.contains('?') { format!("{}&token={}", url, urlenc(&self.token)) } else { format!("{}?token={}", url, urlenc(&self.token)) };
         let u = u.replace("/pluginfile.php", if url.contains("/webservice/pluginfile.php") { "/pluginfile.php" } else { "/webservice/pluginfile.php" });
-        let r = http.get_raw(&u, &[], 200 * 1024 * 1024, 120)?;
-        if r.status >= 400 {
+        let r = http.get_raw(&u, &[], 200 * 1024 * 1024, 120)
+            .map_err(|e| if self.token.is_empty() { e } else { e.replace(&urlenc(&self.token), "[ключ Moodle]") })?;
+        if r.status >= 300 {
             return Err(format!("Moodle не отдал файл (код {})", r.status));
         }
         // вместо файла пришла ошибка веб-службы
@@ -300,7 +307,6 @@ impl Ws {
 pub struct MFile {
     pub name: String,
     pub url: String,
-    pub size: u64,
     pub mtime: u64,
 }
 
@@ -321,6 +327,26 @@ pub fn safe_name(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn download_sends_token_only_to_the_configured_origin() {
+        use super::*;
+        struct FileClient;
+        impl HttpClient for FileClient {
+            fn get_raw(&self, url: &str, _: &[(String, String)], _: usize, _: u64) -> Result<super::super::http::RawResponse, String> {
+                assert!(url.starts_with("https://moodle.example.test/"));
+                assert!(url.ends_with("?token=fixture-only"));
+                Ok(super::super::http::RawResponse { status: 200, headers: vec![], body: b"work".to_vec() })
+            }
+            fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<super::super::http::HttpResponse, String> {
+                panic!("unexpected request")
+            }
+        }
+        let ws = Ws::new("https://moodle.example.test", "fixture-only");
+        assert_eq!(ws.download(&FileClient, "https://moodle.example.test/pluginfile.php/1").unwrap(), b"work");
+        assert!(ws.download(&FileClient, "https://files.example.test/pluginfile.php/1").is_err());
+    }
+
     use super::*;
 
     #[test]

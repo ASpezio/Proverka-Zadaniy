@@ -98,11 +98,6 @@ pub fn hidden_of(marked: &str) -> Vec<String> {
     res
 }
 
-/// Удаляет маркеры, оставляя весь текст (видимый + скрытый) — «как его видит ИИ».
-pub fn as_ai_sees(marked: &str) -> String {
-    text::tidy(&marked.replace([HID_START, HID_END], " "))
-}
-
 // ------------------------------------------------------------------ точка входа
 
 pub fn extract(path: &str, bytes: &[u8]) -> Extracted {
@@ -281,11 +276,19 @@ pub fn decode_entities(s: &str) -> String {
 
 fn is_whiteish(hex: &str) -> bool {
     let h = hex.trim().trim_start_matches('#');
-    if h.eq_ignore_ascii_case("auto") || h.len() != 6 {
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0);
     p(0) >= 0xF0 && p(2) >= 0xF0 && p(4) >= 0xF0
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_rgb_does_not_count_as_white() {
+    assert!(is_whiteish("#F0f9FF"));
+    assert!(!is_whiteish("Fé0FF"));
+    assert!(!is_whiteish("GGGGGG"));
 }
 
 fn truthy(t: &Tag) -> bool {

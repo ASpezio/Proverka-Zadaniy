@@ -27,11 +27,23 @@ struct Slot {
     locked: bool,
 }
 
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.as_mut() {
+            crypto::wipe(key);
+        }
+    }
+}
+
 struct State {
     slots: Vec<Slot>,
     /// папка данных, открытая последней (приложение работает с одной)
     cur: Option<PathBuf>,
 }
+
+// Запись файлов не должна пересекаться с фиксацией нового ключа.
+static FILE_WRITES: Mutex<()> = Mutex::new(());
+const ROTATION: &str = "vault-rotation.json";
 
 static ST: Mutex<State> = Mutex::new(State { slots: Vec::new(), cur: None });
 
@@ -58,6 +70,9 @@ fn set_slot(dir: &Path, key: Option<[u8; 32]>, locked: bool) {
     let mut s = st();
     match s.slots.iter_mut().find(|sl| sl.dir == dir) {
         Some(sl) => {
+            if let Some(old) = sl.key.as_mut() {
+                crypto::wipe(old);
+            }
             sl.key = key;
             sl.locked = locked;
         }
@@ -69,10 +84,10 @@ fn cur_dir() -> Result<PathBuf, String> {
     st().cur.clone().ok_or_else(|| "папка данных не выбрана".to_string())
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
-fn unhex(s: &str) -> Vec<u8> {
+pub(super) fn unhex(s: &str) -> Vec<u8> {
     let s = s.trim();
     (0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
 }
@@ -81,13 +96,13 @@ fn meta_path(dir: &Path) -> PathBuf {
     dir.join("vault.json")
 }
 
-fn seal_with(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
-    let nonce: [u8; 12] = crypto::random(12).try_into().unwrap_or([7u8; 12]);
+fn seal_with(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, String> {
+    let nonce = crypto::random_array::<12>()?;
     let mut out = Vec::with_capacity(plain.len() + 32);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&crypto::seal(key, &nonce, AAD, plain));
-    out
+    Ok(out)
 }
 
 fn open_with(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
@@ -133,10 +148,11 @@ pub fn pw_key(pw: &str, salt: &[u8], iter: u32) -> [u8; 32] {
 }
 
 fn write_meta(dir: &Path, key: &[u8; 32], m: &Meta) -> bool {
+    let Ok(check) = seal_with(key, CHECK) else { return false };
     let mut doc = Json::obj()
         .with("v", 1)
         .with("mode", m.mode.as_str())
-        .with("check", hex(&seal_with(key, CHECK)))
+        .with("check", hex(&check))
         .with("key_file", m.key_file.as_str())
         .with("recovery_shown", m.shown)
         .with("autolock", m.autolock)
@@ -157,8 +173,19 @@ fn write_meta(dir: &Path, key: &[u8; 32], m: &Meta) -> bool {
             }
         }
     }
-    let tmp = dir.join("vault.json.tmp");
-    std::fs::write(&tmp, doc.pretty()).is_ok() && std::fs::rename(&tmp, meta_path(dir)).is_ok()
+    write_atomic(&meta_path(dir), doc.pretty().as_bytes()).is_ok()
+}
+
+pub(super) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = path.file_name().ok_or_else(|| std::io::Error::other("нет имени файла"))?.to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)
 }
 
 fn read_meta(dir: &Path) -> Option<Json> {
@@ -188,27 +215,27 @@ pub fn has_password() -> bool {
 pub const KEY_FILE_NAME: &str = "Проверка заданий — ключ шифрования.pvkey";
 
 /// Содержимое файла ключа.
-fn key_file_text(key: &[u8; 32]) -> String {
-    Json::obj()
+fn key_file_text(key: &[u8; 32]) -> Result<String, String> {
+    Ok(Json::obj()
         .with("type", "proverka-key")
         .with("v", 1)
         .with("key", crypto::to_code(key))
-        .with("check", hex(&seal_with(key, CHECK)))
+        .with("check", hex(&seal_with(key, CHECK)?))
         .with("note", "Файл ключа «Проверки заданий». Им расшифровываются данные приложения, резервные копии и пакеты переноса. Храните его отдельно от компьютера (флешка, сейф) и никому не передавайте.")
-        .pretty()
+        .pretty())
 }
 
 /// Файл ключа, защищённый паролем (версия 2): сам по себе данные не открывает.
-fn key_file_text_pw(key: &[u8; 32], pw: &Pw, pwk: &[u8; 32]) -> String {
-    Json::obj()
+fn key_file_text_pw(key: &[u8; 32], pw: &Pw, pwk: &[u8; 32]) -> Result<String, String> {
+    Ok(Json::obj()
         .with("type", "proverka-key")
         .with("v", 2)
         .with("salt", hex(&pw.salt))
         .with("iter", pw.iter)
-        .with("sealed", hex(&seal_with(pwk, key)))
-        .with("check", hex(&seal_with(key, CHECK)))
+        .with("sealed", hex(&seal_with(pwk, key)?))
+        .with("check", hex(&seal_with(key, CHECK)?))
         .with("note", "Файл ключа «Проверки заданий», защищённый паролем: данные открываются только этим файлом вместе с паролем входа. Храните его отдельно от компьютера (флешка, сейф).")
-        .pretty()
+        .pretty())
 }
 
 /// Что лежит в файле ключа: ключ как есть (v1) или ключ под паролем (v2).
@@ -264,6 +291,7 @@ pub fn code_from_file(path: &str) -> Result<String, String> {
 
 /// Папка «Документы» пользователя: туда при первом запуске кладётся файл ключа.
 /// Файлы ключа, которые приложение само кладёт в «Документы» (для удаления приложения).
+#[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
 pub fn default_key_files() -> Vec<PathBuf> {
     vec![documents_dir().join(KEY_FILE_NAME)]
 }
@@ -291,10 +319,12 @@ fn find_key_file(saved: &str) -> Option<(String, [u8; 32])> {
 /// Подготовить шифрование для папки данных: загрузить ключ или создать новый
 /// (и сразу сохранить файл ключа в «Документы»).
 pub fn init(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
-    let prev_dir = st().cur.clone();
-    let prev_key = prev_dir.and_then(|c| slot_state(&c).0);
+    init_slot(dir);
     st().cur = Some(dir.to_path_buf());
+}
+
+pub(super) fn init_slot(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
     if let Some(m) = read_meta(dir) {
         if !m.get("pw").is_null() {
             set_slot(dir, None, true);
@@ -305,7 +335,11 @@ pub fn init(dir: &Path) {
         let key = if m.get("mode").str_or("account") == "file" {
             find_key_file(&m.get("key_file").str_or("")).map(|x| x.1)
         } else {
-            crypto::unprotect_key(&unhex(&m.get("wrapped").str_or(""))).and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
+            crypto::unprotect_key(&unhex(&m.get("wrapped").str_or(""))).and_then(|mut bytes| {
+                let key = <[u8; 32]>::try_from(bytes.as_slice()).ok();
+                crypto::wipe(&mut bytes);
+                key
+            })
         };
         match key {
             Some(k) if good(&k) => set_slot(dir, Some(k), false),
@@ -319,29 +353,32 @@ pub fn init(dir: &Path) {
         }
         return;
     }
-    // ключа нет. Переезд из зашифрованной папки данных — тот же ключ (перенесённые
-    // файлы зашифрованы им); иначе шифрование выключено, пока его не включат в настройках
-    match prev_key {
-        Some(k) => {
-            if write_meta(dir, &k, &Meta { mode: "account".into(), key_file: String::new(), shown: true, pw: None, autolock: 0 }) {
-                set_slot(dir, Some(k), false);
-            }
-        }
-        None => set_slot(dir, None, false),
-    }
+    // При обычном переносе vault.json копируется вместе с данными.
+    // При потере метаданных исходные файлы должны дождаться кода восстановления.
+    let locked = match std::fs::symlink_metadata(meta_path(dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir.join(ROTATION).exists() || stats(dir).0 > 0,
+        _ => true,
+    };
+    set_slot(dir, None, locked);
 }
 
 /// Включить шифрование: новый ключ (защищён учётной записью Windows), все файлы с
 /// персональными данными шифруются. Возвращает код восстановления — его нужно записать.
 pub fn enable_in(dir: &Path) -> Result<String, String> {
-    if read_meta(dir).is_some() {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if key_in(dir)?.is_some() {
         return Err("шифрование уже включено".into());
     }
-    let k: [u8; 32] = crypto::random(32).try_into().map_err(|_| "нет случайных чисел")?;
+    match std::fs::symlink_metadata(meta_path(dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("Файл ключа уже существует или недоступен. Сначала восстановите доступ к хранилищу.".into()),
+    }
+    let k = crypto::random_array::<32>()?;
     if !write_meta(dir, &k, &Meta { mode: "account".into(), key_file: String::new(), shown: true, pw: None, autolock: 0 }) {
         return Err("не удалось сохранить ключ".into());
     }
     set_slot(dir, Some(k), false);
+    drop(_writes);
     migrate(dir);
     Ok(crypto::to_code(&k))
 }
@@ -355,6 +392,10 @@ pub fn enable() -> Result<String, String> {
 /// расшифровано. Если файл не удалось записать — шифрование остаётся включённым
 /// (уже расшифрованные файлы читаются и так).
 pub fn disable_in(dir: &Path, pw: &str) -> Result<usize, String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if pending_key(dir, &key_in(dir)?.ok_or("шифрование и так выключено")?)?.is_some() {
+        return Err("сначала завершите начатую смену ключа в настройках пароля".into());
+    }
     let k = key_in(dir)?.ok_or("шифрование и так выключено")?;
     if let Some(p) = meta_in(dir).pw {
         check_pw(&p, pw)?;
@@ -417,7 +458,7 @@ pub fn save_key_file_in(dir: &Path, path: &str, pw: &str) -> Result<(), String> 
             key_file_text_pw(&k, p, &pwk)
         }
         None => key_file_text(&k),
-    };
+    }?;
     std::fs::write(path, text).map_err(|e| format!("не удалось сохранить файл ключа: {}", e))?;
     let ok = match &m.pw {
         Some(_) => key_from_file_pw(path, pw).ok() == Some(k),
@@ -479,12 +520,13 @@ pub fn set_mode(mode: &str, path: &str, pw: &str) -> Result<(), String> {
 }
 
 pub fn set_mode_in(dir: &Path, mode: &str, path: &str, pw: &str) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let k = key_in(dir)?.ok_or("шифрование не включено")?;
     let mut m = meta_in(dir);
     if let Some(p) = &mut m.pw {
         let pwk = check_pw(p, pw)?;
         if mode != "file" {
-            p.sealed = seal_with(&pwk, &k);
+            p.sealed = seal_with(&pwk, &k)?;
         }
     }
     if mode == "file" {
@@ -507,7 +549,7 @@ pub fn set_mode_in(dir: &Path, mode: &str, path: &str, pw: &str) -> Result<(), S
 /// Поставить или сменить пароль входа. `old` — прежний пароль (если был), `rekey` —
 /// сменить сам ключ шифрования: все зашифрованные файлы перешифровываются, старые файлы
 /// ключа и старый код восстановления перестают открывать данные. Возвращает
-/// (перешифровано файлов, удалённый старый файл ключа без пароля).
+/// (число перешифрованных файлов, путь сохранённого файла ключа).
 pub fn set_password(new_pw: &str, old: &str, code: &str, rekey: bool, autolock: u32) -> Result<(usize, String), String> {
     set_password_in(&cur_dir()?, new_pw, old, code, rekey, autolock)
 }
@@ -517,12 +559,13 @@ pub fn set_password_in(dir: &Path, new_pw: &str, old: &str, code: &str, rekey: b
     if new_pw.chars().count() < 6 {
         return Err("пароль — не короче 6 символов".into());
     }
-    let mut k = key_in(dir)?.ok_or("шифрование не включено")?;
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let old_key = key_in(dir)?.ok_or("шифрование не включено")?;
     let mut m = meta_in(dir);
     if let Some(p) = &m.pw {
         if !code.trim().is_empty() {
             let c: Option<[u8; 32]> = crypto::from_code(code, 32).and_then(|v| v.try_into().ok());
-            if c != Some(k) {
+            if c != Some(old_key) {
                 return Err("код восстановления не подходит".into());
             }
         } else {
@@ -532,44 +575,60 @@ pub fn set_password_in(dir: &Path, new_pw: &str, old: &str, code: &str, rekey: b
     if m.mode == "file" && m.key_file.trim().is_empty() {
         return Err("в режиме «только файл ключа» сначала сохраните файл ключа".into());
     }
-    let old_key = k;
-    let mut n = 0;
-    if rekey {
-        let (nk, cnt) = rekey_dir(dir, &k)?;
-        k = nk;
-        n = cnt;
+    let pending = pending_key(dir, &old_key)?;
+    if pending.is_some() && !rekey {
+        return Err("включите смену ключа, чтобы завершить начатое перешифрование".into());
     }
-    let salt = crypto::random(16);
+    let k = if rekey {
+        match pending {
+            Some(key) => key,
+            None => begin_rotation(dir, &old_key)?,
+        }
+    } else {
+        old_key
+    };
+    let salt = crypto::random(16)?;
     let pwk = pw_key(new_pw, &salt, PW_ITER);
-    let p = Pw { salt, iter: PW_ITER, sealed: seal_with(&pwk, &k), check: seal_with(&pwk, CHECK) };
-    // файл ключа без пароля в «Документах» (его кладёт первый запуск) — заменить таким же
-    // файлом, но под паролем: старый открыл бы данные без пароля
-    let mut replaced = String::new();
-    let auto = documents_dir().join(KEY_FILE_NAME);
-    let auto_s = auto.to_string_lossy().to_string();
-    if key_from_file(&auto_s) == Some(old_key) && !cfg!(test) && std::fs::write(&auto, key_file_text_pw(&k, &p, &pwk)).is_ok() {
-        replaced = auto_s.clone();
+    let p = Pw { salt, iter: PW_ITER, sealed: seal_with(&pwk, &k)?, check: seal_with(&pwk, CHECK)? };
+    let key_file = key_file_text_pw(&k, &p, &pwk)?;
+    let original_file = m.key_file.clone();
+    if m.mode == "file" {
+        // До сохранения vault.json прежний файл должен открываться старым паролем.
+        let name = format!("Проверка заданий — ключ {}.pvkey", hex(&p.salt[..8]));
+        let next = Path::new(&original_file).with_file_name(name);
+        write_atomic(&next, key_file.as_bytes())
+            .map_err(|e| format!("не удалось сохранить новый файл ключа: {}", e))?;
+        m.key_file = next.to_string_lossy().into_owned();
     }
+    let n = if rekey { rekey_dir(dir, &old_key, &k)? } else { 0 };
     m.pw = Some(p.clone());
     m.autolock = autolock;
-    // файл ключа (флешка) — заново, уже под паролем
-    if !m.key_file.trim().is_empty() && m.key_file != replaced {
-        if std::fs::write(&m.key_file, key_file_text_pw(&k, &p, &pwk)).is_err() && m.mode == "file" {
-            return Err(format!("не удалось перезаписать файл ключа «{}» — вставьте флешку", m.key_file));
-        }
-    } else if m.key_file.trim().is_empty() && !replaced.is_empty() {
-        m.key_file = replaced.clone();
-    }
     if !write_meta(dir, &k, &m) {
-        return Err("не удалось сохранить пароль".into());
+        return Err("не удалось сохранить пароль. Повторите смену ключа после устранения ошибки записи.".into());
     }
     set_slot(dir, Some(k), false);
+    if rekey {
+        std::fs::remove_file(dir.join(ROTATION))
+            .map_err(|e| format!("новый пароль сохранён, но не удалён журнал смены ключа: {}", e))?;
+    }
+    let mut replaced = if m.mode == "file" { m.key_file.clone() } else { String::new() };
+    let auto = documents_dir().join(KEY_FILE_NAME);
+    if !cfg!(test) && key_from_file(&auto.to_string_lossy()) == Some(old_key)
+        && write_atomic(&auto, key_file.as_bytes()).is_ok()
+        && replaced.is_empty()
+    {
+        replaced = auto.to_string_lossy().into_owned();
+    }
+    if !original_file.is_empty() && original_file != replaced {
+        let _ = write_atomic(Path::new(&original_file), key_file.as_bytes());
+    }
     fails_reset();
     Ok((n, replaced))
 }
 
 /// Убрать пароль входа: ключ снова открывается учётной записью Windows.
 pub fn remove_password(pw: &str) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let dir = cur_dir()?;
     let k = key_in(&dir)?.ok_or("шифрование не включено")?;
     let mut m = meta_in(&dir);
@@ -579,7 +638,7 @@ pub fn remove_password(pw: &str) -> Result<(), String> {
     m.autolock = 0;
     m.mode = "account".into();
     if !m.key_file.trim().is_empty() {
-        let _ = std::fs::write(&m.key_file, key_file_text(&k));
+        let _ = write_atomic(Path::new(&m.key_file), key_file_text(&k)?.as_bytes());
     }
     if !write_meta(&dir, &k, &m) {
         return Err("не удалось сохранить настройки ключа".into());
@@ -589,6 +648,7 @@ pub fn remove_password(pw: &str) -> Result<(), String> {
 
 /// Автоблокировка после бездействия (минут, 0 — нет).
 pub fn set_autolock(min: u32) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let dir = cur_dir()?;
     let k = key_in(&dir)?.ok_or("шифрование не включено")?;
     let mut m = meta_in(&dir);
@@ -611,6 +671,7 @@ pub fn unlock_password(pw: &str, key_file: &str) -> Result<(), String> {
 }
 
 pub fn unlock_password_in(dir: &Path, pw: &str, key_file: &str) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir.to_path_buf();
     let m = meta_in(&dir);
     let p = m.pw.clone().ok_or("пароль входа не задан")?;
@@ -701,6 +762,7 @@ pub fn lock() -> Result<(), String> {
 }
 
 pub fn lock_in(dir: &Path) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir.to_path_buf();
     let m = meta_in(&dir);
     if m.pw.is_none() && m.mode != "file" {
@@ -712,63 +774,82 @@ pub fn lock_in(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Новый ключ шифрования: все файлы папки данных, зашифрованные старым ключом,
-/// перешифровываются (через временный файл и переименование). При ошибке
-/// уже перешифрованные файлы возвращаются к старому ключу.
-fn rekey_dir(dir: &Path, old: &[u8; 32]) -> Result<([u8; 32], usize), String> {
-    let new: [u8; 32] = crypto::random(32).try_into().map_err(|_| "нет случайных чисел")?;
-    let mut files = Vec::new();
-    fn walk(d: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if depth < 10 {
-                    walk(&p, out, depth + 1);
-                }
-            } else {
-                out.push(p);
+/// Журнал сохраняется до первой замены файла. Старый ключ позволяет читать
+/// обе версии файлов до фиксации новых метаданных и повторить операцию после сбоя.
+fn begin_rotation(dir: &Path, old: &[u8; 32]) -> Result<[u8; 32], String> {
+    let new = crypto::random_array::<32>()?;
+    let doc = Json::obj().with("next", hex(&seal_with(old, &new)?)).with("check", hex(&seal_with(&new, CHECK)?));
+    write_atomic(&dir.join(ROTATION), doc.to_string().as_bytes())
+        .map_err(|e| format!("не удалось сохранить журнал смены ключа: {}", e))?;
+    Ok(new)
+}
+
+fn pending_key(dir: &Path, current: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
+    let path = dir.join(ROTATION);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let doc = json::parse(&text)?;
+    let check = unhex(&doc.get("check").str_or(""));
+    if open_with(current, &check).as_deref() == Some(CHECK) {
+        // Метаданные уже сохранены, все файлы читаются текущим ключом.
+        return Ok(None);
+    }
+    let next: [u8; 32] = open_with(current, &unhex(&doc.get("next").str_or("")))
+        .and_then(|bytes| bytes.try_into().ok())
+        .filter(|key| open_with(key, &check).as_deref() == Some(CHECK))
+        .ok_or("повреждён журнал смены ключа")?;
+    Ok(Some(next))
+}
+
+fn rekey_dir(dir: &Path, old: &[u8; 32], new: &[u8; 32]) -> Result<usize, String> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut n = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            if ty.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !ty.is_file() || name == "vault.json" || name == ROTATION || name.ends_with(".tmp") || name.ends_with(".rekey") {
+                continue;
+            }
+            let data = std::fs::read(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            if !is_sealed(&data) {
+                continue;
+            }
+            if let Some(plain) = open_with(old, &data) {
+                write_atomic(&path, &seal_with(new, &plain)?).map_err(|e| format!("{}: {}", path.display(), e))?;
+                n += 1;
+            } else if open_with(new, &data).is_none() {
+                return Err(format!("не удалось открыть «{}» при смене ключа", path.display()));
             }
         }
     }
-    walk(dir, &mut files, 0);
-    let mut done: Vec<PathBuf> = Vec::new();
-    let mut fail = String::new();
-    for p in &files {
-        let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        if name == "vault.json" || name.ends_with(".tmp") || name.ends_with(".rekey") {
-            continue;
-        }
-        let Ok(b) = std::fs::read(p) else { continue };
-        if !is_sealed(&b) {
-            continue;
-        }
-        let Some(plain) = open_with(old, &b) else { continue };
-        let tmp = p.with_file_name(format!("{}.rekey", name));
-        if std::fs::write(&tmp, seal_with(&new, &plain)).is_err() || std::fs::rename(&tmp, p).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            fail = p.to_string_lossy().to_string();
-            break;
-        }
-        done.push(p.clone());
-    }
-    if !fail.is_empty() {
-        for p in &done {
-            if let Some(plain) = std::fs::read(p).ok().and_then(|b| open_with(&new, &b)) {
-                let _ = std::fs::write(p, seal_with(old, &plain));
-            }
-        }
-        return Err(format!("не удалось перешифровать «{}» (файл занят?) — ключ не сменён", fail));
-    }
-    Ok((new, done.len()))
+    Ok(n)
 }
 
 pub fn is_locked() -> bool {
-    cur_dir().map(|d| slot_state(&d).1).unwrap_or(false)
+    cur_dir().map(|d| is_locked_in(&d)).unwrap_or(false)
+}
+
+pub(super) fn is_locked_in(dir: &Path) -> bool {
+    st().slots.iter().any(|slot| slot.dir == dir && slot.locked)
 }
 
 pub fn is_on() -> bool {
-    cur_dir().map(|d| slot_state(&d).0.is_some()).unwrap_or(false)
+    cur_dir().map(|d| is_on_in(&d)).unwrap_or(false)
+}
+
+pub(super) fn is_on_in(dir: &Path) -> bool {
+    st().slots.iter().any(|slot| slot.dir == dir && slot.key.is_some())
 }
 
 const LOCKED_MSG: &str = "данные зашифрованы, а ключ не открылся — откройте их файлом ключа или кодом восстановления (Настройки → Приватность и шифрование)";
@@ -789,21 +870,15 @@ fn key_for(path: Option<&Path>) -> Result<Option<[u8; 32]>, String> {
     }
 }
 
-/// Зашифровать байты текущим ключом (нет ключа — как есть).
-pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
-    seal_for(None, plain)
-}
-
 fn seal_for(path: Option<&Path>, plain: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(match key_for(path)? {
-        Some(k) => seal_with(&k, plain),
-        None => plain.to_vec(),
-    })
-}
-
-/// Расшифровать байты (незашифрованные — как есть).
-pub fn open(data: Vec<u8>) -> Result<Vec<u8>, String> {
-    open_for(None, data)
+    match key_for(path)? {
+        Some(mut key) => {
+            let result = seal_with(&key, plain);
+            crypto::wipe(&mut key);
+            result
+        }
+        None => Ok(plain.to_vec()),
+    }
 }
 
 fn open_for(path: Option<&Path>, data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -811,27 +886,95 @@ fn open_for(path: Option<&Path>, data: Vec<u8>) -> Result<Vec<u8>, String> {
         return Ok(data);
     }
     // файл мог быть зашифрован ключом другой открытой папки (переезд данных)
-    if let Some(k) = key_for(path)? {
-        if let Some(p) = open_with(&k, &data) {
-            return Ok(p);
+    if let Some(dir) = dir_for(path) {
+        if let Some(mut key) = key_in(&dir)? {
+            let current = open_with(&key, &data);
+            let alternate = if current.is_none() { pending_key(&dir, &key) } else { Ok(None) };
+            crypto::wipe(&mut key);
+            if let Some(plain) = current {
+                return Ok(plain);
+            }
+            if let Some(mut next) = alternate? {
+                let plain = open_with(&next, &data);
+                crypto::wipe(&mut next);
+                if let Some(plain) = plain {
+                    return Ok(plain);
+                }
+            }
         }
     }
-    let keys: Vec<[u8; 32]> = st().slots.iter().filter_map(|s| s.key).collect();
-    keys.iter().find_map(|k| open_with(k, &data)).ok_or_else(|| if key_for(path).ok().flatten().is_none() { "файл зашифрован, а ключа нет".to_string() } else { "файл зашифрован другим ключом или повреждён".to_string() })
+    let result = st().slots.iter().filter_map(|s| s.key.as_ref()).find_map(|key| open_with(key, &data));
+    result.ok_or_else(|| "файл зашифрован другим ключом, ключ недоступен или файл повреждён".to_string())
 }
 
 /// Записать файл зашифрованным. Если хранилище заблокировано — не пишет (иначе
 /// пустые данные затёрли бы зашифрованные).
 pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let p = path.as_ref();
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let b = seal_for(Some(p), data.as_ref()).map_err(std::io::Error::other)?;
     std::fs::write(p, b)
+}
+
+/// Сохранить зашифрованный снимок и заменить файл под той же блокировкой,
+/// чтобы смена ключа не могла вклиниться между записью и переименованием.
+pub(super) fn write_sealed_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = seal_for(Some(path), data).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
+pub(super) fn write_import_file(path: &Path, data: &[u8], sealed: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let encrypted;
+    let bytes = if sealed {
+        encrypted = seal_for(Some(path), data).map_err(std::io::Error::other)?;
+        encrypted.as_slice()
+    } else {
+        data
+    };
+    let tmp = path.with_file_name(format!(".pv-import-{}.tmp", crypto::to_code(&crypto::random(10).map_err(std::io::Error::other)?)));
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(super) fn copy_snapshot_file(from: PathBuf, to: PathBuf) -> std::io::Result<()> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    write_atomic(&to, &std::fs::read(from)?)
 }
 
 pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     let p = path.as_ref();
     let b = std::fs::read(p)?;
     open_for(Some(p), b).map_err(std::io::Error::other)
+}
+
+/// Ограничивает размер входного документа до его распаковки, расшифрования и отрисовки.
+pub fn read_document(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 128 << 20;
+    let path = path.as_ref();
+    let meta = std::fs::metadata(path)?;
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "Документ превышает 128 МиБ");
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Ожидается обычный файл"));
+    }
+    if meta.len() > LIMIT {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(too_large());
+    }
+    open_for(Some(path), bytes).map_err(std::io::Error::other)
 }
 
 pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
@@ -842,11 +985,16 @@ pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
 /// Для внешней программы (Word, проводник): зашифрованный файл расшифровывается во
 /// временную папку (очищается при запуске и выходе), незашифрованный — как есть.
 pub fn plain_path(path: &str) -> Result<String, String> {
-    let Ok(b) = std::fs::read(path) else { return Ok(path.to_string()) };
-    if !is_sealed(&b) {
+    use std::io::Read;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return Ok(path.to_string());
     }
-    let plain = open_for(Some(Path::new(path)), b)?;
+    let Ok(mut file) = std::fs::File::open(path) else { return Ok(path.to_string()) };
+    let mut prefix = [0; 4];
+    if file.read_exact(&mut prefix).is_err() || !is_sealed(&prefix) {
+        return Ok(path.to_string());
+    }
+    let plain = read_document(path).map_err(|e| e.to_string())?;
     let dir = temp_dir();
     let _ = std::fs::create_dir_all(&dir);
     let name = Path::new(path).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "файл".into());
@@ -973,6 +1121,7 @@ pub fn recovery_code_in(dir: &Path) -> Result<String, String> {
 
 /// Отметить, что код восстановления показан преподавателю.
 pub fn mark_shown() {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(d) = cur_dir() {
         if let Some(k) = slot_state(&d).0 {
             let mut m = meta_in(&d);
@@ -993,6 +1142,7 @@ pub fn unlock(code: &str, key_file: &str) -> Result<(), String> {
 }
 
 pub fn unlock_in(dir: &Path, code: &str, key_file: &str) -> Result<(), String> {
+    let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let k: [u8; 32] = if !key_file.trim().is_empty() {
         match read_key_file(key_file) {
             Some(KeyFile::Plain(_)) if meta_in(dir).pw.is_some() => return Err("включён пароль входа: откройте данные паролем (файл ключа без пароля не принимается)".into()),
@@ -1025,39 +1175,58 @@ pub fn unlock_in(dir: &Path, code: &str, key_file: &str) -> Result<(), String> {
 const PACK: &[u8; 4] = b"PVP1";
 
 /// Зашифровать пакет кодом (код показывается преподавателю при сохранении).
-pub fn seal_pack(code: &str, data: &[u8]) -> Vec<u8> {
-    let salt = crypto::random(16);
-    let k = crypto::key_from_code(code, &salt);
-    let nonce: [u8; 12] = crypto::random(12).try_into().unwrap_or([9u8; 12]);
+pub fn seal_pack(code: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let salt = crypto::random(16)?;
+    let nonce = crypto::random_array::<12>()?;
+    let mut key = crypto::key_from_code(code, &salt);
     let mut out = Vec::with_capacity(data.len() + 64);
     out.extend_from_slice(PACK);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
-    out.extend_from_slice(&crypto::seal(&k, &nonce, PACK, data));
-    out
+    out.extend_from_slice(&crypto::seal(&key, &nonce, PACK, data));
+    crypto::wipe(&mut key);
+    Ok(out)
 }
 
 pub fn is_pack(data: &[u8]) -> bool {
-    data.len() > 4 + 16 + 12 + 16 && &data[..4] == PACK
+    data.starts_with(PACK)
 }
 
 pub fn open_pack(code: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     if !is_pack(data) {
         return Ok(data.to_vec());
     }
-    let k = crypto::key_from_code(code, &data[4..20]);
+    if data.len() < 4 + 16 + 12 + 16 {
+        return Err("пакет повреждён".into());
+    }
     let nonce: [u8; 12] = data[20..32].try_into().map_err(|_| "пакет повреждён")?;
-    crypto::open(&k, &nonce, PACK, &data[32..]).ok_or_else(|| "код не подходит к этому пакету".to_string())
+    let mut key = crypto::key_from_code(code, &data[4..20]);
+    let result = crypto::open(&key, &nonce, PACK, &data[32..]);
+    crypto::wipe(&mut key);
+    result.ok_or_else(|| "код не подходит к этому пакету".to_string())
 }
 
-/// Код для пакета переноса: 16 букв и цифр.
-pub fn new_pack_code() -> String {
-    crypto::to_code(&crypto::random(10))
+/// Независимый код пакета переноса (128 бит).
+pub fn new_pack_code() -> Result<String, String> {
+    Ok(crypto::to_code(&crypto::random_array::<16>()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encryption_stops_when_system_random_is_unavailable() {
+        crypto::RANDOM_UNAVAILABLE.set(true);
+        let vault = seal_with(&[0; 32], b"fixture");
+        let archive = seal_pack("fixture-code", b"fixture");
+        let code = new_pack_code();
+        crypto::RANDOM_UNAVAILABLE.set(false);
+        assert!(vault.is_err());
+        assert!(archive.is_err());
+        assert!(code.is_err());
+        assert!(open_pack("fixture-code", PACK).is_err());
+    }
 
     #[test]
     fn roundtrip_lock_unlock_pack() {
@@ -1109,8 +1278,30 @@ mod tests {
         let kf1 = dir.join("old.pvkey").to_string_lossy().to_string();
         save_key_file_in(&dir, &kf1, "").unwrap();
         assert!(set_password_in(&dir, "123", "", "", true, 15).is_err(), "короткий пароль");
+        let old_key = key_in(&dir).unwrap().unwrap();
+        let next = begin_rotation(&dir, &old_key).unwrap();
+        let data = read(&f).unwrap();
+        write_atomic(&f, &seal_with(&next, &data).unwrap()).unwrap();
+
+        // После перезапуска метаданные содержат старый ключ, а файлы используют оба ключа.
+        init(&dir);
+        assert_eq!(pending_key(&dir, &old_key).unwrap(), Some(next));
+        assert_eq!(read(&f).unwrap(), data);
+        assert!(read_to_string(dir.join("journal.json")).unwrap().contains("Громобоев"));
+        assert!(disable_in(&dir, "").is_err());
+
+        // После перешифрования запись vault.json не удаётся. Старые данные всё ещё открываются.
+        let meta_tmp = dir.join("vault.json.tmp");
+        std::fs::create_dir(&meta_tmp).unwrap();
+        assert!(set_password_in(&dir, "Пароль-2026", "", "", true, 15).is_err());
+        assert_eq!(recovery_code_in(&dir).unwrap(), code);
+        assert_eq!(read(&f).unwrap(), data);
+        std::fs::remove_dir(&meta_tmp).unwrap();
+        init(&dir);
         let (n, _) = set_password_in(&dir, "Пароль-2026", "", "", true, 15).unwrap();
-        assert!(n >= 2, "перешифровано {}", n);
+        assert_eq!(n, 0, "повторная попытка использует уже перешифрованные файлы");
+        assert!(!dir.join(ROTATION).exists());
+        assert_eq!(key_in(&dir).unwrap(), Some(next));
         assert!(read_to_string(&f).unwrap().contains("Лесовиков"));
         assert_eq!(meta_in(&dir).autolock, 15);
         init(&dir);
@@ -1133,11 +1324,20 @@ mod tests {
         unlock_password_in(&dir, "Пароль-2026", &dir.join("flash.pvkey").to_string_lossy()).unwrap();
         lock_in(&dir).unwrap();
         assert!(read_to_string(&f).is_err() && write(&f, "x").is_err());
-        // забыли пароль: новый пароль по коду восстановления
-        unlock_password_in(&dir, "Пароль-2026", &dir.join("flash.pvkey").to_string_lossy()).unwrap();
+        // В режиме файла ключа незавершённое обновление сохраняет прежний пароль и файл.
+        let moved_key = dir.join("flash.pvkey").to_string_lossy().into_owned();
+        unlock_password_in(&dir, "Пароль-2026", &moved_key).unwrap();
+        set_mode_in(&dir, "file", &moved_key, "Пароль-2026").unwrap();
+        let before = std::fs::read(&moved_key).unwrap();
+        std::fs::create_dir(&meta_tmp).unwrap();
+        assert!(set_password_in(&dir, "Новый-пароль", "Пароль-2026", "", false, 0).is_err());
+        assert_eq!(std::fs::read(&moved_key).unwrap(), before);
+        std::fs::remove_dir(&meta_tmp).unwrap();
+        init(&dir);
+        unlock_password_in(&dir, "Пароль-2026", "").unwrap();
         let code2 = recovery_code_in(&dir).unwrap();
-        set_mode_in(&dir, "account", "", "Пароль-2026").unwrap();
-        set_password_in(&dir, "Новый-пароль", "", &code2, false, 0).unwrap();
+        let (_, new_file) = set_password_in(&dir, "Новый-пароль", "", &code2, false, 0).unwrap();
+        assert_ne!(new_file, moved_key);
         init(&dir);
         unlock_password_in(&dir, "Новый-пароль", "").unwrap();
         fails_reset();
@@ -1149,12 +1349,46 @@ mod tests {
         assert!(!is_sealed(&std::fs::read(&f).unwrap()) && std::fs::read_to_string(&f).unwrap().contains("Лесовиков"));
         init(&dir);
         assert!(slot_state(&dir).0.is_none() && !slot_state(&dir).1 && !meta_path(&dir).exists());
+        // Пропавшие или битые метаданные не разрешают перезапись запечатанных файлов.
+        std::fs::write(&f, seal_with(&next, &data).unwrap()).unwrap();
+        init_slot(&dir);
+        assert!(is_locked_in(&dir));
+        assert!(write(&f, "пусто").is_err());
+        std::fs::write(meta_path(&dir), "{").unwrap();
+        init(&dir);
+        assert!(is_locked_in(&dir));
+        assert_eq!(open_with(&next, &std::fs::read(&f).unwrap()), Some(data));
+
         // пакет переноса
-        let pc = new_pack_code();
-        let sealed = seal_pack(&pc, b"zipdata");
+        let pc = new_pack_code().unwrap();
+        let sealed = seal_pack(&pc, b"zipdata").unwrap();
         assert!(is_pack(&sealed));
         assert_eq!(open_pack(&pc, &sealed).unwrap(), b"zipdata");
         assert!(open_pack("WRONG-CODE", &sealed).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+    #[test]
+    fn damaged_vault_metadata_refuses_new_key() {
+        let dir = std::env::temp_dir().join(format!("pv-damaged-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let damaged = b"{";
+        std::fs::write(meta_path(&dir), damaged).unwrap();
+        init(&dir);
+        assert!(is_locked_in(&dir));
+        assert!(enable_in(&dir).is_err());
+        assert_eq!(std::fs::read(meta_path(&dir)).unwrap(), damaged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn document_read_rejects_oversize_and_accepts_small_files() {
+        let dir = std::env::temp_dir().join(format!("pv-document-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("work.txt");
+        std::fs::write(&path, "Работа").unwrap();
+        assert_eq!(read_document(&path).unwrap(), "Работа".as_bytes());
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((128 << 20) + 1).unwrap();
+        assert_eq!(read_document(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(dir).unwrap();
+    }

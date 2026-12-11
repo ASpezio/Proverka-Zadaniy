@@ -10,8 +10,14 @@ const { chromium } = require("playwright");
 const base = process.argv[2] || "http://127.0.0.1:8790";
 const shots = process.argv[3] || "";
 
+let token;
 async function api(method, payload = {}) {
-  const r = await fetch(`${base}/api/${method}`, { method: "POST", body: JSON.stringify(payload) });
+  if (!token) {
+    const response = await fetch(base + "/dev-session", { headers: { "X-Proverka-Client": "devserver" } });
+    if (!response.ok) throw new Error("Сеанс стенда недоступен");
+    token = (await response.json()).token;
+  }
+  const r = await fetch(`${base}/api/${method}`, { method: "POST", headers: { "X-Proverka-Session": token, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
   const j = await r.json();
   if (j && j.error) throw new Error(`${method}: ${j.error}`);
   return j;
@@ -37,7 +43,95 @@ async function api(method, payload = {}) {
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => { if (m.type() === "error" && !/favicon|Failed to load resource/.test(m.text())) errors.push(m.text()); });
   await page.goto(base);
+  await page.evaluate(() => {
+    const merge = xlPreviewMerges(["A1:XFD1048576", "B2:C4", "D4:C5", "ZZ1:ZZ2"], 3, 5, { 3: 0 });
+    if (merge.covered.length !== 15 || merge.spans.A1?.cs !== 3 || merge.spans.A1?.rs !== 4
+      || merge.spans.B2 || Object.keys(merge.spans).length !== 1) {
+      throw new Error("Объединённые ячейки выходят за пределы видимой таблицы");
+    }
+
+    const body = document.createElement("div");
+    const word = { M: { page: { w: 600, mr: 40, ml: 40 }, blocks: [{ pi: 1, runs: [{ r: 0, t: "Исходный текст" }] }] },
+      zoom: 1, edit: true, dirty: false };
+    document.body.append(body);
+    try {
+      const dirty = () => { word.dirty = true; };
+      dvDrawWord(body, word, dirty);
+      const editor = body.querySelector(".dv-page");
+      editor.querySelector("[data-rp]").textContent = "Правка преподавателя";
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      word.zoom = 1.4;
+      word.edit = false;
+      dvDrawWord(body, word, dirty);
+      word.edit = true;
+      dvDrawWord(body, word, dirty);
+      const edits = dvParaEdits(editor, word.orig);
+      if (!word.dirty || body.querySelector(".dv-page") !== editor || editor.style.transform !== "scale(1.4)"
+        || !JSON.stringify(edits).includes("Правка преподавателя")) {
+        throw new Error("Черновик Word не сохранился после изменения масштаба или режима правки");
+      }
+    } finally { body.remove(); }
+
+    const run = S.run;
+    try {
+      S.run = { ...run, id: 2, seq: 20, snapshotSeq: -1, running: false, done: 3, progress: new Map(), workTokens: new Map() };
+      updateRunState({ run_id: 1, run_seq: 99, running: true, done: 0, total: 3 });
+      updateRunState({ run_id: 2, run_seq: 19, running: true, done: 0, total: 3 });
+      if (S.run.running || S.run.done !== 3 || S.run.seq !== 20) {
+        throw new Error("Поздний ответ запуска или устаревшее событие изменили завершённую проверку");
+      }
+      const current = { run_id: 2, run_seq: 20, running: false, run_done: 3, run_total: 3, paused: [],
+        works: [{ id: "fixture", outcome: { status: "done" } }] };
+      syncRunSnapshot(current);
+      const older = syncRunSnapshot({ ...current, run_seq: 19, running: true,
+        works: [{ id: "fixture", outcome: { status: "running" } }] });
+      if (older.running || older.works[0].outcome.status !== "done") throw new Error("Старый снимок перезаписал результаты");
+    } finally { S.run = run; }
+
+    const shape = { x: 0, y: 0, w: 50, h: 25, ph: "title", fill: "#cc5577" };
+    const render = (s) => dvSlide({ shapes: [s] }, { ratio: 0.6 }, 400);
+    const valid = render(shape);
+    if (!valid.includes("dv-ph-title") || !valid.includes("background:#cc5577")) {
+      throw new Error("Пропали допустимые стили PowerPoint");
+    }
+    const unsupported = "unsupported Office style";
+    const invalid = render({ ...shape, ph: unsupported, fill: unsupported, line: unsupported });
+    if (invalid.includes(unsupported) || dvAlign(unsupported) !== "") {
+      throw new Error("В просмотрщик попало недопустимое оформление");
+    }
+  });
   await page.waitForTimeout(1200);
+  const docRoute = "**/api/doc_view";
+  await page.route(docRoute, (route) => route.fulfill({ json: { kind: "text", text: "Материал для проверки", editable: false } }));
+  await page.evaluate(() => {
+    const add = window.addEventListener, remove = window.removeEventListener;
+    const active = new Set();
+    window.addEventListener = function (type, handler, options) {
+      if (type === "resize") active.add(handler);
+      return add.call(this, type, handler, options);
+    };
+    window.removeEventListener = function (type, handler, options) {
+      if (type === "resize") active.delete(handler);
+      return remove.call(this, type, handler, options);
+    };
+    window.viewerTest = {
+      active,
+      restore() { window.addEventListener = add; window.removeEventListener = remove; delete window.viewerTest; },
+    };
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      await page.evaluate(() => openDocView("fixture.txt"));
+      await page.getByText("Материал для проверки").waitFor();
+      if (await page.evaluate(() => window.viewerTest.active.size) !== 1) throw new Error("Ожидался один обработчик размера окна");
+      await page.locator("#dvClose").click();
+      await page.locator(".dv-veil").waitFor({ state: "detached" });
+      if (await page.evaluate(() => window.viewerTest.active.size) !== 0) throw new Error("Закрытый просмотрщик удерживает обработчик окна");
+    }
+  } finally {
+    await page.evaluate(() => window.viewerTest.restore());
+    await page.unroute(docRoute);
+  }
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 
   for (const v of ["tasks", "works", "model", "check", "report", "mcplog", "journal"]) {
