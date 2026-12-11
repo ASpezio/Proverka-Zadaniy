@@ -1581,17 +1581,24 @@ function renderBulk() {
   const box = $("#bulkBox");
   if (!box) return;
   if (!S.sel.size) { box.innerHTML = ""; return; }
-  box.innerHTML = `<div class="bulk"><b>Выбрано: ${S.sel.size}</b>
-    <span class="muted">→ в группу</span>
-    <select class="select input" id="bulkGroup"><option value="">выберите…</option>${groupsList().map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}<option value="__new">+ новая группа…</option></select>
-    <span class="muted">задание</span>
-    <select class="select input" id="bulkSet"><option value="-">не менять</option><option value="">автоматически</option>${sets().map((s) => `<option value="${esc(s.id)}">${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>
-    <button class="btn sm primary" id="bulkApply">Применить</button>
-    ${S.sel.size > 1 ? `<button class="btn sm" id="bulkMerge" title="Фото страниц одной работы, второй файл студента — проверяются как одна работа">Объединить в одну работу</button>` : ""}
-    <button class="btn sm lock-ok" id="bulkCheck" title="Проверить нейросетью только отмеченные работы">${S.run.running ? "Добавить в проверку" : "Проверить выбранные"}</button>
-    ${S.run.running ? `<button class="btn sm lock-ok" id="bulkDeq" title="Убрать отмеченные из идущей проверки; прежние оценки останутся">Снять с проверки</button>` : ""}
-    <button class="btn sm" id="bulkDeadline" title="Срок сдачи для отмеченных работ — работы, сданные позже, получат ограничение «позже срока»">Срок сдачи…</button>
-    <button class="btn sm ghost lock-ok" id="bulkClear">Снять выбор</button></div>`;
+  box.innerHTML = `<div class="bulk"><b class="bulk-count">Выбрано: ${S.sel.size}</b>
+    <div class="bulk-assign">
+      <label class="bulk-field"><span>В группу</span>
+        <select class="select input" id="bulkGroup"><option value="">выберите…</option>${groupsList().map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}<option value="__new">+ новая группа…</option></select>
+      </label>
+      <label class="bulk-field"><span>Задание</span>
+        <select class="select input" id="bulkSet"><option value="-">не менять</option><option value="">автоматически</option>${sets().map((s) => `<option value="${esc(s.id)}">${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>
+      </label>
+      <button class="btn sm primary" id="bulkApply">Применить</button>
+    </div>
+    <div class="bulk-actions">
+      ${S.sel.size > 1 ? `<button class="btn sm" id="bulkMerge" title="Фото страниц одной работы, второй файл студента — проверяются как одна работа">Объединить в одну работу</button>` : ""}
+      <button class="btn sm lock-ok" id="bulkCheck" title="Проверить нейросетью только отмеченные работы">${S.run.running ? "Добавить в проверку" : "Проверить выбранные"}</button>
+      ${S.run.running ? `<button class="btn sm lock-ok" id="bulkDeq" title="Убрать отмеченные из идущей проверки; прежние оценки останутся">Снять с проверки</button>` : ""}
+      <button class="btn sm" id="bulkDeadline" title="Срок сдачи для отмеченных работ — работы, сданные позже, получат ограничение «позже срока»">Срок сдачи…</button>
+      <button class="btn sm ghost lock-ok" id="bulkClear">Снять выбор</button>
+    </div>
+  </div>`;
   $("#bulkGroup").onchange = (e) => { if (e.target.value === "__new") { e.target.value = ""; editGroup(""); } };
   $("#bulkClear").onclick = () => { S.sel.clear(); VIEWS.works($("#view")); applyLock(); };
   $("#bulkDeadline").onclick = async () => {

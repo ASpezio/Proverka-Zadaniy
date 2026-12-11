@@ -628,9 +628,28 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 .group-list { display: grid; gap: 8px; }
 .group-row { display: grid; grid-template-columns: 1fr 170px auto auto; gap: 10px; align-items: center; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); }
 .group-row b { font-size: 15px; }
-.bulk { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-radius: 12px; background: rgba(29,37,80,.05); font-size: 13px; animation: fadeIn .3s both; }
-[data-dark] .bulk { background: rgba(255,255,255,.05); }
-.bulk .select { width: auto; padding: 5px 8px; font-size: 13px; }
+.bulk {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r-m, 12px);
+  background: var(--card); color: var(--ink); font-size: 13px; animation: fadeIn .3s both;
+}
+.bulk-count, .bulk-field > span { white-space: nowrap; }
+.bulk-assign, .bulk-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  min-inline-size: 0; max-inline-size: 100%;
+}
+.bulk-field {
+  display: flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 100%;
+  font-weight: 600;
+}
+.bulk-field .select {
+  inline-size: 10rem; min-inline-size: 0; padding: 5px 8px;
+  font-size: inherit; font-weight: 400; text-overflow: ellipsis;
+}
+.bulk .btn {
+  flex: none; max-inline-size: 100%; text-align: center;
+  white-space: normal; overflow-wrap: anywhere;
+}
 .table td.check, .table th.check { width: 30px; padding-right: 0; }
 .table input[type=checkbox], .cbx { width: 16px; height: 16px; accent-color: var(--ink); cursor: pointer; }
 
