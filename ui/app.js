@@ -840,7 +840,12 @@ function moveRibbon() {
   r.style.transform = `translateY(${a.offsetTop}px)`;
   r.style.height = a.offsetHeight + "px";
 }
-$$(".step").forEach((b) => (b.onclick = () => go(b.dataset.view)));
+// При смене гарнитуры и кегля названия шагов могут занять вторую строку.
+const stepSizes = new ResizeObserver(moveRibbon);
+$$(".step").forEach((b) => {
+  b.onclick = () => go(b.dataset.view);
+  stepSizes.observe(b);
+});
 $("#modelPill").onclick = () => go("model");
 
 function updateRail() {
@@ -8294,6 +8299,12 @@ const THEMES = [
   { id: "noir", name: "Нуар", note: "тёмный с розовым неоном", dark: true, c: { paper: "#1a1217", ink: "#f5e6ef", cover: "#100b0e", accent: "#f472b6", pen: "#ff5d6c" } },
   { id: "dracula", name: "Дракула", note: "любимая тема программистов", dark: true, c: { paper: "#282a36", ink: "#f8f8f2", cover: "#1e1f29", accent: "#bd93f9", pen: "#ff5555" } },
   { id: "contrast", name: "Контраст", note: "максимальная читаемость", dark: true, c: { paper: "#000000", ink: "#ffffff", cover: "#000000", accent: "#ffd400", pen: "#ff4d4d" } },
+  { id: "folio", name: "Фолиант", note: "слоновая кость и бордо", readable: true, c: { paper: "#faf6ec", ink: "#2c231f", cover: "#47202d", accent: "#79264b", pen: "#ab301f" } },
+  { id: "porcelain", name: "Фарфор", note: "прохладный белый и морская волна", readable: true, c: { paper: "#f1f8f9", ink: "#102e34", cover: "#103943", accent: "#006469", pen: "#b02747" } },
+  { id: "iris", name: "Ирис", note: "лимонный лист и индиго", readable: true, c: { paper: "#fbfaeb", ink: "#222439", cover: "#292951", accent: "#493da0", pen: "#a62843" } },
+  { id: "mulberry", name: "Шелковица", note: "чернильный сливовый и сирень", dark: true, readable: true, c: { paper: "#201725", ink: "#f9eefb", cover: "#150f1a", accent: "#d9b2ff", pen: "#ff939c" } },
+  { id: "patina", name: "Патина", note: "тёмная бронза и бирюза", dark: true, readable: true, c: { paper: "#20201b", ink: "#f6f3e5", cover: "#141510", accent: "#70e2cc", pen: "#ff9684" } },
+  { id: "observatory", name: "Обсерватория", note: "сумеречный синий и абрикос", dark: true, readable: true, c: { paper: "#141e31", ink: "#edf4ff", cover: "#0b1321", accent: "#ffbf87", pen: "#ff91ab" } },
 ];
 // Стили меняют форму всего интерфейса: фон, панели, рамки, тени, кнопки, заголовки.
 // У части стилей свои цвета — цветовая схема к ним не применяется.
@@ -8307,6 +8318,9 @@ const STYLES = [
   { id: "news", name: "Газета", note: "сепия, засечки, двойные линейки, без скруглений", palette: false, dark: false, ui: ["Georgia", "Cambria", "Lora"], head: ["Georgia", "Cambria", "Lora"] },
   { id: "terminal", name: "Терминал", note: "чёрный экран, зелёный моноширинный текст", palette: false, dark: true, ui: ["Cascadia Code", "Consolas"], head: ["Cascadia Code", "Consolas"] },
   { id: "neon", name: "Неон", note: "ночь, светящиеся контуры и градиенты", palette: false, dark: true, ui: ["Inter"], head: ["Inter"] },
+  { id: "archive", name: "Архив", note: "картотека, корешки папок и наборные заголовки", palette: true, theme: "folio", ui: ["Golos Text"], head: ["Bitter"] },
+  { id: "orbit", name: "Орбита", note: "круглые кнопки, плавные контуры и рассеянные тени", palette: true, theme: "porcelain", ui: ["Golos Text"], head: ["Golos Text"] },
+  { id: "draft", name: "Кульман", note: "точечная сетка, деления линейки и чертёжный шрифт", palette: true, theme: "observatory", ui: ["Inter"], head: ["JetBrains Mono"] },
 ];
 /** Свои стили: основа — один из готовых стилей, поверх — скругления, тени, рамки, фон листа, плотность, кнопки. */
 const customStyles = () => (settings().custom_styles || []).filter((x) => x && x.id && STYLES.some((b) => b.id === x.base));
@@ -8358,7 +8372,7 @@ const firstFont = (list) => list.find((f) => fontAvailable(f)) || list[list.leng
 
 const THEME_AUTO = { id: "auto", name: "Как в Windows", note: "светлая днём, тёмная — если в системе тёмный режим" };
 
-// шрифты: Inter и Lora встроены в приложение, остальные есть в Windows 10/11
+// Встроенные гарнитуры помечены built, системные проверяем через fontAvailable.
 const FONTS = [
   { id: "Inter", name: "Inter", kind: "sans", built: true },
   { id: "Segoe UI Variable Text", name: "Segoe UI Variable", kind: "sans" },
@@ -8383,6 +8397,9 @@ const FONTS = [
   { id: "Segoe Print", name: "Segoe Print", kind: "hand", headOnly: true },
   { id: "Cascadia Code", name: "Cascadia Code", kind: "mono" },
   { id: "Consolas", name: "Consolas", kind: "mono" },
+  { id: "Golos Text", name: "Golos Text", kind: "sans", built: true },
+  { id: "Bitter", name: "Bitter", kind: "serif", built: true },
+  { id: "JetBrains Mono", name: "JetBrains Mono", kind: "mono", built: true, headOnly: true },
 ];
 const FONT_PAIRS = [
   { name: "Тетрадь", ui: "Inter", head: "Lora", note: "по умолчанию" },
@@ -8395,6 +8412,9 @@ const FONT_PAIRS = [
   { name: "Журнал", ui: "Inter", head: "Sitka Text", note: "изящные заголовки" },
   { name: "Крупный и чёткий", ui: "Verdana", head: "Georgia", note: "хорошо читается" },
   { name: "Код", ui: "Inter", head: "Cascadia Code", note: "заголовки моноширинные" },
+  { name: "Архив", ui: "Golos Text", head: "Bitter", note: "Golos Text и книжные засечки Bitter" },
+  { name: "Орбита", ui: "Golos Text", head: "Golos Text", note: "Golos Text для всего интерфейса" },
+  { name: "Кульман", ui: "Inter", head: "JetBrains Mono", note: "Inter и моноширинный JetBrains Mono" },
 ];
 const FALLBACK = { sans: '"Segoe UI", system-ui, sans-serif', serif: "Georgia, serif", mono: "Consolas, monospace", hand: "cursive" };
 /** Свои шрифты из настроек (файлы лежат в папке данных/fonts). */
@@ -8448,7 +8468,7 @@ function themeVars(t) {
     "--margin": rgba(pen, d ? 0.35 : 0.38),
     "--ink": ink,
     "--ink-2": mix(ink, paper, d ? 0.28 : 0.3),
-    "--ink-3": mix(ink, paper, d ? 0.5 : 0.48),
+    "--ink-3": mix(ink, paper, t.readable ? 0.32 : d ? 0.5 : 0.48),
     "--line": mix(ink, paper, d ? 0.84 : 0.87),
     "--line-2": mix(ink, paper, d ? 0.77 : 0.8),
     "--cover": cover,
@@ -8464,6 +8484,7 @@ function themeVars(t) {
     "--theme-shadow": d ? "0 1px 0 rgba(0,0,0,.3), 0 12px 32px -16px rgba(0,0,0,.6)" : `0 1px 0 ${rgba(ink, 0.06)}, 0 8px 24px -12px ${rgba(ink, 0.25)}`,
     "--focus": `0 0 0 3px ${rgba(accent, 0.35)}`,
     ...(d ? { "--g5": "#34d58a", "--g4": "#6b9bff", "--g3": "#f2b63c", "--g2": pen } : { "--g2": pen }),
+    ...(t.readable && !d ? { "--g5": "#12643d", "--g4": "#214fa6", "--g3": "#804d00" } : {}),
   };
 }
 
@@ -8507,7 +8528,12 @@ function applyTheme(id, styleId = settings().look_style) {
   delete root.dataset.style;
   [$("#app"), $("#drawer"), $("#toasts"), ...$$(".modal-veil")].forEach((el) => { if (el && !el.querySelector(".look-modal")) el.dataset.style = skinOf(st); });
   const dark = st.palette ? t.dark : st.dark;
+  root.toggleAttribute("data-light-accents", !!(st.palette && dark && t.readable));
   if (dark) root.dataset.dark = ""; else delete root.dataset.dark;
+  $$(".look-modal [data-st] .pv").forEach((preview) => {
+    const style = styleOf(preview.closest("[data-st]").dataset.st);
+    if (style.palette) preview.style.cssText = stylePreviewCss(style, t);
+  });
   renderSetState();
   // цвета обложки — для заставки при следующем запуске
   requestAnimationFrame(() => {
@@ -8624,19 +8650,26 @@ function themeSwatch(t) {
     <div class="th-side" style="background:${v["--cover"]}"><i style="background:${v["--cover-ink"]}"></i><i style="background:${v["--cover-dim"]}"></i><i style="background:${v["--cover-dim"]}"></i><b style="background:${v["--ribbon"]}"></b></div>
     <div class="th-main">
       <div class="th-line" style="background:${v["--ink"]}"></div><div class="th-line s" style="background:${v["--ink-3"]}"></div>
-      <div class="th-card" style="background:${v["--card"]};border-color:${v["--line"]}"><span style="color:${t.dark ? "#34d58a" : "#1f9d5b"}">5</span><span style="color:${t.dark ? "#6b9bff" : "#2b63d9"}">4</span><span style="color:${v["--pen"]}">2</span></div>
+      <div class="th-card" style="background:${v["--card"]};border-color:${v["--line"]}"><span style="color:${v["--g5"] || "#1f9d5b"}">5</span><span style="color:${v["--g4"] || "#2b63d9"}">4</span><span style="color:${v["--pen"]}">2</span></div>
       <div class="th-btn" style="background:${v["--uv"]}"></div>
     </div></div>`;
 }
 
+function stylePreviewCss(st, theme) {
+  let f = `--font-ui:${fontStack(firstFont(st.ui))};--font-head:${fontStack(firstFont(st.head))}`;
+  if (st.palette) {
+    // У превью своя геометрия и тени, даже если у стиля окна фиксированная палитра.
+    const vars = themeVars(theme);
+    delete vars["--card-shadow"];
+    f += ";" + Object.entries(vars).map(([k, v]) => `${k}:${v}`).join(";");
+  }
+  return f;
+}
+
 /** Живое превью стиля: уменьшенная копия интерфейса с настоящими классами. */
 function stylePreview(st) {
-  let f = `--font-ui:${fontStack(firstFont(st.ui))};--font-head:${fontStack(firstFont(st.head))}`;
-  // стили на цветовой схеме показываем в текущей схеме (а не в цветах выбранного стиля)
-  if (st.palette) {
-    const t = allThemes().find((x) => x.id === resolveTheme(settings().theme || "paper")) || THEMES[0];
-    f += ";" + Object.entries(themeVars(t)).map(([k, v]) => `${k}:${v}`).join(";");
-  }
+  const theme = allThemes().find((x) => x.id === document.documentElement.dataset.theme) || THEMES[0];
+  const f = stylePreviewCss(st, theme);
   return `<div class="pv-frame"><div class="pv" data-style="${skinOf(st)}" ${st.custom ? `data-cstyle="${esc(st.id)}"` : ""} style="${esc(f)}">
     <aside class="rail"><div class="brand"><div><div class="brand-name">Проверка заданий</div><div class="brand-sub">проверка работ</div></div></div>
       <nav class="steps"><div class="ribbon"></div>${["Задания", "Работы", "Нейросеть", "Проверка"].map((t, i) => `<div class="step ${i === 1 ? "active" : i === 0 ? "done" : ""}"><span class="step-n">${i + 1}</span><span class="step-t">${t}</span></div>`).join("")}</nav></aside>
@@ -8844,7 +8877,7 @@ async function importLook() {
       patch.custom_themes = [...(settings().custom_themes || []), t];
       patch.theme = t.id;
     }
-  } else if (typeof j.theme === "string" && THEMES.some((t) => t.id === j.theme)) patch.theme = j.theme;
+  } else if (j.theme === THEME_AUTO.id || THEMES.some((t) => t.id === j.theme)) patch.theme = j.theme;
   if (j.style && STYLES.some((x) => x.id === j.style)) patch.look_style = j.style;
   // свой стиль (из «Экспорт оформления» или «Экспорт стиля»)
   const cs = j.custom_style;
@@ -8896,7 +8929,7 @@ function openLook() {
           <button class="th-card-btn th-new st-new" id="lkNewStyle"><span class="th-plus">+</span><span class="th-name">Создать стиль</span><small>на основе готового: скругления, тени, рамки, фон, плотность</small></button>
           <button class="th-card-btn th-new st-new" id="lkImpStyle"><span class="th-plus">⤒</span><span class="th-name">Импорт стиля</span><small>из файла .json</small></button></div>
       </div>
-      <div class="lk-sec" id="lkPal"><h3>Цветовая схема</h3><p class="small muted">Цвета листа, боковой панели и акцента для стилей «Тетрадь», «Стекло», «Windows 11», «Минимализм» и «Мягкий».</p>
+      <div class="lk-sec" id="lkPal"><h3>Цветовая схема</h3><p class="small muted">Цвета листа, боковой панели и акцента для стилей ${STYLES.filter((x) => x.palette).map((x) => `«${esc(x.name)}»`).join(", ")}.</p>
         <div class="lk-note" id="lkPalNote" hidden>У стиля «<span id="lkPalStyle"></span>» свои цвета — цветовая схема к нему не применяется.</div>
         <div id="lkPalGrid">
         <div class="th-group-t">Светлые</div>
@@ -9240,7 +9273,7 @@ async function openFirstRun() {
     <section class="fr-sec fr-wide"><h4>Оформление</h4>
       <p class="small muted" style="margin:0 0 8px">Меняется сразу — выбирайте, глядя на это окно.</p>
       <div class="fr-styles">${STYLES.map((x) => `<button class="fr-st" data-frs="${x.id}" title="${esc(x.note)}">${esc(x.name)}</button>`).join("")}</div>
-      <div class="fr-ths" id="frThs">${[THEME_AUTO, ...["paper", "sky", "mint", "lavender", "sage", "sand", "uv", "midnight", "graphite", "ocean", "forest", "contrast"].map((id) => THEMES.find((t) => t.id === id)).filter(Boolean)].map((t) => `<button class="fr-th" data-frt="${t.id}" title="${esc(t.note || "")}">${themeSwatch(t)}<span>${esc(t.name)}</span></button>`).join("")}</div>
+      <div class="fr-ths" id="frThs">${[THEME_AUTO, ...["paper", "sky", "mint", "lavender", "sage", "sand", "folio", "porcelain", "iris", "uv", "midnight", "graphite", "ocean", "forest", "contrast", "mulberry", "patina", "observatory"].map((id) => THEMES.find((t) => t.id === id)).filter(Boolean)].map((t) => `<button class="fr-th" data-frt="${t.id}" title="${esc(t.note || "")}">${themeSwatch(t)}<span>${esc(t.name)}</span></button>`).join("")}</div>
       <p class="small muted" id="frThNote" style="margin:6px 0 0"></p>
       <p class="small muted" style="margin:6px 0 0">Ещё схемы, свои цвета и шрифты — «Настройки → Оформление».</p></section>
     <section class="fr-sec fr-wide"><h4>Уже работали в приложении?</h4>

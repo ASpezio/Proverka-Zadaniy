@@ -5,6 +5,16 @@
 @font-face { font-family: "Inter"; src: url("fonts/Inter-Medium.woff") format("woff"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "Inter"; src: url("fonts/Inter-SemiBold.woff") format("woff"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Inter"; src: url("fonts/Inter-Bold.woff") format("woff"); font-weight: 700; font-display: swap; }
+/* Локальные вариативные шрифты Fontsource, лицензии OFL в fonts/. */
+@font-face { font-family: "Golos Text"; src: url("fonts/golos-text-latin-wght-normal.woff2") format("woff2"); font-weight: 400 900; font-display: swap; }
+@font-face { font-family: "Golos Text"; src: url("fonts/golos-text-cyrillic-wght-normal.woff2") format("woff2"); font-weight: 400 900; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Golos Text"; src: url("fonts/golos-text-cyrillic-ext-wght-normal.woff2") format("woff2"); font-weight: 400 900; font-display: swap; unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+@font-face { font-family: "Bitter"; src: url("fonts/bitter-latin-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Bitter"; src: url("fonts/bitter-cyrillic-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Bitter"; src: url("fonts/bitter-cyrillic-ext-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono-cyrillic-wght-normal.woff2") format("woff2"); font-weight: 100 800; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/jetbrains-mono-cyrillic-ext-wght-normal.woff2") format("woff2"); font-weight: 100 800; font-display: swap; unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
 
 :root {
   /* бумага и чернила */
@@ -1124,6 +1134,117 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 [data-style="neon"] .btn.primary, [data-style="neon"] .run-btn { background: linear-gradient(135deg, #ff2bd6, #7b2bff); border-color: transparent; color: #fff; box-shadow: 0 0 24px rgba(255,43,214,.55); }
 [data-style="neon"] .chip.uv { color: #00f0ff; background: rgba(0,240,255,.1); }
 [data-skin="neon"] :is(.modal, .drawer) { border: 1px solid rgba(0,240,255,.3); box-shadow: 0 0 60px -10px rgba(255,43,214,.5); }
+
+/* ---------- Архив, Орбита и Кульман работают с любой цветовой схемой. */
+.app:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .rail { min-height: 0; overflow-y: auto; }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .step.active .step-n { color: var(--cover); border-color: var(--cover-ink); }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .group-tabs button.on .muted { color: inherit; }
+@media (max-height: 760px) {
+  .app:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .step { padding-block: 6px; }
+}
+@media (max-width: 1180px) {
+  :is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .page-head { flex-direction: column; align-items: stretch; gap: 14px; }
+}
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .margin-line { display: none; }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .view { padding-inline: clamp(26px, 3vw, 48px); }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) :is(.table, .jt) { font-variant-numeric: tabular-nums; }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .journal-wrap { border-radius: var(--r-m); box-shadow: var(--card-shadow); }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) .report-table td { overflow-wrap: anywhere; }
+:is([data-style="archive"], [data-style="orbit"], [data-style="draft"]) :is(.btn.primary, .run-btn) {
+  background: var(--ink); color: var(--paper); border-color: var(--ink);
+}
+
+/* Архив: бумажные вкладки, тканевый корешок и край стопки листов. */
+:root[data-skin="archive"], .pv[data-style="archive"] {
+  --r-s: 3px; --r-m: 5px; --r-l: 9px;
+  --card-shadow: 0 2px var(--paper-2), 0 3px var(--line-2), 0 7px 10px -8px var(--ink-3);
+}
+[data-style="archive"] .rail {
+  background: repeating-linear-gradient(90deg, transparent 0 2px, #ffffff06 2px 3px), var(--cover);
+  box-shadow: inset 6px 0 var(--cover), inset 7px 0 #ffffff35;
+}
+[data-style="archive"] .ribbon { margin-right: 0; border-radius: 6px 0 0 6px; background: var(--paper); }
+[data-style="archive"] .ribbon::before { left: 0; width: 4px; background: var(--uv); box-shadow: none; }
+[data-style="archive"] .step.active, [data-style="archive"] .step.active .step-badge:not(.warn) { color: var(--ink); }
+[data-style="archive"] .step-n { border-radius: 3px; }
+[data-style="archive"] .step.active .step-n { background: var(--uv); border-color: var(--uv); color: var(--paper); }
+[data-style="archive"] .sheet { background-image: none; border-radius: 5px; box-shadow: 0 3px var(--line-2), 0 6px var(--paper-2); }
+[data-style="archive"] .page-title { color: var(--uv); font-weight: 700; }
+[data-style="archive"] h3.sec::after { content: ""; flex: 1; border-top: 1px solid var(--line-2); }
+[data-style="archive"] :is(.card, .item, .dropzone) { border-radius: 4px 14px 4px 4px; border-color: var(--line-2); }
+[data-style="archive"] :is(.btn, .input, .select, .chip, .run-btn, .set-btn) { border-radius: var(--r-s); }
+[data-style="archive"] .btn:not(.ghost) { box-shadow: 0 2px var(--line-2); }
+[data-style="archive"] .table { border-spacing: 0; }
+[data-style="archive"] .table td { border-radius: 0; border-top: 0; }
+[data-style="archive"] .table td:first-child { border-left: 3px solid var(--uv); }
+[data-style="archive"] .table tr:nth-child(even) td { background: var(--paper-2); }
+[data-style="archive"] .table tr.row:hover td { background: color-mix(in srgb, var(--uv) 7%, var(--card)); }
+[data-style="archive"] .jt .gm { border-radius: 6px; }
+
+/* Орбита: кольца на обложке, овальные кнопки и приподнятые строки. */
+:root[data-skin="orbit"], .pv[data-style="orbit"] {
+  --r-s: 14px; --r-m: 21px; --r-l: 30px;
+  --card-shadow: 0 10px 24px -13px color-mix(in srgb, var(--uv) 24%, transparent);
+}
+[data-style="orbit"] .rail {
+  background: repeating-radial-gradient(circle at 0 95%, transparent 0 54px, #ffffff0f 55px 56px, transparent 57px 76px), var(--cover);
+  box-shadow: none;
+}
+[data-style="orbit"] .ribbon { border-radius: 99px; background: #ffffff14; box-shadow: inset 0 0 0 1px #ffffff38; }
+[data-style="orbit"] .ribbon::before { display: none; }
+[data-style="orbit"] .step.active .step-n { box-shadow: 0 0 0 4px #ffffff2b; }
+[data-style="orbit"] .sheet {
+  border-radius: var(--r-l); box-shadow: none;
+  background-image: radial-gradient(ellipse at 92% 0, color-mix(in srgb, var(--uv) 9%, transparent), transparent 55%);
+  background-size: 100% 100%;
+}
+[data-style="orbit"] .page-title { font-weight: 750; letter-spacing: -.025em; }
+[data-style="orbit"] :is(.card, .item, .dropzone) { border-radius: var(--r-m); box-shadow: var(--card-shadow); }
+[data-style="orbit"] :is(.btn, .run-btn, .chip, .model-pill, .set-btn) { border-radius: 99px; }
+[data-style="orbit"] :is(.btn.primary, .run-btn) { background: var(--uv); border-color: var(--uv); box-shadow: var(--card-shadow); }
+[data-style="orbit"] .table { border-spacing: 0 9px; }
+[data-style="orbit"] .table tr.row { box-shadow: var(--card-shadow); border-radius: var(--r-m); }
+[data-style="orbit"] .table td:first-child { border-radius: var(--r-m) 0 0 var(--r-m); }
+[data-style="orbit"] .table td:last-child { border-radius: 0 var(--r-m) var(--r-m) 0; }
+[data-style="orbit"] .jt .gm:not(.v) { background: color-mix(in srgb, currentColor 7%, var(--card)); border-color: transparent; }
+
+/* Кульман: шкала по верхней кромке и сетка с шагом в 20 пикселей. */
+:root[data-skin="draft"], .pv[data-style="draft"] {
+  --r-s: 2px; --r-m: 4px; --r-l: 6px;
+  --card-shadow: 3px 3px 0 var(--line-2);
+}
+[data-style="draft"] .rail { background: var(--cover); box-shadow: inset -1px 0 var(--cover-2); }
+[data-style="draft"] .ribbon { border: 1px solid var(--cover-dim); border-radius: 2px; }
+[data-style="draft"] .ribbon::before { left: 0; top: 0; bottom: 0; border-radius: 0; box-shadow: none; background: var(--cover-ink); }
+[data-style="draft"] .step-n { border-radius: 2px; }
+[data-style="draft"] .sheet {
+  border: 1px solid var(--line-2); border-radius: 2px; box-shadow: none;
+  background-image: radial-gradient(var(--line-2) 1px, transparent 1.3px);
+  background-size: 20px 20px;
+}
+[data-style="draft"] .sheet::before {
+  content: ""; position: absolute; inset: 0 0 auto; height: 12px; pointer-events: none;
+  background: repeating-linear-gradient(90deg, var(--ink-3) 0 1px, transparent 1px 50px),
+              repeating-linear-gradient(90deg, var(--line-2) 0 1px, transparent 1px 10px) top / 100% 6px no-repeat;
+}
+[data-style="draft"] .page-title { font-size: 28px; letter-spacing: -.04em; }
+[data-style="draft"] h3.sec { border-left: 5px solid var(--uv); padding-left: 10px; }
+[data-style="draft"] :is(.item, .dropzone, .btn, .input, .select, .chip, .run-btn, .model-pill, .set-btn, .jt .gm) { border-radius: var(--r-s); }
+[data-style="draft"] :is(.card, .item, .journal-wrap, .btn:not(.ghost, .primary)) { border-color: var(--ink-3); }
+[data-style="draft"] :is(.btn.primary, .run-btn) { box-shadow: 3px 3px var(--uv); }
+[data-style="draft"] .table { border-spacing: 0; }
+[data-style="draft"] .table th { background: var(--paper-2); color: var(--ink-2); padding-block: 8px; }
+[data-style="draft"] .table td { border-radius: 0; border-top: 0; border-right: 1px solid var(--line); }
+[data-style="draft"] .table td:first-child { border-left: 1px solid var(--line); }
+[data-style="draft"] .table tr.row:hover { transform: none; }
+[data-style="draft"] .table tr.row:hover td { background: color-mix(in srgb, var(--uv) 8%, var(--card)); }
+[data-style="draft"] .jt :is(th, td) { border-right: 1px solid var(--line); }
+
+/* Светлые заливки новых тёмных схем требуют тёмной надписи. */
+:root[data-light-accents] :is(.btn.primary, .btn.danger-solid, .group-tabs button.on, .gm.v, .grade .over, .override button.on, .seg button.on, .step-badge.warn):not(.pv *) { color: var(--paper); }
+:root[data-light-accents] .chip.solid-bad { color: var(--paper) !important; }
+:root[data-light-accents] :is([data-style="soft"], [data-style="fluent"]) .step.active .step-n { color: var(--paper); }
+:root[data-light-accents] .run-btn { background: var(--uv); color: var(--paper); }
 
 /* ---------- превью стилей в окне «Оформление» */
 .st-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
