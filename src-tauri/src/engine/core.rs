@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub type Emitter = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub const SUPPORTED: &[&str] = &[
-    "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
+    "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
     "xlsx", "xlsm", "xls", "pptx", "ppsx", "pptm", "ppt", // таблицы и презентации
     "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", // фото и скриншоты
 ];
@@ -346,6 +346,7 @@ pub struct Core {
     pub settings: Mutex<Json>,
     pub running: AtomicBool,
     pub run_transition: Mutex<()>,
+    pub validation: Mutex<Json>,
     pub cancel: AtomicBool,
     pub llama_cancel: AtomicBool,
     /// «Пауза»: новые работы из очереди не берутся, начатые доделываются
@@ -682,7 +683,7 @@ pub fn installer_data_dir() -> Option<PathBuf> {
 /// Что лежит в папке данных (для удаления приложения, когда папка выбрана вручную и в ней может быть чужое).
 #[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
 pub const DATA_ENTRIES: &[&str] = &[
-    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
+    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
     "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы",
 ];
@@ -870,6 +871,7 @@ impl Core {
             settings: Mutex::new(st),
             running: AtomicBool::new(false),
             run_transition: Mutex::new(()),
+            validation: Mutex::new(Json::obj()),
             queue: Mutex::new(super::grader::RunQueue::default()),
             run_id: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
@@ -1247,6 +1249,11 @@ fn skip_dir(name: &str) -> bool {
         || l == "old"
 }
 
+/// Отступы определяют структуру Python. Для исходного кода не сворачиваем пробелы.
+fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> String {
+    if ext_of(path) == "py" { text::decode_bytes(bytes) } else { ex.visible() }
+}
+
 /// Разбор одного файла; паника в разборщике не роняет загрузку остальных.
 pub fn extract_safe(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
     let p2 = p.to_string();
@@ -1399,7 +1406,7 @@ impl Core {
         {
             let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             for w in ws.works.iter_mut().filter(|w| w.path == path) {
-                w.visible = ex.visible();
+                w.visible = work_text(path, &bytes, &ex);
                 w.hidden = ex.hidden();
                 w.marked = ex.marked.clone();
                 w.notes = ex.notes.clone();
@@ -1477,7 +1484,7 @@ impl Core {
                 Some((g, a)) => (g.clone(), a.clone()),
                 None => (if group.trim().is_empty() { parent_name(&p) } else { group.trim().to_string() }, None),
             };
-            let visible = ex.visible();
+            let visible = work_text(&p, &bytes, &ex);
             let hidden = ex.hidden();
             let mut w = Work {
                 id: self.new_id("w"),
@@ -1722,7 +1729,7 @@ impl Core {
                     }
                     let head = format!("\n\n=== Файл «{}» ===\n", file_name(p));
                     self.reset_transcript(w);
-                    w.visible = format!("{}{}{}", w.visible, head, ex.visible()).trim().to_string();
+                    w.visible = format!("{}{}{}", w.visible, head, work_text(p, &bytes, &ex)).trim().to_string();
                     w.marked = format!("{}{}{}", w.marked, head, ex.marked).trim().to_string();
                     w.hidden.extend(ex.hidden());
                     w.images += ex.images;
@@ -1770,7 +1777,7 @@ impl Core {
     }
 
     pub fn transcript_cache(&self, hash: u64) -> PathBuf {
-        self.pages_dir().join(format!("{:016x}-ocr-v2.txt", hash))
+        self.pages_dir().join(format!("{:016x}-ocr-latex-v3.txt", hash))
     }
 
     fn load_cached_transcripts(&self, w: &mut Work) {
@@ -2239,35 +2246,15 @@ impl Core {
     /// Доводы модели об ИИ, которые действительно есть в тексте работы.
     /// Возвращает (подтверждённые [(довод, фрагмент)], неподтверждённые).
     pub fn verify_model_evidence(w: &Work, llm: &Json) -> (Vec<(String, String)>, Vec<String>) {
-        let hay = text::norm(&w.visible);
         let mut ok = Vec::new();
         let mut bad = Vec::new();
-        for item in llm.get("ai_evidence").str_list() {
-            let item = item.trim().to_string();
-            if item.is_empty() {
-                continue;
-            }
-            // в доводе могут быть цитаты «…» или "…" — проверяем их, иначе весь довод
-            let mut quotes: Vec<String> = Vec::new();
-            for (open, close) in [('«', '»'), ('"', '"'), ('“', '”')] {
-                let mut rest = item.as_str();
-                while let Some(a) = rest.find(open) {
-                    let after = &rest[a + open.len_utf8()..];
-                    let Some(b) = after.find(close) else { break };
-                    let q = after[..b].trim();
-                    if !q.is_empty() {
-                        quotes.push(q.to_string());
-                    }
-                    rest = &after[b + close.len_utf8()..];
-                }
-            }
-            if quotes.is_empty() {
-                quotes.push(item.clone());
-            }
-            let meaningful = quotes.iter().find(|q| q.chars().count() >= 6 && text::norm(q).split_whitespace().count() >= 2);
-            if let Some(q) = meaningful.filter(|_| quotes.iter().all(|q| text::contains_phrase(&hay, q))) {
-                let snip = text::snippet_around(&w.visible, q, 90).unwrap_or_default();
-                ok.push((item, snip));
+        for row in super::evidence::ai_details(&w.visible, llm) {
+            let item = row.get("text").str_or("");
+            // Для обвинения в ИИ одной цифры или короткого слова недостаточно.
+            let quote = row.get("quotes").as_arr().iter().filter_map(|q| q.get("text").as_str())
+                .find(|q| q.chars().count() >= 6 && text::norm(q).split_whitespace().count() >= 2);
+            if let Some(q) = quote.filter(|_| !super::evidence::rejected(&row)) {
+                ok.push((item, text::snippet_around(&w.visible, q, 90).unwrap_or_default()));
             } else {
                 bad.push(item);
             }
@@ -2286,6 +2273,14 @@ impl Core {
         let mut reasons: Vec<String> = Vec::new();
         let mut violation = String::new();
         let mut review: Vec<String> = Vec::new();
+        super::subject::apply(llm.get("subject_check"), &mut grade, half, &mut reasons, &mut review);
+        let (checked, bad) = super::evidence::counts(llm);
+        if bad > 0 {
+            review.push(format!("Не подтверждено цитат: {} из {}. Спорные доводы исключены, проверьте оценку.", bad, checked));
+        }
+        if llm.get("deductions_incomplete").bool_or(false) && llm.get("rubric_grade").is_null() {
+            review.push("Модель не разделила снижения по ошибкам. Сохранены только известные обоснованные снижения.".into());
+        }
         if llm.get("rubric_incomplete").bool_or(false) {
             review.push("Рубрика заполнена не полностью или неоднозначно. Проверьте критерии и оценку модели.".into());
         }
@@ -2332,8 +2327,11 @@ impl Core {
             cap(m, format!("В условии нужны скриншоты, а в работе нет ни одного изображения — максимум «{}»", g(m)), &mut grade, &mut reasons);
         }
         let xr = rules.get("excel_checks");
-        if !scan.excel_findings.is_empty() {
-            let list = scan.excel_findings.join("; ");
+        let mut findings = scan.excel_findings.clone();
+        let failures = llm.get("subject_check").get("excel").as_arr().iter().filter(|r| r.get("status").as_str()==Some("fail")).count();
+        if failures > 0 { findings.push(format!("не пройдено контрольных подстановок: {failures}")); }
+        if !findings.is_empty() {
+            let list = findings.join("; ");
             if xr.get("enabled").bool_or(true) {
                 let m = xr.get("max").f64_or(4.0);
                 cap(m, format!("Проверка Excel: {} — максимум «{}»", list, g(m)), &mut grade, &mut reasons);
@@ -2365,7 +2363,7 @@ impl Core {
         if scan.variant_source == "roster" {
             reasons.push(format!("Номер варианта в работе не указан — проверено по варианту {} из списка группы", scan.variant_used.clone().unwrap_or_default()));
         }
-        if st.get("completeness_rules").bool_or(true) {
+        if st.get("completeness_rules").bool_or(true) && !llm.get("unverified_completeness").bool_or(false) {
             let c = llm.get("completeness").i64_or(100);
             if c < 34 {
                 cap(2.0, format!("Выполнено менее трети работы (~{} %)", c), &mut grade, &mut reasons);
@@ -2575,7 +2573,7 @@ impl Core {
     }
 
     pub fn fingerprint(&self, ws: &Workspace, w: &Work) -> String {
-        let mut parts: Vec<String> = vec!["cache-v1".into(), format!("{:x}", w.hash)];
+        let mut parts: Vec<String> = vec!["cache-v1".into(), super::evidence::PROMPT_VERSION.into(), format!("{:x}", w.hash)];
         for src in &w.sources {
             parts.push(super::vault::read_document(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
         }
@@ -2589,7 +2587,12 @@ impl Core {
             }
             parts.push(format!("{:x}", fnv(format!("{}\n{}", set.general_key, set.example).as_bytes())));
             // критерии рубрики (пороги оценок — нет: оценка по ним пересчитывается без новой проверки)
-            let items = self.settings().get("rubrics").get(&set.id).get("items").clone();
+            let settings = self.settings();
+            let tests = settings.get("subject_checks").get(&set.id);
+            if !tests.is_null() || super::subject_runtime::ready(self) {
+                parts.push(format!("subject-v1:{}:{}", super::subject_runtime::ready(self), tests.to_string()));
+            }
+            let items = settings.get("rubrics").get(&set.id).get("items").clone();
             if !items.as_arr().is_empty() {
                 parts.push("rubric-v2".into());
                 parts.push(items.to_string());
@@ -2602,7 +2605,7 @@ impl Core {
         parts.push(st.get("double_check").to_string());
         parts.push(st.get("links").get("enabled").to_string());
         if !w.pages.is_empty() {
-            parts.push("ocr-v2".into());
+            parts.push("ocr-latex-v3".into());
             parts.extend(w.pages.iter().map(|page| format!("{:016x}", page.hash)));
             parts.push(st.get("privacy").get("cloud_images").bool_or(false).to_string());
             parts.push(st.get("media").to_string());
@@ -2733,7 +2736,7 @@ impl Core {
         o.reasons = v.reasons;
         o.set_auto_violation(v.violation);
         o.ai_suspect = v.suspect;
-        o.review.retain(|r| !r.starts_with("Есть признаки ИИ — нужно ваше решение") && !r.starts_with("Рубрика заполнена"));
+        o.review.retain(|r| !r.starts_with("Есть признаки ИИ — нужно ваше решение") && !r.starts_with("Рубрика заполнена") && !r.starts_with("Не подтверждено цитат") && !r.starts_with("Модель не разделила"));
         for r in v.review {
             if !o.review.contains(&r) {
                 o.review.insert(0, r);
@@ -3208,11 +3211,6 @@ impl Core {
     /// `second_opinion`). При расхождении работа помечается «нужен ваш взгляд»,
     /// по настройке итоговая оценка считается по всем моделям.
     pub fn attach_second_opinion(&self, wid: &str, j: &Json, model: &str) {
-        let mut j2 = j.clone();
-        j2.set("errors", super::mcp::as_text_items(j.get("errors")));
-        j2.set("ai_evidence", super::mcp::as_text_items(j.get("ai_evidence")));
-        j2.set("tasks", super::mcp::norm_tasks(j.get("tasks")));
-        let j = &j2;
         let st = self.settings();
         let dc = st.get("double_check").clone();
         let max_diff = dc.get("max_diff").f64_or(2.0).max(0.5);
@@ -3221,7 +3219,9 @@ impl Core {
         let half = st.get("half_grades").bool_or(true);
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = ws.works.iter().find(|w| w.id == wid).cloned() else { return };
-        let scan = self.scan(&ws, &w);
+        let mut checked = super::evidence::prepare(&w.visible, j, half);
+        self.rubric_for(&ws, &w).apply(&mut checked, half);
+        let j = &checked;
         let Some(o) = ws.outcomes.get_mut(wid) else { return };
         let g1 = o.llm.get("grade").f64_or(0.0);
         let g2 = norm_grade(j.get("grade").f64_or(2.0), half);
@@ -3231,15 +3231,12 @@ impl Core {
         };
         // довод модели об ИИ проверяем по тексту работы
         let (j_ok, _) = Core::verify_model_evidence(&w, j);
-        let j_ai = j.get("ai_detected").bool_or(false) && conf >= thr && (!j_ok.is_empty() || scan.evidence.iter().any(|e| e.weight != "weak"));
-        let op = Json::obj()
+        let j_ai = j.get("ai_detected").bool_or(false) && conf >= thr && !j_ok.is_empty();
+        let op = checked
             .with("model", model)
             .with("grade", g2)
             .with("grade_text", fmt_grade(g2))
-            .with("completeness", j.get("completeness").i64_or(0))
-            .with("ai_detected", j_ai)
-            .with("ai_confidence", j.get("ai_confidence").f64_or(0.0))
-            .with("summary", j.get("summary").str_or(""));
+            .with("ai_detected", j_ai);
         let mut ops: Vec<Json> = o.llm.get("opinions").as_arr().to_vec();
         if ops.is_empty() && !o.llm.get("second_opinion").is_null() {
             ops.push(o.llm.get("second_opinion").clone());
@@ -3248,6 +3245,12 @@ impl Core {
         ops.push(op);
         o.llm.set("second_opinion", ops[0].clone());
         o.llm.set("opinions", Json::Arr(ops.clone()));
+
+        o.review.retain(|r| !r.starts_with("Не подтверждено цитат"));
+        let (count, bad) = super::evidence::counts(&o.llm);
+        if bad > 0 {
+            o.review.push(format!("Не подтверждено цитат: {} из {}. Спорные доводы исключены, проверьте оценку.", bad, count));
+        }
 
         // расхождения — пересобираем пометки целиком
         o.review.retain(|r| !r.starts_with("Модели разошлись") && !r.starts_with("Модели расходятся во мнении об ИИ"));
@@ -3482,6 +3485,7 @@ impl Core {
                 });
             }
             let subject = set.map(|s| self.settings().get("set_subjects").get(&s.id).str_or("")).unwrap_or_default();
+            let learning = super::pedagogy::snapshot(&o.llm, &title, &code);
             topics.push((wgroup.clone(), code.clone(), title, subject));
             let (students, _) = self.authors(&ws, w);
             let scan = self.scan(&ws, w);
@@ -3498,6 +3502,7 @@ impl Core {
                     variant: scan.variant_shown().unwrap_or_default(),
                     comment: o.override_comment.clone(),
                     style: detect::style_features(&w.visible),
+                    learning: learning.clone(),
                     flag: String::new(),
                 });
             }
@@ -3620,12 +3625,12 @@ impl Core {
         if !rub.is_empty() && !o.llm.get("rubric_total").is_null() {
             t.push_str(&format!("Баллы по критериям ({} из {}):\n", fmt_grade(o.llm.get("rubric_total").f64_or(0.0)), fmt_grade(o.llm.get("rubric_max").f64_or(0.0))));
             for c in &rub {
-                let cm = c.get("comment").str_or("");
+                let cm = if super::evidence::rejected(c) { String::new() } else { c.get("comment").str_or("") };
                 t.push_str(&format!("• {} — {} из {}{}\n", c.get("name").str_or(""), fmt_grade(c.get("points").f64_or(0.0)), fmt_grade(c.get("max").f64_or(0.0)), if cm.is_empty() { String::new() } else { format!(": {}", cm) }));
             }
             t.push('\n');
         }
-        let tasks = o.llm.get("tasks").as_arr().to_vec();
+        let tasks = super::evidence::trusted_tasks(&o.llm);
         let good: Vec<String> = tasks.iter().filter(|x| x.get("status").str_or("") == "верно").map(|x| x.get("n").str_or("")).collect();
         let bad: Vec<&Json> = tasks.iter().filter(|x| x.get("status").str_or("") != "верно").collect();
         if o.violation.is_empty() {
@@ -3789,6 +3794,7 @@ pub struct Crit {
     pub name: String,
     pub max: f64,
     pub desc: String,
+    pub competencies: Vec<String>,
 }
 
 /// Рубрика набора заданий: критерии и пороги оценок в процентах от максимума.
@@ -3807,7 +3813,7 @@ impl Rubric {
             .get("items")
             .as_arr()
             .iter()
-            .map(|c| Crit { name: c.get("name").str_or("").trim().to_string(), max: c.get("max").f64_or(0.0).max(0.0), desc: c.get("desc").str_or("").trim().to_string() })
+            .map(|c| Crit { name: c.get("name").str_or("").trim().to_string(), max: c.get("max").f64_or(0.0).max(0.0), desc: c.get("desc").str_or("").trim().to_string(), competencies: super::pedagogy::codes(c.get("competencies")) })
             .filter(|c| !c.name.is_empty() && c.max > 0.0)
             .collect();
         let sc = j.get("scale");
@@ -3854,7 +3860,7 @@ impl Rubric {
         for (i, c) in self.items.iter().enumerate() {
             s.push_str(&format!("{}) {} — до {} балл.{}\n", i + 1, c.name, fmt_grade(c.max), if c.desc.is_empty() { String::new() } else { format!(" {}", c.desc) }));
         }
-        s.push_str("Поставь баллы по каждому критерию (можно дробные, не больше максимума критерия) и добавь в ответ поле \"rubric\": [{\"name\": \"название критерия\", \"points\": число, \"comment\": \"почему столько, коротко\"}] — по всем критериям в том же порядке. Итоговую оценку приложение посчитает по сумме баллов.");
+        s.push_str("Поставь баллы по каждому критерию (можно дробные, не больше максимума критерия) и добавь в ответ поле \"rubric\": [{\"name\": \"название критерия\", \"points\": число, \"comment\": \"почему столько, коротко\", \"quote\": \"короткая точная цитата из работы без изменений, если опоры в тексте нет — пустая строка\", \"confidence\": уверенность в балле от 0.0 до 1.0}] — по всем критериям в том же порядке. Итоговую оценку приложение посчитает по сумме баллов.");
         s
     }
 
@@ -3886,18 +3892,23 @@ impl Rubric {
             if pts.is_some() {
                 answered += 1;
             }
-            let cm = g.map(|x| x.get("comment").str_or("")).unwrap_or_default();
-            match pts {
-                Some(v) => {
-                    let v = v.clamp(0.0, c.max);
-                    total += v;
-                    out.push(Json::obj().with("name", c.name.as_str()).with("max", c.max).with("points", (v * 100.0).round() / 100.0).with("comment", cm.as_str()));
-                }
-                // балла нет — так и храним (null), чтобы при пересчёте не принять за «0»
-                None => out.push(Json::obj().with("name", c.name.as_str()).with("max", c.max).with("points", Json::Null).with("comment", cm.as_str())),
-            }
+            let mut row = g.cloned().unwrap_or_else(Json::obj);
+            row.set("name", c.name.as_str());
+            row.set("max", c.max);
+            row.set("competencies", c.competencies.clone());
+            if row.get("comment").is_null() { row.set("comment", ""); }
+            // Всегда начинаем с исходного балла: при смене порогов возврат не удваивается.
+            let points = pts.map(|v| {
+                let original = row.get("raw_points").f64_or(v);
+                row.set("raw_points", original);
+                let value = super::evidence::criterion_points(llm, &mut row, original, c.max);
+                total += value;
+                (value * 100.0).round() / 100.0
+            });
+            row.set("points", points);
+            out.push(row);
         }
-        let incomplete = answered != self.items.len();
+        let incomplete = answered != self.items.len() || super::evidence::unallocated(llm, &out);
         llm.set("rubric_incomplete", incomplete);
         if incomplete {
             // Не подменяем оценку модели суммой части баллов, в том числе при пересчёте.

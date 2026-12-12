@@ -15,6 +15,7 @@ pub struct Row {
     pub grade: String,
     pub grade_num: Option<f64>,
     pub comment: String,
+    pub hallucinations: usize,
 }
 
 /// Часовой пояс компьютера в минутах (присылает интерфейс: в std его не узнать).
@@ -130,6 +131,7 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
     let (mut cnt, mut sum, mut ai, mut plag) = (0usize, 0f64, 0usize, 0usize);
     let mut dist = [0usize; 6];
     let mut total = 0usize;
+    let (mut quotes, mut missing) = (0, 0);
     for w in ws.works.iter() {
         if !only.is_empty() && w.group != only && core.program_of(&w.group) != only {
             continue;
@@ -155,7 +157,11 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
         }
         let (student, in_roster) = core.student_of(&ws, w);
         let review = if o.review.is_empty() { String::new() } else { format!(" Требует внимания преподавателя: {}.", o.review.join("; ").trim_end_matches('.')) };
+        let (checked, bad) = super::evidence::counts(&o.llm);
+        quotes += checked;
+        missing += bad;
         rows.push(Row {
+            hallucinations: bad,
             n: i + 1,
             id: w.id.clone(),
             file: if in_roster || !student.starts_with("Вариант") && Some(student.as_str()) != std::path::Path::new(&w.name).file_stem().and_then(|x| x.to_str()) {
@@ -180,6 +186,8 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
     let stats = Json::obj()
         .with("total", total)
         .with("checked", cnt)
+        .with("quotes_checked", quotes)
+        .with("hallucinations", missing)
         .with("ai", ai)
         .with("plagiarism", plag)
         .with("avg", if cnt > 0 { ((sum as f64 / cnt as f64) * 100.0).round() / 100.0 } else { 0.0 })
@@ -879,4 +887,118 @@ pub fn grade_bucket(g: f64) -> f64 {
     } else {
         g.round()
     }
+}
+
+/// Архивный отчёт стенда строится по снимку опыта без чтения журнала и сессии.
+pub fn validation_docx(run: &Json) -> Vec<u8> {
+    let mode = run.get("mode").str_or("");
+    let title = match mode.as_str() {
+        "ab" => "Сравнение версий A/B",
+        "exam" => "Экзамен для модели",
+        _ => "Паспорт модели по дисциплине",
+    };
+    let num = |v: &Json| v.as_f64().map(|n| format!("{n:.3}").replace('.', ",")).unwrap_or_else(|| "—".into());
+    let mut blocks = vec![
+        Block::Title(format!("{} «{}»", title, run.get("subject").str_or(""))),
+        Block::Sub(format!(
+            "{} · {} · {}",
+            run.get("provider").str_or(""),
+            run.get("model").str_or(""),
+            fmt_dt(run.get("at").i64_or(0) as u64)
+        )),
+        Block::Para(format!(
+            "Температура {}. Начальное значение генератора {}. Контекст {} токенов.",
+            num(run.get("temperature")),
+            run.get("seed").str_or("не задан"),
+            run.get("context").i64_or(0)
+        )),
+        Block::Para(format!(
+            "Набор {}. Примеров {}. С ошибками запроса или формата {}.",
+            run.get("dataset").str_or(""),
+            run.get("total").i64_or(0),
+            run.get("failed").i64_or(0)
+        )),
+    ];
+    for (i, v) in run.get("versions").as_arr().iter().enumerate() {
+        let m = run.get(if i == 0 { "a" } else { "b" });
+        blocks.push(Block::Heading(format!("{} · {}", v.get("name").str_or(""), v.get("hash").str_or(""))));
+        blocks.push(Block::Para(format!(
+            "Работ в расчёте {}. MAE {}. Смещение (модель минус преподаватель) {}. Точные совпадения {} %. Взвешенная каппа Коэна {}.",
+            m.get("n").i64_or(0),
+            num(m.get("mae")),
+            num(m.get("bias")),
+            num(m.get("exact")),
+            num(m.get("kappa"))
+        )));
+        if mode == "passport" {
+            blocks.push(Block::Para(format!(
+                "Прогонов {}. Средний размах оценок {} по {} работам. Метрики согласия рассчитаны по первому прогону.",
+                run.get("repeats").i64_or(0),
+                num(m.get("spread")),
+                m.get("repeated").i64_or(0)
+            )));
+            let r = m.get("recommendation");
+            let advice = if let Some(t) = r.get("threshold").as_f64() {
+                format!(
+                    "Направлять в спорные при уверенности ниже {} %. На этой выборке попадёт {} из {} работ, выявлено {} из {} ошибок от одного балла. Перед применением проверить на независимых данных.",
+                    (100.0*t).to_string().replace('.', ","), r.get("flagged").i64_or(0), r.get("n").i64_or(0),
+                    r.get("caught").i64_or(0), r.get("misses").i64_or(0)
+                )
+            } else {
+                r.get("note").str_or("Порог не определён")
+            };
+            blocks.push(Block::Bold(advice));
+        }
+    }
+    for t in run.get("topics").as_arr() {
+        blocks.push(Block::Bold(format!(
+            "{} — совпадений {} из {}",
+            t.get("topic").str_or(""),
+            t.get("ok").i64_or(0),
+            t.get("n").i64_or(0)
+        )));
+    }
+    if mode == "exam" {
+        blocks.push(Block::Para("Сверка с ключом по тексту. Иные формулировки проверьте вручную.".into()));
+    }
+    blocks.push(Block::Heading("По примерам".into()));
+    for r in run.get("rows").as_arr() {
+        let name = format!("{} · вариант {}", r.get("code").str_or(""), r.get("variant").str_or(""));
+        if mode == "exam" {
+            blocks.push(Block::Bold(name));
+            for x in r.get("parts").as_arr() {
+                blocks.push(Block::Para(format!(
+                    "{}. {}. Ответ «{}». Ключ «{}».",
+                    x.get("number").str_or(""),
+                    if x.get("correct").bool_or(false) {
+                        "Совпало"
+                    } else {
+                        "Нужна сверка"
+                    },
+                    x.get("answer").str_or("—"),
+                    x.get("expected").str_or("")
+                )));
+            }
+        } else {
+            let grades = r
+                .get("grades")
+                .as_arr()
+                .iter()
+                .map(|g| g.as_f64().map(super::core::fmt_grade).unwrap_or("—".into()))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            blocks.push(Block::Para(format!(
+                "№{} · {}. Преподаватель {}. {} — {}.",
+                r.get("number").i64_or(0),
+                name,
+                super::core::fmt_grade(r.get("teacher").f64_or(0.)),
+                if mode == "ab" { "A / B" } else { "Прогоны" },
+                grades
+            )));
+        }
+        if let Some(e) = r.get("error").as_str() {
+            blocks.push(Block::Para(e.into()));
+        }
+    }
+    docx_blocks(title, &blocks, false)
 }

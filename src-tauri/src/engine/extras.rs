@@ -33,7 +33,7 @@ fn work_context(core: &Arc<Core>, wid: &str) -> Result<(String, String, Json), S
         .with("правила", o.reasons.clone())
         .with("признаки_ИИ", o.ai_evidence.clone());
     if !o.llm.is_null() {
-        verdict.set("разбор_по_заданиям", o.llm.get("tasks").clone());
+        verdict.set("разбор_по_заданиям", super::evidence::trusted_tasks(&o.llm));
         verdict.set("ошибки", o.llm.get("errors").clone());
         verdict.set("вывод", o.llm.get("summary").clone());
     }

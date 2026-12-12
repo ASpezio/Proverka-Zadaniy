@@ -1530,6 +1530,64 @@ pub fn formula_en(f: &str) -> String {
     out
 }
 
+/// Числа и исходные формулы без форматирования и кэшированных результатов Excel.
+pub(super) fn numeric_sheet(bytes: &[u8], sheet: &str) -> Result<HashMap<String, String>, String> {
+    let zip = ZipArchive::open(bytes)?;
+    let book = x_book(&zip)?;
+    let (_, path, _) = book
+        .sheets
+        .iter()
+        .find(|(name, _, _)| sheet.is_empty() || name.to_lowercase() == sheet.to_lowercase())
+        .ok_or("Не найден лист книги")?;
+    let xml = zip.read_string(path).ok_or("Не удалось прочитать лист")?;
+    let tree = checked_tree(&xml)?;
+    let data = tree
+        .path(&["worksheet", "sheetData"])
+        .ok_or("Лист не содержит ячеек")?;
+    let mut cells = HashMap::new();
+    let mut shared = HashMap::new();
+    let mut copies = Vec::new();
+    for row in data.kids_named("row") {
+        for c in row.kids_named("c") {
+            let Some(addr) = c.attr("r") else { continue };
+            let Some((x, y)) = cell_pos(&addr) else {
+                continue;
+            };
+            let raw = if let Some(f) = c.kid("f") {
+                let expr = f.text();
+                if f.attr("t").as_deref() == Some("shared") {
+                    let si = f.attr("si").ok_or("Нет номера общей формулы")?;
+                    if expr.is_empty() {
+                        copies.push((addr.clone(), si, x, y));
+                    } else {
+                        shared.insert(si, (x, y, expr.clone()));
+                    }
+                } else if !matches!(f.attr("t").as_deref(), None | Some("normal")) {
+                    cells.insert(addr, "=#формула массива".into());
+                    continue;
+                }
+                format!("={expr}")
+            } else if matches!(c.attr("t").as_deref(), None | Some("n")) {
+                c.kid("v").map(El::text).unwrap_or_default()
+            } else {
+                "#текст".into()
+            };
+            if cells.insert(addr, raw).is_some() {
+                return Err("Повтор адреса ячейки".into());
+            }
+            if cells.len() > 300_000 {
+                return Err("Слишком большой лист".into());
+            }
+        }
+    }
+    for (addr, si, x, y) in copies {
+        let (mx, my, expr) = shared.get(&si).ok_or("Нет исходной общей формулы")?;
+        let moved = shift_formula(expr, y as i64 - *my as i64, x as i64 - *mx as i64);
+        cells.insert(addr, format!("={moved}"));
+    }
+    Ok(cells)
+}
+
 const X_MAX_ROWS: usize = 3000;
 const X_MAX_COLS: usize = 150;
 

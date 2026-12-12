@@ -20,6 +20,8 @@ pub struct Entry {
     pub style: Vec<f64>,
     /// пометка: «ai_text» — в отзыве (например, из Moodle) упоминается ИИ или нейросеть
     pub flag: String,
+    /// Темы ошибок и баллы по компетенциям на момент записи оценки.
+    pub learning: Json,
 }
 
 /// Тема журнала (столбец) в группе: вид, предмет, семестр, когда выдана и до какого срока.
@@ -368,6 +370,7 @@ impl Entry {
             .with("comment", self.comment.as_str())
             .with("style", Json::Arr(self.style.iter().map(|v| Json::Num((v * 1000.0).round() / 1000.0)).collect()))
             .with("flag", self.flag.as_str())
+            .with("learning", self.learning.clone())
     }
     fn from_json(j: &Json) -> Entry {
         Entry {
@@ -382,6 +385,7 @@ impl Entry {
             comment: j.get("comment").str_or(""),
             style: j.get("style").as_arr().iter().filter_map(|v| v.as_f64()).collect(),
             flag: j.get("flag").str_or(""),
+            learning: j.get("learning").clone(),
         }
     }
 }

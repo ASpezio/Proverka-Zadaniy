@@ -66,6 +66,8 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "import_all",
     "update_apply",
     "rubric_set",
+    "subject_save",
+    "subject_install",
     "pause_discard",
     "vault_unlock",
 ];
@@ -73,10 +75,13 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
 pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — изменения недоступны. Дождитесь окончания или нажмите «Остановить».";
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
-    let _transition = (LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
+    let _transition = (method.starts_with("validation_") || LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
         "start_check" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
+    if matches!(method, "trial_start" | "start_check" | "resume_check") && super::validation::busy(core) {
+        return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
+    }
     if core.running.load(Ordering::SeqCst) {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
@@ -135,6 +140,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
 fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     match method {
         "state" => Ok(core.state_json()),
+        name if name.starts_with("validation_") => super::validation::handle(core, name, p),
 
         "undo" => {
             let what = core.undo()?;
@@ -908,6 +914,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(core.state_json().with("journal_added", added).with("journal_error", error))
         }
 
+        "export_research" => super::research::export(core, p),
+
         "report_preview" => {
             if let Some(tz) = p.get("tz").as_f64() {
                 report::TZ_MIN.store(tz as i64, Ordering::Relaxed);
@@ -924,6 +932,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         .with("variant", r.variant.as_str())
                         .with("violation", r.violation.as_str())
                         .with("grade", r.grade_num)
+                        .with("hallucinations", r.hallucinations)
                         .with("comment", r.comment.as_str())
                 })
                 .collect();
@@ -1073,6 +1082,17 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(s)
         }
 
+        "subject_excel" => {
+            let r = super::subject::run(core, &p.get("id").str_or(""), false);
+            if r.get("excel").is_null() {
+                return Err(r.get("warning").str_or("Для варианта этой работы нет контрольных подстановок"));
+            }
+            Ok(Json::obj().with("excel", r.get("excel").clone()))
+        }
+        "subject_status" => Ok(super::subject_runtime::status(core)),
+        "subject_install" => super::subject_runtime::install(core),
+        "subject_read_tests" => super::subject::read_tests(p),
+        "subject_save" => super::subject::save(core, p),
         "llama_install" => {
             let v = p.get("variant").str_or("cuda");
             let bin = super::llamacpp::install(core, &v)?;
@@ -1456,6 +1476,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         style: Vec::new(),
                         // в отзыве преподаватель упомянул ИИ или нейросеть — помечаем оценку
                         flag: super::journal::comment_flags(&im.comment),
+                        learning: Json::Null,
                     });
                     if super::journal::mentions_ai(&im.comment) {
                         flagged += 1;
@@ -2160,6 +2181,18 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 
         // ---------------------------------------------------------- журнал группы
         "journal" => Ok(journal_view(core, &p)),
+        "learning" | "learning_export" => {
+            let matrix = if p.get("ids").is_null() {
+                core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+                let filters = Json::obj().with("learning", true).with("f_semester", p.get("f_semester").clone()).with("f_subject", p.get("f_subject").clone());
+                super::pedagogy::from_journal(&journal_view(core, &filters), &p)?
+            } else {
+                super::pedagogy::from_works(core, &p)
+            };
+            if method == "learning_export" {
+                super::pedagogy::export(&matrix, &p)
+            } else { Ok(matrix) }
+        }
         "journal_retry" => {
             if super::vault::is_locked_in(&core.data_dir) {
                 return Err("Сначала откройте хранилище".into());
@@ -2368,6 +2401,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 dist: [i64; 4],
                 ai: i64,
                 plag: i64,
+                checked_quotes: usize,
+                hallucinations: usize,
                 tasks: BTreeMap<String, [i64; 4]>,
                 variants: BTreeMap<String, (i64, f64)>,
                 groups: BTreeMap<String, (i64, f64, i64)>,
@@ -2393,6 +2428,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     continue;
                 };
                 let Some(g) = o.final_grade() else { continue };
+                let (checked, bad) = super::evidence::counts(&o.llm);
+                a.checked_quotes += checked;
+                a.hallucinations += bad;
                 a.n += 1;
                 a.sum += g;
                 a.dist[(g.floor().clamp(2.0, 5.0) as usize) - 2] += 1;
@@ -2414,7 +2452,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     e.0 += 1;
                     e.1 += g;
                 }
-                for t in o.llm.get("tasks").as_arr() {
+                for t in super::evidence::trusted_tasks(&o.llm) {
                     let n = t.get("n").as_str().map(|x| x.to_string()).or_else(|| t.get("n").as_f64().map(|x| format!("{}", x))).unwrap_or_default();
                     if n.trim().is_empty() {
                         continue;
@@ -2472,6 +2510,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         .with("dist", Json::Arr(a.dist.iter().map(|x| Json::from(*x)).collect()))
                         .with("ai", a.ai)
                         .with("plag", a.plag)
+                        .with("quotes_checked", a.checked_quotes)
+                        .with("hallucinations", a.hallucinations)
                         .with("tasks", Json::Arr(tasks.into_iter().map(|(n, c)| Json::obj().with("n", n).with("ok", c[0]).with("errors", c[1]).with("partial", c[2]).with("missing", c[3])).collect()))
                         .with("variants", Json::Arr(vars.into_iter().map(|(v, (n, s))| Json::obj().with("variant", v).with("n", n).with("avg", (s / n as f64 * 100.0).round() / 100.0)).collect()))
                         .with("groups", Json::Arr(a.groups.into_iter().map(|(g, (n, s, ai))| Json::obj().with("group", g).with("n", n).with("avg", (s / n as f64 * 100.0).round() / 100.0).with("ai", ai)).collect()))
@@ -2725,6 +2765,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             super::taskphoto::plan(core, &sample, &key)
         }
 
+        "gen_equivalence" => super::variants::equivalence(core, p.get("variants")),
         "gen_variants" => {
             // новые варианты задания нейросетью: файл заданий со скрытыми ловушками + файл ответов
             let own = !p.get("sample").str_or("").trim().is_empty();
@@ -2747,19 +2788,31 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if dir.is_empty() || !std::path::Path::new(&dir).is_dir() {
                 return Err("Выберите папку, куда сохранить варианты".into());
             }
-            let vars = super::variants::generate(core, &sample, &key, start, count, p.get("traps").bool_or(true), &p.get("wishes").str_or(""))?;
+            let vars = super::variants::generate(core, &sample, &key, start, count, p)?;
             let range = if count == 1 { format!("{}", start) } else { format!("{}-{}", start, start + count - 1) };
             let safe = |s: &str| s.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect::<String>();
-            let tp = std::path::Path::new(&dir).join(format!("{}_варианты_{}.docx", safe(&code), range));
-            let kp = std::path::Path::new(&dir).join(format!("{}_ответы_{}.docx", safe(&code), range));
-            std::fs::write(&tp, super::variants::tasks_docx(&title, &vars)).map_err(|e| format!("не удалось сохранить: {}", e))?;
-            std::fs::write(&kp, super::variants::answers_docx(&title, &vars)).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            // Два индивидуальных задания часто составляют с одного образца в одну папку.
+            // Сохраняем пары с одинаковым суффиксом, не затирая задания и ответы.
+            let folder = std::path::Path::new(&dir);
+            let (tp, kp) = (1..=9999).map(|i| {
+                let suffix = if i == 1 { String::new() } else { format!(" ({i})") };
+                (folder.join(format!("{}_варианты_{range}{suffix}.docx", safe(&code))),
+                 folder.join(format!("{}_ответы_{range}{suffix}.docx", safe(&code))))
+            }).find(|(t,k)| !t.exists() && !k.exists()).ok_or("Выберите другую папку для вариантов")?;
+            let save_new = |path: &std::path::Path, data: Vec<u8>| {
+                use std::io::Write;
+                std::fs::OpenOptions::new().create_new(true).write(true).open(path)
+                    .and_then(|mut file| file.write_all(&data).and_then(|_|file.sync_all()))
+                    .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+            };
+            save_new(&tp, super::variants::tasks_docx(&title, &vars))?;
+            save_new(&kp, super::variants::answers_docx(&title, &vars))?;
             Ok(Json::obj()
                 .with("tasks", tp.to_string_lossy().to_string())
                 .with("answers", kp.to_string_lossy().to_string())
                 .with("count", vars.len())
                 .with("traps", vars.iter().map(|v| v.traps.len()).sum::<usize>())
-                .with("preview", Json::Arr(vars.iter().take(2).map(|v| Json::obj().with("n", v.n).with("tasks", Json::Arr(v.tasks.iter().map(|(n, t)| Json::Str(format!("{}. {}", n, t))).collect())).with("traps", Json::Arr(v.traps.iter().map(|(a, h)| Json::Str(format!("после задания {}: {}", a, h))).collect()))).collect())))
+                .with("preview", Json::Arr(vars.iter().map(|v| Json::obj().with("n", v.n).with("condition", v.condition.as_str()).with("tasks", Json::Arr(v.tasks.iter().map(|(n, t)| Json::Str(format!("{}. {}", n, t))).collect())).with("traps", Json::Arr(v.traps.iter().map(|(a, h)| Json::Str(format!("после задания {}: {}", a, h))).collect()))).collect())))
         }
 
         "compare_works" => {
@@ -2913,8 +2966,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     Some(v) => v.to_string(),
                     None => j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).map(|e| e.violation.clone()).unwrap_or_default(),
                 };
+                let learning = j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).map(|e| e.learning.clone()).unwrap_or_default();
                 match p.get("grade").as_f64() {
                     Some(g) => j.upsert(Entry {
+                        learning,
                         // как вписал преподаватель, до сотых (2,6 из Moodle не превращается в 2,5)
                         grade: Some(if custom { g } else { (g.clamp(0.0, 5.0) * 100.0).round() / 100.0 }),
                         group,
@@ -3079,7 +3134,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 if r.items.is_empty() {
                     m.remove(&set);
                 } else {
-                    let items: Vec<Json> = r.items.iter().map(|c| Json::obj().with("name", c.name.as_str()).with("max", c.max).with("desc", c.desc.as_str())).collect();
+                    let items: Vec<Json> = r.items.iter().map(|c| Json::obj().with("name", c.name.as_str()).with("max", c.max).with("desc", c.desc.as_str()).with("competencies", c.competencies.clone())).collect();
                     m.set(&set, Json::obj().with("items", Json::Arr(items)).with("scale", Json::obj().with("5", r.p5).with("4", r.p4).with("3", r.p3)));
                 }
                 st.set("rubrics", m);
@@ -4366,6 +4421,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     journal.save()?;
                 }
             }
+            super::validation::stop(core);
             super::vault::lock()?;
             core.forget_data();
             if super::vault::meta().mode == "file" && !super::vault::has_password() {
@@ -4391,6 +4447,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 if let Err(e) = &save {
                     core.log(e);
                 }
+                super::validation::stop(core);
                 super::vault::lock_absent()?;
                 core.forget_data();
                 core.log("Файл ключа пропал (флешку вынули или файл перемещён) — данные закрыты");
@@ -5481,6 +5538,9 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                             .with("comment_ignored", c_ign)
                             .with("rules", rules_hit),
                     );
+                    if p.get("learning").bool_or(false) && kind != "custom" && !vdebt && rdebt.is_none() && raw.is_some() {
+                        if let Some(cell) = cells.get_mut(c) { cell.set("learning", e.learning.clone()); }
+                    }
                 }
                 if rdebt.is_some() && raw.is_none() {
                     // правило без оценки: долг, если тема ещё не считается долгом сама

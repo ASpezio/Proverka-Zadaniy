@@ -245,6 +245,126 @@ fn tok_str(t: &Tok) -> String {
     }
 }
 
+/// Подготовка числового подмножества OOXML для того же вычислителя, что и у журнала.
+/// Прямоугольники разворачиваем по координатам, а не по порядку столбцов журнала.
+pub(super) fn excel_formula(src: &str) -> Result<(Formula, Vec<String>), String> {
+    use super::docview::{cell_pos, col_letters};
+    if src.len() > 2048 || src.contains(['[', ']', '!', '"', '\'']) {
+        return Err("ссылка или выражение вне поддерживаемого подмножества".into());
+    }
+    let tokens = lex(&src.replace('$', "").replace(',', ";"))?;
+    if tokens.len() > 128 {
+        return Err("слишком сложная формула".into());
+    }
+    let mut expanded = Vec::new();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if refs.len() > 8192 {
+            return Err("слишком много ссылок".into());
+        }
+        let t = &tokens[i];
+        if let Tok::Name(name) = t {
+            if tokens.get(i + 1) == Some(&Tok::LParen) {
+                if !matches!(
+                    norm(name).as_str(),
+                    "sum"
+                        | "average"
+                        | "min"
+                        | "max"
+                        | "count"
+                        | "median"
+                        | "abs"
+                        | "if"
+                        | "round"
+                        | "sqrt"
+                        | "power"
+                        | "product"
+                ) {
+                    return Err(format!("функция {name} не поддерживается"));
+                }
+            } else if tokens.get(i + 1) == Some(&Tok::Colon) {
+                let Some(Tok::Name(end)) = tokens.get(i + 2) else {
+                    return Err("неверный диапазон".into());
+                };
+                let (x, y) = cell_pos(name).ok_or("неверное начало диапазона")?;
+                let (u, v) = cell_pos(end).ok_or("неверный конец диапазона")?;
+                if !matches!(
+                    i.checked_sub(1).and_then(|k| tokens.get(k)),
+                    Some(Tok::LParen | Tok::Sep)
+                ) || !matches!(tokens.get(i + 3), Some(Tok::RParen | Tok::Sep))
+                    || (x.abs_diff(u) + 1).saturating_mul(y.abs_diff(v) + 1) > 4096
+                {
+                    return Err("диапазон слишком велик или требует формулы массива".into());
+                }
+                let mut first = true;
+                for row in y.min(v)..=y.max(v) {
+                    for col in x.min(u)..=x.max(u) {
+                        let addr = format!("{}{row}", col_letters(col));
+                        if !first {
+                            expanded.push(Tok::Sep);
+                        }
+                        first = false;
+                        expanded.push(Tok::Name(addr.clone()));
+                        refs.push(addr);
+                    }
+                }
+                i += 3;
+                continue;
+            } else {
+                cell_pos(name).ok_or("именованная ссылка не поддерживается")?;
+                refs.push(name.to_ascii_uppercase());
+            }
+        }
+        expanded.push(t.clone());
+        i += 1;
+    }
+    let mut p = P { t: expanded, i: 0 };
+    let expr = p.expr()?;
+    if p.i != p.t.len() {
+        return Err("не удалось разобрать формулу".into());
+    }
+    // Разные соглашения Excel и журнала не должны давать ложные несовпадения.
+    fn validate(node: &Node, depth: usize) -> Result<(), String> {
+        if depth > 20 {
+            return Err("слишком глубокая формула".into());
+        }
+        match node {
+            Node::Call(name, args) => {
+                match norm(name).as_str() {
+                    "power" if args.len() != 2 => {
+                        return Err("неверное число аргументов POWER".into())
+                    }
+                    "if" if args.len() != 3 => return Err("требуются три аргумента IF".into()),
+                    "abs" | "sqrt" if args.len() != 1 => {
+                        return Err("требуется один аргумент".into())
+                    }
+                    "round" if !matches!(args.as_slice(),[_,Node::Num(n)] if n.fract()==0.0 && (0.0..=6.0).contains(n)) => {
+                        return Err("поддерживается округление от 0 до 6 разрядов".into())
+                    }
+                    _ if args.is_empty() => return Err("нет аргументов функции".into()),
+                    _ => {}
+                }
+                for arg in args {
+                    validate(arg, depth + 1)?;
+                }
+            }
+            Node::Bin(op, a, b) => {
+                if op == "^" && matches!(b.as_ref(),Node::Bin(next,_,_) if next=="^") {
+                    return Err("цепочка степеней требует явных скобок".into());
+                }
+                validate(a, depth + 1)?;
+                validate(b, depth + 1)?;
+            }
+            Node::Neg(x) | Node::Pct(x) => validate(x, depth + 1)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    validate(&expr, 0)?;
+    Ok((Formula(expr), refs))
+}
+
 /// Разобранная формула.
 #[derive(Clone, Debug)]
 pub struct Formula(Node);
@@ -427,6 +547,9 @@ fn eval(n: &Node, cx: &Ctx) -> Result<V, String> {
                 }
                 "вверх" | "ceil" => V::One(argn(0)?.map(f64::ceil)),
                 "вниз" | "floor" => V::One(argn(0)?.map(f64::floor)),
+                "sqrt" | "корень" => V::One(argn(0)?.filter(|x| *x >= 0.0).map(f64::sqrt)),
+                "product" | "произвед" => V::One(Some(nums(args)?.into_iter().product())),
+                "power" | "степень" => V::One(argn(0)?.zip(argn(1)?).map(|(x,y)| x.powf(y))),
                 "модуль" | "abs" => V::One(argn(0)?.map(f64::abs)),
                 "оценка" | "grade" => {
                     let t5 = argn(1)?.unwrap_or(4.5);

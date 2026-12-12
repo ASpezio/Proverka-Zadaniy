@@ -108,6 +108,7 @@ pub fn defaults() -> Json {
         .with("set_subjects", Json::obj())
         // рубрики по наборам заданий: {id набора: {items: [{name, max, desc}], scale: {"5": 85, "4": 70, "3": 50}}}
         .with("rubrics", Json::obj())
+        .with("subject_checks", Json::obj())
         // архив работ прошлых лет: класть проверенные работы, сравнивать с той же работой (или со всеми)
         .with("archive", Json::obj().with("enabled", true).with("all_codes", false))
         // напоминания о сроках из календаря журнала: за сколько дней

@@ -24,3 +24,16 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Опциональные среды, пакеты и веса моделей
+subject-modules/
+WinPython*/
+WPy64-*/
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+*.whl
+*.gguf
+*.safetensors
+/models/

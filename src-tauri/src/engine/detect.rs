@@ -1040,3 +1040,111 @@ mod placeholder_tests {
         assert!(!sc2.evidence.iter().any(|e| e.kind == "placeholder"));
     }
 }
+
+/// Нормализуем пробелы и регистр, но сохраняем цифры, знаки и пунктуацию формул.
+pub fn normalize_quote(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().replace('ё', "е")
+}
+
+/// Поиск по уже нормализованному тексту. Сходство = 1 − расстояние
+/// Левенштейна до лучшей подстроки / длина цитаты (в символах), порог 0,75.
+pub fn quote_matches(text: &str, quote: &str) -> bool {
+    if quote.is_empty() {
+        return false;
+    }
+    if text.contains(quote) {
+        return true;
+    }
+    let m = quote.chars().count();
+    let limit = m / 4;
+    if limit == 0 || text.chars().count() < m - limit {
+        return false;
+    }
+    // Битовый алгоритм Майерса: один блок на 64 строки матрицы расстояний.
+    // Разреженные маски для Юникода, память O(m), без копирования окон текста.
+    let mut masks = HashMap::new();
+    for (i, ch) in quote.chars().enumerate() {
+        masks.insert((ch, i / 64), masks.get(&(ch, i / 64)).copied().unwrap_or(0u64) | (1 << (i % 64)));
+    }
+    let blocks = m.div_ceil(64);
+    let mut state = vec![(!0u64, 0u64); blocks];
+    let last = 1u64 << ((m - 1) % 64);
+    let mut distance = m;
+    for ch in text.chars() {
+        // Нулевой перенос в первый блок разрешает любой префикс перед совпадением.
+        let (mut carry, mut pos, mut neg) = (false, 0, 0);
+        for (i, (vp, vn)) in state.iter_mut().enumerate() {
+            let eq = masks.get(&(ch, i)).copied().unwrap_or(0);
+            let x = eq | *vn;
+            let (sum, a) = (eq & *vp).overflowing_add(*vp);
+            let (sum, b) = sum.overflowing_add(carry as u64);
+            carry = a || b;
+            let d = (sum ^ *vp) | eq;
+            let hp = *vn | !(d | *vp);
+            let hn = *vp & d;
+            if i + 1 == blocks {
+                distance += usize::from(hp & last != 0);
+                distance -= usize::from(hn & last != 0);
+            }
+            let p = (hp << 1) | pos;
+            let n = (hn << 1) | neg;
+            pos = hp >> 63;
+            neg = hn >> 63;
+            *vp = n | !(x | p);
+            *vn = p & x;
+        }
+        if distance <= limit {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_whitespace_and_boundary() {
+        let s = normalize_quote("В начале\n\t ЁЖИК   сидит. Потом");
+        assert!(quote_matches(&s, &normalize_quote("ежик  СИДИТ.")));
+        assert!(quote_matches(&s, "ежок")); // ровно 0,75
+        assert!(!quote_matches(&s, "ажок"));
+        assert!(!quote_matches(&s, ""));
+        assert!(quote_matches("10 + 3 = 13", "+ 3 ="));
+        assert!(!quote_matches("10 + 3 = 13", "14"));
+        assert!(quote_matches("префикс алгебраический суффикс", "алгбрический"));
+        assert!(quote_matches("префикс алгебраический суффикс", "алгеебраический"));
+    }
+
+    #[test]
+    fn matches_reference_levenshtein_across_blocks() {
+        let mut seed = 42u32;
+        let mut sample = |len| (0..len).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from_u32(1072 + (seed >> 29)).unwrap()
+        }).collect::<String>();
+        for len in [4, 17, 63, 64, 65, 87, 128, 130, 195] {
+            for edits in [len / 4, len / 4 + 1, len / 2] {
+                let q = sample(len);
+                let mut t = q.chars().collect::<Vec<_>>();
+                for j in 0..edits {
+                    t[j * len / edits] = 'я';
+                }
+                let s = format!("{}{}{}", sample(9), t.iter().collect::<String>(), sample(8));
+                let mut row: Vec<usize> = (0..=len).collect();
+                let mut best = len;
+                for ch in s.chars() {
+                    let mut prev = 0;
+                    for (i, c) in q.chars().enumerate() {
+                        let old = row[i+1];
+                        row[i+1] = (prev + usize::from(c != ch)).min(1 + old.min(row[i]));
+                        prev = old;
+                    }
+                    best = best.min(row[len]);
+                }
+                assert_eq!(quote_matches(&s, &q), best <= len / 4);
+            }
+        }
+    }
+}

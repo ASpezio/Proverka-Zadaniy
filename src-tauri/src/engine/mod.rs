@@ -4,9 +4,17 @@
 
 
 pub mod api;
+mod agreement;
+mod validation;
 pub mod assign;
 pub mod core;
 pub mod detect;
+mod evidence;
+mod excel;
+mod subject_runtime;
+mod subject;
+#[cfg(windows)]
+mod subject_windows;
 pub mod docx;
 pub mod docview;
 pub mod extras;
@@ -36,6 +44,8 @@ pub mod moodle;
 pub mod moodle_ws;
 pub mod office;
 pub mod report;
+mod research;
+mod pedagogy;
 pub mod roster;
 pub mod schedule;
 pub mod jimport;

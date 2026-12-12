@@ -68,15 +68,9 @@ pub fn tool_defs() -> Vec<(String, String, Json)> {
                     .with("ai_detected", Json::obj().with("type", "boolean").with("description", "Работа выполнена с помощью нейросети"))
                     .with("ai_confidence", Json::obj().with("type", "number").with("description", "Уверенность 0–1"))
                     .with("ai_evidence", Json::obj().with("type", "array").with("items", Json::obj().with("type", "string")).with("description", "Конкретные признаки ИИ"))
-                    .with("errors", Json::obj().with("type", "array").with("items", Json::obj().with("type", "string")).with("description", "Содержательные ошибки; в каждой — короткая точная цитата из работы в «…», где ошибка допущена"))
+                    .with("errors", super::evidence::error_schema())
                     .with("summary", p_str("Обоснование оценки для ведомости, 1–3 предложения"))
-                    .with(
-                        "rubric",
-                        Json::obj().with("type", "array").with("description", "Баллы по критериям рубрики (если get_grading_criteria её выдал), в том же порядке").with(
-                            "items",
-                            schema(Json::obj().with("name", p_str("Критерий")).with("points", Json::obj().with("type", "number").with("description", "Сколько баллов из максимума")).with("comment", p_str("Почему столько")), &["name", "points"]),
-                        ),
-                    ),
+                    .with("rubric", super::evidence::rubric_schema()),
                 &["work_id", "grade", "completeness", "ai_detected", "summary"],
             ),
         ),
@@ -101,6 +95,7 @@ pub const AGENT_TOOLS: &[&str] = &["get_student_work", "get_assignment", "get_an
 pub struct McpServer {
     pub core: Arc<Core>,
     work_scope: Option<String>,
+    checks: Json,
 }
 
 fn rpc_result(id: &Json, result: Json) -> Json {
@@ -366,7 +361,12 @@ impl McpServer {
             "scan_work" => {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let w = ws.works.iter().find(|w| w.id == wid).ok_or("Работа не найдена")?;
-                Ok(core.scan(&ws, w).to_json())
+                let mut scan = core.scan(&ws, w).to_json();
+                drop(ws);
+                let result = if self.work_scope.is_some() { self.checks.clone() } else { super::subject::run(core, &wid, false) };
+                let prompt = super::subject::prompt(&result);
+                if !prompt.is_empty() { scan.set("subject_checks", prompt); }
+                Ok(scan)
             }
             "check_plagiarism" => {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -459,6 +459,7 @@ impl McpServer {
 
     fn submit(&self, wid: &str, args: &Json) -> Result<Json, String> {
         let core = &self.core;
+        let checks = if self.work_scope.is_some() { self.checks.clone() } else { super::subject::run(core, wid, true) };
         let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
         let w = ws.works.iter().find(|w| w.id == wid).cloned().ok_or("Работа не найдена")?;
         if args.get("grade").as_f64().is_none() {
@@ -468,16 +469,9 @@ impl McpServer {
         let pinfo = core.plag_info(&ws, wid);
         let plag = pinfo.list.clone();
         // нормализуем ответ модели
-        let mut llm = Json::obj();
-        for k in ["grade", "completeness", "variant", "tasks", "ai_detected", "ai_confidence", "ai_evidence", "errors", "summary", "rubric"] {
-            llm.set(k, args.get(k).clone());
-        }
-        llm.set("errors", as_text_items(args.get("errors")));
-        llm.set("ai_evidence", as_text_items(args.get("ai_evidence")));
-        llm.set("tasks", norm_tasks(args.get("tasks")));
         let half = core.settings().get("half_grades").bool_or(true);
-        llm.set("grade", super::core::norm_grade(args.get("grade").f64_or(2.0), half));
-        llm.set("completeness", args.get("completeness").i64_or(100).clamp(0, 100));
+        let mut llm = super::evidence::prepare(&w.visible, args, half);
+        if !checks.is_null() { llm.set("subject_check", checks); }
         // новая проверка — прежнее решение по ИИ больше не действует
         let mut wd = w.clone();
         wd.deadline = core.deadline_of(&ws, &w);
@@ -584,7 +578,7 @@ pub fn norm_tasks(j: &Json) -> Json {
 
 /// Оценка по ответу модели без сохранения (пробный прогон): те же правила, что при
 /// submit_grade — рубрика, срок, ИИ, списывание.
-pub fn preview_grade(core: &Core, wid: &str, args: &Json) -> Result<f64, String> {
+pub fn preview_grade(core: &Core, wid: &str, args: &Json, checks: &Json) -> Result<f64, String> {
     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
     let w = ws.works.iter().find(|w| w.id == wid).cloned().ok_or("Работа не найдена")?;
     if args.get("grade").as_f64().is_none() {
@@ -592,16 +586,9 @@ pub fn preview_grade(core: &Core, wid: &str, args: &Json) -> Result<f64, String>
     }
     let scan = core.scan(&ws, &w);
     let pinfo = core.plag_info(&ws, wid);
-    let mut llm = Json::obj();
-    for k in ["grade", "completeness", "variant", "tasks", "ai_detected", "ai_confidence", "ai_evidence", "errors", "summary", "rubric"] {
-        llm.set(k, args.get(k).clone());
-    }
-    llm.set("errors", as_text_items(args.get("errors")));
-    llm.set("ai_evidence", as_text_items(args.get("ai_evidence")));
-    llm.set("tasks", norm_tasks(args.get("tasks")));
     let half = core.settings().get("half_grades").bool_or(true);
-    llm.set("grade", super::core::norm_grade(args.get("grade").f64_or(2.0), half));
-    llm.set("completeness", args.get("completeness").i64_or(100).clamp(0, 100));
+    let mut llm = super::evidence::prepare(&w.visible, args, half);
+    llm.set("subject_check", checks.clone());
     let mut wd = w.clone();
     wd.deadline = core.deadline_of(&ws, &w);
     let rub = core.rubric_for(&ws, &w);
@@ -622,11 +609,19 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn new(core: Arc<Core>, tag: &str) -> McpClient {
-        McpClient { server: McpServer { core, work_scope: None }, seq: AtomicU64::new(1), tag: tag.to_string() }
+        McpClient { server: McpServer { core, work_scope: None, checks: Json::Null }, seq: AtomicU64::new(1), tag: tag.to_string() }
     }
 
     pub fn for_work(core: Arc<Core>, tag: &str, work: &str) -> McpClient {
+        let checks = super::subject::run(&core, work, true);
+        Self::with_checks(core, tag, work, checks)
+    }
+
+    pub fn checks(&self) -> &Json { &self.server.checks }
+
+    pub fn with_checks(core: Arc<Core>, tag: &str, work: &str, checks: Json) -> McpClient {
         let mut client = Self::new(core, tag);
+        client.server.checks = checks;
         client.server.work_scope = Some(work.to_owned());
         client
     }
@@ -698,7 +693,7 @@ impl McpClient {
 
 /// Запуск MCP-сервера на stdin/stdout (для LM Studio, Claude Desktop и др.).
 pub fn run_stdio(core: Arc<Core>) {
-    let server = McpServer { core, work_scope: None };
+    let server = McpServer { core, work_scope: None, checks: Json::Null };
     serve_stdio(&server, std::io::stdin().lock(), std::io::stdout().lock());
 }
 
@@ -752,7 +747,7 @@ mod work_scope_tests {
         let path = dir.join("session.json");
         // Запись тестового содержимого после загрузки отличает чтение от сохранения старого снимка.
         std::fs::write(&path, "session changed by another process").unwrap();
-        let server = McpServer { core, work_scope: None };
+        let server = McpServer { core, work_scope: None, checks: Json::Null };
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_works"}},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#;
         let mut output = Vec::new();
         serve_stdio(&server, batch.as_bytes(), &mut output);

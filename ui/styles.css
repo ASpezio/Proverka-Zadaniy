@@ -2075,3 +2075,54 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 img.dv-sh { object-fit: fill; }
 .dv-fl { position: absolute; left: 0; top: 0; z-index: 1; text-indent: 0; }
 .dv-fl.behind { z-index: 0; opacity: .85; }
+
+/* Длинная плашка помещается в ячейку даже при узкой ведомости. */
+.chip.quote-badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+.research-actions { flex-wrap: wrap; margin: 10px 0 14px; }
+
+/* Стенд валидации. Широкие сравнения прокручиваются внутри карточки. */
+.lab, .lab-fields > *, .lab-criterion > * { min-width: 0; }
+.lab > .field { max-width: 420px; }
+.lab .section-actions, .lab-fields { align-items: center; margin: 14px 0; }
+.lab-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px; align-items: end; }
+.lab-choice { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; padding: 9px; align-items: center; cursor: pointer; border-bottom: 1px solid var(--line); }
+.lab-scroll { overflow: auto; max-height: 270px; }
+.lab-table { overflow: auto; max-height: 460px; margin: 12px 0; }
+.lab-table table { width: 100%; }
+.lab-table td, .lab-table th, .lab-choice span, .lab-text { overflow-wrap: anywhere; white-space: normal; }
+.lab-table th { min-width: 92px; }
+.lab-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; }
+.lab-kpis > div { padding: 8px 10px; border-left: 3px solid var(--uv); }
+.lab-kpis b { display: block; font-size: 17px; }
+.lab details, #labRubrics details { padding: 10px 0; border-top: 1px solid var(--line); }
+.lab summary, #labRubrics summary { cursor: pointer; }
+.lab-text { white-space: pre-wrap; font-size: 13px; max-height: 280px; overflow: auto; }
+.lab-criterion { display: grid; grid-template-columns: 1fr 72px 1.4fr 1fr auto; gap: 6px; margin-top: 6px; }
+#labSystem, #labCriteria { resize: vertical; width: 100%; margin: 8px 0; }
+
+/* Рубрика и переход в документ. Сама разметка существует только в режиме чтения. */
+.rb-codes { margin-top: 5px; }
+.rub-table [data-rubric-jump] { cursor: pointer; }
+.rub-table [data-rubric-jump]:hover, .rub-table [data-rubric-jump]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rub-quote { margin-top: 4px; text-decoration: underline dotted; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.rub-pts meter { width: 40px; vertical-align: middle; }
+.dv-body mark.criterion-mark { color: #172219; background: #d6e5fa; border-radius: 2px; }
+.dv-body mark.criterion-mark.high { background: #9de8ad; }
+.dv-body mark.criterion-mark.mid { background: #ffe478; }
+.dv-body mark.criterion-mark.low { background: #ffaaa1; }
+.fg-scroll { overflow: auto; max-height: 52vh; }
+.fg-scroll td { white-space: nowrap; }
+.fg-scroll tfoot th, .fg-scroll tfoot td { border-top: 2px solid var(--line); font-weight: bold; }
+#esGaps .gn-set { grid-template-columns: auto 1fr auto; margin-bottom: 4px; }
+#esGaps .gn-set span { white-space: normal; overflow-wrap: anywhere; }
+.gen-prev summary { cursor: pointer; font-weight: bold; }
+
+/* Контрольные наборы и отчёты предметных модулей */
+#subFields .field { margin: 8px 0; }
+#subFields textarea { min-height: 64px; font-family: Consolas, monospace; }
+#subTol { max-width: 13em; }
+#subIssue, .sub-path, #subProgress, .sub-result { overflow-wrap: anywhere; }
+#subIssue { color: var(--bad); }
+#subInstall { white-space: normal; height: auto; }
+.sub-result { margin: 8px 0; }
+.sub-result summary { cursor: pointer; font-weight: 600; }

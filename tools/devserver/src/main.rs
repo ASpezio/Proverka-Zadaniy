@@ -283,6 +283,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subject_checks_apply_on_submit_recalculation_and_recheck() {
+        use engine::{api, http::StdHttp, mcp::McpClient, zip::ZipWriter};
+        let root = std::env::temp_dir().join(format!("pv-subject-{}", std::process::id()));
+        let core = Core::new(root.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let assignment = root.join("ПР1.txt");
+        std::fs::write(&assignment, "Вариант 1\nЗадание 1. Рассчитайте сумму чисел.").unwrap();
+        core.add_tasks(&[assignment.to_string_lossy().into_owned()], None, "");
+        let mut book = ZipWriter::new();
+        book.add_str("xl/workbook.xml", r#"<workbook><sheets><sheet name="Расчёт" r:id="r1"/></sheets></workbook>"#);
+        book.add_str("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>"#);
+        book.add_str("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row r="1">
+            <c r="A1"><v>1</v></c><c r="B1"><v>2</v></c>
+            <c r="C1"><f>A1+B1</f><v>999</v></c></row></sheetData></worksheet>"#);
+        let path = root.join("Лесовиков Вариант 1.xlsx");
+        let bytes = book.finish();
+        std::fs::write(&path, &bytes).unwrap();
+        core.add_works(&[path.to_string_lossy().into_owned()], None, "Т-1");
+        let (set, id) = {
+            let ws = core.ws.lock().unwrap();
+            (ws.sets[0].id.clone(), ws.works[0].id.clone())
+        };
+        let save = |line: &str| {
+            let p = Json::obj().with("set", set.clone()).with("variant", "1")
+                .with("config", Json::obj().with("excel", line));
+            api::dispatch(&core, "subject_save", &p.to_string()).unwrap();
+        };
+        let submit = |client: &McpClient| {
+            // Самоотчёт модели не может подменить результат локального теста.
+            let fake = Json::obj().with("code", Json::obj().with("passed", 0).with("failed", 1));
+            let args = Json::obj().with("work_id", id.clone()).with("grade", 5).with("subject_check", fake);
+            client.call("submit_grade", args).unwrap().get("final_grade").as_f64().unwrap()
+        };
+        save("A1=4; B1=5 -> C1=9");
+        let client = McpClient::for_work(core.clone(), "тест", &id);
+        assert!(client.call("scan_work", Json::obj()).unwrap().get("subject_checks").str_or("").contains("получено 9"));
+        assert_eq!(submit(&client), 5.0);
+        let fingerprint = || {
+            let ws = core.ws.lock().unwrap();
+            core.fingerprint(&ws, &ws.works[0])
+        };
+        let old = fingerprint();
+        save("A1=4; B1=5 -> C1=999");
+        assert_ne!(old, fingerprint());
+        assert_eq!(submit(&McpClient::for_work(core.clone(), "тест", &id)), 4.0);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+
+        // Заглушка раннера вместо запуска интерпретатора при тестировании ядра.
+        let checks = engine::json::parse(r#"{"code":{"passed":1,"failed":3,"signals":[]}}"#).unwrap();
+        let client = McpClient::with_checks(core.clone(), "тест", &id, checks);
+        assert_eq!(submit(&client), 3.5);
+        core.refinalize(&id).unwrap();
+        assert_eq!(core.ws.lock().unwrap().outcomes[&id].grade, Some(3.5));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn request_checks_origin_session_and_resource_limits() {
         let authority = "127.0.0.1:8765";
         let input = b"POST /api/state HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nX-Proverka-Session: test\r\nContent-Length: 2\r\n\r\n{}";

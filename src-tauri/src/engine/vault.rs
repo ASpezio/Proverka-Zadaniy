@@ -43,6 +43,10 @@ struct State {
 
 // Запись файлов не должна пересекаться с фиксацией нового ключа.
 static FILE_WRITES: Mutex<()> = Mutex::new(());
+// В отладочном профиле смена пароля может удерживать FILE_WRITES дольше
+// тайм-аута очереди. Разводим эти два теста, не меняя тайм-аут и шифрование.
+#[cfg(test)]
+pub(super) static TEST_VAULT_ROTATION: Mutex<()> = Mutex::new(());
 const ROTATION: &str = "vault-rotation.json";
 
 static ST: Mutex<State> = Mutex::new(State { slots: Vec::new(), cur: None });
@@ -1022,7 +1026,7 @@ fn clean_temp_in(dir: &Path) {
 }
 
 /// Папки и файлы с персональными данными (относительно папки данных).
-pub const PD_FILES: &[&str] = &["session.json", "journal.json", "lessons.json", "remarks.json"];
+pub const PD_FILES: &[&str] = &["session.json", "journal.json", "lessons.json", "remarks.json", "validation.json"];
 pub const PD_DIRS: &[&str] = &["results", "pages", "moodle", "imported", "undo", "backups", "archive"];
 
 /// Зашифровать старые незашифрованные файлы с персональными данными.
@@ -1230,6 +1234,7 @@ mod tests {
 
     #[test]
     fn roundtrip_lock_unlock_pack() {
+        let _rotation = TEST_VAULT_ROTATION.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pv-vault-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         init(&dir);
