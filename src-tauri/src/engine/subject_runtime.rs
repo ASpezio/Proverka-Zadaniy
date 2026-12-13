@@ -221,7 +221,13 @@ mod windows {
                 if !log.trim().is_empty() {
                     eprintln!(
                         "Диагностика запуска Python: {:?}",
-                        log.chars().take(1500).collect::<String>()
+                        log.chars()
+                            .rev()
+                            .take(2000)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<String>()
                     );
                 }
             }
@@ -396,7 +402,10 @@ mod tests {
 
     #[cfg(windows)]
     fn test_workers(exe: &std::path::Path) {
-        let job = Json::obj().with("mode", "pytest").with("count", 1);
+        let job = Json::obj()
+            .with("mode", "pytest")
+            .with("count", 1)
+            .with("diagnostics", true);
         let result = windows::launch(
             exe,
             &job,

@@ -193,9 +193,13 @@ def check_code(mode, count, reader, writer):
             elif report.failed:
                 self.broken = True
 
+    # Не ищем pytest.ini, setup.py и conftest.py выше папки проверки.
+    config = BASE / "pytest.ini"
+    config.write_text("[pytest]\n", encoding="utf-8")
     stats = Results()
-    rc = pytest.main(["-q", "-s", "--tb=no", "-p", "no:cacheprovider", "-p", "no:faulthandler", "--rootdir", str(BASE),
-                      *tests], plugins=[stats])
+    rc = pytest.main(["-q", "-s", "--tb=short", "-p", "no:cacheprovider", "-p", "no:faulthandler",
+                      "-c", str(config), "--rootdir", str(BASE), "--confcutdir", str(BASE),
+                      "--noconftest", "--import-mode=importlib", *tests], plugins=[stats])
     if broken:
         return {"error": "protocol"}
     if rc not in (0, 1) or stats.broken or not stats.passed + stats.failed:
@@ -212,6 +216,9 @@ def main(reader, writer):
         return {"ready": True}
     if mode == "math":
         return formulas(job["pairs"])
+    if job.get("diagnostics"):
+        # Только для встроенного теста Windows на вымышленных данных.
+        sys.stdout = sys.stderr = streams[2]
     return check_code(mode, job["count"], reader, writer)
 
 
