@@ -35,6 +35,8 @@ pub struct Page {
     pub src: String,
     /// что отправлять модели (исходник или уменьшенная копия)
     pub file: String,
+    /// Исходное изображение до уменьшения для модели. У рисунка из Word src — сам документ.
+    pub original: Option<String>,
     /// ключ кэша распознанного текста
     pub hash: u64,
     /// готово к отправке (маленькое или уже уменьшено)
@@ -1527,7 +1529,7 @@ impl Core {
             // картинки внутри Word, PowerPoint, Excel: фото тетради, скриншоты, схемы —
             // их распознаёт модель с поддержкой изображений (решение — при проверке)
             if !ex.needs_images && !w.needs_pdf && bytes.starts_with(b"PK") {
-                w.pages = self.media_pages(&w, &bytes);
+                w.pages = self.media_pages(&w.path, &bytes);
             }
             if w.needs_pdf {
                 // скан PDF, страницы которого уже были подготовлены раньше
@@ -1582,15 +1584,15 @@ impl Core {
         let hash = fnv(bytes);
         let cache = self.pages_dir().join(format!("{:016x}.jpg", hash));
         if cache.is_file() {
-            return Page { src: path.to_string(), file: cache.to_string_lossy().to_string(), hash, ready: true };
+            return Page { src: path.to_string(), file: cache.to_string_lossy().to_string(), original: Some(path.to_string()), hash, ready: true };
         }
         let ext = ext_of(path);
         let ready = bytes.len() as u64 <= PAGE_MAX_BYTES && ["jpg", "jpeg", "png", "webp"].contains(&ext.as_str());
-        Page { src: path.to_string(), file: path.to_string(), hash, ready }
+        Page { src: path.to_string(), file: path.to_string(), original: None, hash, ready }
     }
 
     /// Картинки, вставленные в документ (word/media, ppt/media, Pictures в .odt).
-    fn media_pages(&self, w: &Work, bytes: &[u8]) -> Vec<Page> {
+    fn media_pages(&self, source: &str, bytes: &[u8]) -> Vec<Page> {
         let Ok(zip) = super::zip::ZipArchive::open(bytes) else { return Vec::new() };
         let mut names: Vec<String> = zip
             .names()
@@ -1612,10 +1614,46 @@ impl Core {
                 continue;
             }
             let mut pg = self.page_for(&f.to_string_lossy(), &img);
-            pg.src = w.path.clone();
+            pg.src = source.to_string();
             out.push(pg);
         }
         out
+    }
+
+    /// Путь не принимаем из WebView. Снимок страницы берём под блокировкой,
+    /// чтение, расшифровку и кодирование выполняем уже без неё.
+    pub fn work_image(&self, id: &str, index: usize, preview: bool) -> Result<Json, String> {
+        if super::vault::is_locked_in(&self.data_dir) {
+            return Err("Сначала откройте хранилище".into());
+        }
+        let page = {
+            let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+            ws.works.iter().find(|w| w.id == id).and_then(|w| w.pages.get(index)).cloned()
+        }.ok_or("Изображение не найдено в работе")?;
+        let read = |path: &str| -> Result<Json, String> {
+            let bytes = super::vault::read_document(path).map_err(|e| format!("Не удалось прочитать изображение: {e}"))?;
+            let src = super::docview::raster_url(&bytes)?;
+            let mut out = Json::obj().with("src", src);
+            if !preview {
+                out.set("path", path);
+                let text = super::vault::read_to_string(self.transcript_cache(page.hash)).unwrap_or_default();
+                out.set("transcript", text);
+            }
+            Ok(out)
+        };
+        let original = page.original.as_deref().unwrap_or(&page.file);
+        let (first, second) = if preview { (page.file.as_str(), original) } else { (original, page.file.as_str()) };
+        let result = read(first).or_else(|e| if first == second { Err(e) } else { read(second) });
+        // Если кэш был очищен при открытой работе, восстановим рисунок по хэшу,
+        // не подставляя другой рисунок при изменении порядка или самого документа.
+        if result.is_err() && !Path::new(original).is_file() && !docx::is_image(&page.src) && ext_of(&page.src) != "pdf" {
+            if let Ok(bytes) = super::vault::read_document(&page.src) {
+                if self.media_pages(&page.src, &bytes).iter().any(|p| p.hash == page.hash) {
+                    return read(original);
+                }
+            }
+        }
+        result
     }
 
     fn cached_pdf_pages(&self, w: &Work) -> Vec<Page> {
@@ -1624,7 +1662,7 @@ impl Core {
         for n in 1..=200 {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, n));
             let Ok(b) = super::vault::read(&f) else { break };
-            out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(&b), ready: true });
+            out.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), original: None, hash: fnv(&b), ready: true });
         }
         out
     }
@@ -1638,7 +1676,7 @@ impl Core {
         for (i, b) in images.iter().enumerate() {
             let f = dir.join(format!("{:016x}-pdfimg-{}.jpg", w.hash, i + 1));
             if super::vault::write(&f, b).is_ok() {
-                w.pages.push(Page { src: src.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
+                w.pages.push(Page { src: src.clone(), file: f.to_string_lossy().to_string(), original: None, hash: fnv(b), ready: true });
             }
         }
         w.images = total.max(images.len());
@@ -1657,7 +1695,7 @@ impl Core {
         for (i, b) in images.iter().enumerate() {
             let f = dir.join(format!("{:016x}-{}.jpg", w.hash, i + 1));
             if super::vault::write(&f, b).is_ok() {
-                pages.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
+                pages.push(Page { src: w.path.clone(), file: f.to_string_lossy().to_string(), original: None, hash: fnv(b), ready: true });
             }
         }
         let _ = std::fs::remove_file(dir.join(format!("{:016x}-{}.jpg", w.hash, images.len() + 1)));
@@ -1680,6 +1718,9 @@ impl Core {
             if let Some(b) = jpeg {
                 let f = dir.join(format!("{:016x}.jpg", pg.hash));
                 if super::vault::write(&f, b).is_ok() {
+                    if pg.original.is_none() {
+                        pg.original = Some(pg.file.clone());
+                    }
                     pg.file = f.to_string_lossy().to_string();
                 }
             }
@@ -1768,7 +1809,7 @@ impl Core {
             for (i, b) in images.iter().enumerate() {
                 let f = dir.join(format!("{:016x}-{}.jpg", key, i + 1));
                 if super::vault::write(&f, b).is_ok() {
-                    w.pages.push(Page { src: p.clone(), file: f.to_string_lossy().to_string(), hash: fnv(b), ready: true });
+                    w.pages.push(Page { src: p.clone(), file: f.to_string_lossy().to_string(), original: None, hash: fnv(b), ready: true });
                 }
             }
             w.notes.push(format!("PDF «{}» без текста (скан): страниц — {}; текст распознаёт модель", name, images.len()));

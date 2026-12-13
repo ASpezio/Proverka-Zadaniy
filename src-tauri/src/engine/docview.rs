@@ -171,6 +171,24 @@ fn whiteish(hex: &str) -> bool {
     p(0) >= 0xF0 && p(2) >= 0xF0 && p(4) >= 0xF0
 }
 
+// Расширение в архиве Office иногда не совпадает с форматом рисунка.
+// Не передаём WebView путь, содержимое SVG или произвольный тип данных.
+fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [b'B', b'M', ..] => Some("image/bmp"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub(super) fn raster_url(bytes: &[u8]) -> Result<String, String> {
+    let mime = raster_mime(bytes).ok_or("Не удалось определить формат изображения")?;
+    Ok(format!("data:{mime};base64,{}", super::api::b64(bytes)))
+}
+
 fn img_mime(path: &str) -> Option<&'static str> {
     let l = path.to_lowercase();
     if l.ends_with(".png") {
@@ -205,7 +223,7 @@ impl<'a> Media<'a> {
         let u = match (img_mime(path), self.zip.read(path)) {
             (Some(m), Some(b)) if b.len() <= self.budget => {
                 self.budget -= b.len();
-                format!("data:{};base64,{}", m, super::api::b64(&b))
+                format!("data:{};base64,{}", raster_mime(&b).unwrap_or(m), super::api::b64(&b))
             }
             _ => String::new(),
         };
@@ -2912,7 +2930,7 @@ pub fn model(path: &str, bytes: &[u8]) -> Result<Json, String> {
             let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
             Ok(Json::obj().with("kind", kind_of(path)).with("text", text).with("enc", enc).with("eol", if eol == "\r\n" { "crlf" } else { "lf" }).with("ext", ext))
         }
-        "image" => Ok(Json::obj().with("kind", "image").with("src", format!("data:{};base64,{}", super::docx::image_mime(path), super::api::b64(bytes)))),
+        "image" => Ok(Json::obj().with("kind", "image").with("src", raster_url(bytes)?)),
         _ => {
             let ex = super::docx::extract(path, bytes);
             Ok(Json::obj().with("kind", "text").with("text", ex.visible()).with("hidden", ex.hidden()))

@@ -11,6 +11,59 @@ const base = process.argv[2] || "http://127.0.0.1:8790";
 const shots = process.argv[3] || "";
 
 let token;
+async function checkPictures(page) {
+  const pattern = "**/api/work_image";
+  const picture = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 900;
+    canvas.height = 1200;
+    canvas.getContext("2d").fillRect(50, 50, 800, 100);
+    return canvas.toDataURL();
+  });
+  await page.route(pattern, route => {
+    const { page: i } = route.request().postDataJSON();
+    return route.fulfill({ json: {
+      src: i === 2 ? "data:image/png;base64,AAAA" : picture,
+      transcript: `Страница ${i + 1}`, path: `Рисунок ${i + 1}.png`
+    } });
+  });
+  try {
+    await page.evaluate(() => {
+      const pages = [0,1,2].map(i => ({ i, name: "Тетрадь.docx" }));
+      openDrawer(`<div class="thumbs">${pages.map(p => `<button class="thumb" data-thumb="${p.i}"></button>`).join("")}</div>`);
+      const old = settings().perf;
+      settings().perf = { ...old, thumbs: false };
+      try {
+        workThumbnails({ id: "gallery", name: pages[0].name, text: "Полный текст работы", page_list: pages });
+      } finally { settings().perf = old; }
+    });
+    await page.locator(".thumb-error").waitFor();
+    if (await page.locator(".thumb img").count() !== 2) throw new Error("Пустые миниатюры в экономном режиме");
+    await page.click('[data-thumb="1"]');
+    await page.locator(".iv-frame img").waitFor();
+    await page.keyboard.press("Space");
+    if (await page.innerText(".iv-copy") !== "Страница 2") throw new Error("Нет расшифровки второй страницы");
+    await page.keyboard.press("ArrowLeft");
+    await page.locator(".iv-copy").getByText("Страница 1").waitFor();
+    await page.click("#ivActual");
+    await page.click("#ivTurn");
+    if (await page.innerText("#ivScale") !== "100%" ||
+        !await page.$eval(".iv-frame img", img => img.style.transform.includes("rotate(90deg)"))) throw new Error("Поворот или масштаб");
+    await page.click("#ivFit");
+    await page.keyboard.press("Space");
+    if (await page.isVisible(".iv-photo") || await page.innerText(".iv-copy") !== "Полный текст работы") throw new Error("Не открыт текст работы");
+    await page.click('[data-iv-mode="photo"]');
+    await page.keyboard.press("ArrowRight");
+    await page.locator(".iv-frame img").waitFor();
+    if (await page.innerText("#ivCount") !== "2 / 3") throw new Error("Переход между страницами");
+    await page.keyboard.press("Escape");
+    if (await page.isVisible(".iv-veil") || !await page.isVisible("#drawer.on")) throw new Error("Esc должен закрыть только фото");
+  } finally {
+    await page.evaluate(() => closeDrawer());
+    await page.unroute(pattern);
+  }
+}
+
 async function api(method, payload = {}) {
   if (!token) {
     const response = await fetch(base + "/dev-session", { headers: { "X-Proverka-Client": "devserver" } });
@@ -200,6 +253,7 @@ async function checkSubjectLaunch(browser) {
     await page.evaluate(() => window.viewerTest.restore());
     await page.unroute(docRoute);
   }
+  await checkPictures(page);
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 
   for (const v of ["tasks", "works", "model", "check", "report", "mcplog", "journal"]) {
@@ -237,9 +291,13 @@ async function checkSubjectLaunch(browser) {
     await b.click();
     await page.waitForTimeout(600);
     await shot(name);
-    await page.keyboard.press("Escape");
-    await page.locator("#mjClose").click({ timeout: 1000 }).catch(() => {});
-    await page.waitForTimeout(400);
+    if (name === "moodle") {
+      await page.click("#mjClose");
+      await page.locator("#mjClose").waitFor({ state: "detached" });
+    } else {
+      await page.keyboard.press("Escape");
+      await page.locator(".modal-veil.on").waitFor({ state: "hidden" });
+    }
   }
   // настройки (Moodle напрямую, резервные копии, переносной режим)
   await page.click("#setBtn");

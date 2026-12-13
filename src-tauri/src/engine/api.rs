@@ -553,6 +553,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(core.state_json())
         }
 
+        "work_image" => {
+            let index = p.get("page").as_f64().filter(|n| *n >= 0. && n.fract() == 0.)
+                .ok_or("Неверный номер изображения")?;
+            core.work_image(&p.get("id").str_or(""), index as usize, p.get("preview").bool_or(false))
+        }
+
         "read_file_b64" => {
             let id = p.get("id").str_or("");
             let page = p.get("page").as_f64().map(|x| x as i64);

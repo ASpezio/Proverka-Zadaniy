@@ -282,6 +282,96 @@ fn percent_decode(s: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn fixture_bmp(color: u8) -> Vec<u8> {
+        // Настоящий BMP 64×64, по три байта на пиксель без выравнивающего хвоста.
+        let mut bytes = vec![0; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        for (offset, value) in [(2, 54 + 64 * 64 * 3u32), (10, 54), (14, 40), (18, 64), (22, 64)] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[26] = 1;
+        bytes[28] = 24;
+        bytes.resize(54 + 64 * 64 * 3, color);
+        bytes
+    }
+
+    #[test]
+    fn embedded_image_preview_respects_vault_format_and_original() {
+        use engine::{api, http::StdHttp, json, vault, zip::ZipWriter};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("pv-preview-{}", std::process::id()));
+        let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        vault::enable_in(&dir).unwrap();
+        let original = fixture_bmp(42);
+        let mut archive = ZipWriter::new();
+        archive.add_str("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Задание</w:t></w:r></w:p></w:body></w:document>");
+        archive.add("word/media/image10.bmp", &fixture_bmp(193));
+        // Расширение в документе ошибочное, формат определяется по байтам.
+        archive.add("word/media/image2.png", &original);
+        let path = dir.join("Лесовиков — рисунки.docx");
+        fs::write(&path, archive.finish()).unwrap();
+        core.add_works(&[path.to_string_lossy().into_owned()], None, "");
+        let (id, page) = {
+            let ws = core.ws.lock().unwrap();
+            let work = &ws.works[0];
+            assert_eq!(work.pages.len(), 2);
+            (work.id.clone(), work.pages[0].clone())
+        };
+        let request = |index: i32, preview: bool| {
+            let args = Json::obj().with("id", &id).with("page", index).with("preview", preview);
+            api::dispatch(&core, "work_image", &args.to_string()).and_then(|s| json::parse(&s))
+        };
+        let decode = |r: &Json| api::b64_decode(r.get("src").as_str().unwrap().strip_prefix("data:image/bmp;base64,").unwrap());
+        assert!(vault::is_sealed(&fs::read(&page.file).unwrap()));
+        assert_eq!(decode(&request(0, true).unwrap()), original);
+        assert_eq!(decode(&request(1, true).unwrap()), fixture_bmp(193));
+        assert!(request(-1, true).is_err() && request(2, false).is_err());
+        fs::remove_file(&page.file).unwrap();
+        assert_eq!(decode(&request(0, true).unwrap()), original);
+        vault::write(&core.transcript_cache(page.hash), "Рисунок первый").unwrap();
+        let small = fixture_bmp(87);
+        core.set_page_image(&mut core.ws.lock().unwrap().works[0], 0, Some(&small));
+        let preview = request(0, true).unwrap();
+        assert_eq!(decode(&preview), small);
+        assert!(preview.get("transcript").is_null());
+        let full = request(0, false).unwrap();
+        assert_eq!(decode(&full), original);
+        assert_eq!(full.get("transcript").as_str(), Some("Рисунок первый"));
+        assert_eq!(full.get("path").as_str(), Some(page.file.as_str()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn photos_and_pdf_scans_use_the_same_data_urls() {
+        use engine::{api, docview, http::StdHttp};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("pv-scans-{}", std::process::id()));
+        let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let path = dir.join("Страница 1.jpg");
+        let photo = api::b64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        fs::write(&path, &photo).unwrap();
+        core.add_works(&[path.to_string_lossy().into_owned()], None, "");
+        let id = core.ws.lock().unwrap().works[0].id.clone();
+        let expected = format!("data:image/png;base64,{}", api::b64(&photo));
+        assert_eq!(core.work_image(&id, 0, true).unwrap().get("src").str_or(""), expected);
+        assert_eq!(docview::model("Страница.jpg", &photo).unwrap().get("src").str_or(""), expected);
+        assert!(docview::model("повреждено.jpg", b"no image").is_err());
+        assert!(core.work_image("missing", 0, false).is_err());
+        let pdf = dir.join("Скан.pdf");
+        fs::write(&pdf, b"%PDF-1.4").unwrap();
+        core.add_works(&[pdf.to_string_lossy().into_owned()], None, "");
+        let scan_id = {
+            let mut ws = core.ws.lock().unwrap();
+            let scan = ws.works.iter_mut().find(|w| w.path == pdf.to_string_lossy()).unwrap();
+            core.set_pdf_pages(scan, &[photo]);
+            scan.id.clone()
+        };
+        let page = core.work_image(&scan_id, 0, false).unwrap();
+        assert_eq!(page.get("src").str_or(""), expected);
+        assert_ne!(page.get("path").str_or(""), pdf.to_string_lossy());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn winpython_paths_after_unpacking() {
         use engine::subject_runtime::find_python;
