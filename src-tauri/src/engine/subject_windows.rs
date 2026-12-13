@@ -270,7 +270,16 @@ fn run_isolated(exe: &Path, dir: &Path, solution: Option<&Path>) -> Result<(), S
     drop(worker);
     let mut code = 0;
     if unsafe { GetExitCodeProcess(teacher.process.0, &mut code) } == 0 || code != 0 {
-        return Err(format!("Среда завершилась без результата ({code})"));
+        // Только для запуска без студенческого кода. Не выводим содержимое тестов.
+        let mut message = format!("Среда завершилась без результата ({code})");
+        if solution.is_none() {
+            if let Ok(log) = std::fs::read_to_string(dir.join("startup.log")) {
+                if let Some(line) = log.lines().rev().find(|line| !line.trim().is_empty()) {
+                    message.push_str(&format!(": {}", line.chars().take(500).collect::<String>()));
+                }
+            }
+        }
+        return Err(message);
     }
     Ok(())
 }
@@ -317,7 +326,7 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
     let working_dir = wide(dir);
     // Указатели принадлежат локальным переменным и живут до возврата CreateProcessW.
     unsafe {
-        let n = if streams.is_some() { 2 } else { 1 };
+        let n = 2;
         let mut size = 0;
         InitializeProcThreadAttributeList(null_mut(), n, 0, &mut size);
         if size == 0 {
@@ -370,31 +379,36 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
         si.attrs = attrs.0;
         // Наследуются только два конца канала этого процесса. Файлы тестов,
         // результата и противоположные концы каналов ребёнок не получает.
-        let mut handles;
-        if let Some((reader, writer)) = &streams {
-            handles = [reader.as_raw_handle(), writer.as_raw_handle()];
-            for handle in handles {
-                if SetHandleInformation(handle, 1, 1) == 0 {
-                    return Err(fail("наследование канала"));
-                }
+        let (input, log);
+        let mut handles = if let Some((reader, writer)) = &streams {
+            [reader.as_raw_handle(), writer.as_raw_handle()]
+        } else {
+            // В приложении нет консоли. Открываем потоки до входа в AppContainer.
+            input = std::fs::File::open("NUL").map_err(|e| e.to_string())?;
+            log = std::fs::File::create(dir.join("startup.log")).map_err(|e| e.to_string())?;
+            [input.as_raw_handle(), log.as_raw_handle()]
+        };
+        for handle in handles {
+            if SetHandleInformation(handle, 1, 1) == 0 {
+                return Err(fail("наследование канала"));
             }
-            if UpdateProcThreadAttribute(
-                attrs.0,
-                0,
-                0x20002,
-                handles.as_mut_ptr().cast(),
-                std::mem::size_of_val(&handles),
-                null_mut(),
-                null_mut(),
-            ) == 0
-            {
-                return Err(fail("список каналов"));
-            }
-            si.flags = 0x100; // STARTF_USESTDHANDLES
-            si.input = handles[0];
-            si.output = handles[1];
-            si.error = handles[1];
         }
+        if UpdateProcThreadAttribute(
+            attrs.0,
+            0,
+            0x20002,
+            handles.as_mut_ptr().cast(),
+            std::mem::size_of_val(&handles),
+            null_mut(),
+            null_mut(),
+        ) == 0
+        {
+            return Err(fail("список каналов"));
+        }
+        si.flags = 0x100; // STARTF_USESTDHANDLES
+        si.input = handles[0];
+        si.output = handles[1];
+        si.error = handles[1];
         let mut pi: ProcessInfo = zeroed();
         let flags = 0x08000000 | 0x80000 | 0x400 | 4;
         if CreateProcessW(
@@ -402,7 +416,7 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
             cmd.as_mut_ptr(),
             null_mut(),
             null_mut(),
-            i32::from(streams.is_some()),
+            1,
             flags,
             env.as_mut_ptr().cast(),
             working_dir.as_ptr(),

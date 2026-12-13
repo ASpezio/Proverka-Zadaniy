@@ -375,14 +375,11 @@ mod tests {
             assert!(python.parent().unwrap().join(f).is_file());
         }
         #[cfg(windows)]
-        assert!(
-            windows::launch(&python, &Json::obj().with("mode", "probe"), &[])
-                .unwrap()
-                .get("ready")
-                .bool_or(false)
-        );
-        #[cfg(windows)]
-        test_workers(&python);
+        {
+            let probe = windows::launch(&python, &Json::obj().with("mode", "probe"), &[]).unwrap();
+            assert!(probe.get("ready").bool_or(false), "{probe:?}");
+            test_workers(&python);
+        }
         std::fs::remove_dir_all(dest).unwrap();
     }
 

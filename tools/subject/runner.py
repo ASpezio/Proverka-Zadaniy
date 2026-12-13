@@ -1,4 +1,5 @@
 """Локальный протокол проверки. Запускается только в изолированном процессе."""
+import io
 import json
 import os
 from pathlib import Path
@@ -193,7 +194,7 @@ def check_code(mode, count, reader, writer):
                 self.broken = True
 
     stats = Results()
-    rc = pytest.main(["-q", "-s", "--tb=no", "-p", "no:cacheprovider", "--rootdir", str(BASE),
+    rc = pytest.main(["-q", "-s", "--tb=no", "-p", "no:cacheprovider", "-p", "no:faulthandler", "--rootdir", str(BASE),
                       *tests], plugins=[stats])
     if broken:
         return {"error": "protocol"}
@@ -214,12 +215,20 @@ def main(reader, writer):
     return check_code(mode, job["count"], reader, writer)
 
 
+class Sink(io.RawIOBase):
+    def write(self, text):
+        return len(text)
+
+    def writable(self):
+        return True
+
+
 if __name__ == "__main__":
     # Сохраняем двоичные каналы до перенаправления обычного print и input.
-    streams = sys.stdin, sys.stdout
-    reader, writer = (getattr(s, "buffer", None) for s in streams)
-    sys.stdin = sys.__stdin__ = open(os.devnull, "r")
-    sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = open(os.devnull, "w")
+    streams = sys.stdin, sys.stdout, sys.stderr
+    reader, writer = (getattr(s, "buffer", None) for s in streams[:2])
+    sys.stdin = sys.__stdin__ = io.StringIO()
+    sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = io.TextIOWrapper(Sink(), encoding="utf-8")
     if sys.argv[1:] == ["--worker"]:
         # Пути профиля нужны Windows только до запуска интерпретатора.
         for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
@@ -228,6 +237,10 @@ if __name__ == "__main__":
     else:
         try:
             result = main(reader, writer)
-        except BaseException:
-            result = {"error": "runner"}
-        (BASE / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        except BaseException as exc:
+            result = {"error": "runner", "reason": type(exc).__name__}
+        try:
+            (BASE / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        except OSError as exc:
+            print(exc, file=streams[2])
+            sys.exit(1)
