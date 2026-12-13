@@ -180,8 +180,11 @@ mod windows {
         // Одна проверка одновременно. У проверяемой работы нет доступа к следующей.
         let _guard = CHECK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = Temp::create(&std::env::temp_dir())?;
-        let root = &temp.0;
-        sandbox::grant(root, true)?;
+        sandbox::grant(&temp.0, true)?;
+        // pytest при сборе вызывает gethookproxy для родителя корня тестов.
+        // Родитель тоже должен находиться в контейнере, общий TEMP закрыт.
+        let root = &temp.0.join("checks");
+        fs::create_dir(root).map_err(|e| e.to_string())?;
         let write =
             |name: &str, data: &[u8]| fs::write(root.join(name), data).map_err(|e| e.to_string());
         write(
