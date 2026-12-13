@@ -282,17 +282,29 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
     }
     let sid = sid(worker)?;
     let root = std::env::var_os("SystemRoot").ok_or("Не найдена папка Windows")?;
+    // При создании AppContainer Windows вычисляет каталоги профиля из блока
+    // окружения дочернего процесса. Без них CreateProcessW возвращает ERROR_ENVVAR_NOT_FOUND.
+    // Ключи, прокси и пользовательский PATH в блок не копируем.
     let mut env = Vec::new();
-    // Новый блок окружения из разрешённого списка. Ключи, прокси и PATH не наследуются.
-    for (name, value) in [
-        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", OsStr::new("1")),
-        ("SystemRoot", &root),
-        ("TEMP", dir.as_os_str()),
-        ("TMP", dir.as_os_str()),
-    ] {
+    let mut add = |name: &str, value: &OsStr| {
         env.extend(format!("{name}=").encode_utf16());
         env.extend(wide(value));
+    };
+    for name in ["APPDATA", "LOCALAPPDATA"] {
+        add(
+            name,
+            &std::env::var_os(name).ok_or_else(|| format!("Не задан путь {name}"))?,
+        );
     }
+    add("PYTEST_DISABLE_PLUGIN_AUTOLOAD", OsStr::new("1"));
+    add("SystemRoot", &root);
+    add("TEMP", dir.as_os_str());
+    add("TMP", dir.as_os_str());
+    add(
+        "USERPROFILE",
+        &std::env::var_os("USERPROFILE").ok_or("Не задан путь USERPROFILE")?,
+    );
+    add("windir", &root);
     env.push(0);
     let mut command = std::ffi::OsString::from("\"");
     command.push(exe);

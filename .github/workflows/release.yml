@@ -84,9 +84,41 @@ jobs:
         working-directory: src-tauri
         run: cargo check --release
 
+  # Нативная проверка не получает секретов подписи и прав публикации.
+  subject-runtime:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Тестируем реальные пакеты вне каталога сборки. Хеши сверяет Rust до распаковки.
+      - name: WinPython, AppContainer и изоляция тестов
+        shell: pwsh
+        working-directory: tools/devserver
+        run: |
+          $env:PV_SUBJECT_ARCHIVES = Join-Path $env:RUNNER_TEMP "subject-archives"
+          New-Item -ItemType Directory -Force $env:PV_SUBJECT_ARCHIVES | Out-Null
+          foreach ($line in Get-Content ../subject/packages.txt) {
+            $url = $line.Split(' ')[0]
+            $dest = Join-Path $env:PV_SUBJECT_ARCHIVES ($url.Split('/')[-1])
+            curl.exe --fail --silent --show-error --location --retry 2 --max-time 120 --output $dest $url
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось получить $url" }
+          }
+          $log = cargo test verify_local_packages -- --ignored --nocapture 2>&1
+          $exitCode = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host "$_" }
+          if ($exitCode -ne 0) {
+            $reason = ($log | Select-Object -Last 18) -join ' '
+            Write-Host "::error::WinPython $reason"
+            exit $exitCode
+          }
+
   windows:
     if: github.event_name != 'pull_request'
-    needs: ui
+    needs: [ui, subject-runtime]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -110,28 +142,6 @@ jobs:
       - name: Тесты ядра
         working-directory: tools/devserver
         run: cargo test --release
-
-      # Тестируем реальные пакеты вне каталога сборки. Хеши сверяет Rust до распаковки.
-      - name: WinPython, AppContainer и изоляция тестов
-        shell: pwsh
-        working-directory: tools/devserver
-        run: |
-          $env:PV_SUBJECT_ARCHIVES = Join-Path $env:RUNNER_TEMP "subject-archives"
-          New-Item -ItemType Directory -Force $env:PV_SUBJECT_ARCHIVES | Out-Null
-          foreach ($line in Get-Content ../subject/packages.txt) {
-            $url = $line.Split(' ')[0]
-            $dest = Join-Path $env:PV_SUBJECT_ARCHIVES ($url.Split('/')[-1])
-            curl.exe --fail --silent --show-error --location --retry 2 --max-time 120 --output $dest $url
-            if ($LASTEXITCODE -ne 0) { throw "Не удалось получить $url" }
-          }
-          $log = cargo test --release verify_local_packages -- --ignored --nocapture 2>&1
-          $exitCode = $LASTEXITCODE
-          $log | ForEach-Object { Write-Host "$_" }
-          if ($exitCode -ne 0) {
-            $reason = ($log | Select-Object -Last 18) -join ' '
-            Write-Host "::error::WinPython $reason"
-            exit $exitCode
-          }
 
       - name: Версия сборки
         shell: pwsh

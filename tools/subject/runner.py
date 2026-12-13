@@ -221,6 +221,9 @@ if __name__ == "__main__":
     sys.stdin = sys.__stdin__ = open(os.devnull, "r")
     sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = open(os.devnull, "w")
     if sys.argv[1:] == ["--worker"]:
+        # Пути профиля нужны Windows только до запуска интерпретатора.
+        for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            os.environ.pop(key, None)
         worker(reader, writer)
     else:
         try:
