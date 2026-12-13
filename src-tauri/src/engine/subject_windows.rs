@@ -377,17 +377,25 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
         let mut si: StartupEx = zeroed();
         si.cb = size_of::<StartupEx>() as u32;
         si.attrs = attrs.0;
-        // Наследуются только два конца канала этого процесса. Файлы тестов,
-        // результата и противоположные концы каналов ребёнок не получает.
-        let (input, log);
-        let mut handles = if let Some((reader, writer)) = &streams {
-            [reader.as_raw_handle(), writer.as_raw_handle()]
+        // Обмен JSON идёт только по stdin/stdout. Сообщения загрузчика Python
+        // в stderr не должны превращаться в ответы воркера или запросы тестов.
+        // Остальные дескрипторы, в частности файл результата, не наследуются.
+        let (input, output);
+        let null = || std::fs::OpenOptions::new().write(true).open("NUL");
+        let errors = if streams.is_none() || cfg!(test) {
+            std::fs::File::create(dir.join("startup.log"))
         } else {
-            // В приложении нет консоли. Открываем потоки до входа в AppContainer.
+            null()
+        }
+        .map_err(|e| e.to_string())?;
+        let (read, write) = if let Some((reader, writer)) = &streams {
+            (reader.as_raw_handle(), writer.as_raw_handle())
+        } else {
             input = std::fs::File::open("NUL").map_err(|e| e.to_string())?;
-            log = std::fs::File::create(dir.join("startup.log")).map_err(|e| e.to_string())?;
-            [input.as_raw_handle(), log.as_raw_handle()]
+            output = null().map_err(|e| e.to_string())?;
+            (input.as_raw_handle(), output.as_raw_handle())
         };
+        let mut handles = [read, write, errors.as_raw_handle()];
         for handle in handles {
             if SetHandleInformation(handle, 1, 1) == 0 {
                 return Err(fail("наследование канала"));
@@ -408,7 +416,7 @@ fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Resu
         si.flags = 0x100; // STARTF_USESTDHANDLES
         si.input = handles[0];
         si.output = handles[1];
-        si.error = handles[1];
+        si.error = handles[2];
         let mut pi: ProcessInfo = zeroed();
         let flags = 0x08000000 | 0x80000 | 0x400 | 4;
         if CreateProcessW(

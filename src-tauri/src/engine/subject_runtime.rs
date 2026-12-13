@@ -215,6 +215,17 @@ mod windows {
         write("result.json", b"")?;
         let result = fs::File::open(root.join("result.json")).map_err(|e| e.to_string())?;
         sandbox::run(exe, root, worker.as_ref().map(|tmp| tmp.0.as_path()))?;
+        #[cfg(test)]
+        for dir in std::iter::once(root).chain(worker.as_ref().map(|tmp| &tmp.0)) {
+            if let Ok(log) = fs::read_to_string(dir.join("startup.log")) {
+                if !log.trim().is_empty() {
+                    eprintln!(
+                        "Диагностика запуска Python: {:?}",
+                        log.chars().take(1500).collect::<String>()
+                    );
+                }
+            }
+        }
         let mut text = String::new();
         result
             .take(8193)

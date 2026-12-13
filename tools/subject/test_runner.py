@@ -27,7 +27,7 @@ class RunnerTests(unittest.TestCase):
             env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
             deadline = time.monotonic() + 3
             with subprocess.Popen(cmd + ["--worker"], cwd=a, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, env=env) as worker:
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as worker:
                 try:
                     subprocess.run(cmd, cwd=b, stdin=worker.stdout, stdout=worker.stdin,
                                    env=env, timeout=deadline - time.monotonic(), check=True)
@@ -38,6 +38,7 @@ class RunnerTests(unittest.TestCase):
     def test_script(self):
         result = self.run_pair("""
 import os
+os.write(2, b"diagnostic\\n")
 def describe(x, y=0):
     print("Текст решения")
     return [os.getpid(), x+y, os.path.exists("test_0.py"), os.getenv("HTTP_PROXY")]
