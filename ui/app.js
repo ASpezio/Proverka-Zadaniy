@@ -107,7 +107,7 @@ async function undoLast() {
 
 function onEvent(name, cb) {
   if (TAURI) {
-    TAURI.event.listen(name, (e) => cb(JSON.parse(e.payload)));
+    return TAURI.event.listen(name, (e) => cb(JSON.parse(e.payload)));
   } else {
     (devHandlers[name] ||= []).push(cb);
   }
@@ -1488,12 +1488,38 @@ async function openArchive() {
 
 /** Рубрика набора заданий: критерии с баллами и пороги оценок. */
 // Тяжёлая среда не требуется для подстановок Excel.
-onEvent("subject_install", data => {
+let subjectInstalling = false;
+let subjectProgress = "";
+function showSubjectProgress(message) {
+  subjectProgress = message;
   const box = $("#subProgress");
-  if (box) box.textContent = `Пакет ${data.index} из ${data.count} · ${data.package} ${data.total ? Math.round(100 * data.done / data.total) + " %" : ""}`;
+  if (box) box.textContent = message;
+}
+onEvent("subject_install", data => {
+  if (subjectInstalling) showSubjectProgress(`Пакет ${data.index} из ${data.count} · ${data.package} ${data.total ? Math.round(100 * data.done / data.total) + " %" : ""}`);
 });
 
-async function subjectStatus(root) {
+async function installSubjectRuntime() {
+  if (subjectInstalling) return;
+  subjectInstalling = true;
+  const button = $("#subInstall");
+  if (button) button.disabled = true;
+  showSubjectProgress("Подготовка установки…");
+  try {
+    await api("subject_install");
+    subjectProgress = "";
+    toast("Среда проверена и готова к работе", "ok");
+  } catch (e) {
+    showSubjectProgress(String(e));
+    toast("Не удалось установить среду. Повторите попытку в настройках.", "err");
+  } finally {
+    subjectInstalling = false;
+    const root = $("#sSubjects");
+    if (root) await subjectStatus(root);
+  }
+}
+
+async function subjectStatus(root, autoInstall = false) {
   try {
     const status = await api("subject_status");
     root.innerHTML = `<h3>Предметные модули</h3>
@@ -1503,18 +1529,13 @@ async function subjectStatus(root) {
       `<button class="btn sm" id="subInstall" ${status.supported ? "" : "disabled"}>Установить среду проверки (Python + SymPy + pytest)</button>
        <p id="subProgress" class="small muted" aria-live="polite">${status.supported ? "Загрузка около 37 МБ с GitHub и PyPI. WinPython установится в папку данных приложения." : "Установка доступна в приложении для Windows x64."}</p>`}
       <p class="small">Эталоны и тесты задаются на карточке задания кнопкой «Предметные проверки».</p>`;
-    $("#subInstall", root)?.addEventListener("click", async function () {
-      this.disabled = true;
-      $("#subProgress",root).textContent = "Подготовка установки…";
-      try {
-        await api("subject_install");
-        toast("Среда проверена и готова к работе", "ok");
-        await subjectStatus(root);
-      } catch(e) {
-        $("#subProgress",root).textContent = String(e);
-        this.disabled = false;
-      }
-    });
+    if (autoInstall) root.scrollIntoView({ block: "start" });
+    const button = $("#subInstall", root);
+    if (!button || !status.supported) return;
+    button.disabled = subjectInstalling;
+    if (subjectProgress) $("#subProgress", root).textContent = subjectProgress;
+    button.addEventListener("click", installSubjectRuntime);
+    if (autoInstall) await installSubjectRuntime();
   } catch(e) { root.textContent = String(e); }
 }
 
@@ -10315,6 +10336,7 @@ async function showLockScreen() {
     el.classList.remove("on"); setTimeout(() => el.remove(), 250);
     applyVaultUi(); updateRail(); go(S.view);
     lockIdleReset();
+    takeSubjectRequest();
   };
   setTimeout(() => $("#lkPw", el)?.focus(), 80);
   $("#lkFileGo", el)?.addEventListener("click", async () => {
@@ -10404,6 +10426,7 @@ setInterval(async () => {
       S.state = r.state; S.journal = null;
       const ls = $("#lockScreen"); if (ls) { ls.classList.remove("on"); setTimeout(() => ls.remove(), 250); }
       updateRail(); go(S.view); toast("Файл ключа на месте — данные открыты", "ok");
+      takeSubjectRequest();
     } else if ($("#lockScreen") && r.present && $("#lkKf")) $("#lkKf").textContent = "Файл ключа найден";
   } catch (e) { /* следующая попытка через пару секунд */ }
   presenceBusy = false;
@@ -10421,6 +10444,7 @@ function openVaultUnlock() {
       S.state = await api("vault_unlock", payload);
       S.journal = null;
       md.close(); updateRail(); go(S.view); toast("Данные открыты", "ok");
+      takeSubjectRequest();
     } catch (e) { toast(String(e), "err"); }
   };
   $("#vuFile", md.el).onclick = async () => {
@@ -10440,7 +10464,21 @@ async function vaultFirstHint() {
 }
 
 // ---------------------------------------------------------------- настройки приложения
-async function openSettings() {
+// WebView сначала подписывается на повторный запуск, затем забирает
+// запрос установщика. При блокировке запрос ждёт открытия данных.
+async function takeSubjectRequest() {
+  if (!TAURI || S.state?.vault_locked) return false;
+  try {
+    if (!await api("take_subject_install_request")) return false;
+    await openSettings({ installSubject: true });
+    return true;
+  } catch (e) {
+    toast(String(e), "err");
+    return false;
+  }
+}
+
+async function openSettings({ installSubject = false } = {}) {
   const st = settings();
   const tray = st.tray || {};
   const desk = !!TAURI;
@@ -10514,7 +10552,7 @@ async function openSettings() {
     </div>`);
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
   bindPerf($("#sPerf"));
-  subjectStatus($("#sSubjects"));
+  subjectStatus($("#sSubjects"), installSubject);
   renderVault($("#sVault"));
   $("#sAnim").onchange = async (e) => { document.body.classList.toggle("no-anim", !e.target.checked); await saveSettings({ animations: e.target.checked }); };
   $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
@@ -11752,7 +11790,18 @@ document.addEventListener("click", (e) => {
   // новая установка: окно с основными настройками (в браузере для проверки — с ?firstrun)
   if (st.session_recovery_failed) toast("Не удалось восстановить сессию. Сохранение сессии и очистка файлов приостановлены.", "err");
   const firstRun = !st.vault_locked && !st.session_recovery_failed && settings().onboarded === false && (TAURI || /firstrun/.test(location.search));
-  if (firstRun) setTimeout(() => openFirstRun(), 500);
+  if (TAURI) await onEvent("subject_install_request", takeSubjectRequest);
+  const fromInstaller = await takeSubjectRequest();
+  if (firstRun && fromInstaller) {
+    // Не перекрываем ход загрузки мастером первого запуска.
+    const drawer = $("#drawer");
+    const observer = new MutationObserver(() => {
+      if (drawer.classList.contains("on")) return;
+      observer.disconnect();
+      if (!S.state?.vault_locked && !settings().onboarded) openFirstRun();
+    });
+    observer.observe(drawer, { attributes: true, attributeFilter: ["class"] });
+  } else if (firstRun) setTimeout(() => openFirstRun(), 500);
   if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
   else if (!st.session_recovery_failed && !st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз

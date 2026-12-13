@@ -251,8 +251,23 @@ fn friendly(e: &str) -> String {
     }
 }
 
+// Запрос установщика переживает создание WebView. Событие лишь будит уже
+// открытый интерфейс, а прочитать запрос можно только один раз.
+static SUBJECT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn request_subject_install(args: &[String]) -> bool {
+    let requested = args.iter().skip(1).any(|arg| arg == "--install-subject-runtime");
+    if requested {
+        SUBJECT_REQUEST.store(true, std::sync::atomic::Ordering::Release);
+    }
+    requested
+}
+
 #[tauri::command]
 async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
+    if method == "take_subject_install_request" {
+        return Ok(SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel).to_string());
+    }
     let core = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || engine::api::dispatch(&core, &method, &payload))
         .await
@@ -284,13 +299,16 @@ fn main() {
         return;
     }
 
-    let start_hidden = args.iter().any(|a| a == "--tray");
+    let start_hidden = !request_subject_install(&args) && args.iter().any(|a| a == "--tray");
 
     tauri::Builder::default()
         // второй запуск не открывает второе окно (иначе две копии спорят за сессию),
         // а просто выводит уже открытое на передний план (в том числе из трея)
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main(app);
+            if request_subject_install(&args) {
+                let _ = app.emit_to("main", "subject_install_request", "{}");
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

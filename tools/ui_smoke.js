@@ -23,6 +23,65 @@ async function api(method, payload = {}) {
   return j;
 }
 
+// Проверяем сигнал установщика без Windows и без скачивания пакетов.
+async function checkSubjectLaunch(browser) {
+  const page = await browser.newPage({ viewport: { width: 1100, height: 680 } });
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.exposeFunction("devApi", api);
+  await page.addInitScript(() => {
+    const events = {};
+    let pending = true, installed = false;
+    window.installs = 0;
+    window.relaunch = () => {
+      pending = true;
+      return events.subject_install_request({ payload: "{}" });
+    };
+    window.__TAURI__ = {
+      event: { listen: async (name, cb) => { events[name] = cb; } },
+      core: { invoke: async (_, { method, payload }) => {
+        if (method === "take_subject_install_request") {
+          const requested = pending;
+          pending = false;
+          return JSON.stringify(requested);
+        }
+        if (method === "subject_status") return JSON.stringify({ supported: true, installed, version: "Тест" });
+        if (method === "subject_install") {
+          window.installs++;
+          events.subject_install({ payload: JSON.stringify({ index: 1, count: 10, package: "WinPython", done: 1, total: 2 }) });
+          if (window.installs === 1) await new Promise((_, reject) => {
+            window.interruptDownload = () => reject(new Error("Обрыв скачивания"));
+          });
+          installed = true;
+          return "{}";
+        }
+        const data = await window.devApi(method, JSON.parse(payload));
+        if (method === "state") data.settings.onboarded = false;
+        return JSON.stringify(data);
+      } },
+    };
+  });
+  await page.goto(base);
+  const progress = page.locator("#drawer.on #subProgress");
+  await progress.filter({ hasText: "50 %" }).waitFor();
+  await page.evaluate(() => window.relaunch());
+  await page.waitForFunction(() => document.querySelector("#subInstall")?.disabled);
+  await page.waitForTimeout(650);
+  if (await page.$("#frOk") || !(await progress.isVisible())) throw new Error("Прогресс скрыт при первом запуске");
+  await page.evaluate(() => window.interruptDownload());
+  await progress.filter({ hasText: "Обрыв скачивания" }).waitFor();
+  await page.click("#subInstall");
+  await page.locator("#sSubjects .chip.ok").waitFor();
+  await page.evaluate(() => window.relaunch());
+  await page.locator("#sSubjects .chip.ok").waitFor();
+  if (await page.evaluate(() => window.installs) !== 2) throw new Error("Повторная установка среды");
+  await page.click("#drawerClose");
+  await page.locator("#frOk").waitFor();
+  await page.close();
+  if (errors.length) throw new Error(errors.join("\n"));
+}
+
 (async () => {
   // журнал вымышленной группы: список, темы, оценки (в том числе дробные), свой столбец
   const g = "ИС-99";
@@ -175,6 +234,7 @@ async function api(method, payload = {}) {
   await page.waitForTimeout(600);
   await shot("archive");
 
+  await checkSubjectLaunch(browser);
   await browser.close();
   if (errors.length) {
     console.error("Ошибки интерфейса:\n - " + errors.join("\n - "));

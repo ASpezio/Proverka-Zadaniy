@@ -34,6 +34,7 @@ VIAddVersionKey "LegalCopyright" "Spezio"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 !include "x64.nsh"
+!include "..\src-tauri\nsis\subject-runtime.nsh"
 
 Var AllUsers        ; 1 — для всех пользователей
 Var IsAdmin         ; 1 — процесс уже с правами администратора
@@ -81,6 +82,7 @@ Page custom ModePage ModeLeave
 Page custom DataPage DataLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPre
+!insertmacro NSIS_HOOK_PREFINISHPAGE
 !insertmacro MUI_PAGE_FINISH
 
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "«${APP}» будет удалено с этого компьютера. На следующем шаге можно сохранить копию данных и выбрать, удалять ли сами данные."
