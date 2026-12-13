@@ -14,6 +14,8 @@ pub const KIND: &str = "proverka-export";
 pub struct Parts {
     pub settings: bool,
     pub keys: bool,
+    /// Выбор для одного экспорта. Без него следуем настройке хранилища.
+    pub encrypt: Option<bool>,
     pub session: bool,
     pub journal: bool,
     pub results: bool,
@@ -39,6 +41,7 @@ impl Parts {
         Parts {
             settings: b("settings", true),
             keys: b("keys", false),
+            encrypt: j.get("encrypt").as_bool(),
             session: b("session", true),
             journal: b("journal", true),
             results: b("results", true),
@@ -441,11 +444,10 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     z.add_str("manifest.json", &manifest.to_string());
     busy(core, "Упаковываю", 0, 0);
     let mut bytes = z.finish();
-    // работы, журнал, результаты — персональные данные: пакет шифруется кодом,
-    // без кода его не открыть (код показывается преподавателю один раз)
-    // Пакет с ключами защищается независимо от настроек шифрования хранилища.
+    // Автокопии всегда следуют настройке хранилища. Ключи нельзя сохранить открыто.
+    let vault_on = super::vault::is_on_in(&core.data_dir);
     let encrypted = (parts.settings && parts.keys)
-        || ((parts.session || parts.journal || parts.results) && super::vault::is_on_in(&core.data_dir));
+        || if automatic { vault_on } else { parts.encrypt.unwrap_or(vault_on) };
     let mut package_code = String::new();
     if encrypted {
         busy(core, "Шифрую", 0, 0);
@@ -465,20 +467,22 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
 }
 
 /// Содержимое пакета: зашифрованный — кодом. Без кода — ошибка «PACK_CODE».
-fn pack_bytes(path: &str, code: &str) -> Result<Vec<u8>, String> {
+fn pack_bytes(path: &str, code: impl FnOnce() -> Result<String, String>) -> Result<Vec<u8>, String> {
     let data = super::zip::read_file(path)?;
     if super::vault::is_pack(&data) {
+        super::vault::check_pack_size(&data)?;
+        let code = code()?;
         if code.trim().is_empty() {
             return Err("PACK_CODE".into());
         }
         // «PACK_CODE» — интерфейс попросит файл ключа или код
-        return super::vault::open_pack(code, &data).map_err(|_| "PACK_CODE: код не подошёл — введите код пакета или используйте ключ исходного хранилища для прежнего экспорта или автокопии".to_string());
+        return super::vault::open_pack(&code, &data).map_err(|_| "PACK_CODE: код не подошёл — введите код пакета или используйте ключ исходного хранилища для прежнего экспорта или автокопии".to_string());
     }
     Ok(data)
 }
 
 /// Что лежит в файле экспорта.
-pub fn inspect(path: &str, code: &str) -> Result<Json, String> {
+pub fn inspect(path: &str, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
     let data = pack_bytes(path, code)?;
     manifest(&ZipArchive::open(&data)?)
 }
@@ -586,8 +590,8 @@ fn remap_session(
 }
 
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
-pub fn import(core: &Core, path: &str, want: Parts, code: &str) -> Result<Json, String> {
-    busy(core, "Открываю и расшифровываю файл", 0, 0);
+pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
+    busy(core, "Открываю файл переноса", 0, 0);
     let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data)?;
     let m = manifest(&z)?;
@@ -793,9 +797,9 @@ mod tests {
         assert_ne!(code, master_code);
         assert_ne!(code, second.get("package_code").str_or(""));
         assert!(!std::fs::read(&one).unwrap().windows("fixture-export-secret".len()).any(|w| w == b"fixture-export-secret"));
-        assert!(pack_bytes(&one, &master_code).is_err());
-        assert!(pack_bytes(&two, &code).is_err());
-        let bytes = pack_bytes(&one, &code).unwrap();
+        assert!(pack_bytes(&one, || Ok(master_code)).is_err());
+        assert!(pack_bytes(&two, || Ok(code.clone())).is_err());
+        let bytes = pack_bytes(&one, || Ok(code)).unwrap();
         let zip = ZipArchive::open(&bytes).unwrap();
         assert!(zip.read_string("settings.json").unwrap().contains("fixture-export-secret"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -841,7 +845,7 @@ mod tests {
         std::fs::write(&package, zip.finish()).unwrap();
 
         let want = Parts::from_json(&Json::obj().with("session", true));
-        import(&core, &package.to_string_lossy(), want, "").unwrap();
+        import(&core, &package.to_string_lossy(), want, || panic!("открытый пакет не требует ключа")).unwrap();
         let ws = core.ws.lock().unwrap();
         assert_eq!(ws.works.len(), 1);
         assert!(Path::new(&ws.works[0].path).starts_with(data.join("imported")));

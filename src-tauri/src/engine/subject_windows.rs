@@ -75,6 +75,7 @@ extern "system" {
         len: Ptr,
     ) -> i32;
     fn DeleteProcThreadAttributeList(list: Ptr);
+    fn SetHandleInformation(handle: Ptr, mask: u32, flags: u32) -> i32;
     fn CreateProcessW(
         exe: *const u16,
         cmd: *mut u16,
@@ -99,6 +100,14 @@ extern "system" {
 }
 #[link(name = "userenv")]
 extern "system" {
+    fn CreateAppContainerProfile(
+        name: *const u16,
+        display: *const u16,
+        description: *const u16,
+        capabilities: Ptr,
+        count: u32,
+        sid: *mut Ptr,
+    ) -> i32;
     fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut Ptr) -> i32;
 }
 #[link(name = "advapi32")]
@@ -140,13 +149,30 @@ impl Drop for Attributes {
     }
 }
 
-fn sid() -> Result<Sid, String> {
+fn sid(worker: bool) -> Result<Sid, String> {
     let mut p = null_mut();
+    // Для первого запуска под новым пользователем нужен и профиль, и его SID.
+    let name = wide(if worker {
+        "ASpezio.Proverka.Solution.v1"
+    } else {
+        "ASpezio.Proverka.Subject.v1"
+    });
+    let display = wide("Проверка заданий — Python");
     let code = unsafe {
-        DeriveAppContainerSidFromAppContainerName(
-            wide("ASpezio.Proverka.Subject.v1").as_ptr(),
+        let hr = CreateAppContainerProfile(
+            name.as_ptr(),
+            display.as_ptr(),
+            display.as_ptr(),
+            null_mut(),
+            0,
             &mut p,
-        )
+        );
+        if hr as u32 == 0x800700B7 {
+            // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+            DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut p)
+        } else {
+            hr
+        }
     };
     if code != 0 || p.is_null() {
         return Err(format!("Не удалось получить SID AppContainer ({code})"));
@@ -157,7 +183,20 @@ fn sid() -> Result<Sid, String> {
 /// Создаём разрешение на пустую папку до создания файлов. Исполняемая среда
 /// доступна на чтение, запись нужна только внутри временной папки проверки.
 pub fn grant(dir: &Path, write: bool) -> Result<(), String> {
-    let sid = sid()?;
+    acl(dir, false, "/grant:r", if write { "M" } else { "RX" })?;
+    if write {
+        acl(dir, true, "/deny", "F")
+    } else {
+        grant_worker(dir)
+    }
+}
+
+pub fn grant_worker(dir: &Path) -> Result<(), String> {
+    acl(dir, true, "/grant:r", "RX")
+}
+
+fn acl(dir: &Path, worker: bool, action: &str, rights: &str) -> Result<(), String> {
+    let sid = sid(worker)?;
     let mut s = null_mut();
     let id = unsafe {
         if ConvertSidToStringSidW(sid.0, &mut s) == 0 {
@@ -171,7 +210,6 @@ pub fn grant(dir: &Path, write: bool) -> Result<(), String> {
         LocalFree(s.cast());
         id
     };
-    let rights = if write { "M" } else { "RX" };
     let root = std::env::var_os("SystemRoot").ok_or("Не найдена папка Windows")?;
     let icacls = |action: &str, rights: &str| -> Result<(), String> {
         let out = Command::new(Path::new(&root).join("System32/icacls.exe"))
@@ -188,16 +226,61 @@ pub fn grant(dir: &Path, write: bool) -> Result<(), String> {
         }
         Ok(())
     };
-    icacls("/grant:r", &format!("*{id}:(OI)(CI){rights}"))?;
-    if write {
+    icacls(action, &format!("*{id}:(OI)(CI){rights}"))?;
+    if rights == "M" {
         // Метка низкого уровня только на временной папке, до создания её содержимого.
         icacls("/setintegritylevel", "(OI)(CI)L")?;
     }
     Ok(())
 }
 
-pub fn run(exe: &Path, dir: &Path, ms: u32) -> Result<(), String> {
-    let sid = sid()?;
+// Для каждого процесса свой Job Object с лимитом в один процесс. Закрытие
+// последнего дескриптора завершает и зависший процесс при любом раннем выходе.
+struct Child {
+    process: Handle,
+    _job: Handle,
+}
+
+type Streams = (std::io::PipeReader, std::io::PipeWriter);
+
+pub fn run(exe: &Path, dir: &Path, solution: Option<&Path>) -> Result<(), String> {
+    run_isolated(exe, dir, solution).map_err(|e| format!("{e} (файл: {})", exe.display()))
+}
+
+fn run_isolated(exe: &Path, dir: &Path, solution: Option<&Path>) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let (worker, streams, ms) = if let Some(student) = solution {
+        let (requests, send) = std::io::pipe().map_err(|e| e.to_string())?;
+        let (replies, respond) = std::io::pipe().map_err(|e| e.to_string())?;
+        let worker = spawn(exe, student, true, Some((requests, respond)))?;
+        (Some(worker), Some((replies, send)), 3000u32)
+    } else {
+        (None, None, 15000u32)
+    };
+    let teacher = spawn(exe, dir, false, streams)?;
+    let remaining = ms.saturating_sub(start.elapsed().as_millis() as u32);
+    let status = unsafe { WaitForSingleObject(teacher.process.0, remaining) };
+    if status != 0 {
+        return Err(if status == 258 {
+            format!("Превышено время проверки ({} с)", ms / 1000)
+        } else {
+            fail("ожидание")
+        });
+    }
+    drop(worker);
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(teacher.process.0, &mut code) } == 0 || code != 0 {
+        return Err(format!("Среда завершилась без результата ({code})"));
+    }
+    Ok(())
+}
+
+fn spawn(exe: &Path, dir: &Path, worker: bool, streams: Option<Streams>) -> Result<Child, String> {
+    use std::os::windows::io::AsRawHandle;
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err("Не найден исполняемый файл Python".into());
+    }
+    let sid = sid(worker)?;
     let root = std::env::var_os("SystemRoot").ok_or("Не найдена папка Windows")?;
     let mut env = Vec::new();
     // Новый блок окружения из разрешённого списка. Ключи, прокси и PATH не наследуются.
@@ -211,17 +294,26 @@ pub fn run(exe: &Path, dir: &Path, ms: u32) -> Result<(), String> {
         env.extend(wide(value));
     }
     env.push(0);
-    let mut cmd = wide("python.exe -I -B -X utf8 runner.py");
+    let mut command = std::ffi::OsString::from("\"");
+    command.push(exe);
+    command.push("\" -I -B -X utf8 runner.py");
+    if worker {
+        command.push(" --worker");
+    }
+    let mut cmd = wide(command);
+    let application = wide(exe);
+    let working_dir = wide(dir);
     // Указатели принадлежат локальным переменным и живут до возврата CreateProcessW.
     unsafe {
+        let n = if streams.is_some() { 2 } else { 1 };
         let mut size = 0;
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        InitializeProcThreadAttributeList(null_mut(), n, 0, &mut size);
         if size == 0 {
             return Err(fail("размер списка атрибутов"));
         }
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let ptr = storage.as_mut_ptr().cast();
-        if InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) == 0 {
+        if InitializeProcThreadAttributeList(ptr, n, 0, &mut size) == 0 {
             return Err(fail("атрибуты"));
         }
         let attrs = Attributes(ptr);
@@ -264,17 +356,44 @@ pub fn run(exe: &Path, dir: &Path, ms: u32) -> Result<(), String> {
         let mut si: StartupEx = zeroed();
         si.cb = size_of::<StartupEx>() as u32;
         si.attrs = attrs.0;
+        // Наследуются только два конца канала этого процесса. Файлы тестов,
+        // результата и противоположные концы каналов ребёнок не получает.
+        let mut handles;
+        if let Some((reader, writer)) = &streams {
+            handles = [reader.as_raw_handle(), writer.as_raw_handle()];
+            for handle in handles {
+                if SetHandleInformation(handle, 1, 1) == 0 {
+                    return Err(fail("наследование канала"));
+                }
+            }
+            if UpdateProcThreadAttribute(
+                attrs.0,
+                0,
+                0x20002,
+                handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(&handles),
+                null_mut(),
+                null_mut(),
+            ) == 0
+            {
+                return Err(fail("список каналов"));
+            }
+            si.flags = 0x100; // STARTF_USESTDHANDLES
+            si.input = handles[0];
+            si.output = handles[1];
+            si.error = handles[1];
+        }
         let mut pi: ProcessInfo = zeroed();
         let flags = 0x08000000 | 0x80000 | 0x400 | 4;
         if CreateProcessW(
-            wide(exe).as_ptr(),
+            application.as_ptr(),
             cmd.as_mut_ptr(),
             null_mut(),
             null_mut(),
-            0,
+            i32::from(streams.is_some()),
             flags,
             env.as_mut_ptr().cast(),
-            wide(dir).as_ptr(),
+            working_dir.as_ptr(),
             &mut si,
             &mut pi,
         ) == 0
@@ -288,20 +407,9 @@ pub fn run(exe: &Path, dir: &Path, ms: u32) -> Result<(), String> {
             TerminateProcess(proc.0, 1);
             return Err(error);
         }
-        let wait = WaitForSingleObject(proc.0, ms);
-        if wait != 0 {
-            TerminateProcess(proc.0, 1);
-            WaitForSingleObject(proc.0, 1000);
-            return Err(if wait == 258 {
-                format!("Превышено время проверки ({} с)", ms / 1000)
-            } else {
-                fail("ожидание")
-            });
-        }
-        let mut code = 0;
-        if GetExitCodeProcess(proc.0, &mut code) == 0 || code != 0 {
-            return Err(format!("Среда завершилась без результата ({code})"));
-        }
+        Ok(Child {
+            process: proc,
+            _job: job,
+        })
     }
-    Ok(())
 }

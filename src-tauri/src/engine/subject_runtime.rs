@@ -9,10 +9,69 @@ pub const VERSION: &str = "WinPython-3.13.18-v1";
 fn home(core: &Core) -> PathBuf {
     core.data_dir.join("subject-modules").join(VERSION)
 }
+// Только текущая версия или её временная папка. Не выходим через ссылки
+// и junction, не берём загрузчики из Lib/venv и Scripts.
+pub(crate) fn find_python(root: &std::path::Path) -> Result<PathBuf, String> {
+    use std::fs;
+    fn linked(meta: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+        #[cfg(not(windows))]
+        meta.is_symlink()
+    }
+    let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let mut level = vec![root.clone()];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        let mut found = None;
+        for dir in level {
+            let error = |e| format!("{}: {e}", dir.display());
+            if linked(&fs::symlink_metadata(&dir).map_err(error)?) {
+                continue;
+            }
+            for item in fs::read_dir(&dir).map_err(error)? {
+                let item = item.map_err(error)?;
+                let name = item.file_name();
+                let kind = item.file_type().map_err(error)?;
+                if kind.is_dir() {
+                    if !name.eq_ignore_ascii_case("Lib") && !name.eq_ignore_ascii_case("Scripts") {
+                        next.push(item.path());
+                    }
+                } else if kind.is_file()
+                    && name.eq_ignore_ascii_case("python.exe")
+                    && !linked(&fs::symlink_metadata(item.path()).map_err(error)?)
+                {
+                    if found.is_some() {
+                        return Err(format!(
+                            "В {} несколько интерпретаторов python.exe",
+                            root.display()
+                        ));
+                    }
+                    found = Some(item.path());
+                }
+            }
+        }
+        if let Some(exe) = found {
+            return Ok(exe);
+        }
+        level = next;
+    }
+    Err(format!("В {} не найден python.exe", root.display()))
+}
+
+fn installed_python(core: &Core) -> Result<PathBuf, String> {
+    let dir = home(core);
+    if !cfg!(all(windows, target_arch = "x86_64")) || !dir.join("ready").is_file() {
+        return Err("Среда не установлена".into());
+    }
+    find_python(&dir)
+}
+
 pub fn ready(core: &Core) -> bool {
-    cfg!(all(windows, target_arch = "x86_64"))
-        && home(core).join("python.exe").is_file()
-        && home(core).join("ready").is_file()
+    installed_python(core).is_ok()
 }
 pub fn status(core: &Core) -> Json {
     Json::obj()
@@ -38,20 +97,35 @@ fn unpack(data: &[u8], expected: &str, python: bool, dest: &std::path::Path) -> 
         return Err("Контрольная сумма SHA-256 не совпала".into());
     }
     let z = zip::ZipArchive::open(data)?;
-    for name in z.names() {
-        if name.ends_with('/') {
+    let names = z.names();
+    // Сохраняем структуру папок интерпретатора без сторонних программ WinPython.
+    let prefix = if python {
+        let mut candidates = names.iter().filter_map(|&name| {
+            let (dir, file) = name.rsplit_once('/').unwrap_or(("", name));
+            if !file.eq_ignore_ascii_case("python.exe")
+                || dir
+                    .split('/')
+                    .any(|p| p.eq_ignore_ascii_case("Lib") || p.eq_ignore_ascii_case("Scripts"))
+            {
+                return None;
+            }
+            Some(&name[..name.len() - file.len()])
+        });
+        let path = candidates
+            .next()
+            .ok_or("В архиве WinPython нет python.exe")?;
+        if candidates.next().is_some() {
+            return Err("В архиве WinPython несколько интерпретаторов".into());
+        }
+        path
+    } else {
+        ""
+    };
+    for name in names {
+        if name.ends_with('/') || !name.starts_with(prefix) {
             continue;
         }
-        let relative = if python {
-            let Some(path) = name.strip_prefix("WPy64-313180/python/") else {
-                continue;
-            };
-            path
-        } else {
-            name
-        };
-        let path =
-            dest.join(zip::relative_path(relative).ok_or("Недопустимый путь в архиве среды")?);
+        let path = dest.join(zip::relative_path(name).ok_or("Недопустимый путь в архиве среды")?);
         let b = z
             .read_exact(name)
             .ok_or_else(|| format!("Повреждён файл {name}"))?;
@@ -59,6 +133,26 @@ fn unpack(data: &[u8], expected: &str, python: bool, dest: &std::path::Path) -> 
         std::fs::write(path, b).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn install_package(
+    stage: &std::path::Path,
+    python: &mut Option<PathBuf>,
+    data: &[u8],
+    hash: &str,
+) -> Result<(), String> {
+    if let Some(exe) = python {
+        let packages = exe
+            .parent()
+            .ok_or("Нет папки Python")?
+            .join("Lib/site-packages");
+        unpack(data, hash, false, &packages)
+    } else {
+        unpack(data, hash, true, stage)?;
+        *python = Some(find_python(stage)?);
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -83,7 +177,7 @@ mod windows {
     }
 
     pub(super) fn launch(exe: &Path, job: &Json, files: &[(&str, &[u8])]) -> Result<Json, String> {
-        // Один контейнер одновременно. У проверяемой работы нет доступа к следующей.
+        // Одна проверка одновременно. У проверяемой работы нет доступа к следующей.
         let _guard = CHECK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = Temp::create(&std::env::temp_dir())?;
         let root = &temp.0;
@@ -95,18 +189,32 @@ mod windows {
             include_bytes!("../../../tools/subject/runner.py"),
         )?;
         write("job.json", job.to_string().as_bytes())?;
-        for (name, data) in files {
-            write(name, data)?;
+        let worker = if matches!(job.get("mode").as_str(), Some("pytest" | "script")) {
+            let student = Temp::create(&std::env::temp_dir())?;
+            sandbox::grant_worker(&student.0)?;
+            fs::write(
+                student.0.join("runner.py"),
+                include_bytes!("../../../tools/subject/runner.py"),
+            )
+            .map_err(|e| e.to_string())?;
+            let src = files
+                .iter()
+                .find(|(name, _)| *name == "solution.py")
+                .ok_or("Нет solution.py")?;
+            fs::write(student.0.join("solution.py"), src.1).map_err(|e| e.to_string())?;
+            Some(student)
+        } else {
+            None
+        };
+        for &(name, data) in files {
+            if name != "solution.py" {
+                write(name, data)?;
+            }
         }
         // Читаем по заранее открытому дескриптору, а не по пути из недоверенной папки.
         write("result.json", b"")?;
         let result = fs::File::open(root.join("result.json")).map_err(|e| e.to_string())?;
-        let ms = if matches!(job.get("mode").as_str(), Some("math" | "probe")) {
-            15000
-        } else {
-            3000
-        };
-        sandbox::run(exe, root, ms)?;
+        sandbox::run(exe, root, worker.as_ref().map(|tmp| tmp.0.as_path()))?;
         let mut text = String::new();
         result
             .take(8193)
@@ -134,6 +242,7 @@ mod windows {
         let stage = Temp::create(root)?;
         sandbox::grant(&stage.0, false)?;
         let download = Temp::create(root)?;
+        let mut python = None;
         for (i, line) in PACKAGES.lines().enumerate() {
             let (url, hash) = line.split_once(' ').ok_or("Ошибка списка пакетов")?;
             let name = url.rsplit('/').next().unwrap_or("");
@@ -153,22 +262,19 @@ mod windows {
             progress(0, 0);
             core.http.download(url, &path, &progress)?;
             let data = zip::read_file(&path)?;
-            let target = if i == 0 {
-                stage.0.clone()
-            } else {
-                stage.0.join("Lib/site-packages")
-            };
-            unpack(&data, hash, i == 0, &target).map_err(|e| format!("{name}: {e}"))?;
+            install_package(&stage.0, &mut python, &data, hash)
+                .map_err(|e| format!("{name}: {e}"))?;
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
         let probe = launch(
-            &stage.0.join("python.exe"),
+            &python.ok_or("В списке пакетов нет WinPython")?,
             &Json::obj().with("mode", "probe"),
             &[],
         )?;
         if !probe.get("ready").bool_or(false) {
             return Err("Не удалось проверить импорт SymPy и pytest".into());
         }
+        fs::write(stage.0.join("worker-access"), VERSION).map_err(|e| e.to_string())?;
         fs::write(stage.0.join("ready"), VERSION).map_err(|e| e.to_string())?;
         if dest.exists() {
             let old = root.join(format!("broken-{}", vault::hex(&crypto::random(8)?)));
@@ -182,15 +288,51 @@ mod windows {
 pub use windows::install;
 #[cfg(windows)]
 pub fn execute(core: &Core, job: &Json, files: &[(&str, &[u8])]) -> Result<Json, String> {
-    if !ready(core) {
-        return Err("Среда не установлена".into());
+    let exe = installed_python(core)?;
+    // Установленные до 2.0.2 среды уже проверены. Добавляем только чтение для
+    // второго профиля, без повторного скачивания.
+    let marker = home(core).join("worker-access");
+    if !marker.is_file() && matches!(job.get("mode").as_str(), Some("pytest" | "script")) {
+        super::subject_windows::grant_worker(&home(core))?;
+        std::fs::write(marker, VERSION).map_err(|e| e.to_string())?;
     }
-    windows::launch(&home(core).join("python.exe"), job, files)
+    windows::launch(&exe, job, files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unpack_nested_winpython_and_wheel_together() {
+        let root = std::env::temp_dir().join(format!(
+            "pv-stage-{}",
+            vault::hex(&crypto::random(8).unwrap())
+        ));
+        let mut python = None;
+        let mut dist = zip::ZipWriter::new();
+        dist.add_str("WPy64-test/python-3.13/python.exe", "fixture");
+        dist.add_str(
+            "WPy64-test/python-3.13/Lib/venv/scripts/nt/python.exe",
+            "ignored",
+        );
+        dist.add_str("WPy64-test/other.exe", "ignored");
+        let mut wheel = zip::ZipWriter::new();
+        wheel.add_str("sympy/__init__.py", "");
+        for bytes in [dist.finish(), wheel.finish()] {
+            install_package(
+                &root,
+                &mut python,
+                &bytes,
+                &vault::hex(&crypto::sha256(&bytes)),
+            )
+            .unwrap();
+        }
+        let dir = root.join("WPy64-test/python-3.13");
+        assert_eq!(python.unwrap(), dir.join("python.exe"));
+        assert!(dir.join("Lib/site-packages/sympy/__init__.py").is_file());
+        assert!(!root.join("WPy64-test/other.exe").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn pinned_packages_and_rejected_download() {
         assert_eq!(PACKAGES.lines().count(), 10);
@@ -210,46 +352,90 @@ mod tests {
     #[ignore = "нужна папка с локальными копиями зафиксированных дистрибутивов"]
     fn verify_local_packages() {
         let src = PathBuf::from(std::env::var_os("PV_SUBJECT_ARCHIVES").unwrap());
-        let dest = src.join("unpacked");
-        for (i, line) in PACKAGES.lines().enumerate() {
+        let dest = std::env::temp_dir().join(format!(
+            "pv-winpython-{}",
+            vault::hex(&crypto::random(8).unwrap())
+        ));
+        std::fs::create_dir(&dest).unwrap();
+        #[cfg(windows)]
+        super::super::subject_windows::grant(&dest, false).unwrap();
+        let mut python = None;
+        for line in PACKAGES.lines() {
             let (url, hash) = line.split_once(' ').unwrap();
             let data = std::fs::read(src.join(url.rsplit('/').next().unwrap())).unwrap();
-            let target = if i == 0 {
-                dest.clone()
-            } else {
-                dest.join("Lib/site-packages")
-            };
-            unpack(&data, hash, i == 0, &target).unwrap();
+            install_package(&dest, &mut python, &data, hash).unwrap();
         }
+        let python = python.unwrap();
+        assert_eq!(find_python(&dest).unwrap(), python);
         for f in [
             "python.exe",
             "Lib/site-packages/sympy/__init__.py",
             "Lib/site-packages/pytest/__init__.py",
         ] {
-            assert!(dest.join(f).is_file());
+            assert!(python.parent().unwrap().join(f).is_file());
         }
+        #[cfg(windows)]
+        assert!(
+            windows::launch(&python, &Json::obj().with("mode", "probe"), &[])
+                .unwrap()
+                .get("ready")
+                .bool_or(false)
+        );
+        #[cfg(windows)]
+        test_workers(&python);
+        std::fs::remove_dir_all(dest).unwrap();
     }
-    // Запускать вручную с уже установленной средой на тестовой Windows.
+
+    #[cfg(windows)]
+    fn test_workers(exe: &std::path::Path) {
+        let job = Json::obj().with("mode", "pytest").with("count", 1);
+        let result = windows::launch(
+            exe,
+            &job,
+            &[
+                (
+                    "solution.py",
+                    br#"import os
+def double(x):
+    return 2*x
+def can_read(path):
+    try:
+        open(path).close()
+        return True
+    except PermissionError:
+        return False
+def pid():
+    return os.getpid()
+"#,
+                ),
+                (
+                    "test_0.py",
+                    br#"import os
+from solution import double, can_read, pid
+def test_isolated():
+    assert double(3)==6
+    assert pid()!=os.getpid()
+    assert not can_read(__file__)
+    assert not any('proxy' in name.lower() for name in os.environ)
+"#,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.get("passed").as_f64(), Some(1.0), "{result:?}");
+        let blocked = windows::launch(exe, &job, &[("solution.py", b"import inspect")]).unwrap();
+        assert_eq!(blocked.get("error").as_str(), Some("introspection"));
+        let error =
+            windows::launch(exe, &job, &[("solution.py", b"while True: pass")]).unwrap_err();
+        assert!(error.contains("3 с") && error.contains("python.exe"));
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "нужна установленная среда Windows и PV_SUBJECT_PYTHON"]
     fn appcontainer_checks_solution_and_stops_timeout() {
-        let exe = PathBuf::from(std::env::var_os("PV_SUBJECT_PYTHON").unwrap());
-        let job = Json::obj().with("mode", "pytest").with("count", 1);
-        let result=windows::launch(&exe,&job,&[
-            ("solution.py",b"def double(x):\n    return 2*x\n"),
-            ("test_0.py",b"import os\nfrom solution import double\ndef test_isolated():\n    assert double(3)==6\n    assert not any('proxy' in name.lower() for name in os.environ)\n"),
-        ]).unwrap();
-        assert_eq!(result.get("passed").as_f64(), Some(1.0));
-        let error = windows::launch(
-            &exe,
-            &job,
-            &[(
-                "test_0.py",
-                b"import time\ndef test_wait():\n    time.sleep(20)\n",
-            )],
-        )
-        .unwrap_err();
-        assert!(error.contains("3 с"));
+        test_workers(&PathBuf::from(
+            std::env::var_os("PV_SUBJECT_PYTHON").unwrap(),
+        ));
     }
 }

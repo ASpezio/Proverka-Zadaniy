@@ -137,6 +137,10 @@ fn math(core: &Core, key: &str, answer: &str) -> Result<Vec<Json>, String> {
         .zip(expected)
         .map(|(a, b)| Json::from(vec![a, b]))
         .collect::<Vec<_>>();
+    compare_formulas(core, pairs)
+}
+
+pub(super) fn compare_formulas(core: &Core, pairs: Vec<Json>) -> Result<Vec<Json>, String> {
     let n = pairs.len();
     let reply = runtime::execute(
         core,
@@ -167,6 +171,9 @@ fn counts(result: &Json) -> Result<(u32, u32), String> {
     if !result.get("error").is_null() {
         return Err(match result.get("error").as_str() {
             Some("collection") => "Не удалось собрать тесты или выполнить подготовку pytest",
+            Some("introspection") => "Запуск заблокирован. AST-проверка выявила попытку интроспекции или доступа к sys.modules",
+            Some("solution") => "Не удалось загрузить решение в отдельном процессе",
+            Some("protocol") => "Не удалось передать аргументы или результат функции через JSON",
             Some("script") => "Исключение в тестовом скрипте",
             _ => "Сбой тестовой среды",
         }
@@ -469,6 +476,13 @@ mod tests {
             assert!(counts(&parse(s).unwrap()).is_err());
         }
     }
+    #[test]
+    fn blocked_code_requires_manual_review() {
+        let error = counts(&Json::obj().with("error", "introspection").with("passed", 1)).unwrap_err();
+        assert!(error.contains("заблокирован"));
+        assert_eq!(review(error).get("status").as_str(), Some("review"));
+    }
+
     #[test]
     fn scores_tests_or_preserves_review_on_failure() {
         let mut g = 5.;

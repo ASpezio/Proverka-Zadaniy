@@ -44,9 +44,119 @@ def formulas(pairs):
     return {"results": results}
 
 
-def check_code(mode, count):
-    # Не принимаем текст вывода за результат тестирования.
-    sys.path.insert(0, str(BASE))
+# Протокол с разделителем LF. В канал идут только данные, никогда не код
+# тестов, сериализованные объекты Python или счётчики пройденных проверок.
+MAX_LINE = 1024 * 1024
+
+
+def send(stream, value):
+    data = json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8") + b"\n"
+    if len(data) > MAX_LINE:
+        raise ValueError("Слишком большой ответ")
+    stream.write(data)
+    stream.flush()
+
+
+def receive(stream):
+    data = stream.readline(MAX_LINE + 1)
+    if len(data) > MAX_LINE or not data.endswith(b"\n"):
+        raise ValueError("Обрыв канала")
+    return json.loads(data.decode("utf-8"))
+
+
+def forbidden(tree):
+    import ast
+    modules = {"inspect", "ctypes", "_ctypes"}
+    attrs = {"_getframe", "_current_frames", "modules", "f_back", "f_globals",
+             "f_locals", "__globals__", "__subclasses__", "__code__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] in modules for a in node.names):
+                return True
+        if isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if module in modules or (module == "sys" and any(a.name in attrs | {"*"} for a in node.names)):
+                return True
+        if isinstance(node, ast.Attribute) and node.attr in attrs:
+            return True
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in {"getattr", "setattr", "delattr", "__import__", "import_module"} and any(
+                isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                and arg.value.split(".")[0] in modules | attrs for arg in node.args
+            ):
+                return True
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value in attrs and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "__dict__"):
+            return True
+    return False
+
+
+def worker(reader, writer):
+    import ast
+    import types
+    try:
+        tree = ast.parse((BASE / "solution.py").read_bytes(), filename="solution.py")
+        if forbidden(tree):
+            send(writer, {"error": "introspection"})
+            return
+        module = types.ModuleType("solution")
+        module.__file__ = str(BASE / "solution.py")
+        sys.modules["solution"] = module
+        exec(compile(tree, "solution.py", "exec"), vars(module))
+        functions = {k: v for k, v in vars(module).items() if not k.startswith("_") and callable(v)}
+        send(writer, {"functions": list(functions)})
+    except BaseException:
+        send(writer, {"error": "solution"})
+        return
+    while True:
+        try:
+            request = receive(reader)
+        except (ValueError, OSError):
+            return
+        try:
+            value = functions[request["name"]](*request["args"], **request["kwargs"])
+        except BaseException as exc:
+            send(writer, {"exception": type(exc).__name__})
+            continue
+        try:
+            send(writer, {"value": value})
+        except (TypeError, ValueError, RecursionError):
+            send(writer, {"error": "protocol"})
+
+
+def check_code(mode, count, reader, writer):
+    import types
+    # В процессе преподавателя существует только модуль-посредник.
+    hello = receive(reader)
+    if hello.get("error") in ("introspection", "solution"):
+        return {"error": hello["error"]}
+    broken = False
+
+    def proxy(name):
+        def call(*args, **kwargs):
+            nonlocal broken
+            try:
+                send(writer, {"name": name, "args": args, "kwargs": kwargs})
+                reply = receive(reader)
+                if "value" in reply:
+                    return reply["value"]
+                error = reply["exception"]
+            except Exception:
+                broken = True
+                raise RuntimeError("Ошибка обмена с решением") from None
+            # Имя исключения из решения нельзя использовать для динамического импорта.
+            known = {t.__name__: t for t in (ValueError, TypeError, IndexError, KeyError, ZeroDivisionError, AssertionError)}
+            raise known.get(error, RuntimeError)("Исключение в решении")
+        return call
+
+    solution = types.ModuleType("solution")
+    for name in hello["functions"]:
+        if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
+            return {"error": "protocol"}
+        setattr(solution, name, proxy(name))
+    sys.modules["solution"] = solution
     tests = [str(BASE / ("test_%d.py" % i)) for i in range(count)]
     if mode == "script":
         passed = failed = 0
@@ -62,7 +172,9 @@ def check_code(mode, count):
                 else:
                     failed += 1
             except Exception:
-                return {"error": "script"}
+                return {"error": "protocol" if broken else "script"}
+        if broken:
+            return {"error": "protocol"}
         return {"passed": passed, "failed": failed}
 
     import pytest
@@ -83,12 +195,14 @@ def check_code(mode, count):
     stats = Results()
     rc = pytest.main(["-q", "-s", "--tb=no", "-p", "no:cacheprovider", "--rootdir", str(BASE),
                       *tests], plugins=[stats])
+    if broken:
+        return {"error": "protocol"}
     if rc not in (0, 1) or stats.broken or not stats.passed + stats.failed:
         return {"error": "collection"}
     return {"passed": stats.passed, "failed": stats.failed}
 
 
-def main():
+def main(reader, writer):
     job = json.loads((BASE / "job.json").read_text(encoding="utf-8"))
     mode = job["mode"]
     if mode == "probe":
@@ -97,15 +211,20 @@ def main():
         return {"ready": True}
     if mode == "math":
         return formulas(job["pairs"])
-    return check_code(mode, job["count"])
+    return check_code(mode, job["count"], reader, writer)
 
 
 if __name__ == "__main__":
-    # В приложении нет консоли. Ограничиваем вывод и исключаем зависание на input().
-    sys.stdin = open(os.devnull, "r")
-    sys.stdout = sys.stderr = open(os.devnull, "w")
-    try:
-        result = main()
-    except BaseException:
-        result = {"error": "runner"}
-    (BASE / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    # Сохраняем двоичные каналы до перенаправления обычного print и input.
+    streams = sys.stdin, sys.stdout
+    reader, writer = (getattr(s, "buffer", None) for s in streams)
+    sys.stdin = sys.__stdin__ = open(os.devnull, "r")
+    sys.stdout = sys.stderr = sys.__stdout__ = sys.__stderr__ = open(os.devnull, "w")
+    if sys.argv[1:] == ["--worker"]:
+        worker(reader, writer)
+    else:
+        try:
+            result = main(reader, writer)
+        except BaseException:
+            result = {"error": "runner"}
+        (BASE / "result.json").write_text(json.dumps(result), encoding="utf-8")

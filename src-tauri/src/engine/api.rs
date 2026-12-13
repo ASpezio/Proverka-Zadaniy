@@ -3297,7 +3297,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 use std::os::windows::process::CommandExt;
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let cmd = format!("Start-Sleep -Milliseconds 1200; Start-Process -FilePath '{}'", exe.to_string_lossy().replace('\'', "''"));
+                let args = if p.get("install_subject").bool_or(false) {
+                    " -ArgumentList '--install-subject-runtime'"
+                } else { "" };
+                let cmd = format!("Start-Sleep -Milliseconds 1200; Start-Process -FilePath '{}'{args}", exe.to_string_lossy().replace('\'', "''"));
                 std::process::Command::new("powershell.exe")
                     .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &cmd])
                     .creation_flags(0x08000000)
@@ -4156,9 +4159,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 
         // ---- перенос всего приложения одним файлом
         "export_all" => super::transfer::export(core, &p.get("path").str_or(""), &super::transfer::Parts::from_json(p.get("parts"))),
-        "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), &pack_code(&p)?),
+        "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), || pack_code(core, &p)),
         "import_all" => {
-            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")), &pack_code(&p)?)?;
+            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")), || pack_code(core, &p))?;
             Ok(core.state_json().with("imported", r.get("imported").clone()))
         }
 
@@ -4334,13 +4337,13 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 
         // ---------- шифрование данных (152-ФЗ) ----------
         "vault_status" => {
-            let m = super::vault::meta();
+            let m = super::vault::meta_in(&core.data_dir);
             let (enc, plain) = super::vault::stats(&core.data_dir);
             let kf_ok = !m.key_file.is_empty() && super::vault::read_key_file(&m.key_file).is_some();
             let kf_plain = !m.key_file.is_empty() && super::vault::key_from_file(&m.key_file).is_some();
             Ok(Json::obj()
-                .with("on", super::vault::is_on())
-                .with("locked", super::vault::is_locked())
+                .with("on", super::vault::is_on_in(&core.data_dir))
+                .with("locked", super::vault::is_locked_in(&core.data_dir))
                 .with("mode", m.mode.as_str())
                 .with("key_file", m.key_file.as_str())
                 .with("key_file_ok", kf_ok)
@@ -5168,7 +5171,7 @@ fn request_provider(core: &Core, provider: &Json) -> Provider {
 }
 
 /// Код пакета переноса: введённый, из файла ключа или ключ этих данных (тот же компьютер).
-fn pack_code(p: &Json) -> Result<String, String> {
+fn pack_code(core: &Core, p: &Json) -> Result<String, String> {
     let kf = p.get("key_file").str_or("");
     if !kf.is_empty() {
         return super::vault::code_from_file(&kf);
@@ -5177,7 +5180,7 @@ fn pack_code(p: &Json) -> Result<String, String> {
     if !c.trim().is_empty() {
         return Ok(c);
     }
-    Ok(super::vault::recovery_code().unwrap_or_default())
+    Ok(super::vault::recovery_code_in(&core.data_dir).unwrap_or_default())
 }
 
 pub fn open_in_os(path: &str, select: bool) {

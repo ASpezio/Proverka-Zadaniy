@@ -952,14 +952,17 @@ pub fn validation_docx(run: &Json) -> Vec<u8> {
     }
     for t in run.get("topics").as_arr() {
         blocks.push(Block::Bold(format!(
-            "{} — совпадений {} из {}",
-            t.get("topic").str_or(""),
-            t.get("ok").i64_or(0),
-            t.get("n").i64_or(0)
+            "{} — верно {} из {}, частично {}, отдельно сверить {}",
+            t.get("topic").str_or(""), t.get("ok").i64_or(0), t.get("n").i64_or(0),
+            t.get("partial").i64_or(0), t.get("review").i64_or(0)
         )));
     }
     if mode == "exam" {
-        blocks.push(Block::Para("Сверка с ключом по тексту. Иные формулировки проверьте вручную.".into()));
+        blocks.push(Block::Para(match run.get("check").as_str() {
+            Some("algebra") => "Сверка формул через SymPy. Неопределённые ответы исключены из подсчёта.".into(),
+            Some("judge") => format!("Арбитр {} · {}. Единица оценки — весь вариант.", run.get("judge_provider").str_or(""), run.get("judge_model").str_or("")),
+            _ => "Сверка с ключом по тексту. Иные формулировки проверьте вручную.".into(),
+        }));
     }
     blocks.push(Block::Heading("По примерам".into()));
     for r in run.get("rows").as_arr() {
@@ -970,14 +973,13 @@ pub fn validation_docx(run: &Json) -> Vec<u8> {
                 blocks.push(Block::Para(format!(
                     "{}. {}. Ответ «{}». Ключ «{}».",
                     x.get("number").str_or(""),
-                    if x.get("correct").bool_or(false) {
-                        "Совпало"
-                    } else {
-                        "Нужна сверка"
-                    },
+                    x.get("status").str_or(if x.get("correct").bool_or(false) { "Совпало" } else { "Нужна сверка" }),
                     x.get("answer").str_or("—"),
                     x.get("expected").str_or("")
                 )));
+                if let Some(comment) = x.get("comment").as_str() {
+                    blocks.push(Block::Para(comment.to_string()));
+                }
             }
         } else {
             let grades = r

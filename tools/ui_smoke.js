@@ -63,6 +63,10 @@ async function checkSubjectLaunch(browser) {
     };
   });
   await page.goto(base);
+  await page.locator("#frOk").waitFor();
+  await page.evaluate(() => window.relaunch());
+  if (await page.$("#drawer.on") || await page.evaluate(() => window.installs)) throw new Error("Установка перекрыла мастер");
+  await page.click("#frSkip");
   const progress = page.locator("#drawer.on #subProgress");
   await progress.filter({ hasText: "50 %" }).waitFor();
   await page.evaluate(() => window.relaunch());
@@ -77,7 +81,12 @@ async function checkSubjectLaunch(browser) {
   await page.locator("#sSubjects .chip.ok").waitFor();
   if (await page.evaluate(() => window.installs) !== 2) throw new Error("Повторная установка среды");
   await page.click("#drawerClose");
+  if (await page.$("#frOk")) throw new Error("Мастер открылся повторно");
+  await page.reload();
   await page.locator("#frOk").waitFor();
+  await page.keyboard.press("Escape");
+  await progress.filter({ hasText: "50 %" }).waitFor();
+  if (await page.evaluate(() => window.installs) !== 1) throw new Error("Не обработан запрос при закрытии мастера");
   await page.close();
   if (errors.length) throw new Error(errors.join("\n"));
 }
@@ -197,6 +206,18 @@ async function checkSubjectLaunch(browser) {
     await page.click(`[data-view="${v}"]`);
     await page.waitForTimeout(700);
     const empty = await page.$eval("#view", (el) => el.innerText.trim().length === 0);
+    if (v === "model") {
+      await page.locator('[data-fold="validation"]').evaluate(el => {el.open = true;});
+      await page.fill("#labSubject", "Математика");
+      await page.press("#labSubject", "Enter");
+      await page.click('[data-lab-tab="exam"]');
+      const check = page.locator("#labCheck");
+      if (await check.inputValue() !== "exact") throw new Error("Сверка по умолчанию");
+      await check.selectOption("judge");
+      await page.locator("#labJudgeModel").waitFor();
+      await check.selectOption("algebra");
+      if (await page.isVisible("#labJudgeModel") || !(await page.innerText("#labCheckHint")).includes("LaTeX")) throw new Error("Выбор способа сверки");
+    }
     if (empty) errors.push(`пустой экран: ${v}`);
     if (v === "model") for (const id of ["#ansStyle", "#learnOn", "#trialBtn", "#reuseCopies"]) if (!(await page.$(id))) errors.push(`в «Нейросеть и MCP» нет ${id}`);
     await shot(`view-${v}`);
@@ -225,7 +246,16 @@ async function checkSubjectLaunch(browser) {
   await page.waitForTimeout(800);
   if (!(await page.$("#sMws"))) errors.push("в настройках нет раздела «Moodle напрямую»");
   await shot("settings");
-  await page.keyboard.press("Escape");
+  await page.click("#sExp");
+  const protection = page.locator('[data-part="encrypt"]');
+  const keys = page.locator('[data-part="keys"]');
+  if (await protection.isChecked()) throw new Error("Шифрование включилось без настройки");
+  await keys.check();
+  if (!await protection.isChecked() || !await protection.isDisabled()) throw new Error("Экспорт открытых ключей");
+  await keys.uncheck();
+  if (await protection.isChecked() || await protection.isDisabled()) throw new Error("Не восстановлен выбор шифрования");
+  await protection.check();
+  await page.click('.modal-veil.on [data-r="0"]');
   await page.waitForTimeout(400);
   // архив прошлых лет
   await page.click('[data-view="works"]');

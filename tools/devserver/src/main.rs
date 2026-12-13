@@ -283,6 +283,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winpython_paths_after_unpacking() {
+        use engine::subject_runtime::find_python;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("pv-python-{}", std::process::id()));
+        let stage = root.join("subject-modules/тестовая версия");
+        fs::create_dir_all(stage.join("Lib/venv/scripts/nt")).unwrap();
+        fs::write(stage.join("Lib/venv/scripts/nt/python.exe"), []).unwrap();
+        fs::write(root.join("python.exe"), []).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, stage.join("redirect")).unwrap();
+        assert!(find_python(&stage).unwrap_err().contains("python.exe"));
+        for path in ["WPy64-313180/python/python.exe", "python-3.13/Python.EXE", "python.exe"] {
+            let exe = stage.join(path);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, []).unwrap();
+            assert_eq!(find_python(&stage).unwrap(), exe);
+            fs::remove_file(exe).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn proverka_roundtrip_with_and_without_package_code() {
+        use engine::{api, http::StdHttp, json, vault};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("pv-roundtrip-{}", std::process::id()));
+        let core = |name: &str| Core::new(root.join(name), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let source = core("from");
+        source.settings.lock().unwrap().set("theme", "fixture");
+        let call = |core: &Arc<Core>, method: &str, data: &Json| {
+            api::dispatch(core, method, &data.to_string()).and_then(|text| json::parse(&text))
+        };
+        let path = root.join("пакет.proverka");
+        let file = Json::obj().with("path", path.to_string_lossy().to_string());
+        for (i, (vault_on, choice, keys, encrypted)) in [
+            (false, None, false, false),
+            (false, Some(true), false, true),
+            (false, Some(false), true, true),
+            (true, None, false, true),
+            (true, Some(false), false, false),
+        ].into_iter().enumerate() {
+            if vault_on && !source.data_dir.join("vault.json").exists() {
+                vault::enable_in(&source.data_dir).unwrap();
+            }
+            let target = core(&format!("to-{i}"));
+            let mut parts = Json::obj().with("keys", keys);
+            if let Some(choice) = choice { parts.set("encrypt", choice); }
+            let mut request = file.clone().with("parts", parts);
+            let result = call(&source, "export_all", &request).unwrap();
+            assert_eq!(result.get("encrypted").as_bool(), Some(encrypted));
+            let bytes = fs::read(&path).unwrap();
+            let code = result.get("package_code").str_or("");
+            if encrypted {
+                assert!(bytes.starts_with(b"PVP1"));
+                assert!(!code.is_empty());
+                assert_eq!(call(&target, "import_inspect", &request).unwrap_err(), "PACK_CODE");
+                request.set("code", "wrong");
+                assert!(call(&target, "import_all", &request).unwrap_err().starts_with("PACK_CODE:"));
+                request.set("code", code);
+            } else {
+                assert!(bytes.starts_with(b"PK\x03\x04"));
+                assert!(code.is_empty());
+                request.set("key_file", "missing.pvkey");
+            }
+            call(&target, "import_inspect", &request).unwrap();
+            call(&target, "import_all", &request).unwrap();
+            assert_eq!(target.settings().get("theme").as_str(), Some("fixture"));
+        }
+        for broken in [b"PVP1".as_slice(), b"PACK_CODE"] {
+            fs::write(&path, broken).unwrap();
+            assert!(!call(&source, "import_inspect", &file).unwrap_err().starts_with("PACK_CODE"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn subject_checks_apply_on_submit_recalculation_and_recheck() {
         use engine::{api, http::StdHttp, mcp::McpClient, zip::ZipWriter};
         let root = std::env::temp_dir().join(format!("pv-subject-{}", std::process::id()));

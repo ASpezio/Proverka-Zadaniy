@@ -11,7 +11,7 @@ pub mod core;
 pub mod detect;
 mod evidence;
 mod excel;
-mod subject_runtime;
+pub(crate) mod subject_runtime;
 mod subject;
 #[cfg(windows)]
 mod subject_windows;

@@ -848,10 +848,6 @@ pub(super) fn is_locked_in(dir: &Path) -> bool {
     st().slots.iter().any(|slot| slot.dir == dir && slot.locked)
 }
 
-pub fn is_on() -> bool {
-    cur_dir().map(|d| is_on_in(&d)).unwrap_or(false)
-}
-
 pub(super) fn is_on_in(dir: &Path) -> bool {
     st().slots.iter().any(|slot| slot.dir == dir && slot.key.is_some())
 }
@@ -1196,13 +1192,18 @@ pub fn is_pack(data: &[u8]) -> bool {
     data.starts_with(PACK)
 }
 
+pub(super) fn check_pack_size(data: &[u8]) -> Result<(), String> {
+    if data.len() < 4 + 16 + 12 + 16 {
+        return Err("пакет повреждён".into());
+    }
+    Ok(())
+}
+
 pub fn open_pack(code: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     if !is_pack(data) {
         return Ok(data.to_vec());
     }
-    if data.len() < 4 + 16 + 12 + 16 {
-        return Err("пакет повреждён".into());
-    }
+    check_pack_size(data)?;
     let nonce: [u8; 12] = data[20..32].try_into().map_err(|_| "пакет повреждён")?;
     let mut key = crypto::key_from_code(code, &data[4..20]);
     let result = crypto::open(&key, &nonce, PACK, &data[32..]);

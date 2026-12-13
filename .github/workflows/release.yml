@@ -90,7 +90,6 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
-      # actions: read  # Включить для чтения артефактов и заданий через SignPath.
     # подпись exe — только если в настройках репозитория есть сертификат
     # (Settings → Secrets → Actions: SIGN_PFX_BASE64 и SIGN_PFX_PASSWORD); без него сборка как обычно
     env:
@@ -111,6 +110,28 @@ jobs:
       - name: Тесты ядра
         working-directory: tools/devserver
         run: cargo test --release
+
+      # Тестируем реальные пакеты вне каталога сборки. Хеши сверяет Rust до распаковки.
+      - name: WinPython, AppContainer и изоляция тестов
+        shell: pwsh
+        working-directory: tools/devserver
+        run: |
+          $env:PV_SUBJECT_ARCHIVES = Join-Path $env:RUNNER_TEMP "subject-archives"
+          New-Item -ItemType Directory -Force $env:PV_SUBJECT_ARCHIVES | Out-Null
+          foreach ($line in Get-Content ../subject/packages.txt) {
+            $url = $line.Split(' ')[0]
+            $dest = Join-Path $env:PV_SUBJECT_ARCHIVES ($url.Split('/')[-1])
+            curl.exe --fail --silent --show-error --location --retry 2 --max-time 120 --output $dest $url
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось получить $url" }
+          }
+          $log = cargo test --release verify_local_packages -- --ignored --nocapture 2>&1
+          $exitCode = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host "$_" }
+          if ($exitCode -ne 0) {
+            $reason = ($log | Select-Object -Last 18) -join ' '
+            Write-Host "::error::WinPython $reason"
+            exit $exitCode
+          }
 
       - name: Версия сборки
         shell: pwsh
@@ -140,40 +161,6 @@ jobs:
           "SIGNTOOL=$($st.FullName)" >> $env:GITHUB_ENV
           & $st.FullName sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/ProverkaZadaniy.exe
           if ($LASTEXITCODE -ne 0) { throw "signtool: ошибка $LASTEXITCODE" }
-
-      # SignPath Foundation — заготовка, подпись отключена. После одобрения:
-      # 1. Включить actions: read выше и отключить подпись PFX (SIGN_PFX_BASE64).
-      # 2. Задать в GitHub Secrets четыре SIGNPATH_* из with ниже. Настроить в
-      #    SignPath две конфигурации ZIP с одним EXE в корне (app и setup).
-      # 3. Раскомментировать оба блока и требовать успешную сборку NSIS.
-      #    Подписанное приложение должно попасть внутрь установщика.
-
-      # - name: Загрузить ProverkaZadaniy.exe для подписи
-      #   id: unsigned-app
-      #   uses: actions/upload-artifact@v6
-      #   with:
-      #     name: unsigned-app-${{ github.run_attempt }}
-      #     path: dist/ProverkaZadaniy.exe
-      #     if-no-files-found: error
-      #     retention-days: 1
-      # - name: Подписать ProverkaZadaniy.exe через SignPath
-      #   uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-      #     project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
-      #     signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
-      #     artifact-configuration-slug: app
-      #     github-artifact-id: ${{ steps.unsigned-app.outputs.artifact-id }}
-      #     wait-for-completion: true
-      #     wait-for-completion-timeout-in-seconds: 3600
-      #     output-artifact-directory: signed-app
-      # - name: Проверить подпись и заменить ProverkaZadaniy.exe
-      #   shell: pwsh
-      #   run: |
-      #     $file = "signed-app/ProverkaZadaniy.exe"
-      #     if ((Get-AuthenticodeSignature -FilePath $file).Status -ne 'Valid') { throw "Недействительная подпись $file" }
-      #     Copy-Item -LiteralPath $file -Destination dist/ -Force
 
       # установщик (NSIS — есть на сборочных машинах GitHub; если нет — ставится);
       # не собрался — релиз всё равно выходит с ProverkaZadaniy.exe
@@ -212,35 +199,6 @@ jobs:
             & $env:SIGNTOOL sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/Proverka-Setup.exe
           }
           Get-ChildItem dist
-
-      # SignPath Foundation — второй запрос, до проверки и публикации NSIS.
-
-      # - name: Загрузить Proverka-Setup.exe для подписи
-      #   id: unsigned-setup
-      #   uses: actions/upload-artifact@v6
-      #   with:
-      #     name: unsigned-setup-${{ github.run_attempt }}
-      #     path: dist/Proverka-Setup.exe
-      #     if-no-files-found: error
-      #     retention-days: 1
-      # - name: Подписать Proverka-Setup.exe через SignPath
-      #   uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-      #     project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
-      #     signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
-      #     artifact-configuration-slug: setup
-      #     github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
-      #     wait-for-completion: true
-      #     wait-for-completion-timeout-in-seconds: 3600
-      #     output-artifact-directory: signed-setup
-      # - name: Проверить подпись и заменить Proverka-Setup.exe
-      #   shell: pwsh
-      #   run: |
-      #     $file = "signed-setup/Proverka-Setup.exe"
-      #     if ((Get-AuthenticodeSignature -FilePath $file).Status -ne 'Valid') { throw "Недействительная подпись $file" }
-      #     Copy-Item -LiteralPath $file -Destination dist/ -Force
 
       # установщик ставит программу в выбранную папку без вопросов (/S /D=…) и удаляет её
       - name: Проверка установщика

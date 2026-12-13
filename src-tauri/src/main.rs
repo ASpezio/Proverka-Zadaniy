@@ -268,6 +268,12 @@ async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String
     if method == "take_subject_install_request" {
         return Ok(SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel).to_string());
     }
+    // Мастер может сменить папку данных до того, как WebView заберёт запрос.
+    let payload = if method == "app_restart" && SUBJECT_REQUEST.load(std::sync::atomic::Ordering::Acquire) {
+        engine::json::Json::obj().with("install_subject", true).to_string()
+    } else {
+        payload
+    };
     let core = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || engine::api::dispatch(&core, &method, &payload))
         .await

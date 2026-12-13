@@ -1579,7 +1579,7 @@ async function openSubjectChecks(id) {
       <p class="small muted">Каждую формулу заключите в $...$. При разном числе выражений, неясном результате или ошибке распознавания понадобится ручная сверка.</p>
       <h3 class="sec">Программирование · Python</h3>
       <label class="field"><span>Способ проверки</span><select id="subMode" class="input select"><option value="pytest">pytest · функции test_…</option><option value="script" ${c.mode==="script" ? "selected" : ""}>Скрипты с assert · один файл — один тест</option></select></label>
-      <p class="small muted">Файл студента доступен как solution.py. Импортируйте функции через <code>from solution import ...</code>. Прикрепите до 8 файлов .py в UTF-8 по 64 КБ. Копии сохраняются с настройками. Лимит на весь запуск — 3 секунды.</p>
+      <p class="small muted">Решение запускается отдельно от тестов. Импортируйте функции через <code>from solution import ...</code>. Аргументы и результат должны передаваться через JSON. Прикрепите до 8 файлов .py в UTF-8 по 64 КБ. Копии сохраняются с настройками. Лимит на весь запуск — 3 секунды.</p>
       <div id="subFiles"></div><button class="btn sm" id="subAttach">Прикрепить тесты .py…</button>
       <p class="small muted">Тесты дают 70 % оценки, ревью кода — 30 %. Шаблонные комментарии помечаются для проверки преподавателем. При сбое среды оценку выставляет модель.</p>
       <p class="small muted" id="subReady"></p>`;
@@ -2843,6 +2843,7 @@ document.addEventListener("keydown", (e) => {
 // ---- Проверка качества моделей. Результаты экспериментов отделены от журнала.
 const labNum = (n, digits = 2) => n == null ? "—" : Number(n).toLocaleString("ru-RU", { maximumFractionDigits: digits });
 const labOption = (v, label, selected) => `<option value="${esc(v)}" ${selected === v ? "selected" : ""}>${esc(label)}</option>`;
+const examChecks = { exact: "Точный · нормализация текста", algebra: "Алгебраический · SymPy", judge: "Семантический арбитр · LLM" };
 const labModes = { passport: "Паспорт модели", exam: "Экзамен для модели", ab: "A/B-тест" };
 function labTable(head, body) {
   return `<div class="lab-table"><table class="tp-table"><thead><tr>${head.map(x => `<th>${esc(x)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
@@ -2854,16 +2855,21 @@ function labReport(run, runs) {
     <p class="muted small">${esc(run.provider)} · ${esc(run.model)} · ${esc(fmtWhen(run.at))} · Набор ${esc(run.dataset)} · Температура ${labNum(run.temperature)} · Начальное значение генератора ${esc(run.seed ?? "не задан")}</p>
     ${run.failed ? `<p class="review">Примеров с ошибкой запроса или формата — ${esc(run.failed)} из ${esc(run.total)}. Все причины указаны ниже.</p>` : ""}`;
   if (run.mode === "exam") {
-    const peers = [run, ...runs.filter(r => r !== run && r.mode === "exam" && r.dataset === run.dataset)];
+    const check = run.check || "exact";
+    const peers = [run, ...runs.filter(r => r !== run && r.mode === "exam" && r.dataset === run.dataset &&
+      (r.check || "exact") === check && r.judge_model === run.judge_model && r.judge_provider === run.judge_provider)];
     const weak = run.topics.filter(t => t.ok < t.n).sort((a,b) => a.ok/a.n - b.ok/b.n);
     const topics = [...new Set(peers.flatMap(r => r.topics.map(t => t.topic)))];
     const score = (r, topic) => {
       const t = r.topics.find(t => t.topic === topic);
-      return !t ? "—" : `${t.ok} / ${t.n} · ${labNum(100*t.ok/t.n, 1)} %`;
+      if (!t) return "—";
+      return [t.n ? `${t.ok} / ${t.n} · ${labNum(100*t.ok/t.n, 1)} %` : "—",
+        t.partial ? `частично ${t.partial}` : "", t.review ? `сверить ${t.review}` : ""].filter(Boolean).join(" · ");
     };
-    return title + `<h3 class="sec">Совпадения с ключом по темам</h3>
+    return title + `<p>${esc(examChecks[check])}${check === "judge" ? ` · ${esc(run.judge_provider)} · ${esc(run.judge_model)}. Один результат на вариант. Частичные ответы не считаются полностью верными.` : ""}</p>
+      <h3 class="sec">Совпадения с ключом по темам</h3>
       ${weak.length ? `<p><b>Где чаще расходятся ответы</b> · ${weak.map(t => esc(t.topic) + " (" + labNum(t.n-t.ok) + " из " + labNum(t.n) + ")").join(", ")}</p>` : ""}
-      <p class="small muted">Сравниваются только прогоны с одинаковыми условиями, темами и ключами. Другую формулировку открытого ответа проверьте вручную.</p>
+      <p class="small muted">Сравниваются прогоны с одинаковыми условиями, темами, ключами и способом сверки. Неопределённые результаты SymPy не входят в процент.</p>
       ${labTable(["Тема", ...peers.map(r => [r.provider, r.model, fmtWhen(r.at), r.failed ? "неполный" : ""].filter(Boolean).join(" · "))],
         topics.map(t => `<tr><td>${esc(t)}</td>${peers.map(r => `<td>${esc(score(r,t))}</td>`).join("")}</tr>`).join(""))}
       <h3 class="sec">Сверка ответов</h3>
@@ -2871,7 +2877,7 @@ function labReport(run, runs) {
         const name = esc([r.topic,r.code,r.variant].join(" · "));
         if (r.error) return `<tr><td>${name}</td><td colspan="4">${esc(r.error)}</td></tr>`;
         return r.parts.map(p => `<tr><td>${name}</td><td>${esc(p.number)}</td><td>${esc(p.answer || "Нет ответа")}</td><td>${esc(p.expected)}</td>
-          <td><span class="chip ${p.correct ? "ok" : "warn"}">${p.correct ? "Совпало" : "Сверить"}</span></td></tr>`).join("");
+          <td><span class="chip ${p.correct ? "ok" : "warn"}">${esc(p.status || (p.correct ? "Совпало" : "Сверить"))}</span>${p.comment ? `<br>${esc(p.comment)}` : ""}</td></tr>`).join("");
       }).join(""))}`;
   }
   const ab = run.mode === "ab", m = run.a, r = m.recommendation;
@@ -2956,6 +2962,7 @@ async function initValidation(root) {
     const provs = settings().providers || [];
     const selected = provs.find(p=>p.id===provider) || provs[0];
     provider = selected?.id;
+    const judge = provs.find(p=>p.id===settings().active_provider) || selected;
     const run = runs.find(r=>r.id===reportId) || runs[0];
     const vOptions = (sel) => versions.map((x,i) => labOption(x.id,`v${i+1} · ${x.name}`,sel)).join("");
     const current = '<option value="">Текущая инструкция и рубрики</option>';
@@ -2992,7 +2999,13 @@ async function initValidation(root) {
           ${selector("labProvider","Подключение",provs.map(x=>labOption(x.id,x.name || x.kind,provider)).join(""))}
           <label class="field"><span>Модель или версия на этом сервере</span><input id="labModel" class="input" value="${esc(model || selected?.model || "")}"></label>
         </div>
-        ${exam ? `<p>Отметьте задания и укажите тему каждого. Модель получит только условия. Для сверки нужны нумерованные краткие ответы в ключе. Варианты без ключа пропускаются.</p>
+        ${exam ? `<p>Отметьте задания с ключами и укажите темы. Экзаменуемой модели отправляются только условия.</p>
+          ${selector("labCheck","Способ сверки",Object.entries(examChecks).map(([v,t])=>labOption(v,t)).join(""))}
+          <p class="small" id="labCheckHint"></p>
+          <div id="labArbiter" hidden><div class="lab-fields">
+            ${selector("labJudgeProvider","Подключение арбитра",provs.map(x=>labOption(x.id,x.name || x.kind,judge?.id)).join(""))}
+            <label class="field"><span>Модель-арбитр</span><input id="labJudgeModel" class="input" value="${esc(judge?.model || "")}"></label>
+          </div></div>
           ${keyed.map(s=>`<div class="lab-fields"><label><input type="checkbox" data-exam="${esc(s.id)}" checked> ${esc(s.code)} · ${esc(s.title)}</label>
             <input class="input" aria-label="Тема" placeholder="Тема" value="${esc(s.title || s.code)}"></div>`).join("")}` :
           `<div class="lab-fields">${selector("labA",ab?"Версия A":"Инструкция и рубрики",(ab?"":current)+vOptions())}
@@ -3030,6 +3043,23 @@ async function initValidation(root) {
       try{db=await api("validation_remove",{kind:b.dataset.labRemove,id:b.dataset.key});render();}catch(e){toast(String(e),"err");}
     });
     if(get("#labHistory"))get("#labHistory").onchange=e=>{reportId=e.target.value;render();};
+    if (get("#labCheck")) {
+      const hints = {
+        exact: "Нумеруйте краткие ответы по одному на строке. Регистр и лишние пробелы не учитываются.",
+        algebra: "Нужен установленный модуль «Математика и Код». В ключе укажите до 16 нумерованных формул LaTeX, например 1. $2x$.",
+        judge: "Арбитр получит условие, ключ и полное решение. Он оценит весь вариант и пояснит вывод. Можно выбрать другую модель на том же сервере."
+      };
+      const change = () => {
+        const mode = get("#labCheck").value;
+        get("#labArbiter").hidden = mode !== "judge";
+        get("#labCheckHint").textContent = hints[mode];
+      };
+      get("#labCheck").onchange = change;
+      get("#labJudgeProvider").onchange = e => {
+        get("#labJudgeModel").value = provs.find(p=>p.id===e.target.value)?.model || "";
+      };
+      change();
+    }
     if(get("#labProvider"))get("#labProvider").onchange=e=>{
       provider=e.target.value;model=provs.find(p=>p.id===provider)?.model||"";get("#labModel").value=model;
     };
@@ -3040,7 +3070,9 @@ async function initValidation(root) {
     });
     bind("#labStart",async()=>{
       const chosen=$$("[data-exam]:checked",root).map(b=>({id:b.dataset.exam,topic:$(".input",b.closest(".lab-fields")).value}));
-      db.progress=await api("validation_start",{subject,provider,model:get("#labModel").value,mode:tab,a:get("#labA")?.value,b:get("#labB")?.value,repeats:+get("#labRepeats")?.value,sets:chosen});
+      db.progress=await api("validation_start",{subject,provider,model:get("#labModel").value,mode:tab,
+        check:get("#labCheck")?.value,judge_provider:get("#labJudgeProvider")?.value,judge_model:get("#labJudgeModel")?.value,
+        a:get("#labA")?.value,b:get("#labB")?.value,repeats:+get("#labRepeats")?.value,sets:chosen});
       monitor();
     });
     monitor();
@@ -3053,7 +3085,7 @@ async function initValidation(root) {
       return;
     }
     get("#labProgress").innerHTML=`<div class="section-actions"><progress value="${esc(p.done)}" max="${esc(p.total)}"></progress>
-      Запросов выполнено ${esc(p.done)} из ${esc(p.total)} <button class="btn sm lock-ok" id="labStop">Остановить</button></div>`;
+      Выполнено ${esc(p.done)} из ${esc(p.total)} <button class="btn sm lock-ok" id="labStop">Остановить</button></div>`;
     get("#labStop").onclick=()=>api("validation_stop").catch(e=>toast(String(e),"err"));
     $$("[data-lab-remove],#labStart,#labAdd,#labEdit",root).forEach(x=>x.disabled=true);
     timer=setTimeout(async()=>{
@@ -9740,6 +9772,9 @@ function partsModal(title, lead, avail, okText) {
 }
 /** Экспорт: что выгрузить — по разделам и по пунктам (какие работы, журнал каких групп). */
 async function openExport() {
+  let encrypt;
+  try { encrypt = (await api("vault_status")).on; }
+  catch (e) { toast(String(e), "err"); return; }
   const ws = works();
   // работы: группа → задание
   const combos = [];
@@ -9758,7 +9793,8 @@ async function openExport() {
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(680px,100%)">
     <div class="modal-head"><h2>Экспорт</h2></div>
     <div class="modal-body" style="display:grid;gap:8px;max-height:70vh;overflow:auto">
-      <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Если включено шифрование данных или выбрана выгрузка ключей API, вы получите отдельный код для этого пакета. Сохраните его отдельно от файла.</p>
+      <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Без шифрования любой, у кого есть файл, сможет прочитать его содержимое.</p>
+      ${part("encrypt", "Зашифровать файл переноса (показать код пакета)", "сохраните код отдельно от файла. При переносе ключей API шифрование обязательно", encrypt)}
       ${part("session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ, решения «ИИ?» и «нужен взгляд» — чтобы продолжить проверку на другом устройстве", true)}
       <div class="exp-items" data-for="session">${combos.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllW" checked><span><b>все работы</b> (${ws.length})</span></label></div>
         ${combos.map((c, i) => `<label class="idea"><input type="checkbox" class="cbx" data-combo="${i}" checked><span>${esc(c.g)} — ${esc(setShort(c.k))}: работ ${c.paths.length}${c.done < c.paths.length ? `, не проверено ${c.paths.length - c.done}` : ""}</span></label>`).join("")}` : `<span class="small muted">Работ нет</span>`}</div>
@@ -9774,8 +9810,15 @@ async function openExport() {
     <div class="modal-foot"><span class="small muted" id="exSum"></span><span style="flex:1"></span><button class="btn ghost" data-r="0">Отмена</button><button class="btn primary" data-r="1">Сохранить файл…</button></div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
-  const sync = () => {
+  const protection = $('[data-part="encrypt"]', m);
+  const keys = $('[data-part="keys"]', m);
+  const sync = (event) => {
     const on = (k) => $(`[data-part="${k}"]`, m).checked;
+    if (event?.target === protection) encrypt = protection.checked;
+    keys.disabled = !on("settings");
+    if (keys.disabled) keys.checked = false;
+    protection.disabled = keys.checked;
+    protection.checked = encrypt || keys.checked;
     $$(".exp-items", m).forEach((x) => (x.style.display = on(x.dataset.for) ? "" : "none"));
     const wsOn = $$("[data-combo]", m).filter((c) => c.checked);
     const allW = $("#exAllW", m); if (allW) allW.checked = wsOn.length === combos.length;
@@ -9829,8 +9872,15 @@ function askPackKey(msg) {
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
 }
+let firstRunActive = false;
 /** Первый запуск: где хранить данные, шифрование, обновления, уведомления, оформление, загрузка прежних данных. */
 async function openFirstRun() {
+  if (firstRunActive) return;
+  firstRunActive = true;
+  const resume = () => {
+    firstRunActive = false;
+    takeSubjectRequest();
+  };
   let info = {};
   try { info = await api("portable_info"); } catch (e) { /* в браузере без папки */ }
   let newDir = "";
@@ -9918,9 +9968,14 @@ async function openFirstRun() {
   new MutationObserver((_, ob) => {
     if (md.el.isConnected) return;
     ob.disconnect();
-    if (!finished) { const now = settings(); applyTheme(now.theme || "paper", now.look_style); applyFonts(now); applyPerfUi(now); }
+    if (!finished) {
+      const now = settings();
+      applyTheme(now.theme || "paper", now.look_style); applyFonts(now); applyPerfUi(now);
+      resume();
+    }
   }).observe(document.body, { childList: true, subtree: true });
-  const finish = async (save) => {
+  const finish = async (save, restore = false) => {
+    if (finished) return;
     finished = true;
     let patch = { onboarded: true };
     if (save) {
@@ -9941,13 +9996,15 @@ async function openFirstRun() {
     }
     if (newDir) {
       if (await askConfirm(`Данные будут храниться в «${newDir}». Перезапустить приложение сейчас?`, { ok: "Перезапустить", cancel: "Позже" })) {
-        try { await api("app_restart"); } catch (e) { toast(`${e}. Закройте и откройте приложение.`, "err"); }
+        try { if ((await api("app_restart")).restarting) return; } catch (e) { toast(`${e}. Закройте и откройте приложение.`, "err"); }
       }
     }
+    try { if (restore) await openImport(); }
+    finally { resume(); }
   };
   $("#frSkip", md.el).onclick = () => finish(false);
   $("#frOk", md.el).onclick = () => finish(true);
-  $("#frImp", md.el).onclick = async () => { await finish(true); openImport(); };
+  $("#frImp", md.el).onclick = () => finish(true, true);
 }
 
 /** Импорт: по каждой части — оставить своё, добавить из файла или заменить своё; заменённое можно удалить с концами. */
@@ -9996,7 +10053,7 @@ async function openImport() {
   let man, key = {};
   for (;;) {
     try { man = await api("import_inspect", { path: picked[0], ...key }); break; } catch (e) {
-      if (!String(e).includes("PACK_CODE")) { toast(String(e), "err"); return; }
+      if (!/^PACK_CODE(?::|$)/.test(String(e))) { toast(String(e), "err"); return; }
       const k = await askPackKey(e);
       if (!k) return;
       key = k;
@@ -10467,7 +10524,7 @@ async function vaultFirstHint() {
 // WebView сначала подписывается на повторный запуск, затем забирает
 // запрос установщика. При блокировке запрос ждёт открытия данных.
 async function takeSubjectRequest() {
-  if (!TAURI || S.state?.vault_locked) return false;
+  if (!TAURI || firstRunActive || S.state?.vault_locked) return false;
   try {
     if (!await api("take_subject_install_request")) return false;
     await openSettings({ installSubject: true });
@@ -11790,18 +11847,11 @@ document.addEventListener("click", (e) => {
   // новая установка: окно с основными настройками (в браузере для проверки — с ?firstrun)
   if (st.session_recovery_failed) toast("Не удалось восстановить сессию. Сохранение сессии и очистка файлов приостановлены.", "err");
   const firstRun = !st.vault_locked && !st.session_recovery_failed && settings().onboarded === false && (TAURI || /firstrun/.test(location.search));
+  // Пока открыт мастер, одноразовый запрос остаётся в приложении, включая
+  // повторный запуск установщика. Заберём его после выбора папки и шифрования.
+  if (firstRun) openFirstRun();
   if (TAURI) await onEvent("subject_install_request", takeSubjectRequest);
-  const fromInstaller = await takeSubjectRequest();
-  if (firstRun && fromInstaller) {
-    // Не перекрываем ход загрузки мастером первого запуска.
-    const drawer = $("#drawer");
-    const observer = new MutationObserver(() => {
-      if (drawer.classList.contains("on")) return;
-      observer.disconnect();
-      if (!S.state?.vault_locked && !settings().onboarded) openFirstRun();
-    });
-    observer.observe(drawer, { attributes: true, attributeFilter: ["class"] });
-  } else if (firstRun) setTimeout(() => openFirstRun(), 500);
+  if (!firstRun) await takeSubjectRequest();
   if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
   else if (!st.session_recovery_failed && !st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз
