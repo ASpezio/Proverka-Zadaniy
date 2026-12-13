@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub type Emitter = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub const SUPPORTED: &[&str] = &[
-    "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
+    "mdb", "accdb", "sql", "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
     "xlsx", "xlsm", "xls", "pptx", "ppsx", "pptm", "ppt", // таблицы и презентации
     "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", // фото и скриншоты
 ];
@@ -2136,7 +2136,7 @@ impl Core {
         let texts: Vec<String> = ws
             .works
             .iter()
-            .map(|w| if w.transcribed && w.embedded_pictures() && w.visible.split_whitespace().count() > 80 { w.visible.strip_suffix(&w.transcript).unwrap_or(&w.visible).to_string() } else { w.visible.clone() })
+            .map(|w| if matches!(ext_of(&w.path).as_str(),"accdb"|"mdb"){String::new()} else if w.transcribed && w.embedded_pictures() && w.visible.split_whitespace().count() > 80 { w.visible.strip_suffix(&w.transcript).unwrap_or(&w.visible).to_string() } else { w.visible.clone() })
             .collect();
         let tasks: Vec<String> = ws.sets.iter().flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).collect();
         let mut pairs: Vec<(String, String, f64)> = detect::plagiarism(&texts, &tasks, threshold)
@@ -2633,9 +2633,16 @@ impl Core {
             if !tests.is_null() || super::subject_runtime::ready(self) {
                 parts.push(format!("subject-v1:{}:{}", super::subject_runtime::ready(self), tests.to_string()));
             }
-            let items = settings.get("rubrics").get(&set.id).get("items").clone();
-            if !items.as_arr().is_empty() {
-                parts.push("rubric-v2".into());
+            if tests.as_obj().iter().any(|(_,v)|!v.get("mcp").is_null()) {
+                // Не включаем переменные окружения в отпечаток или экспорт.
+                let path=self.data_dir.join("local-mcp.json");
+                parts.push(format!("hub:{}",std::fs::metadata(path).and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_nanos()).unwrap_or_default()));
+            }
+            let links=super::curriculum::selected(&settings,&set.id);
+            if !links.is_empty(){parts.push(Json::from(links).to_string())}
+            let items = settings.get("rubrics").get(&set.id).clone();
+            if !Rubric::from_json(&items).items.is_empty() {
+                parts.push("rubric-v3".into());
                 parts.push(items.to_string());
             }
         }
@@ -2753,7 +2760,11 @@ impl Core {
         }
         // рубрика: оценка — по сумме баллов (рубрику можно поменять и пересчитать без новой проверки)
         let half = self.settings().get("half_grades").bool_or(true);
+        if !rub.items.is_empty() && llm.get("rubric").is_null() && !llm.get("paused_rubric").is_null(){
+            llm.set("rubric",llm.get("paused_rubric").clone());
+        }
         if rub.apply(&mut llm, half) {
+            o.llm.remove("paused_rubric");
             o.llm.set("rubric", llm.get("rubric").clone());
             o.llm.set("rubric_total", llm.get("rubric_total").clone());
             o.llm.set("rubric_max", llm.get("rubric_max").clone());
@@ -2766,7 +2777,11 @@ impl Core {
                     llm.set("grade", mg);
                 }
             }
+            o.llm.set("paused_rubric",o.llm.get("rubric").clone());
             o.llm.set("rubric", Json::Null);
+            o.llm.set("rubric_total", Json::Null);
+            o.llm.set("rubric_max", Json::Null);
+            o.llm.set("grade", llm.get("grade").clone());
             o.llm.set("rubric_grade", Json::Null);
             o.llm.set("rubric_incomplete", false);
             llm.set("rubric_incomplete", false);
@@ -3526,7 +3541,7 @@ impl Core {
                 });
             }
             let subject = set.map(|s| self.settings().get("set_subjects").get(&s.id).str_or("")).unwrap_or_default();
-            let learning = super::pedagogy::snapshot(&o.llm, &title, &code);
+            let learning = super::curriculum::learning(self, set, o, &title, &code);
             topics.push((wgroup.clone(), code.clone(), title, subject));
             let (students, _) = self.authors(&ws, w);
             let scan = self.scan(&ws, w);
@@ -3850,6 +3865,7 @@ pub struct Rubric {
 
 impl Rubric {
     pub fn from_json(j: &Json) -> Rubric {
+        if j.get("enabled").as_bool()==Some(false){return Self::from_json(&Json::Null)}
         let items: Vec<Crit> = j
             .get("items")
             .as_arr()
@@ -4074,5 +4090,64 @@ mod ai_evidence_tests {
         detect::meta_evidence(&[meta], 200, "", &[], &mut scan);
         assert_eq!(scan.evidence.len(), 1);
         assert_eq!(scan.evidence[0].weight, "weak");
+    }
+}
+
+impl Core {
+    /// Один снимок сессии на всю выборку. Выделение относится только к
+    /// текущему списку, физические файлы преподавателя не удаляются.
+    pub fn filter_ids(&self, ws: &Workspace, filter: &Json) -> Result<Vec<String>, String> {
+        let group = filter.get("group").as_str();
+        let task = filter.get("task").as_str();
+        let status = filter.get("status").str_or("");
+        let selected = filter
+            .get("selected")
+            .str_list()
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        if group.is_none() && task.is_none() && status.is_empty() && selected.is_empty() {
+            return Err("Выберите хотя бы один фильтр".into());
+        }
+        let mut ids = vec![];
+        for w in &ws.works {
+            if group.is_some_and(|g| g != w.group)
+                || task.is_some_and(|id| self.set_for_work(ws, w).map(|s| s.id.as_str()) != Some(id))
+                || (!selected.is_empty() && !selected.contains(&w.id))
+            {
+                continue;
+            }
+            let o = ws.outcomes.get(&w.id);
+            let matches = match status.as_str() {
+                "" => true,
+                "unchecked" => o.and_then(|x| x.final_grade()).is_none(),
+                "late" => {
+                    let mut tmp = w.clone();
+                    tmp.deadline = self.deadline_of(ws, w);
+                    tmp.late(&self.data_dir).is_some()
+                }
+                "read" => {
+                    w.visible.trim().is_empty() && !w.needs_pdf && w.pages.is_empty() && !w.notes.is_empty()
+                        || o.is_some_and(|x| {
+                            x.status == "error"
+                                && [
+                                    "текста для проверки",
+                                    "прочита",
+                                    "чтени",
+                                    "не удалось открыть",
+                                    "access",
+                                    "распозна",
+                                    "файл пуст",
+                                ]
+                                .iter()
+                                .any(|s| x.message.to_lowercase().contains(s))
+                        })
+                }
+                _ => return Err("Неизвестный статус".into()),
+            };
+            if matches {
+                ids.push(w.id.clone())
+            }
+        }
+        Ok(ids)
     }
 }

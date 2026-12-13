@@ -62,7 +62,7 @@ pub(crate) fn find_python(root: &std::path::Path) -> Result<PathBuf, String> {
     Err(format!("В {} не найден python.exe", root.display()))
 }
 
-fn installed_python(core: &Core) -> Result<PathBuf, String> {
+pub(super) fn installed_python(core: &Core) -> Result<PathBuf, String> {
     let dir = home(core);
     if !cfg!(all(windows, target_arch = "x86_64")) || !dir.join("ready").is_file() {
         return Err("Среда не установлена".into());
@@ -73,10 +73,19 @@ fn installed_python(core: &Core) -> Result<PathBuf, String> {
 pub fn ready(core: &Core) -> bool {
     installed_python(core).is_ok()
 }
+fn has_odbc(core: &Core) -> bool {
+    installed_python(core).is_ok_and(|exe| {
+        exe.parent().is_some_and(|p| {
+            p.join("Lib/site-packages/pyodbc.cp313-win_amd64.pyd")
+                .is_file()
+        })
+    })
+}
 pub fn status(core: &Core) -> Json {
     Json::obj()
         .with("supported", cfg!(all(windows, target_arch = "x86_64")))
         .with("installed", ready(core))
+        .with("odbc", has_odbc(core))
         .with("path", home(core).to_string_lossy().to_string())
         .with("version", VERSION)
 }
@@ -250,7 +259,20 @@ mod windows {
         let _lock = INSTALL
             .try_lock()
             .map_err(|_| "Установка уже выполняется")?;
+        // Уже установленным копиям WinPython достаточно одного нового wheel.
         if ready(core) {
+            if !has_odbc(core) {
+                let (url, hash) = PACKAGES
+                    .lines()
+                    .find(|line| line.contains("/pyodbc-"))
+                    .and_then(|line| line.split_once(' '))
+                    .ok_or("Нет пакета pyodbc")?;
+                let temp = Temp::create(&std::env::temp_dir())?;
+                let file = temp.0.join("pyodbc.whl");
+                core.http.download(url, &file, &|_, _| {})?;
+                let mut python = Some(installed_python(core)?);
+                install_package(&home(core), &mut python, &zip::read_file(&file)?, hash)?;
+            }
             return Ok(status(core));
         }
         if !cfg!(target_arch = "x86_64") {
@@ -355,7 +377,7 @@ mod tests {
     }
     #[test]
     fn pinned_packages_and_rejected_download() {
-        assert_eq!(PACKAGES.lines().count(), 10);
+        assert_eq!(PACKAGES.lines().count(), 11);
         for line in PACKAGES.lines() {
             let (url, hash) = line.split_once(' ').unwrap();
             assert!(
@@ -391,6 +413,7 @@ mod tests {
             "python.exe",
             "Lib/site-packages/sympy/__init__.py",
             "Lib/site-packages/pytest/__init__.py",
+            "Lib/site-packages/pyodbc.cp313-win_amd64.pyd",
         ] {
             assert!(python.parent().unwrap().join(f).is_file());
         }

@@ -43,7 +43,7 @@ fn tree(xml: &str) -> El {
     checked_tree(xml).unwrap_or_else(|_| root(xml))
 }
 
-fn checked_tree(xml: &str) -> Result<El, String> {
+pub(super) fn checked_tree(xml: &str) -> Result<El, String> {
     let base = xml.as_ptr() as usize;
     let mut stack = vec![root(xml)];
     for (count, tok) in xml_iter(xml).enumerate() {
@@ -256,7 +256,7 @@ fn splice(src: &str, mut parts: Vec<(usize, usize, String)>) -> String {
 }
 
 /// Новый архив: те же части в том же порядке, изменённые — заменены, `drop` — убраны.
-fn repack(zip: &ZipArchive, changed: &HashMap<String, Vec<u8>>, drop: &[String]) -> Vec<u8> {
+pub(super) fn repack(zip: &ZipArchive, changed: &HashMap<String, Vec<u8>>, drop: &[String]) -> Vec<u8> {
     let mut w = ZipWriter::new();
     for name in zip.names() {
         if drop.iter().any(|d| d == name) {
@@ -2776,6 +2776,7 @@ pub fn kind_of(path: &str) -> &'static str {
     let e = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match e.as_str() {
         "docx" | "docm" | "dotx" => "docx",
+        "mdb" | "accdb" => "access",
         "xlsx" | "xlsm" | "xltx" => "xlsx",
         "pptx" | "pptm" | "potx" | "ppsx" => "pptx",
         "pdf" => "pdf",

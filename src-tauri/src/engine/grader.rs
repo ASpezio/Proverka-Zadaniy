@@ -685,6 +685,7 @@ fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSe
     }
     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
     let Some(w) = ws.works.iter().find(|w| w.id == wid) else { return Reuse::No };
+    if matches!(super::core::ext_of(&w.path).as_str(),"mdb"|"accdb"){return Reuse::No;}
     // Подстановки и тесты нужно выполнять для каждой работы, даже при сходстве текста.
     if core.set_for_work(&ws, w).is_some_and(|s| !core.settings().get("subject_checks").get(&s.id).is_null()
         || (super::subject_runtime::ready(core) && (s.general_key.contains('$') || s.variants.values().any(|v| v.key.contains('$'))))) {
@@ -1400,6 +1401,7 @@ fn check_one(core: &Arc<Core>, p: &Provider, wid: &str, tag: &str) -> Result<Opt
     fetch_links(core, wid)?;
     let mode = core.settings().get("mode").str_or("direct");
     let client = McpClient::for_work(core.clone(), tag, wid);
+    if let Some(error)=client.checks().get("read_error").as_str(){return Err(error.to_owned())}
     client.initialize()?;
     if mode == "agent" {
         match agent(core, &client, p, wid) {

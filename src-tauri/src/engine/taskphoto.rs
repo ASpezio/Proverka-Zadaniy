@@ -101,7 +101,7 @@ fn safe_name(s: &str) -> String {
 
 /// Сохранить условие и ответы файлами в папке приложения и добавить их в задания.
 /// Возвращает пути (условие, ответы).
-pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: &str) -> Result<(Option<String>, Option<String>), String> {
+pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: &str, trap:&super::json::Json) -> Result<(Option<String>, Option<String>), String> {
     let code = code.trim();
     if code.is_empty() {
         return Err("Укажите шифр задания, например «ПР5» или «КР2»".into());
@@ -117,9 +117,15 @@ pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: 
     let mut tp = None;
     let mut kp = None;
     if !task.trim().is_empty() {
-        let p = dir.join(format!("{}_задание_{}.txt", safe_name(code), stamp));
+        let mut p = dir.join(format!("{}_задание_{}.txt", safe_name(code), stamp));
         let body = format!("{}{}\n\n{}", code, if title.trim().is_empty() { String::new() } else { format!(". {}", title.trim()) }, task.trim());
-        std::fs::write(&p, body).map_err(|e| format!("не удалось сохранить: {}", e))?;
+        let bytes=if !trap.is_null(){
+            if super::core::fnv(task.as_bytes()).to_string()!=trap.get("hash").str_or(""){return Err("Условие изменилось, сгенерируйте ловушку заново".into())}
+            p.set_extension("docx");
+            let blocks=body.lines().map(|l|super::report::Block::Para(l.to_owned())).collect::<Vec<_>>();
+            super::docx::insert_traps(&super::report::docx_blocks(title,&blocks,false),&super::json::Json::from(vec![trap.clone()]),"*")?
+        }else{body.into_bytes()};
+        std::fs::write(&p, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
         let s = p.to_string_lossy().to_string();
         meta.insert(s.clone(), ("task".into(), scope.trim().into(), code.into()));
         paths.push(s.clone());

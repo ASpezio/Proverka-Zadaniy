@@ -106,6 +106,8 @@ pub fn defaults() -> Json {
         // предметы (дисциплины) и предмет каждого набора заданий
         .with("subjects", Json::arr())
         .with("set_subjects", Json::obj())
+        .with("learning_catalogs", Json::obj())
+        .with("learning_links", Json::obj())
         // рубрики по наборам заданий: {id набора: {items: [{name, max, desc}], scale: {"5": 85, "4": 70, "3": 50}}}
         .with("rubrics", Json::obj())
         .with("subject_checks", Json::obj())

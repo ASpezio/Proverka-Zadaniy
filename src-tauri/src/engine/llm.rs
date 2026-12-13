@@ -857,3 +857,46 @@ mod privacy_tests {
         assert!(!cloud.is_private());
     }
 }
+
+/// Строгий локальный запрос по РПД. Провайдер зафиксирован до чтения фрагментов.
+pub fn curriculum_fragment(http: &dyn HttpClient, p: &Provider, system: &str, part: &str) -> Result<Json, String> {
+    if !p.is_private() || p.model.trim().is_empty() || p.model.to_lowercase().contains("cloud") {
+        return Err("Для импорта РПД выберите локальную модель".into());
+    }
+    let object = |keys: &[&str]| {
+        let mut props = Json::obj();
+        for key in keys {
+            props.set(key, Json::obj().with("type", "string"))
+        }
+        Json::obj()
+            .with("type", "object")
+            .with("properties", props)
+            .with("required", keys.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+            .with("additionalProperties", false)
+    };
+    let schema = Json::obj()
+        .with("type", "object")
+        .with(
+            "properties",
+            Json::obj()
+                .with(
+                    "items",
+                    Json::obj().with("type", "array").with(
+                        "items",
+                        object(&["code", "parent", "description", "know", "can", "master"]),
+                    ),
+                )
+                .with("common", object(&["know", "can"])),
+        )
+        .with("required", vec!["items".to_owned(), "common".to_owned()])
+        .with("additionalProperties", false);
+    let response = chat(
+        http,
+        p,
+        &[Msg::System(system.into()), Msg::User(part.into())],
+        &[],
+        Some(&schema),
+    )
+    .map_err(|e| e.to_string())?;
+    super::json::extract_object(&response.content).ok_or("Модель не вернула JSON результатов обучения".into())
+}

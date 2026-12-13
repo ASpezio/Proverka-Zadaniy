@@ -1,7 +1,6 @@
 # сборка
-/src-tauri/target/
+target/
 /src-tauri/gen/
-/tools/devserver/target/
 /dist/
 *.exe
 *.pdb
@@ -14,7 +13,29 @@
 
 # данные преподавателя: работы, журналы, ведомости — только у себя
 /data/
+/ui-data/
 *.proverka
+*.pvkey
+*.accdb
+*.mdb
+*.laccdb
+*.ldb
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite*-*
+*.[pP][dD][fF]
+settings.json
+local-mcp.json
+session.json
+journal.json
+lessons.json
+remarks.json
+validation.json
+vault.json
+.env
+.env.local
 _check.bat
 _check.log
 

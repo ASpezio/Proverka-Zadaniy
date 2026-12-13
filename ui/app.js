@@ -132,7 +132,7 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
       directory,
       title: title || (directory ? "Выберите папку" : "Выберите файлы"),
       filters: directory || !filters ? undefined : only || [
-        { name: "Работы: документы, таблицы, презентации, фото, Python", extensions: ["py", "docx", "doc", "odt", "rtf", "pdf", "txt", "md", "html", "xlsx", "xlsm", "xls", "pptx", "ppsx", "ppt", "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"] },
+        { name: "Работы: документы, таблицы, презентации, фото, Access, Python", extensions: ["accdb","mdb","sql","py", "docx", "doc", "odt", "rtf", "pdf", "txt", "md", "html", "xlsx", "xlsm", "xls", "pptx", "ppsx", "ppt", "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"] },
         { name: "Все файлы", extensions: ["*"] },
       ],
     });
@@ -1374,6 +1374,16 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-del-task]", v).forEach((b) => (b.onclick = () => act(async () => { S.state = await api("remove", { kind: "tasks", id: b.dataset.delTask }); SND.play("delete"); })));
   $$("[data-set]", v).forEach((b) => (b.onclick = () => openSet(b.dataset.set)));
   $$("[data-gen]", v).forEach((b) => (b.onclick = () => openGenerator(b.dataset.gen)));
+  $$("[data-learning]",v).forEach(b=>b.onclick=()=>openLearning(b.dataset.learning));
+  $$("[data-trap]",v).forEach(b=>b.onclick=()=>trapDialog(b.dataset.trap));
+  $$("[data-rubric-on]",v).forEach(el=>el.onchange=async()=>{
+    const set=el.dataset.rubricOn, current=settings().rubrics?.[set];
+    if(!current?.items?.length){el.checked=false;openRubric(set,true);return;}
+    try{
+      S.state=await api("rubric_set",{set,rubric:{...current,enabled:el.checked}});
+      rerender();toast(el.checked?"Баллы рубрики включены":"Оценка по общим правилам");
+    }catch(e){el.checked=!el.checked;toast(String(e),"err");}
+  });
   $$("[data-sub-check]",v).forEach(b=>b.onclick=()=>openSubjectChecks(b.dataset.subCheck));
   $$("[data-rubric]", v).forEach((b) => (b.onclick = () => openRubric(b.dataset.rubric)));
   $$("[data-set-subj]", v).forEach((sel) => (sel.onchange = async () => {
@@ -1529,6 +1539,14 @@ async function subjectStatus(root, autoInstall = false) {
       `<button class="btn sm" id="subInstall" ${status.supported ? "" : "disabled"}>Установить среду проверки (Python + SymPy + pytest)</button>
        <p id="subProgress" class="small muted" aria-live="polite">${status.supported ? "Загрузка около 37 МБ с GitHub и PyPI. WinPython установится в папку данных приложения." : "Установка доступна в приложении для Windows x64."}</p>`}
       <p class="small">Эталоны и тесты задаются на карточке задания кнопкой «Предметные проверки».</p>`;
+    root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="mcOpen">MCP-плагины</button>');
+    $("#mcOpen",root).onclick=editLocalServers;
+    root.insertAdjacentHTML("beforeend",`<h3 class="sec">Настройки дисциплины</h3>
+      <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
+      <datalist id="catalogSubjects">${(settings().subjects||[]).map(s=>labOption(s,s)).join("")}</datalist>
+      <button class="btn sm" id="catalogOpen">Загрузить компетенции / результаты из файла РПД</button>`);
+    $("#catalogOpen",root).onclick=()=>openLearning("",$("#catalogSubject",root).value.trim());
+    if(status.installed && status.odbc===false)root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="subInstall">Добавить pyodbc для Access</button><span id="subProgress" role="status"></span>');
     if (autoInstall) root.scrollIntoView({ block: "start" });
     const button = $("#subInstall", root);
     if (!button || !status.supported) return;
@@ -1537,6 +1555,78 @@ async function subjectStatus(root, autoInstall = false) {
     button.addEventListener("click", installSubjectRuntime);
     if (autoInstall) await installSubjectRuntime();
   } catch(e) { root.textContent = String(e); }
+}
+
+async function editLocalServers() {
+  let servers;
+  try { servers=await api("mcp_local"); } catch(e){return toast(String(e),"err");}
+  const md = simpleModal("Локальные MCP-плагины",`<p>Запускайте только доверенные программы. Они работают с вашими правами и получают текст работы и эталон. Параметры запуска хранятся на этом компьютере.</p>
+    <div id="mcList"></div><button class="btn sm" id="mcAdd">+ Сервер</button><p class="review" id="mcError"></p>`,
+    {width:780,foot:'<button class="btn primary" id="mcSave">Сохранить</button>'});
+  const q = sel=>$(sel,md.el);
+  function add(s={}) {
+    const item=document.createElement("section");
+    item.className="edu-entry";
+    item.innerHTML=`<div class="section-actions"><label class="idea"><input class="cbx" type="checkbox" data-active ${s.active?"checked":""}>Активен</label>
+      <input class="input" style="flex:1" data-name placeholder="Название" value="${esc(s.name)}"><button class="btn ghost danger sm" data-del>Убрать</button></div>
+      <label class="field"><span>command · полный путь к программе</span><input class="input" data-cmd value="${esc(s.command)}"></label>
+      <div class="grid2"><label class="field"><span>args · JSON-массив</span><textarea class="input" data-args>${esc(JSON.stringify(s.args||[]))}</textarea></label>
+      <label class="field"><span>env · JSON-объект</span><textarea class="input" data-env>${esc(JSON.stringify(s.env||{}))}</textarea></label></div>`;
+    $("[data-del]",item).onclick=()=>item.remove();
+    q("#mcList").append(item);
+  }
+  servers.forEach(add);
+  q("#mcAdd").onclick=()=>add();
+  q("#mcSave").onclick=async()=>{
+    try {
+      const servers=$$(".edu-entry",md.el).map(el=>({
+        name:$("[data-name]",el).value.trim(),active:$("[data-active]",el).checked,command:$("[data-cmd]",el).value.trim(),
+        args:JSON.parse($("[data-args]",el).value),env:JSON.parse($("[data-env]",el).value)
+      }));
+      await api("mcp_local_save",{servers});
+      md.close();toast("Серверы сохранены");
+    } catch(e){q("#mcError").textContent=String(e);}
+  };
+}
+
+function checkExtensions(c) {
+  const example={tables:{"Заказы":{"Код":"LONG","Сумма":"CURRENCY"}},relations:[{from:"Заказы.Код",to:"Строки.Заказ",type:"1:N",integrity:true}],queries:[{sql:"SELECT Count(*) FROM [Заказы]",expected:10}]};
+  return `<details ${c.access?"open":""}><summary>База данных Access (.accdb, .mdb)</summary>
+    <p class="small">Только локальные таблицы. Для просмотра нужен Microsoft Access Database Engine x64. Проверка таблиц, полей и связей по JSON. Контрольный SELECT должен вернуть число, строку или массив строк, например [[1,"А"],[2,"Б"]]. Для таблицы задайте ORDER BY.</p>
+    <button class="btn sm" id="dbExample">Вставить пример</button><label class="field"><span>Эталон Access · оставьте пустым, чтобы отключить</span>
+      <textarea class="input" rows="8" id="dbRef" placeholder="${esc(JSON.stringify(example,null,2))}">${esc(c.access?JSON.stringify(c.access,null,2):"")}</textarea></label></details>
+    <details ${c.mcp?"open":""}><summary>Внешний инструмент MCP</summary>
+      <p class="small">Добавьте локальную программу в настройках предметных модулей. Инструмент получает work и reference, возвращает status (pass / fail / review) и diagnostics.</p>
+      <div class="grid2"><label class="field"><span>Сервер</span><select class="input select" id="mcServer"><option value="">Не использовать</option>${c.mcp?labOption(c.mcp.server,c.mcp.server,c.mcp.server):""}</select></label>
+      <label class="field"><span>Инструмент</span><select class="input select" id="mcTool">${c.mcp?labOption(c.mcp.tool,c.mcp.tool,c.mcp.tool):""}</select></label></div>
+      <button class="btn sm" id="mcListTools">Получить инструменты</button>
+      <label class="field"><span>Эталон JSON</span><textarea class="input" rows="3" id="mcRef">${esc(JSON.stringify(c.mcp?.reference??{},null,2))}</textarea></label></details>
+      <p class="small muted">Access и MCP вместе дают 50 % оценки, остальная проверка — 50 %. Неопределённые результаты исключаются.</p>`;
+}
+function bindExtensions(fields) {
+  const q = sel=>$(sel,fields);
+  const input=q("#dbRef"), server=q("#mcServer"), tool=q("#mcTool");
+  q("#dbExample").onclick=()=>{if(!input.value.trim()){input.value=input.placeholder;input.dispatchEvent(new Event("input",{bubbles:true}));}};
+  api("mcp_local").then(servers=>{
+    for(const s of servers) if(s.active && s.name!==server.value) server.add(new Option(s.name,s.name));
+  }).catch(e=>toast(String(e),"err"));
+  server.onchange=()=>{tool.replaceChildren();if(server.value)q("#mcListTools").click();};
+  q("#mcListTools").onclick=async()=>{
+    const name=server.value, before=tool.value;
+    if(!name)return toast("Выберите сервер");
+    try {
+      const tools=await api("mcp_tools",{name});
+      if(server.value!==name)return;
+      tool.replaceChildren(...tools.map(t=>new Option(t,t,false,t===before)));
+      if(!tools.length)toast("Сервер не предоставил инструментов");
+    }catch(e){toast(String(e),"err");}
+  };
+}
+function extensionValues(q) {
+  const server=q("#mcServer").value,tool=q("#mcTool").value;
+  const raw=q("#dbRef").value.trim();
+  if(server&&!tool)throw new Error("Выберите инструмент MCP");
+  return {access:raw?JSON.parse(raw):null,mcp:server?{server,tool,reference:JSON.parse(q("#mcRef").value)}:null};
 }
 
 async function openSubjectChecks(id) {
@@ -1567,7 +1657,7 @@ async function openSubjectChecks(id) {
     q("#subHint").textContent=variant==="*" ? "Общие настройки действуют до создания отдельного эталона варианта." :
       configs[variant] ? "Сохранён отдельный эталон. Если его убрать, применятся общие настройки." : "Сейчас используются общие настройки. Сохранение создаст отдельный эталон варианта.";
     q("#subReset").hidden=!configs[variant];
-    fields.innerHTML=`<h3 class="sec">Excel · контрольные подстановки</h3>
+    fields.innerHTML=checkExtensions(c)+`<h3 class="sec">Excel · контрольные подстановки</h3>
       <p class="small muted">Одна строка на опыт. Слева входы, справа ожидаемые значения формул. Без имени листа используется первый. Для проверки подгонки задайте несколько разных наборов.</p>
       <label class="field"><span>Лист | входы → результаты</span>
       <textarea class="input" rows="3" id="subExcel" placeholder="Лист1 | A1=2; B1=3 -> C1=6; D1=5&#10;Лист1 | A1=4; B1=2 -> C1=8; D1=6">${esc(c.excel)}</textarea></label>
@@ -1583,6 +1673,7 @@ async function openSubjectChecks(id) {
       <div id="subFiles"></div><button class="btn sm" id="subAttach">Прикрепить тесты .py…</button>
       <p class="small muted">Тесты дают 70 % оценки, ревью кода — 30 %. Шаблонные комментарии помечаются для проверки преподавателем. При сбое среды оценку выставляет модель.</p>
       <p class="small muted" id="subReady"></p>`;
+    bindExtensions(fields);
     fields.oninput=()=>{dirty=true;};
     files();
     const status=q("#subReady");
@@ -1611,7 +1702,9 @@ async function openSubjectChecks(id) {
   };
   q("#subSave").onclick=()=>{
     if (!q("#subTol").reportValidity() || q("#subTol").value==="") return;
-    save({excel:q("#subExcel").value.trim(),tolerance:+q("#subTol").value,formula:q("#subFormula").value.trim(),
+    let extra;
+    try{extra=extensionValues(q);}catch(e){q("#subIssue").textContent=String(e);return;}
+    save({...extra,excel:q("#subExcel").value.trim(),tolerance:+q("#subTol").value,formula:q("#subFormula").value.trim(),
       math_off:!q("#subMath").checked,mode:q("#subMode").value,tests});
   };
   q("#subReset").onclick=async()=>{if(await askConfirm("Убрать этот эталон вместе с прикреплёнными тестами?")) save(null);};
@@ -1626,23 +1719,113 @@ function subjectReport(data) {
   const code=data.code;
   return `<h3 class="sec">Предметная проверка</h3>
     ${data.info||data.warning ? `<p class="muted small">${esc(data.info||data.warning)}</p>` : ""}
-    ${group("Excel",data.excel)}${group("SymPy",data.math)}
+    ${group("Access",data.access)}${group("MCP",data.mcp)}${group("Excel",data.excel)}${group("SymPy",data.math)}
     ${code?.message ? row(code) : code ? `<p>Python · пройдено тестов <b>${esc(code.passed)} из ${esc(code.passed+code.failed)}</b></p>
       ${(code.signals||[]).map(s=>row({message:"Статический анализ · "+s})).join("")}` : ""}`;
 }
 
 
-function openRubric(setId) {
+async function readSyllabus(path) {
+  if(!/\.pdf$/i.test(path))return (await api("learning_text",{path})).text;
+  const file=await api("doc_view",{path});
+  if(file.kind==="pdf"){
+    const lib=await import("./vendor/pdf.min.js");
+    lib.GlobalWorkerOptions.workerSrc="./vendor/pdf.worker.min.js";
+    const task=lib.getDocument({data:b64ToBytes(file.b64)});
+    const doc=await task.promise;
+    try{
+      const pages=[];
+      for(let i=1;i<=Math.min(doc.numPages,20);i++){
+        const pg=await doc.getPage(i);
+        pages.push(pdfPageText(await pg.getTextContent()));
+        if(i>=4 && /(?:^|\n)\s*3\.1\.?\s*Структура/i.test(pages.at(-1))) break;
+      }
+      return pages.join("\n");
+    }finally{await task.destroy?.();}
+  }
+  throw new Error("Не удалось прочитать PDF");
+}
+
+function openLearning(id,subject=settings().set_subjects?.[id]) {
+  if(!subject)return toast("Введите или выберите предмет");
+  const link=settings().learning_links?.[id];
+  const checked=new Set(link?.subject===subject?link.codes:[]);
+  let rows=(settings().learning_catalogs?.[subject]||[]).map(r=>({...r,selected:checked.has(r.code)}));
+  const md=simpleModal("Результаты обучения · "+subject,`<p class="small">Справочник общий для дисциплины. ${id?"Галочками отметьте результаты для этого задания. Если баллы выключены, в матрице используется доля (оценка − 2) / 3.":"После сохранения выберите проверяемые результаты в карточках заданий."}</p>
+    <div class="section-actions"><button class="btn sm" id="leFile">Загрузить компетенции / результаты из файла РПД</button><button class="btn sm ghost" id="leEdit">Изменить справочник</button></div>
+    <p class="small muted" id="leStatus">DOCX, PDF, RTF, TXT · только локальная модель</p><details id="leSource" hidden><summary>Текст раздела 1</summary><pre class="edu-sql"></pre></details>
+    <div id="leRows"></div><button class="btn sm" hidden id="leAdd">+ Результат</button>`,
+    {width:860,foot:'<button class="btn primary" id="leSave">Сохранить</button>'});
+  const q=sel=>$(sel,md.el);
+  let edit=false;
+  const draw=()=>{
+    q("#leEdit").textContent=edit?"Предпросмотр":"Изменить справочник";
+    q("#leAdd").hidden=!edit;
+    q("#leRows").replaceChildren();
+    rows.forEach((r,i)=>{
+      const el=document.createElement("div");
+      el.className="edu-entry";
+      el.innerHTML=`<label class="idea"><input class="cbx" data-selected type="checkbox" ${r.selected?"checked":""}><b>${esc(r.code||"Новый результат")}</b>
+        ${r.parent?esc(" · "+r.parent+" → "):""} ${esc(r.description)}</label>`;
+      $("[data-selected]",el).hidden=!id;
+      $("[data-selected]",el).onchange=e=>r.selected=e.target.checked;
+      const fields=[["code","Код"],["parent","Родитель"],["description","Описание"],["know","Знает"],["can","Умеет"],["master","Владеет"]];
+      if(edit){
+        el.insertAdjacentHTML("beforeend",`<div class="grid2">${fields.map(([k,l])=>`<label class="field"><span>${l}</span><textarea class="input" rows="${k==="code"||k==="parent"?1:2}" data-k="${k}">${esc(r[k])}</textarea></label>`).join("")}</div><button class="btn sm ghost danger" data-drop>Убрать из справочника</button>`);
+        $$("[data-k]",el).forEach(input=>input.oninput=()=>r[input.dataset.k]=input.value);
+        $("[data-drop]",el).onclick=()=>{rows.splice(i,1);draw();};
+      }else for(const [k,l] of fields.slice(3))if(r[k])el.insertAdjacentHTML("beforeend",`<div class="small muted">${l} — ${esc(r[k])}</div>`);
+      q("#leRows").append(el);
+    });
+  };
+  q("#leEdit").onclick=()=>{edit=!edit;draw();};
+  q("#leAdd").onclick=()=>{rows.push({});draw();q("#leAdd").scrollIntoView();};
+  q("#leFile").onclick=async()=>{
+    try{
+      const [path]=await pickFiles({multiple:false,title:"Рабочая программа",only:[{name:"РПД",extensions:["pdf","docx","rtf","txt"]}]});
+      if(!path)return;
+      q("#leFile").disabled=q("#leSave").disabled=true;
+      q("#leStatus").textContent="Извлекаю результаты из раздела 1…";
+      const r=await api("learning_parse",{text:await readSyllabus(path)});
+      const next=new Map(rows.map(x=>[x.code,x]));
+      for(const row of r.items)next.set(row.code,{...row,selected:next.get(row.code)?.selected});
+      rows=[...next.values()];
+      q("#leSource").hidden=false;q("#leSource pre").textContent=r.section;
+      q("#leStatus").textContent=`Распознано записей — ${r.items.length}. Проверьте текст и коды перед сохранением.`;
+      edit=true;draw();
+    }catch(e){q("#leStatus").textContent=String(e);}
+    finally{q("#leFile").disabled=q("#leSave").disabled=false;}
+  };
+  q("#leSave").onclick=async()=>{
+    try{
+      S.state=await api("learning_save",{set:id,subject,items:rows,selected:rows.filter(r=>r.selected).map(r=>r.code.trim().toUpperCase())});
+      md.close();if(id)rerender();else $("#catalogSubjects")?.append(new Option(subject,subject));toast("Результаты обучения сохранены");
+    }catch(e){toast(String(e),"err");}
+  };
+  draw();
+}
+
+function openRubric(setId, enable = false) {
   const set = sets().find((x) => x.id === setId);
   const all = settings().rubrics || {};
   const cur = all[setId] || { items: [], scale: { 5: 85, 4: 70, 3: 50 } };
+  const active = enable || (cur.enabled!==false && cur.items?.length);
+  const links=settings().learning_links?.[setId];
+  const choices=links?.subject && links.subject===settings().set_subjects?.[setId] ? links.codes : [];
+  function rbCompetencies(c,i) {
+    const old=competencyList(c.competencies);
+    const codes=[...new Set([...choices,...old])];
+    if(!codes.length)return "";
+    return `<details><summary class="small">Компетенции · <span>${old.length}</span></summary>${codes.map(code=>`<label class="idea"><input class="cbx" data-rb-code="${i}" value="${esc(code)}" type="checkbox" ${old.includes(code)?"checked":""}>${esc(code)}</label>`).join("")}</details>`;
+  }
   let items = (cur.items || []).map((c) => ({ ...c }));
   if (!items.length) items = [{ name: "Правильность решения", max: 3, desc: "" }, { name: "Оформление", max: 1, desc: "таблицы, подписи, единицы измерения" }, { name: "Выводы", max: 1, desc: "" }];
   const others = sets().filter((x) => x.id !== setId && all[x.id]?.items?.length);
   const sc = cur.scale || { 5: 85, 4: 70, 3: 50 };
   openDrawer(`<h2>Рубрика: ${esc(set?.code || "")}</h2>
     <p class="small muted" style="margin-top:0">Нейросеть ставит баллы по каждому критерию и коротко объясняет их. Оценка считается приложением по сумме баллов — одинаково для всех работ. Ограничения (ИИ, списывание, просрочка, нет варианта) применяются после.</p>
-    <p class="small muted">Коды компетенций ФГОС необязательны. Можно указать несколько через запятую.</p>
+    <p class="small muted">Для привязки отдельных критериев отметьте коды в разделе «Компетенции предмета и результаты» на карточке задания.</p>
+    <label class="idea"><input class="cbx" type="checkbox" id="rbEnabled" ${active?"checked":""}>Использовать критерии и баллы рубрики</label>
     <div id="rbRows"></div>
     <div class="section-actions"><button class="btn sm" id="rbAdd">+ критерий</button>${others.length ? `<select class="select input sm" id="rbCopy" style="width:auto"><option value="">взять рубрику из…</option>${others.map((x) => `<option value="${esc(x.id)}">${esc(x.code)}</option>`).join("")}</select>` : ""}</div>
     <h3 class="sec">Пороги оценок</h3>
@@ -1654,12 +1837,17 @@ function openRubric(setId) {
     const total = items.reduce((a, c) => a + (+c.max || 0), 0);
     ($("#rbRows") || {}).innerHTML = `<table class="tp-table rb-table"><thead><tr><th>Критерий</th><th>Баллов</th><th>Что смотреть (для нейросети)</th><th></th></tr></thead><tbody>${items.map((c, i) => `<tr>
       <td><input class="input sm" data-rb="name" data-i="${i}" value="${esc(c.name)}" placeholder="Например: расчёты">
-        <input class="input sm rb-codes" aria-label="Компетенции ФГОС" data-rb="competencies" data-i="${i}" value="${esc(competencyList(c.competencies).join(", "))}" placeholder="УК-1, ОПК-2"></td>
+        ${rbCompetencies(c,i)}</td>
       <td><input class="input sm" data-rb="max" data-i="${i}" type="number" min="0.5" step="0.5" value="${c.max}" style="width:72px"></td>
       <td><input class="input sm" data-rb="desc" data-i="${i}" value="${esc(c.desc || "")}" placeholder="необязательно"></td>
       <td><button class="btn sm ghost" data-rbdel="${i}" title="Убрать критерий">×</button></td></tr>`).join("")}</tbody></table>
       <div class="small muted">Всего: <b>${fmtG(total)}</b> баллов.</div>`;
     $$("[data-rb]").forEach((el) => (el.oninput = () => { items[+el.dataset.i][el.dataset.rb] = el.dataset.rb === "max" ? +el.value : el.value; if (el.dataset.rb === "max") $("#rbRows .small b").textContent = fmtG(items.reduce((a, c) => a + (+c.max || 0), 0)); }));
+    $$("[data-rb-code]").forEach(el=>el.onchange=()=>{
+      const i=el.dataset.rbCode;
+      items[i].competencies=$$(`[data-rb-code="${i}"]:checked`).map(c=>c.value);
+      $("summary span",el.closest("details")).textContent=items[i].competencies.length;
+    });
     $$("[data-rbdel]").forEach((b) => (b.onclick = () => { items.splice(+b.dataset.rbdel, 1); draw(); }));
   };
   draw();
@@ -1676,10 +1864,10 @@ function openRubric(setId) {
   $("#rbSave").onclick = () => {
     const clean = items.filter((c) => c.name.trim() && +c.max > 0).map((c) => ({ name: c.name.trim(), max: +c.max, desc: (c.desc || "").trim(), competencies: competencyList(c.competencies) }));
     if (!clean.length) { toast("Добавьте хотя бы один критерий с баллами", "err"); return; }
-    if (clean.some(c=>c.competencies.some(k=>!/^[-\p{L}\p{N}_.–—‑−]+$/u.test(k) || new TextEncoder().encode(k).length>64))) {
+    if (clean.some(c=>c.competencies.some(k=>!/^[- \p{L}\p{N}_.–—‑−]+$/u.test(k) || new TextEncoder().encode(k).length>80))) {
       toast("Проверьте коды ФГОС. Используйте буквы, цифры, дефис, точку или подчёркивание.", "err"); return;
     }
-    save({ items: clean, scale: { 5: +$("#rb5").value, 4: +$("#rb4").value, 3: +$("#rb3").value } });
+    save({ enabled:$("#rbEnabled").checked, items: clean, scale: { 5: +$("#rb5").value, 4: +$("#rb4").value, 3: +$("#rb3").value } });
   };
   $("#rbOff")?.addEventListener("click", () => save({ items: [], scale: { 5: 85, 4: 70, 3: 50 } }));
 }
@@ -1699,7 +1887,10 @@ function setCard(s) {
     </div>
     ${s.notes.length ? `<div class="small muted" style="margin-bottom:10px">${s.notes.map(esc).join("<br>")}</div>` : ""}
     ${s.has_key ? "" : `<div class="nokey"><span>Нет эталона ответов — нейросеть будет проверять «по смыслу».</span><button class="btn sm" data-addkey="${esc(s.id)}">Добавить ответы…</button></div>`}
-    ${(() => { const r = (settings().rubrics || {})[s.id]; return r?.items?.length ? `<div class="small rub-sum">Рубрика: ${r.items.map((c) => `${esc(c.name)} — ${fmtG(c.max)}`).join(", ")}</div>` : ""; })()}
+    ${(() => { const r = (settings().rubrics || {})[s.id]; return r?.enabled!==false && r?.items?.length ? `<div class="small rub-sum">Рубрика: ${r.items.map((c) => `${esc(c.name)} — ${fmtG(c.max)}`).join(", ")}</div>` : ""; })()}
+    <label class="idea"><input class="cbx" type="checkbox" data-rubric-on="${esc(s.id)}" ${settings().rubrics?.[s.id]?.items?.length && settings().rubrics[s.id].enabled!==false?"checked":""}>Использовать критерии и баллы рубрики</label>
+    <button class="btn sm ghost" data-learning="${esc(s.id)}">Компетенции предмета и результаты</button>
+    <button class="btn sm ghost" data-trap="${esc(s.id)}">Сгенерировать и встроить ловушки автоматически</button>
     <button class="btn sm lock-ok" data-set="${esc(s.id)}">Показать ловушки и ответы</button>
     <button class="btn sm ghost" data-sub-check="${esc(s.id)}">Предметные проверки${settings().subject_checks?.[s.id] ? " ✓" : ""}</button>
     <button class="btn sm ghost" data-rubric="${esc(s.id)}" title="Критерии с баллами: нейросеть ставит баллы по каждому, оценка считается по сумме">${(settings().rubrics || {})[s.id]?.items?.length ? "Рубрика" : "Критерии с баллами…"}</button>
@@ -1757,8 +1948,8 @@ VIEWS.works = (v, opts = {}) => {
     <div class="page-head"><div>
       <h1 class="page-title">Работы студентов</h1>
       <p class="page-lead">Добавьте файлы по одному или целой папкой. Подпапки становятся группами, а группу можно выбрать и вручную. Задание для каждой работы подбирается по её группе и направлению.</p>
-    </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
-    ${dropzone("works", "Перетащите сюда работы или папку с работами", "Word, PDF, Excel, PowerPoint, фото и скриншоты. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
+    </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
+    ${dropzone("works", "Перетащите сюда работы или папку с работами", "Word, PDF, Excel, Access, PowerPoint, фото и скриншоты. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
     <div class="toolbar" style="margin-top:18px">
       <input class="input search" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
@@ -1780,6 +1971,7 @@ VIEWS.works = (v, opts = {}) => {
   $("#moodleBtn").onclick = openMoodleImport;
   $("#arcBtn").onclick = openArchive;
   $("#photoBtn").onclick = openPhotoWork;
+  $("#filterWorks")?.addEventListener("click",()=>removeByFilter());
   $("#clearWorks")?.addEventListener("click", async () => {
     if (!(await askConfirm("Убрать из приложения все работы и их результаты? Файлы на диске не удаляются, журнал группы сохранится."))) return;
     S.state = await api("clear", { kind: "works" }); updateRail(); SND.play("delete"); go("works");
@@ -2029,6 +2221,48 @@ async function pickPhotos(title) {
   return out;
 }
 
+function trapDialog(setId, task="", done=null) {
+  const set=sets().find(s=>s.id===setId);
+  if(!set && !task.trim())return toast("Сначала заполните условие задания");
+  const variants=set?set.variants.map(x=>x.id):[...task.matchAll(/^\s*вариант\s*№?\s*(\d{1,3})[.:]?\s*$/gim)].map(m=>String(+m[1]));
+  if(!variants.length)variants.push("*");
+  const md=simpleModal("Ловушки · "+(set?.code||"новое задание"),`
+    <label class="field"><span>Вариант</span><select class="input select" id="trVar">${variants.map(v=>labOption(v,v==="*"?"Общее условие":v)).join("")}</select></label>
+    <p class="small">Скрытая строка будет напечатана белым шрифтом 1 пт. Результат с маркером проверьте лично. Видимое условие может изменить правильный ответ — сверьте ключ.</p>
+    <div id="trFields" hidden><label class="field"><span>Скрытая просьба</span><textarea class="input" id="trHidden"></textarea></label>
+    <label class="field"><span>Маркер в конце просьбы</span><input class="input" id="trMarker"></label>
+    <label class="field"><span>Видимое микроусловие (можно убрать)</span><textarea class="input" id="trVisible"></textarea></label></div>
+    <p class="small" id="trState"></p>`,{foot:'<button class="btn" id="trRetry">Сгенерировать ещё</button><button class="btn primary" disabled id="trApply">Применить к .docx</button>'});
+  const q=s=>$(s,md.el);
+  let plan;
+  async function generate(){
+    q("#trState").textContent="Готовлю предложение…";
+    q("#trApply").disabled=q("#trVar").disabled=q("#trRetry").disabled=true;
+    q("#trFields").hidden=true;
+    try{
+      plan=await api("trap_plan",{set:setId,variant:q("#trVar").value,task});
+      q("#trHidden").value=plan.hidden||"";q("#trMarker").value=plan.marker||"";q("#trVisible").value=plan.condition||"";
+      q("#trFields").hidden=q("#trApply").disabled=false;
+      q("#trState").textContent=done?"Новый DOCX будет создан при сохранении задания.":"Перед изменением исходного DOCX будет создана резервная копия.";
+    }catch(e){q("#trState").textContent=String(e);}
+    finally{q("#trVar").disabled=q("#trRetry").disabled=false;}
+  }
+  q("#trVar").onchange=q("#trRetry").onclick=generate;
+  q("#trApply").onclick=async()=>{
+    const p={set:setId,variant:q("#trVar").value,hash:plan.hash,marker:q("#trMarker").value.trim(),hidden:q("#trHidden").value.trim(),condition:q("#trVisible").value.trim()};
+    if(done){done(p);md.close();return;}
+    q("#trApply").disabled=true;
+    try{
+      const r=await api("trap_apply",p);
+      S.state=r;md.close();rerender();
+      toast("Ловушка добавлена в документ","ok",{label:"Отменить",run:async()=>{
+        await api("doc_restore",{path:r.path,backup:r.backup});await refresh();rerender();
+      }});
+    }catch(e){q("#trState").textContent=String(e);q("#trApply").disabled=false;}
+  };
+  generate();
+}
+
 /** Задание с фото (или ответы к уже загруженному заданию): условие → эталон → сохранить. */
 async function openTaskEditor(setId = "") {
   let base = null;
@@ -2061,6 +2295,8 @@ async function openTaskEditor(setId = "") {
         </div></div>
       <div id="teKeyNote" class="small muted"></div>
       <textarea class="input te-text" id="teKey" rows="7" placeholder="Вариант 1&#10;1. ответ&#10;2. ответ&#10;Вариант 2&#10;1. ответ"></textarea>
+      <button class="btn sm" id="teTraps">Сгенерировать и встроить ловушки автоматически</button>
+      <p class="small" id="teTrapNote"></p>
       <div id="teOut"></div>
     </div>
     <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="teNo">Отмена</button><button class="btn primary" id="teOk">Сохранить ${base ? "ответы" : "задание"}</button></div></div>`;
@@ -2116,6 +2352,12 @@ async function openTaskEditor(setId = "") {
       } catch (e) { busy(""); $("#teOut", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
     }
   }));
+  let trap=null;
+  $("#teTraps",m).onclick=()=>trapDialog(setId,base?"":taskText(),base?null:p=>{
+    trap=p;
+    $("#teTrapNote",m).textContent="При сохранении будет создан DOCX с маркером «"+p.marker+"».";
+  });
+  $("#teTask",m)?.addEventListener("input",()=>{trap=null;$("#teTrapNote",m).textContent="";});
   $("#teOk", m).onclick = async () => {
     const mode = $("#teKeyMode button.on", m)?.dataset.km;
     const key = mode === "none" ? "" : $("#teKey", m).value.trim();
@@ -2124,7 +2366,7 @@ async function openTaskEditor(setId = "") {
         if (!key) { toast("Впишите или сгенерируйте ответы", "err"); return; }
         S.state = await api("save_task_text", { code: base.code, title: "", scope: base.scope, task: "", key });
       } else {
-        S.state = await api("save_task_text", { code: $("#teCode", m).value.trim(), title: $("#teTitle", m).value.trim(), scope: $("#teScope", m).value, task: $("#teTask", m).value.trim(), key });
+        S.state = await api("save_task_text", { code: $("#teCode", m).value.trim(), title: $("#teTitle", m).value.trim(), scope: $("#teScope", m).value, task: $("#teTask", m).value.trim(), key, trap });
       }
       updateRail(); SND.play("add"); toast(base ? "Ответы добавлены" : "Задание добавлено"); close(); go("tasks");
     } catch (e) { toast(String(e), "err"); }
@@ -2187,6 +2429,8 @@ function openGenerator(setId, many = false, focus = "") {
         <label class="field"><span>Сколько вариантов</span><input class="input" type="number" id="gnCount" min="1" max="40" value="${focus ? 1 : 5}"></label>
         <label class="field"><span>Нумерация с</span><input class="input" type="number" id="gnStart" min="1" value="${set && !byTopic ? nextOf(set) : 1}" title="Для нескольких заданий — после последнего варианта каждого"></label>
       </div>
+      ${focus?`<label class="field"><span>Уровень по таксономии Блума</span><select id="gnBloom" class="input select"><option value="auto">Автоматически по типу ошибок</option><option value="1">Знание</option><option value="2">Понимание</option><option value="3">Применение</option><option value="4">Анализ</option></select></label>`:""}
+      <button class="btn sm" id="gnAutoTraps">Сгенерировать и встроить ловушки автоматически</button>
       <label class="switch"><input type="checkbox" id="gnTraps" ${focus ? "" : "checked"}><span class="track"></span><span class="lbl"><b>Добавить скрытые ловушки против ИИ</b><small>2–3 приписки на вариант и признаки для проверки.</small></span></label>
       <label class="switch"><input type="checkbox" id="gnSemantic"><span class="track"></span><span class="lbl"><b>Семантические ловушки</b><small>Встроить в видимый текст исключение, границу или зависимость. Условия чередуются, пояснения попадут в ключ.</small></span></label>
       <label class="switch"><input type="checkbox" id="gnAsk" ${focus ? "" : "checked"}><span class="track"></span><span class="lbl"><b>Сначала задать мне вопросы</b><small>Нейросеть посмотрит образец, спросит про сложность, тематику и предложит идеи.</small></span></label>
@@ -2223,6 +2467,13 @@ function openGenerator(setId, many = false, focus = "") {
   };
   $("#gnAllOn", m)?.addEventListener("click", () => $$("[data-gs]", m).forEach((c) => (c.checked = true)));
   $("#gnAllOff", m)?.addEventListener("click", () => $$("[data-gs]", m).forEach((c) => (c.checked = false)));
+  let autoTraps=false;
+  $("#gnAutoTraps",m).onclick=()=>{
+    autoTraps=true;
+    $("#gnTraps",m).checked=$("#gnSemantic",m).checked=true;
+    $("#gnAsk",m).checked=false;
+    $("#gnGo",m).click();
+  };
   $("#gnGo", m).onclick = async () => {
     const chosen = src() === "app" ? $$("[data-gs]", m).filter((c) => c.checked).map((c) => all.find((x) => x.id === c.dataset.gs)) : [];
     if (src() === "app" && !chosen.length) { toast("Отметьте хотя бы одно задание", "err"); return; }
@@ -2252,7 +2503,7 @@ function openGenerator(setId, many = false, focus = "") {
     const jobs = custom ? [{ custom }] : chosen.map((x) => ({ set: x }));
     for (const [i, j] of jobs.entries()) {
       out.innerHTML = `<div class="thinking"><div class="spinner"></div><span id="gnMsg">${jobs.length > 1 ? `Задание ${i + 1} из ${jobs.length}: ` : ""}нейросеть составляет варианты…</span></div>`;
-      const payload = { count: +$("#gnCount", m).value, traps: $("#gnTraps", m).checked, semantic: $("#gnSemantic",m).checked, wishes, dir: dir[0] };
+      const payload = { auto_traps:autoTraps && $("#gnTraps",m).checked && $("#gnSemantic",m).checked, bloom:$("#gnBloom",m)?.value, focus, count: +$("#gnCount", m).value, traps: $("#gnTraps", m).checked, semantic: $("#gnSemantic",m).checked, wishes, dir: dir[0] };
       try {
         const r = await api("gen_variants", j.custom
           ? { ...payload, sample: j.custom.task, key: j.custom.key, code: src() === "topic" ? "Отработка" : $("#gnCode", m).value.trim() || "Задание", title: src() === "topic" ? "Индивидуальная отработка" : $("#gnTitle", m).value.trim(), start: +$("#gnStart", m).value }
@@ -2511,7 +2762,7 @@ async function openWorkTask(id, which) {
 }
 
 function competencyList(value) {
-  return (Array.isArray(value) ? value.join(", ") : String(value || "")).split(/[,;\s]+/).filter(Boolean);
+  return (Array.isArray(value) ? value : [String(value||"")]).flatMap(v=>v.split(/[,;]+/)).flatMap(v=>v.trim().match(/(?:ОК|ПК|ОПК|УК)\s+\d+(?:\.\d+)*|\S+/giu)||[]);
 }
 function rubricRow(c, i) {
   const jump = !c.hallucinated && c.quote?.trim();
@@ -2715,6 +2966,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   save.onclick = () => saveGrade(false);
   advance.onclick = () => saveGrade(true);
   $("#recheck").onclick = () => { closeDrawer(); checkWorks([id]); };
+  $("#openFile").hidden=/\.(mdb|accdb)$/i.test(w.path);
   $("#openFile").onclick = () => api("open_path", { path: w.path });
   $("#wdSubExcel")?.addEventListener("click", async function () {
     this.disabled=true;
@@ -2725,7 +2977,11 @@ async function openWork(id, order = works().map((w) => w.id)) {
     finally {this.disabled=false;}
   });
   $("#viewFile").onclick = () => openDocView(w.path, { title: w.student_in_roster ? `${w.student} — ${w.name}` : w.name });
-  $$("[data-open-path]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_path", { path: a.dataset.openPath, select: a.dataset.select === "1" }); }));
+  $$("[data-open-path]").forEach(a=>{
+    const path=a.dataset.openPath,select=a.dataset.select==="1";
+    if(!select && /\.(mdb|accdb)$/i.test(path)){a.remove();return;}
+    a.onclick=e=>{e.preventDefault();api("open_path",{path,select});};
+  });
   $$("[data-wtask]").forEach((b) => (b.onclick = () => openWorkTask(id, b.dataset.wtask)));
   $$("[data-url]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_url", { url: a.dataset.url }).catch((x) => toast(String(x), "err")); }));
   workThumbnails(w);
@@ -2913,7 +3169,7 @@ function labVersionEditor(subject, source, assignments, saved) {
     <input class="input" placeholder="УК-1, ПК-3" aria-label="Компетенции ФГОС" value="${esc(competencyList(c.competencies).join(", "))}">
     <button class="btn ghost sm" aria-label="Убрать критерий" data-del>×</button></div>`;
   box.innerHTML = assignments.map(([id,label]) => {
-    const r = source.rubrics?.[id] || {};
+    const r = source.rubrics?.[id]?.enabled===false ? {} : source.rubrics?.[id] || {};
     return `<details data-set="${esc(id)}"><summary>${esc(label)} · ${r.items?.length || 0} критериев в исходной версии</summary>
       <div class="lab-items">${(r.items || []).map(criterion).join("")}</div>
       <div class="section-actions"><button class="btn sm" data-add>+ Критерий</button>
@@ -2940,6 +3196,31 @@ function labVersionEditor(subject, source, assignments, saved) {
   };
 }
 
+function mountCtt(root,subject) {
+  const groups=[...new Set(works().map(w=>w.group))].sort();
+  root.innerHTML=`<h3>Анализ качества заданий и критериев (CTT)</h3>
+    <label class="field"><span>Группа</span><select class="input select" id="cttGroup">${groups.map(g=>labOption(g,g||"Без группы")).join("")}</select></label>
+    <p class="small muted">Только завершённые работы с полной балльной рубрикой. Индекс p — доля баллов от максимума. D — разница между верхними и нижними 27 % группы. Для D и корреляции r итог берётся без текущего критерия. Для задания в целом сравниваются последние результаты студентов, выполнивших весь комплект, с суммой по остальным заданиям. Прочерк означает, что данных или разброса недостаточно.</p>
+    <div id="cttRows"></div>`;
+  const sel=$("#cttGroup",root),box=$("#cttRows",root);
+  const number=x=>x==null?"—":x.toFixed(3).replace(".",",");
+  sel.onchange=async()=>{
+    const group=sel.value;
+    try{
+      const data=await api("ctt",{group,subject});
+      if(sel.value!==group || !sel.isConnected)return;
+      box.innerHTML=data.rows.map(r=>`<h3 class="sec">${esc(r.set)} · n = ${r.n} · p = ${number(r.p)}</h3>
+        <p class="small ${r.extreme||r.other?.weak?"review":"muted"}">По другим заданиям (n = ${r.other?.n||0}) · D = ${number(r.other?.d)} · r = ${number(r.other?.r)}
+        ${r.extreme?" · Не различает студентов":""}${r.other?.weak?" · Проверьте формулировку или эталон":""}</p>`+
+        labTable(["Критерий","Макс.","p","D","r","Что проверить"],r.items.map(c=>
+          `<tr class="${c.weak||c.extreme?"ctt-flag":""}"><td>${esc(c.name)}</td><td>${c.max}</td><td>${number(c.p)}</td><td>${number(c.d)}</td><td>${number(c.r)}</td>
+          <td>${c.extreme?"Не различает студентов. ":""}${c.weak?"Отрицательная/нулевая дискриминативность — проверьте формулировку или эталон.":""}</td></tr>`).join(""))).join("")+
+        (data.rows.length?"":"Нет полных балльных рубрик для выбранной группы и дисциплины.")+`<p class="small muted">Исключено работ без полных данных — ${data.excluded}.</p>`;
+    }catch(e){box.textContent=String(e);}
+  };
+  sel.onchange();
+}
+
 async function initValidation(root) {
   let db, tab = "gold", subject = "", provider = settings().active_provider, model = "", reportId = "", timer;
   const get = s => $(s,root);
@@ -2960,9 +3241,10 @@ async function initValidation(root) {
     const vOptions = (sel) => versions.map((x,i) => labOption(x.id,`v${i+1} · ${x.name}`,sel)).join("");
     const current = '<option value="">Текущая инструкция и рубрики</option>';
     const selector = (id,title,opts) => `<label class="field"><span>${esc(title)}</span><select class="select input" id="${id}">${opts}</select></label>`;
-    const nav = { gold:`Золотой набор · ${gold.length}`, passport: "Паспорт", exam:"Экзамен", versions:"Версии", ab:"A/B-тест", history:`Отчёты · ${runs.length}` };
+    const nav = { gold:`Золотой набор · ${gold.length}`, passport: "Паспорт", exam:"Экзамен", ctt:"Качество заданий (CTT)", versions:"Версии", ab:"A/B-тест", history:`Отчёты · ${runs.length}` };
     let body;
-    if (!subject) body = "<p class='small'>Введите или выберите дисциплину, чтобы начать.</p>";
+    if(tab==="ctt")body='<div id="cttRoot"></div>';
+    else if (!subject) body = "<p class='small'>Введите или выберите дисциплину, чтобы начать.</p>";
     else if (tab==="gold") {
       body = `<p>Выберите проверенные вами работы и подтвердите итоговые оценки. В набор сохранятся отдельные снимки текста, условий и ключей. Обновить снимок можно повторным добавлением работы.</p>
         ${available.length ? `<div class="lab-scroll">${available.map((w,i) => `<label class="lab-choice"><input type="checkbox" data-gold="${i}">
@@ -3011,6 +3293,7 @@ async function initValidation(root) {
       <datalist id="labList">${options().map(x=>labOption(x,x)).join("")}</datalist>
       <div class="section-actions">${Object.entries(nav).map(([k,title])=>`<button class="btn sm ${tab===k?"primary":""}" data-lab-tab="${k}" aria-pressed="${tab===k}">${esc(title)}</button>`).join("")}</div>
       <div id="labProgress" role="status"></div><div id="labBody">${body}</div>`;
+    if(tab==="ctt")mountCtt(get("#cttRoot"),subject);
     get("#labSubject").onchange = e => {
       const next = e.target.value.trim();
       if(subject!==next){subject=next;reportId="";render();}
@@ -4369,6 +4652,42 @@ function renderMlStats() {
     ${top.length ? `<div class="ml-tools">${top.map(([t, n]) => `<span class="chip"><code>${esc(t)}</code> ×${n}</span>`).join("")}</div>` : ""}`;
 }
 
+function removeByFilter(scope=works().map(w=>w.id)) {
+  const picked=scope.filter(id=>S.sel.has(id));
+  const groups=[...new Set(works().map(w=>w.group))].sort();
+  const md=simpleModal("Удалить работы по фильтру…",`
+    <p class="small">Фильтры применяются вместе ко всему списку работ. Файлы преподавателя и оценки в журнале сохранятся.</p>
+    <div class="grid2"><label class="field"><span>Группа</span><select id="rmGroup" class="input select"><option value="">Любая</option>${groups.map((g,i)=>labOption(i,g||"Без группы")).join("")}</select></label>
+    <label class="field"><span>Задание</span><select id="rmSet" class="input select"><option value="">Любое</option>${sets().map(s=>labOption(s.id,s.id+" "+s.title)).join("")}</select></label></div>
+    <label class="field"><span>Статус</span><select id="rmStatus" class="input select"><option value="">Любой</option><option value="unchecked">Непроверенные</option><option value="read">С ошибкой чтения</option><option value="late">Сданные позже срока</option></select></label>
+    <label class="idea"><input class="cbx" id="rmPicked" type="checkbox" ${picked.length?"checked":"disabled"}>Только выделенные строки (${picked.length})</label>
+    <p id="rmPreview" class="small" aria-live="polite"></p>`,{foot:'<button class="btn danger" id="rmApply" disabled>Удалить…</button>'});
+  const q=s=>$(s,md.el);
+  let seq=0, selection;
+  async function preview() {
+    const n=++seq;
+    q("#rmApply").disabled=true;
+    const filter={group:groups[q("#rmGroup").value],task:q("#rmSet").value||undefined,status:q("#rmStatus").value,selected:q("#rmPicked").checked?picked:[]};
+    try {
+      const {ids}=await api("filter_works",{filter});
+      if(n!==seq)return;
+      selection={filter,ids};
+      q("#rmPreview").textContent=`Выбрано работ — ${ids.length}. `+ids.slice(0,5).map(id=>works().find(w=>w.id===id)?.name).join(", ")+(ids.length>5?"…":"");
+      q("#rmApply").disabled=!ids.length;
+    } catch(e){if(n===seq)q("#rmPreview").textContent=String(e);}
+  }
+  md.el.onchange=preview;
+  q("#rmApply").onclick=async()=>{
+    const choice=selection;
+    if(!await askConfirm(`Удалить из списка работ: ${choice.ids.length}? После удаления можно нажать «Отменить».`,{ok:"Удалить"}))return;
+    try{
+      S.state=await api("remove",choice);
+      choice.ids.forEach(id=>S.sel.delete(id));md.close();updateRail();rerender();
+    }catch(e){toast(String(e),"err");preview();}
+  };
+  preview();
+}
+
 async function enqueueWorks(ids, runId) {
   try {
     const r = await api("enqueue", { ids, run_id: runId });
@@ -4959,17 +5278,18 @@ VIEWS.report = async (v) => {
       ${[["all", "Все"], ["5", "«5»"], ["4", "«4»"], ["3", "«3»"], ["2", "«2»"], ["viol", "Нарушения"], ["look", "Нужен ваш взгляд"], ["quotes", `Галлюцинации · ${s.hallucinations} из ${s.quotes_checked} цитат`], ["none", "Не проверены"]].map(([k, l]) => `<span class="chip ${f === k ? "on" : ""}" data-f="${k}">${l}</span>`).join("")}
       <span class="small muted" style="margin-left:auto">${rows.length} строк</span>
     </div>
-    <div class="section-actions"><button class="btn sm" id="repFgos" ${rows.length ? "" : "disabled"}>Матрица компетенций ФГОС</button></div>
+    <div class="section-actions"><button class="btn sm" id="filterReport">Удалить работы по фильтру…</button><button class="btn sm" id="repFgos" ${rows.length ? "" : "disabled"}>Матрица компетенций ФГОС</button></div>
     <div class="section-actions research-actions">
       <b class="small">Обезличенные данные</b>
       ${["json", "csv"].map((fmt) => `<button class="btn sm" data-research="${fmt}" ${rows.length ? "" : "disabled"}>${ICON.down}${fmt.toUpperCase()}</button>`).join("")}
       <span class="muted small">Только завершённые проверки из видимых строк. Без ФИО, имён файлов и текста работ.</span>
     </div>
     <table class="table report-table">
-      <thead><tr><th style="width:36px">№</th><th>Работа</th>${groups.length > 1 ? "<th>Группа</th>" : ""}<th>Вар.</th><th>ИИ / списывание</th><th style="width:60px">Оценка</th><th>Обоснование и замечания</th></tr></thead>
+      <thead><tr><th><input type="checkbox" class="cbx" id="repAll" aria-label="Выделить видимые работы"></th><th style="width:36px">№</th><th>Работа</th>${groups.length > 1 ? "<th>Группа</th>" : ""}<th>Вар.</th><th>ИИ / списывание</th><th style="width:60px">Оценка</th><th>Обоснование и замечания</th></tr></thead>
       <tbody>${rows.map((r, i) => {
         const w = byId(r.id);
         return `<tr class="row in" data-id="${w?.id}" style="animation-delay:${Math.min(i, 25) * 22}ms">
+          <td><input type="checkbox" class="cbx" data-rep-check="${esc(r.id)}" aria-label="Выбрать работу" ${S.sel.has(r.id)?"checked":""}></td>
           <td class="num muted">${r.n}</td>
           <td style="max-width:220px"><div class="item-title">${esc(r.file)}</div></td>
           ${groups.length > 1 ? `<td>${esc(r.group)}</td>` : ""}
@@ -4982,6 +5302,15 @@ VIEWS.report = async (v) => {
     $$(".dist i").forEach((i) => (i.style.height = Math.max(4, +i.dataset.h) + "%"));
     $$("[data-count]").forEach((el) => countUp(el, +el.dataset.count, 900, +(el.dataset.dec || 0)));
   });
+  const boxes=$$("[data-rep-check]",v),all=$("#repAll",v);
+  const markAll=()=>{all.checked=boxes.length>0&&boxes.every(b=>b.checked);all.indeterminate=!all.checked&&boxes.some(b=>b.checked);};
+  boxes.forEach(b=>{
+    b.onclick=e=>e.stopPropagation();
+    b.onchange=()=>{if(b.checked)S.sel.add(b.dataset.repCheck);else S.sel.delete(b.dataset.repCheck);markAll();};
+  });
+  all.onchange=()=>{const on=all.checked;boxes.forEach(b=>{b.checked=on;b.onchange();});};
+  markAll();
+  $("#filterReport",v).onclick=()=>removeByFilter(rows.map(r=>r.id));
   $("#repFgos", v).onclick = () => openCompetencies(null, rows);
   $$("[data-research]", v).forEach((btn) => btn.onclick = async () => {
     const format = btn.dataset.research;
@@ -11402,6 +11731,26 @@ function openPictures(w, start = 0) {
   modal.focus({preventScroll:true});
 }
 
+function accessViewer(root, db) {
+  const tabs = ["Таблицы", "Связи (Схема данных)", "SQL-запросы"];
+  const table = (heads, rows) => labTable(heads, rows.map(row =>
+    `<tr>${row.map(v=>`<td>${v == null ? '<span class="muted">NULL</span>' : esc(v)}</td>`).join("")}</tr>`).join(""));
+  function draw(tab, index = 0) {
+    const t = db.tables[index];
+    let html;
+    if (tab===0) html = !t ? "Нет локальных пользовательских таблиц" :
+      `<label class="field"><span>Первые 100 записей · ${esc(db.driver)}</span><select id="dbTable" class="input select">${db.tables.map((x,i)=>labOption(i,x.name,index)).join("")}</select></label>
+       ${table(t.fields.map(f=>f.name+" · "+f.type), t.rows)}`;
+    if (tab===1) html = db.relations.length ? table(["Главная таблица и поле","Зависимая таблица и поле","Связь","Целостность"],
+      db.relations.map(r=>[r.from,r.to,r.type,r.integrity?"Да":"Нет"])) : "Связей нет";
+    if (tab===2) html = db.queries.map(q=>`<h3>${esc(q.name)}</h3><pre class="edu-sql">${esc(q.sql)}</pre>`).join("") || "Сохранённых запросов нет";
+    root.innerHTML=`<div class="card edu-panel"><div class="section-actions">${tabs.map((s,i)=>`<button class="btn sm ${i===tab?"primary":""}" data-db-tab="${i}">${s}</button>`).join("")}</div>${html}</div>`;
+    $$("[data-db-tab]",root).forEach(b=>b.onclick=()=>draw(+b.dataset.dbTab));
+    $("#dbTable",root)?.addEventListener("change",e=>draw(0,+e.target.value));
+  }
+  draw(0);
+}
+
 async function openDocView(path, { title = "", criterion = null, sourceText = "" } = {}) {
   const owner = !criterion && works().find(w => w.pages && (w.path === path || w.source_paths?.includes(path)));
   async function gallery() {
@@ -11449,6 +11798,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   };
   $("#dvClose", m).onclick = close;
   $("#dvGallery", m)?.addEventListener("click", gallery);
+  $("#dvExt", m).hidden=/\.(mdb|accdb)$/i.test(path);
   $("#dvExt", m).onclick = () => api("open_path", { path }).catch((e) => toast(String(e), "err"));
   m.addEventListener("mousedown", (e) => { if (e.target === m) close(); });
   const markDirty = () => { if (!st.dirty) { st.dirty = true; drawTools(); } };
@@ -11478,7 +11828,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     st.dirty = false; st.cells = {};
     const M = st.M;
     st.codeText = null;
-    $("#dvSub", m).textContent = [{ docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
+    $("#dvSub", m).textContent = [{ access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
     if (criterion) {
       // Показ цитаты только для чтения. Разметка никогда не попадёт в редактор.
       if (["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
@@ -11497,7 +11847,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
         <span class="dv-fmt">${PDF_COLORS.map((c) => `<button class="dv-color ${st.pdf.color === c ? "on" : ""}" data-pcol="${c}" style="background:${c}" title="Цвет"></button>`).join("")}</span>` : ""}
       ${M.kind === "pdf" ? `<button class="btn sm ghost" id="dvPdfText" title="Текст страниц — чтобы скопировать">Текст</button>` : ""}
       ${M.kind === "docx" || M.kind === "pptx" ? `<label class="idea dv-chk" title="Белый, крошечный или «скрытый» текст — так прячут ловушки для нейросетей"><input type="checkbox" class="cbx" id="dvHid" ${st.hid ? "checked" : ""}><span>скрытый текст</span></label>` : ""}
-      ${M.kind !== "xlsx" && M.kind !== "csv" ? `<span class="dv-zoom"><button class="btn sm ghost" id="dvZm" title="Мельче">−</button><span class="small">${Math.round(st.zoom * 100)}%</span><button class="btn sm ghost" id="dvZp" title="Крупнее">+</button></span>` : ""}
+      ${M.kind !== "access" && M.kind !== "xlsx" && M.kind !== "csv" ? `<span class="dv-zoom"><button class="btn sm ghost" id="dvZm" title="Мельче">−</button><span class="small">${Math.round(st.zoom * 100)}%</span><button class="btn sm ghost" id="dvZp" title="Крупнее">+</button></span>` : ""}
       ${M.editable ? `<button class="btn sm primary" id="dvSave" ${st.dirty ? "" : "disabled"}>Сохранить</button><button class="btn sm ghost" id="dvSaveAs" ${st.dirty ? "" : "disabled"} title="Сохранить исправленную копию, исходный файл не трогать">Сохранить как…</button>` : ""}`;
     $("#dvEdit", tools)?.addEventListener("click", () => {
       if (st.saving) return;
@@ -11533,7 +11883,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     drawTools();
     body.classList.toggle("dv-showhid", st.hid);
     body.classList.toggle("dv-editing", st.edit);
-    if (M.kind === "docx") dvDrawWord(body, st, markDirty);
+    if (M.kind === "access") accessViewer(body,M);
+    else if (M.kind === "docx") dvDrawWord(body, st, markDirty);
     else if (M.kind === "pptx") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
     else if (M.kind === "code" || M.kind === "html") drawCode();

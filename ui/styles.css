@@ -2154,3 +2154,16 @@ img.dv-sh { object-fit: fill; }
 #subInstall { white-space: normal; height: auto; }
 .sub-result { margin: 8px 0; }
 .sub-result summary { cursor: pointer; font-weight: 600; }
+
+/* Справочник дисциплины, предметные проверки, анализ рубрики */
+.edu-entry { padding: 14px 0; border-top: 1px solid var(--line); display: grid; gap: 8px; overflow-wrap: anywhere; }
+.edu-entry .idea { align-items: flex-start; }
+.edu-entry textarea, .edu-entry input, .edu-panel { min-width: 0; }
+.edu-panel { padding: 20px; overflow: auto; }
+.edu-panel .lab-table { max-height: 60vh; overflow: auto; }
+.edu-panel td { white-space: pre; max-width: 38em; overflow: auto; }
+.edu-sql { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px; max-height: 36vh; overflow: auto; background: var(--paper-2); }
+.ctt-flag td { background: color-mix(in srgb,var(--pen) 11%,var(--paper)); }
+.ctt-flag td:last-child { color: var(--pen); white-space: normal; }
+#subFields details { margin: 10px 0; }
+#subFields summary { font-weight: 650; cursor: pointer; }

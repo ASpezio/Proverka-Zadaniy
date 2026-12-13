@@ -67,6 +67,9 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "update_apply",
     "rubric_set",
     "subject_save",
+    "mcp_local_save",
+    "learning_save",
+    "trap_apply",
     "subject_install",
     "pause_discard",
     "vault_unlock",
@@ -100,6 +103,12 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     }
     if (method.starts_with("journal") && method != "journal_retry") || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
         core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+    }
+    if method=="remove" && !p.get("filter").is_null(){
+        // Устаревший предпросмотр не должен затереть снимок прошлого удаления.
+        let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
+        let ids=core.filter_ids(&ws,p.get("filter"))?;
+        if ids.is_empty() || ids!=p.get("ids").str_list(){return Err("Список работ изменился. Повторите выбор.".into())}
     }
     // перед удалением запоминаем состояние — его вернёт «Отменить»
     let undoable = match method {
@@ -179,11 +188,22 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(core.state_json().with("errors", errors).with("added_ids", added))
         }
 
+        "ctt" => Ok(super::ctt::analyze(core,p)),
+        "filter_works" => {
+            let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
+            Ok(Json::obj().with("ids",core.filter_ids(&ws,p.get("filter"))?))
+        }
         "remove" => {
             let id = p.get("id").str_or("");
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                if p.get("kind").str_or("") == "tasks" {
+                if !p.get("filter").is_null(){
+                    let ids=core.filter_ids(&ws,p.get("filter"))?;
+                    if ids.is_empty() || ids!=p.get("ids").str_list(){return Err("Список работ изменился. Повторите выбор.".into())}
+                    let ids=ids.into_iter().collect::<std::collections::HashSet<_>>();
+                    ws.works.retain(|w|!ids.contains(&w.id));
+                    ws.outcomes.retain(|id,_|!ids.contains(id));
+                } else if p.get("kind").str_or("") == "tasks" {
                     ws.tasks.retain(|t| t.id != id);
                     let mut w2 = std::mem::take(&mut *ws);
                     core.rebuild_sets(&mut w2);
@@ -2682,8 +2702,23 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let t = super::taskphoto::solve(core, &p.get("task").str_or(""), &p.get("subject").str_or(""), &p.get("level").str_or(""))?;
             Ok(Json::obj().with("key", t))
         }
+        "trap_plan" => super::variants::plan_trap(core,p),
+        "trap_apply" => {
+            let (path,id,bytes)=super::variants::trap_source(core,p)?;
+            if p.get("hash").str_or("")!=super::core::fnv(&bytes).to_string(){return Err("Документ изменился. Сформируйте ловушку заново".into())}
+            let new=super::docx::insert_traps(&bytes,&Json::from(vec![p.clone()]),&id)?;
+            let dir=core.data_dir.join("backups").join("docs");
+            std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+            let backup=dir.join(format!("{}_{}_{}",super::core::now_s(),super::core::fnv(&bytes),super::core::file_name(&path)));
+            super::vault::write(&backup,&bytes).map_err(|e|e.to_string())?;
+            if super::vault::is_sealed(&std::fs::read(&path).map_err(|e|e.to_string())?){
+                super::vault::write_sealed_atomic(std::path::Path::new(&path),&new)
+            }else{super::vault::write_atomic(std::path::Path::new(&path),&new)}.map_err(|e|e.to_string())?;
+            core.refresh_file(&path);
+            Ok(core.state_json().with("path",path).with("backup",backup.to_string_lossy().to_string()))
+        }
         "save_task_text" => {
-            let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""))?;
+            let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""),p.get("trap"))?;
             Ok(core.state_json().with("task_path", tp).with("key_path", kp))
         }
         "work_task" => {
@@ -2771,6 +2806,18 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             super::taskphoto::plan(core, &sample, &key)
         }
 
+        "learning_text" => {
+            let path=p.get("path").str_or("");
+            if !matches!(super::core::ext_of(&path).as_str(),"docx"|"txt"|"rtf"){return Err("Выберите DOCX, RTF или TXT".into())}
+            let b=super::vault::read_document(&path).map_err(|e|e.to_string())?;
+            let text=super::core::extract_safe(&path,&b)?.visible();
+            Ok(Json::obj().with("text",super::docx::learning_section(&text)?))
+        }
+        "learning_save" => super::curriculum::save(core,p),
+        "learning_parse" => super::curriculum::parse(core,p),
+        "mcp_local_save" => super::hub::servers(core,Some(p.get("servers"))),
+        "mcp_local" => super::hub::servers(core,None),
+        "mcp_tools" => super::hub::call(core,&p.get("name").str_or(""),None),
         "gen_equivalence" => super::variants::equivalence(core, p.get("variants")),
         "gen_variants" => {
             // новые варианты задания нейросетью: файл заданий со скрытыми ловушками + файл ответов
@@ -3127,7 +3174,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if set.is_empty() {
                 return Err("Не указан набор заданий".into());
             }
-            let r = super::core::Rubric::from_json(p.get("rubric"));
+            let enabled=p.get("rubric").get("enabled").bool_or(true);
+            let r = super::core::Rubric::from_json(&p.get("rubric").clone().with("enabled",true));
             if r.p5 <= r.p4 || r.p4 <= r.p3 || r.p3 <= 0.0 || r.p5 > 100.0 {
                 return Err("Пороги оценок должны идти по возрастанию: «3» < «4» < «5» ≤ 100 %".into());
             }
@@ -3141,7 +3189,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     m.remove(&set);
                 } else {
                     let items: Vec<Json> = r.items.iter().map(|c| Json::obj().with("name", c.name.as_str()).with("max", c.max).with("desc", c.desc.as_str()).with("competencies", c.competencies.clone())).collect();
-                    m.set(&set, Json::obj().with("items", Json::Arr(items)).with("scale", Json::obj().with("5", r.p5).with("4", r.p4).with("3", r.p3)));
+                    m.set(&set, Json::obj().with("enabled",enabled).with("items", Json::Arr(items)).with("scale", Json::obj().with("5", r.p5).with("4", r.p4).with("3", r.p3)));
                 }
                 st.set("rubrics", m);
             }
@@ -4489,7 +4537,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
             let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
-            let mut m = super::docview::model(&path, &bytes)?;
+            let mut m = if super::docview::kind_of(&path) == "access" { super::access::read(core, &super::core::ext_of(&path), &bytes, &Json::Null)? } else { super::docview::model(&path, &bytes)? };
             let kind = super::docview::kind_of(&path);
             let ro = std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(true);
             m.set("name", super::core::file_name(&path));

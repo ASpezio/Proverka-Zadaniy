@@ -1,4 +1,4 @@
-"""Локальный протокол проверки. Запускается только в изолированном процессе."""
+"""Локальный протокол проверки. Студенческий код запускается только в AppContainer."""
 import io
 import json
 import os
@@ -208,9 +208,62 @@ def check_code(mode, count, reader, writer):
     return {"passed": stats.passed, "failed": stats.failed}
 
 
+def access_read(job):
+    """Только локальные таблицы и подготовленные преподавателем SELECT.
+    Не открываем приложение Access и не вызываем сохранённые QueryDef."""
+    from decimal import Decimal
+    import pyodbc
+    db = (BASE / job["file"]).resolve()
+    if db.parent != BASE.resolve() or db.suffix not in (".mdb", ".accdb"):
+        raise ValueError("file")
+    cs = "DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};READONLY=TRUE;DBQ={" + str(db).replace("}", "}}") + "};"
+    con = pyodbc.connect(cs, readonly=True, autocommit=True, timeout=4)
+    try:
+        con.timeout = 6
+    except pyodbc.Error:
+        pass  # Внешний таймаут Rust действует и для драйверов без SQL_ATTR_QUERY_TIMEOUT.
+
+    def rows(sql, limit):
+        cur = con.cursor().execute(sql)
+        values = cur.fetchmany(limit)
+        return [[None if x is None else "[binary]" if isinstance(x, bytes)
+                 else float(x) if isinstance(x, Decimal) else x if isinstance(x, (int, float))
+                 else str(x)[:4096] for x in row] for row in values]
+
+    try:
+        # TABLE исключает VIEW и SYSTEM TABLE. Имена сверены с локальными
+        # TableDefs (Connect пуст), чтобы не читать связанные источники.
+        local = set(job["local"])
+        tables = []
+        for t in con.cursor().tables(tableType="TABLE").fetchall():
+            name = t.table_name
+            if name not in local or name.lower().startswith(("msys", "~")):
+                continue
+            fields = [{"name": f.column_name, "type": f.type_name}
+                      for f in con.cursor().columns(table=name) if f.table_name == name]
+            tables.append({"name": name, "fields": fields,
+                           "rows": rows("SELECT TOP 100 * FROM [" + name.replace("]", "]]") + "]", 100)})
+        try:
+            links = rows("SELECT szReferencedObject,szReferencedColumn,szObject,szColumn,grbit FROM MSysRelationships", 4096)
+        except pyodbc.Error:
+            links = job["links"]
+        results = []
+        for sql in job["sql"]:
+            try:
+                results.append(rows(sql, 1001))
+            except pyodbc.Error as exc:
+                results.append({"error": str(exc)[:300]})
+        return {"tables": tables, "links": links, "queries": job.get("queries", []),
+                "results": results, "driver": "ODBC"}
+    finally:
+        con.close()
+
+
 def main(reader, writer):
     job = json.loads((BASE / "job.json").read_text(encoding="utf-8"))
     mode = job["mode"]
+    if mode == "access":
+        return access_read(job)
     if mode == "probe":
         import pytest
         assert formulas([["x+x", "2x"]]) == {"results": ["pass"]}

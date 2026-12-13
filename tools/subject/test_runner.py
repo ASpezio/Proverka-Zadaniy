@@ -1,6 +1,7 @@
 """Проверка протокола на вымышленных примерах. Проверки ACL выполняются на Windows из Rust."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,105 @@ RUNNER = Path(__file__).with_name("runner.py").resolve()
 
 
 class RunnerTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
+    def test_access_metadata_without_ace(self):
+        # Подменяем только COM. Проверяем сериализацию одиночных таблиц, запросов и связей.
+        script = RUNNER.with_name("access.ps1").read_text(encoding="utf-8")
+        fake = """
+        $db = [pscustomobject]@{
+            TableDefs = @(
+                @{Name="MSysObjects"}, @{Name="Remote";Connect="ODBC"},
+                @{Name="Orders";Fields=@(@{Name="ID";Type=4})}
+            )
+            QueryDefs = @(@{Name="Saved";SQL="SELECT ID FROM Orders"})
+            Relations = @(@{Table="Orders";ForeignTable="Lines";Attributes=0;
+                Fields=@(@{Name="ID";ForeignName="OrderID"})})
+        }
+        $db | Add-Member -MemberType ScriptMethod -Name Close -Value {}
+        """
+        script = script[:script.index("$engine = New-Object")] + fake + script[script.index("$local = @()"):]
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "job.json").write_text(json.dumps({"phase":"meta","file":"work.mdb"}))
+            result = subprocess.run([shutil.which("pwsh") or shutil.which("powershell"),
+                                     "-NoProfile", "-NonInteractive", "-Command", script],
+                                    cwd=root, capture_output=True, timeout=15, check=True)
+            data = json.loads(result.stdout.decode("utf-8-sig"))
+            self.assertEqual(data["local"], ["Orders"])
+            self.assertEqual(data["queries"][0]["sql"], "SELECT ID FROM Orders")
+            self.assertEqual(data["links"], [["Orders","ID","Lines","OrderID",0]])
+
+            # Подменяем соединение OleDb объектом с DataTableReader из .NET.
+            fake_con = """
+            $con = [pscustomobject]@{}
+            $con | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            $con | Add-Member -MemberType ScriptMethod -Name CreateCommand -Value {
+                $c = [pscustomobject]@{CommandTimeout=0;CommandText=""}
+                $c | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+                $c | Add-Member -MemberType ScriptMethod -Name ExecuteReader -Value {
+                    if ($this.CommandText -like "*MSysRelationships*") { throw "Denied" }
+                    $table = [System.Data.DataTable]::new()
+                    [void]$table.Columns.Add("ID",[int])
+                    [void]$table.Rows.Add(42)
+                    return ,$table.CreateDataReader()
+                }
+                return $c
+            }
+            """
+            script = script[:script.index("$builder=")] + fake_con + script[script.index("foreach ($t in $tables)"):]
+            Path(root, "job.json").write_text(json.dumps({"phase":"data", "file":"work.mdb",
+                                                         "sql":["SELECT ID FROM Orders"]}))
+            result = subprocess.run([shutil.which("pwsh") or shutil.which("powershell"),
+                                     "-NoProfile", "-NonInteractive", "-Command", script],
+                                    cwd=root, capture_output=True, timeout=15, check=True)
+            data = json.loads(result.stdout.decode("utf-8-sig"))
+            self.assertNotIn("error", data)
+            self.assertEqual(data["driver"], "OLEDB")
+            self.assertEqual(data["tables"][0]["fields"], [{"name":"ID", "type":"LONG"}])
+            self.assertEqual(data["tables"][0]["rows"], [[42]])
+            self.assertEqual(data["results"], [[[42]]])
+            self.assertEqual(data["links"], [["Orders","ID","Lines","OrderID",0]])
+
+    def test_access_reader_uses_only_local_tables(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        calls = []
+
+        class Db:
+            def cursor(self):
+                return self
+
+            def tables(self, **kw):
+                return SimpleNamespace(fetchall=lambda: [
+                    SimpleNamespace(table_name=s) for s in ("MSysUsers", "linked", "Ответы")])
+
+            def columns(self, table):
+                return [SimpleNamespace(table_name=table, column_name="Код", type_name="LONG")]
+
+            def execute(self, sql):
+                calls.append(sql)
+                return self
+
+            def fetchmany(self, n):
+                return [(i,) for i in range(n)] if n == 100 else []
+
+            def close(self):
+                pass
+
+        def connect(cs, **kw):
+            self.assertTrue(kw["readonly"])
+            self.assertIn("READONLY=TRUE", cs)
+            return Db()
+
+        with patch.dict(sys.modules, {"pyodbc": SimpleNamespace(connect=connect, Error=ValueError)}):
+            read = runpy.run_path(str(RUNNER))["access_read"]
+            db = read({"file": "work.accdb", "local": ["Ответы", "MSysUsers"], "sql": []})
+        self.assertEqual(len(db["tables"]), 1)
+        self.assertEqual(len(db["tables"][0]["rows"]), 100)
+        self.assertEqual(calls[0], "SELECT TOP 100 * FROM [Ответы]")
+        self.assertIn("MSysRelationships", calls[1])
+
     def run_pair(self, source, tests, mode="script"):
         with tempfile.TemporaryDirectory() as root:
             a = Path(root) / "student"
@@ -38,12 +138,14 @@ class RunnerTests(unittest.TestCase):
     def test_script(self):
         result = self.run_pair("""
 import os
+import shutil
 os.write(2, b"diagnostic\\n")
 def describe(x, y=0):
     print("Текст решения")
     return [os.getpid(), x+y, os.path.exists("test_0.py"), os.getenv("HTTP_PROXY")]
 """, """
 import os
+import shutil
 from solution import describe
 pid, value, tests, proxy = describe(3, y=4)
 assert pid != os.getpid() and value == 7 and not tests and proxy is None

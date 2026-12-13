@@ -149,7 +149,7 @@ pub fn set_key(code: &str, scope: &str) -> String {
 }
 
 /// Строка — заголовок варианта? Возвращает номер.
-fn variant_heading(line: &str) -> Option<String> {
+pub(super) fn variant_heading(line: &str) -> Option<String> {
     let clean: String = line.chars().filter(|c| *c != HID_START && *c != HID_END).collect();
     let t = clean.trim().trim_end_matches(|c: char| c == '.' || c == ':');
     let l = t.to_lowercase();
@@ -189,7 +189,7 @@ pub fn split_variants(marked: &str) -> (String, Vec<(String, String)>) {
 }
 
 /// Слова/фразы в «ёлочках» — кандидаты в маркеры.
-fn quoted_terms(s: &str) -> Vec<String> {
+pub(super) fn quoted_terms(s: &str) -> Vec<String> {
     let mut res = Vec::new();
     let mut rest = s;
     while let Some(a) = rest.find('«') {

@@ -1360,3 +1360,7 @@ mod facts_tests {
         assert_eq!(formula_ru("STDEV.S(C1:C5)+MYFUNC(1)"), "СТАНДОТКЛОН.В(C1:C5)+MYFUNC(1)");
     }
 }
+
+pub fn access_document() -> super::docx::Extracted {
+    super::docx::Extracted { marked: "База данных Microsoft Access. Схема и SQL проверяются отдельно.".into(), ..Default::default() }
+}

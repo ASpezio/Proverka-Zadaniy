@@ -382,6 +382,10 @@ impl McpServer {
                 if !wid.is_empty() {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = ws.works.iter().find(|w| w.id == wid) {
+                        if let Some(set)=core.set_for_work(&ws,w){
+                            let rows=super::curriculum::selected(&core.settings(),&set.id);
+                            if !rows.is_empty(){t.push_str(&format!("\nРезультаты обучения дисциплины. Прокомментируй достижение по содержанию, не назначая дополнительных баллов: {}\n",Json::from(rows).to_string()));}
+                        }
                         let r = core.rubric_for(&ws, w);
                         if !r.items.is_empty() {
                             t.push_str("\n\n");
@@ -470,13 +474,15 @@ impl McpServer {
         let plag = pinfo.list.clone();
         // нормализуем ответ модели
         let half = core.settings().get("half_grades").bool_or(true);
-        let mut llm = super::evidence::prepare(&w.visible, args, half);
+        let rub = core.rubric_for(&ws, &w);
+        let mut answer=args.clone();
+        if rub.items.is_empty(){answer.remove("rubric");}
+        let mut llm = super::evidence::prepare(&w.visible, &answer, half);
         if !checks.is_null() { llm.set("subject_check", checks); }
         // новая проверка — прежнее решение по ИИ больше не действует
         let mut wd = w.clone();
         wd.deadline = core.deadline_of(&ws, &w);
         // рубрика: оценка — по сумме баллов
-        let rub = core.rubric_for(&ws, &w);
         rub.apply(&mut llm, half);
         let v = core.finalize(&wd, &scan, &llm, &pinfo, "");
         let (grade, reasons, violation) = (v.grade, v.reasons.clone(), v.violation.clone());

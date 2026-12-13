@@ -9,17 +9,21 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn codes(input: &Json) -> Vec<String> {
-    input
-        .str_list()
-        .iter()
-        .flat_map(|s| s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()))
-        .map(|s| s.to_uppercase().replace(['–', '—', '‑', '−'], "-"))
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
-        })
+    let mut list=Vec::new();
+    for row in input.str_list(){
+        for entry in row.split([',',';']){
+            let mut words=entry.split_whitespace().peekable();
+            while let Some(word)=words.next(){
+                let mut code=word.to_uppercase().replace(['–','—','‑','−'],"-");
+                if matches!(code.as_str(),"ОК"|"ПК"|"ОПК"|"УК") && words.peek().is_some_and(|s|s.starts_with(|c:char|c.is_ascii_digit())){
+                    code.push(' ');
+                    code.push_str(words.next().unwrap());
+                }
+                if code.len()<=80 && code.chars().all(|c|c.is_alphanumeric() || matches!(c,'-'|'.'|'_'|' ')){list.push(code)}
+            }
+        }
+    }
+    list.into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -211,7 +215,7 @@ pub fn from_works(core: &Core, p: &Json) -> Json {
             .outcomes
             .get(&w.id)
             .filter(|o| o.final_grade().is_some())
-            .map(|o| snapshot(&o.llm, title, code))
+            .map(|o| super::curriculum::learning(core,set,o,title,code))
             .unwrap_or_default();
         for student in core.authors(&ws, w).0 {
             students.entry(student).or_default().add(code, &learning);
@@ -441,4 +445,44 @@ mod tests {
         assert_eq!(student.get("cells").idx(0).get("pct").as_f64(), Some(75.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+pub fn bloom(level: &str, focus: &str) -> &'static str {
+    let s = focus.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    let auto = if has(&["поиск ошиб", "готовом решен", "отлад", "диагност", "анализ ошиб"])
+    {
+        4
+    } else if has(&["код", "вычисл", "расч", "sql", "формул", "программ"]) {
+        3
+    } else if has(&["путаниц", "поняти", "логическ", "различ"]) {
+        2
+    } else if has(&["термин", "определен", "определён", "фактическ"]) {
+        1
+    } else {
+        3
+    };
+    match level.parse::<u8>().unwrap_or(auto) {
+        1 => "Знание — воспроизвести определение и назвать термины",
+        2 => "Понимание — объяснить своими словами и различить близкие понятия на примере",
+        4 => "Анализ — дать готовое решение с ошибкой, попросить найти, объяснить и исправить её",
+        _ => "Применение — решить новую практическую задачу с расчётом, кодом или запросом по теме",
+    }
+}
+#[test]
+fn bloom_levels() {
+    for (s, n) in [
+        ("терминология", "Знание"),
+        ("путаница понятий", "Понимание"),
+        ("SQL", "Применение"),
+        ("поиск ошибок в коде", "Анализ"),
+    ] {
+        assert!(bloom("auto", s).starts_with(n))
+    }
+    assert!(bloom("1", "SQL").starts_with("Знание"));
+}
+
+#[test]
+fn spaced_spo_codes_stay_intact(){
+    assert_eq!(codes(&Json::from("ОК 01, ПК 1.4 ОПК-6")),vec!["ОК 01","ОПК-6","ПК 1.4"]);
 }

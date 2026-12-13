@@ -11,6 +11,33 @@ const base = process.argv[2] || "http://127.0.0.1:8790";
 const shots = process.argv[3] || "";
 
 let token;
+async function checkTeaching(page) {
+  const pattern = "**/api/doc_view";
+  await page.route(pattern, route=>route.fulfill({json:{
+    kind:"access",editable:false,driver:"ODBC",
+    tables:[{name:"Заказы",fields:[{name:"Код",type:"LONG"}],rows:[[42]]}],
+    relations:[{from:"Заказы.Код",to:"Строки.Заказ",type:"1:N",integrity:true}],
+    queries:[{name:"Сумма",sql:"SELECT '<b>данные</b>' FROM [Заказы]"}]
+  }}));
+  try {
+    await page.evaluate(()=>openDocView("База.accdb"));
+    await page.locator("#dbTable").waitFor();
+    if(await page.innerText(".edu-panel td")!=="42")throw Error("Нет строк Access");
+    await page.click('[data-db-tab="1"]');
+    await page.getByText("Строки.Заказ",{exact:true}).waitFor();
+    await page.click('[data-db-tab="2"]');
+    if(!(await page.innerText(".edu-sql")).includes("<b>данные</b>"))throw Error("SQL должен выводиться как текст");
+    await page.click("#dvClose");
+    await page.locator("#dvClose").waitFor({state:"detached"});
+  }finally{await page.unroute(pattern);}
+  await page.evaluate(()=>openGenerator("",true,"SQL · вычислительная ошибка"));
+  await page.selectOption("#gnBloom","4");
+  await page.click("#gnClose");
+  await page.locator("#gnBloom").waitFor({state:"detached"});
+  const codes=await page.evaluate(()=>competencyList("ОК 01, ПК 1.4 ОПК-6"));
+  if(codes.join("|")!=="ОК 01|ПК 1.4|ОПК-6")throw Error("Коды СПО разорваны");
+}
+
 async function checkPictures(page) {
   const pattern = "**/api/work_image";
   const picture = await page.evaluate(() => {
@@ -254,6 +281,7 @@ async function checkSubjectLaunch(browser) {
     await page.unroute(docRoute);
   }
   await checkPictures(page);
+  await checkTeaching(page);
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 
   for (const v of ["tasks", "works", "model", "check", "report", "mcplog", "journal"]) {
@@ -264,6 +292,8 @@ async function checkSubjectLaunch(browser) {
       await page.locator('[data-fold="validation"]').evaluate(el => {el.open = true;});
       await page.fill("#labSubject", "Математика");
       await page.press("#labSubject", "Enter");
+      await page.click('[data-lab-tab="ctt"]');
+      await page.locator("#cttGroup").waitFor();
       await page.click('[data-lab-tab="exam"]');
       const check = page.locator("#labCheck");
       if (await check.inputValue() !== "exact") throw new Error("Сверка по умолчанию");

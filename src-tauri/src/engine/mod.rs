@@ -13,6 +13,10 @@ mod evidence;
 mod excel;
 pub(crate) mod subject_runtime;
 mod subject;
+mod access;
+mod hub;
+mod curriculum;
+mod ctt;
 #[cfg(windows)]
 mod subject_windows;
 pub mod docx;
