@@ -196,10 +196,11 @@ def check_code(mode, count, reader, writer):
     # Не ищем pytest.ini, setup.py и conftest.py выше папки проверки.
     config = BASE / "pytest.ini"
     config.write_text("[pytest]\n", encoding="utf-8")
+    # AppContainer не открывает устройство NUL, куда pytest по умолчанию пишет лог.
     stats = Results()
     rc = pytest.main(["-q", "-s", "--tb=short", "-p", "no:cacheprovider", "-p", "no:faulthandler",
                       "-c", str(config), "--rootdir", str(BASE), "--confcutdir", str(BASE),
-                      "--noconftest", "--import-mode=importlib", *tests], plugins=[stats])
+                      "--log-file", str(BASE / "pytest.log"), "--noconftest", "--import-mode=importlib", *tests], plugins=[stats])
     if broken:
         return {"error": "protocol"}
     if rc not in (0, 1) or stats.broken or not stats.passed + stats.failed:
