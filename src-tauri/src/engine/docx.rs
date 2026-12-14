@@ -1012,53 +1012,63 @@ mod entity_tests {
 }
 
 
-/// Берём первое содержательное вхождение раздела, пропуская оглавление.
+/// В РПД СПО-9 вместо таблицы часто встречается обычный перечень с
+/// подзаголовками. Не отправляем тематический план или весь файл модели.
 pub fn learning_section(text: &str) -> Result<String, String> {
     let lines: Vec<String> = text
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|l| !l.is_empty())
         .collect();
-    let key = |s: &str| s.to_lowercase().replace('ё', "е").replace([' ', '.', '\t'], "");
-    let keys = lines.iter().map(|s| key(s)).collect::<Vec<_>>();
+    let keys = lines.iter().map(|s| {
+        s.to_lowercase().replace('ё', "е").replace([' ', '.', ')', ':', '\u{ad}', '|', '-', '–', '—'], "")
+    }).collect::<Vec<_>>();
+    let mut start = None;
     let mut best = String::new();
-    for i in 0..lines.len() {
+    let mut has_heading = false;
+    let mut first_code = None;
+    for i in 0..=lines.len() {
         let heading = keys[i..(i + 3).min(keys.len())].concat();
-        if !heading
-            .trim_start_matches("раздел")
-            .trim_start_matches('1')
-            .starts_with("переченьпланируемыхрезультатовобучения")
-        {
-            continue;
-        }
-        let mut end = lines.len();
-        for j in i + 1..lines.len() {
-            let t = keys[j].trim_start_matches("раздел");
-            if t.starts_with('2') || t.starts_with('3') {
-                let s = keys[j..(j + 2).min(keys.len())].concat();
-                if [
-                    "объем",
-                    "местодисциплины",
-                    "местоучебного",
-                    "содержаниеиструктура",
-                    "структурадисциплины",
-                    "структураучебного",
-                ]
-                .iter()
-                .any(|k| s.contains(k))
-                {
-                    end = j;
-                    break;
+        let body = heading.trim_start_matches("раздел");
+        let title = body.trim_start_matches(|c: char| c.is_ascii_digit());
+        let next = i == lines.len() || (body.starts_with(['2', '3', '4'])
+            && ["объем", "местодисциплины", "местоучебного", "местопредмета",
+                "содержаниеиструктура", "структура", "тематическийплан",
+                "содержаниеучебно", "содержаниедисциплины", "условияреализации",
+                "контрольиоценка", "учебнотематическийплан"].iter().any(|k| title.starts_with(k)));
+        if next {
+            if let Some(from) = start.or(first_code) {
+                let section = lines[from..i].join("\n");
+                if (start.is_some() && !has_heading) || (start.is_some() == has_heading && section.len() > best.len()) {
+                    has_heading = start.is_some();
+                    best = section;
                 }
             }
+            start = None;
+            first_code = None;
+            continue;
         }
-        let section = lines[i..end].join("\n");
-        if section.len() > best.len() {
-            best = section
+        let general = ["переченьпланируемыхрезультатов", "планируемыерезультаты",
+            "результатыосвоения", "результатыобучения", "требованиякрезультатам",
+            "цельипланируемыерезультаты", "переченькомпетенций", "формируемыекомпетенции"]
+            .iter().any(|k| title.starts_with(k));
+        if general && !lines[i].contains("...") {
+            // Если после оглавления встретилось настоящее начало, отбросить оглавление.
+            if start.is_none() || first_code.is_none() && body.starts_with("1перечень") {
+                start = Some(i);
+            }
+        }
+        let category = ["личностныерезультаты", "метапредметныерезультаты", "предметныерезультаты"]
+            .iter().any(|k| title.starts_with(k));
+        if category && start.is_none() {
+            start = Some(i);
+        }
+        if first_code.is_none() && (start.is_some() || best.is_empty()) && super::curriculum::prose::starts_with_code(&lines[i]) {
+            first_code = Some(i);
         }
     }
-    if best.chars().count() < 100 {
-        return Err("Не найден текст раздела 1 «Перечень планируемых результатов обучения». Проверьте текстовый слой документа.".into());
+    if best.is_empty() || (best.chars().count() < 40 && !best.lines().any(super::curriculum::prose::starts_with_code)) {
+        return Err("Не найден раздел с результатами обучения или перечень компетенций. Проверьте текстовый слой документа. Для скана нужен распознанный текст.".into());
     }
     Ok(best)
 }
@@ -1189,6 +1199,7 @@ fn markers_belong_to_one_variant() {
             code: "Т1".into(),
             name: "a.docx".into(),
             scope: String::new(),
+            semester: String::new(),
             notes: vec![],
             needs_pdf: false,
         }],

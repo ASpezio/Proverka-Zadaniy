@@ -1,0 +1,14 @@
+/* Объекты Access и документы остаются читаемыми в любой теме. */
+.db-preview { overflow-wrap: anywhere; }
+.db-preview [data-db-sources] { max-width: min(100%, 30em); }
+.db-preview .section-actions { align-items: center; }
+.db-page, .db-layout { max-height: 60vh; overflow: auto; margin: 12px 0 0; }
+.db-page canvas { display: block; margin: 0 auto; max-width: 100%; height: auto; background: #fff; }
+.db-layout { background: #f5f7fb; color: #17283e; padding: 14px; border-radius: 6px; }
+.db-layout h4 { margin: 0 0 8px; color: inherit; font: 600 14px var(--font-ui); }
+.db-section { position: relative; border-bottom: 1px solid #c5d0e0; margin-bottom: 10px; }
+.db-control { position: absolute; padding: 0 4px; background: #fff; border: 1px solid #aeb9ca;
+  font: 13px/1.35 var(--font-ui); white-space: pre-wrap; overflow: hidden; box-sizing: border-box; }
+.db-Label, .db-CheckBox { background: transparent; border: 0; }
+.db-CommandButton, .db-ToggleButton { text-align: center; border-radius: 4px; background: #dce7f8; }
+.db-Rectangle { color: transparent; background: transparent; }

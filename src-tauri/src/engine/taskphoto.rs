@@ -101,7 +101,7 @@ fn safe_name(s: &str) -> String {
 
 /// Сохранить условие и ответы файлами в папке приложения и добавить их в задания.
 /// Возвращает пути (условие, ответы).
-pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: &str, trap:&super::json::Json) -> Result<(Option<String>, Option<String>), String> {
+pub fn save(core: &Core, code: &str, title: &str, scope: &str, semester: &str, task: &str, key: &str, trap:&super::json::Json) -> Result<(Option<String>, Option<String>), String> {
     let code = code.trim();
     if code.is_empty() {
         return Err("Укажите шифр задания, например «ПР5» или «КР2»".into());
@@ -111,7 +111,7 @@ pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: 
     }
     let dir: PathBuf = core.data_dir.join("tasks_text");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = super::core::now_s();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut meta: super::core::TaskMeta = Default::default();
     let mut paths = Vec::new();
     let mut tp = None;
@@ -127,7 +127,7 @@ pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: 
         }else{body.into_bytes()};
         std::fs::write(&p, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
         let s = p.to_string_lossy().to_string();
-        meta.insert(s.clone(), ("task".into(), scope.trim().into(), code.into()));
+        meta.insert(s.clone(), ("task".into(), scope.trim().into(), code.into(), semester.trim().into()));
         paths.push(s.clone());
         tp = Some(s);
     }
@@ -135,7 +135,7 @@ pub fn save(core: &Core, code: &str, title: &str, scope: &str, task: &str, key: 
         let p = dir.join(format!("{}_ответы_{}.txt", safe_name(code), stamp));
         std::fs::write(&p, format!("Ответы — {}\n\n{}", code, key.trim())).map_err(|e| format!("не удалось сохранить: {}", e))?;
         let s = p.to_string_lossy().to_string();
-        meta.insert(s.clone(), ("key".into(), scope.trim().into(), code.into()));
+        meta.insert(s.clone(), ("key".into(), scope.trim().into(), code.into(), semester.trim().into()));
         paths.push(s.clone());
         kp = Some(s);
     }

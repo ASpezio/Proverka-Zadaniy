@@ -425,7 +425,8 @@ function updateRunState(r) {
     applyLock();
   }
   if (changed || controlsChanged) renderRunBtn();
-  updateProgress();
+  if (changed && r.running && S.view==="check") renderQueue();
+  else updateProgress();
   return true;
 }
 
@@ -476,6 +477,18 @@ async function saveSettings(patch, quiet = true) {
 }
 
 // ---------------------------------------------------------------- мелочи интерфейса
+// Эффекты можно отключить и в Windows, и внутри приложения. Временный
+// системный режим не должен перезаписывать выбор пользователя в настройках.
+const motionMq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+function reducedMotion() { return !!motionMq?.matches || document.body.classList.contains("no-anim"); }
+function stopChartMotion() {
+  if (!reducedMotion()) return;
+  for (const a of document.getAnimations?.() || []) {
+    if (a.effect?.target?.closest("[data-anim], .js-chart, figure.card, [data-reveal]")) a.cancel();
+  }
+}
+motionMq?.addEventListener?.("change", stopChartMotion);
+
 function toast(text, kind = "ok", action) {
   const t = document.createElement("div");
   t.className = "toast " + kind;
@@ -490,6 +503,7 @@ document.addEventListener("pointerdown", (e) => {
   const b = e.target.closest(".btn, .run-btn");
   if (!b) return;
   SND.play("click");
+  if (reducedMotion()) return;
   const r = b.getBoundingClientRect();
   const s = document.createElement("span");
   const d = Math.max(r.width, r.height);
@@ -502,11 +516,11 @@ document.addEventListener("pointerdown", (e) => {
 function countUp(el, to, dur = 900, dec = 0) {
   const from = 0, t0 = performance.now();
   const step = (t) => {
-    const k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+    const k = reducedMotion() ? 1 : Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
     el.textContent = (from + (to - from) * e).toFixed(dec).replace(".", ",");
     if (k < 1) requestAnimationFrame(step);
   };
-  requestAnimationFrame(step);
+  if (reducedMotion()) step(t0); else requestAnimationFrame(step);
 }
 
 const ICON = {
@@ -897,9 +911,43 @@ function updateRail() {
 const FREE_HINT = "Краткое пожелание к проверке (необязательно)";
 const freeOption = (selected = false) => `<option value="__free" ${selected ? "selected" : ""}>Без задания (свободная проверка)</option>`;
 const workAssignment = (code) => code === "__free" ? { free_check: true } : { code };
+const setsInSemester = semester => sets().filter(s => (s.semester || "") === semester);
+const termCaption = s => s.semester ? `${s.code} · ${s.semester}` : s.code;
+function termOptions(current = "", create = false) {
+  const names = semesterChoices([...(S.state?.semesters || []), ...sets().map(s => s.semester), ...works().map(w => w.semester), current]);
+  return `<option value="" ${current === "" ? "selected" : ""}>Без семестра</option>` +
+    names.map(n => `<option value="${esc(n)}" ${n === current ? "selected" : ""}>${esc(n)}</option>`).join("") +
+    (create ? '<option value="__new">+ свой семестр…</option>' : "");
+}
+async function selectedTerm(sel, old) {
+  if (sel.value !== "__new") return sel.value;
+  const name = trimText(await askText("Название семестра", "", "Например, 3 семестр 2026/27"));
+  if (!name || name === "__new" || name === "-" || name.includes("|")) {
+    sel.value = old;
+    if (name) toast("Укажите другое название семестра", "err");
+    return null;
+  }
+  sel.innerHTML = termOptions(name, true);
+  return name;
+}
 function newWorkAssignment() {
   const code = S.addAssignment;
-  return code === "__free" || !sets().length ? "__free" : sets().some(s => s.id === code) ? code : "";
+  return code === "__free" || !sets().length ? "__free" : setsInSemester(S.workSemester).some(s => s.id === code) ? code : "";
+}
+function assignmentOptions(semester = S.workSemester, selected = newWorkAssignment()) {
+  const options = setsInSemester(semester);
+  return (sets().length ? `<option value="">${options.length ? "Задание: автоматически" : "Выберите семестр с заданиями"}</option>` : "") +
+    freeOption(selected === "__free") + options.map(s => `<option value="${esc(s.id)}" ${selected === s.id ? "selected" : ""}>${esc(s.code)}${s.scope ? " • " + esc(s.scope) : ""}</option>`).join("");
+}
+// Один выбор при загрузке действует на всю партию и не меняет прежние работы.
+function batchScope(semester) {
+  if (S.run.running) return;
+  S.workSemester = semester;
+  // Старый выбор группы не должен незаметно отменить новый семестр.
+  S.checkGroup = "";
+  S.filters.rGroup = "all";
+  S.checkSet = S.filters.rSet = works().some(w => w.semester) ? "__semester:" + semester : "";
+  if (semester || works().some(w => w.semester)) S.jFilter.semester = semester;
 }
 
 async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
@@ -911,15 +959,20 @@ async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
     const slow = setTimeout(() => toast("Читаю файлы… В большой папке это может занять до минуты"), 700);
     let st;
     const group = kind === "works" && S.addGroup !== "__folder" ? S.addGroup : "";
+    const semester = kind === "works" ? S.workSemester : S.taskSemester;
     const assignment = kind === "works" ? workAssignment(newWorkAssignment()) : {};
     if (assignment.free_check) assignment.free_note = S.addFreeNote || "";
-    try { st = await api("add_paths", { kind, paths, scope: S.addScope || "", group, ...assignment }); } finally { clearTimeout(slow); }
+    try { st = await api("add_paths", { kind, paths, scope: S.addScope || "", group, semester, ...assignment }); } finally { clearTimeout(slow); }
     S.state = st;
     updateRail();
     const after = kind === "tasks" ? st.tasks.length : st.works.length;
     const added = kind === "works" ? st.added_ids.length : after - before;
     if (st.errors?.length) toast(`Не удалось прочитать ${st.errors.length} файл(ов): ` + st.errors.slice(0, 3).join("; ") + (st.errors.length > 3 ? "…" : ""), "err");
-    if (added > 0) SND.play("add");
+    if (added > 0) {
+      if (kind === "works") batchScope(semester);
+      else if (S.filters.taskTerm != null) S.filters.taskTerm = semester;
+      SND.play("add");
+    }
     toast(added > 0 ? `Добавлено файлов: ${added}` : "Новых файлов не найдено (повторы пропущены)", added > 0 ? "ok" : "err");
     await extractPdfs();
     if (kind === "works" && runId != null && added) {
@@ -1164,13 +1217,11 @@ async function prepareFiles() {
 
 function dropzone(kind, title, hint) {
   const target = kind === "tasks"
-    ? `<select class="select input" id="addScope" title="Для кого эти задания" style="width:auto">${scopeOptions(S.addScope, { allLabel: "Для всех групп" })}</select>`
+    ? `<select class="select input" id="addScope" title="Для кого эти задания" style="width:auto">${scopeOptions(S.addScope, { allLabel: "Для всех групп" })}</select>
+      <select class="select input" id="addTaskSemester" aria-label="Семестр для новых заданий" title="Семестр для всех добавляемых заданий и эталонов" style="width:auto">${termOptions(S.taskSemester, true)}</select>`
     : `<select class="select input lock-ok ${S.addGroup == null ? "need" : ""}" id="addGroup" title="В какую группу добавить работы" style="width:auto">${addGroupOptions(S.addGroup)}</select>
-      <select class="select input lock-ok" id="addAssignment" aria-label="Задание для новых работ" style="width:auto;max-width:260px">
-        ${sets().length ? '<option value="">Задание: автоматически</option>' : ""}
-        ${freeOption(newWorkAssignment() === "__free")}
-        ${sets().map(s => `<option value="${esc(s.id)}" ${S.addAssignment === s.id ? "selected" : ""}>${esc(s.code)}${s.scope ? " • " + esc(s.scope) : ""}</option>`).join("")}
-      </select>
+      <select class="select input lock-ok" id="addWorkSemester" aria-label="Семестр для всей партии работ" title="Семестр для всех добавляемых работ" style="width:auto">${termOptions(S.workSemester)}</select>
+      <select class="select input lock-ok" id="addAssignment" aria-label="Задание для новых работ" style="width:auto;max-width:260px">${assignmentOptions()}</select>
       <label id="addFreeBox" class="small muted" style="max-width:260px" ${newWorkAssignment() === "__free" ? "" : "hidden"}>${FREE_HINT}
         <input id="addFreeNote" class="input sm lock-ok" maxlength="500" value="${esc(S.addFreeNote || "")}" placeholder="Например, проверь расчёты">
       </label>`;
@@ -1189,9 +1240,17 @@ function bindPick(root) {
     addPaths(b.dataset.pick, await pickFiles({ directory: b.dataset.dir === "1" }), runId);
   }));
   const sc = $("#addScope", root); if (sc) sc.onchange = (e) => (S.addScope = e.target.value);
+  const ts = $("#addTaskSemester", root);
+  if (ts) ts.onchange = async () => { S.taskSemester = (await selectedTerm(ts, S.taskSemester)) ?? S.taskSemester; };
   const gr = $("#addGroup", root); if (gr) bindAddGroup(gr);
   const assignment = $("#addAssignment", root);
   if (assignment) {
+    $("#addWorkSemester", root).onchange = e => {
+      S.workSemester = e.target.value;
+      if (S.addAssignment !== "__free") S.addAssignment = "";
+      assignment.innerHTML = assignmentOptions();
+      $("#addFreeBox", root).hidden = newWorkAssignment() !== "__free";
+    };
     assignment.onchange = () => {
       S.addAssignment = assignment.value;
       $("#addFreeBox", root).hidden = assignment.value !== "__free";
@@ -1273,6 +1332,7 @@ const groupsList = () => S.state?.groups || [];
 const programs = () => settings().programs || ["СПО-9", "СПО-11", "Специалитет", "Бакалавриат", "Магистратура"];
 S.filters = { tasks: "all", wGroup: "all", wStatus: "all", wQuery: "", rGroup: "all" };
 S.addScope = "";
+S.taskSemester = S.workSemester = "";
 S.addGroup = null; // группа для новых работ: пока не выбрана
 S.sel = new Set();
 
@@ -1376,14 +1436,20 @@ VIEWS.tasks = (v, opts = {}) => {
   const scopes = [...new Set([...st.tasks.map((t) => t.scope || ""), ...st.sets.map((s) => s.scope || "")])];
   const f = S.filters.tasks;
   const fit = (scope) => f === "all" || (scope || "") === f;
-  const shownSets = st.sets.filter((s) => fit(s.scope));
-  const shownTasks = st.tasks.filter((t) => fit(t.scope));
+  const terms = [...new Set(st.tasks.map(t => t.semester || ""))];
+  if (!terms.includes(S.filters.taskTerm)) S.filters.taskTerm = null;
+  const visible = x => fit(x.scope) && (S.filters.taskTerm == null || S.filters.taskTerm === (x.semester || ""));
+  const shownSets = st.sets.filter(visible);
+  const shownTasks = st.tasks.filter(visible);
   v.innerHTML = `
     <div class="page-head"><div>
       <h1 class="page-title">Задания и ответы</h1>
       <p class="page-lead">Загрузите задания всех вариантов и файл ответов и укажите, для кого они: для направления (СПО-9, СПО-11, Специалитет, Бакалавриат…) или для конкретной группы. Скрытые приписки против нейросетей приложение найдёт само.</p>
     </div><div class="head-actions"><button class="btn" id="photoTaskBtn" title="Нейросеть перепишет задание с фото или скана — любой предмет">${ICON.plus}Задание с фото…</button><button class="btn" id="genAllBtn" ${st.sets.length ? "" : "disabled"} title="Новые варианты для одного или всех заданий">Генератор вариантов…</button><button class="btn" id="grpBtn">Группы и направления</button>${st.tasks.length ? `<button class="btn ghost danger" id="clearTasks">${ICON.trash}Очистить</button>` : ""}</div></div>
-    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "docx, pdf, xlsx, pptx, odt, rtf, txt. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Слева от кнопок выберите, для кого задания.")}
+    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "docx, pdf, xlsx, pptx, odt, rtf, txt. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Перед загрузкой выберите семестр и для кого задания. Одинаковые номера ПР в разных семестрах не объединяются.")}
+    ${terms.length > 1 ? `<div class="toolbar" style="margin-top:14px"><span class="small muted">Семестр:</span><div class="fchips">
+      <button class="chip ${S.filters.taskTerm == null ? "on" : ""}" data-term-filter>Все</button>
+      ${terms.map((n,i) => `<button class="chip ${S.filters.taskTerm === n ? "on" : ""}" data-term-filter="${i}">${esc(n || "Без семестра")}</button>`).join("")}</div></div>` : ""}
     ${scopes.length > 1 || (scopes.length === 1 && scopes[0]) ? `<div class="toolbar" style="margin-top:18px"><span class="small muted">Показать:</span><div class="fchips">
       <span class="chip ${f === "all" ? "on" : ""}" data-tf="all">Все</span>
       ${scopes.map((sc) => `<span class="chip ${f === sc ? "on" : ""}" data-tf="${esc(sc)}">${sc ? esc(sc) : "Для всех групп"}</span>`).join("")}</div></div>` : ""}
@@ -1392,10 +1458,10 @@ VIEWS.tasks = (v, opts = {}) => {
       <div class="list">${shownTasks.map((t, i) => `
         <div class="item task-file ${opts.fresh && i >= shownTasks.length - opts.fresh ? "in" : ""}" style="animation-delay:${i * 30}ms">
           ${fileIco(t.name)}
-          <div style="min-width:0"><div class="item-title set-line" title="${esc(t.name)}">${esc(t.name)}</div><div class="item-sub set-line" title="${esc(t.path)}">${esc(t.path)}</div></div>
+          <div style="min-width:0"><div class="item-title set-line" title="${esc(t.name)}">${esc(t.name)}${t.semester ? ` · ${esc(t.semester)}` : ""}</div><div class="item-sub set-line" title="${esc(t.path)}">${esc(t.path)}</div></div>
           <select class="select input" data-kind-of="${t.id}" title="Что это за файл">${Object.entries(kinds).map(([k, l]) => `<option value="${k}" ${t.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>
           <select class="select input" data-scope-of="${t.id}" title="Для кого">${scopeOptions(t.scope)}</select>
-          <input class="input" data-code-of="${t.id}" value="${esc(t.code)}" title="Код набора: файлы с одинаковым кодом и одинаковым «для кого» объединяются">
+          <input class="input" data-code-of="${t.id}" value="${esc(t.code)}" title="Код набора: объединяются только файлы с одинаковым кодом, семестром и «для кого»">
           <div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">${t.hidden_count ? `<span class="chip uv">${t.hidden_count} скрыт.</span>` : ""}${t.needs_pdf ? `<span class="chip warn">PDF…</span>` : ""}
           <button class="btn ghost sm lock-ok" data-view-doc="${esc(t.path)}" title="Посмотреть и поправить в приложении">${ICON.eye}</button><button class="btn ghost sm" data-del-task="${t.id}" title="Убрать">${ICON.x}</button></div>
         </div>`).join("")}</div>` : `<div style="margin-top:30px">${emptyArt("Пока пусто", "Начните с файла заданий или папки практической работы: задания всех вариантов и файл ответов")}</div>`}
@@ -1406,6 +1472,10 @@ VIEWS.tasks = (v, opts = {}) => {
   $("#genAllBtn").onclick = () => openGenerator(shownSets[0]?.id, true);
   $$("[data-addkey]", v).forEach((b) => (b.onclick = () => openTaskEditor(b.dataset.addkey)));
   $$("[data-tf]", v).forEach((c) => (c.onclick = () => { S.filters.tasks = c.dataset.tf; VIEWS.tasks(v); applyLock(); }));
+  $$("[data-term-filter]", v).forEach(b => b.onclick = () => {
+    S.filters.taskTerm = b.dataset.termFilter === "" ? null : terms[+b.dataset.termFilter];
+    VIEWS.tasks(v); applyLock();
+  });
   $("#clearTasks")?.addEventListener("click", async () => {
     if (!(await askConfirm("Убрать из приложения все задания и ответы? Файлы на диске не удаляются."))) return;
     S.state = await api("clear", { kind: "tasks" }); updateRail(); SND.play("delete"); go("tasks");
@@ -1414,6 +1484,23 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-kind-of]", v).forEach((s) => (s.onchange = () => act(async () => { S.state = await api("set_doc_kind", { id: s.dataset.kindOf, kind: s.value }); })));
   $$("[data-scope-of]", v).forEach((s) => (s.onchange = () => act(async () => { S.state = await api("set_task_scope", { ids: [s.dataset.scopeOf], scope: s.value }); toast(s.value ? `Файл назначен: ${s.value}` : "Файл — для всех групп"); })));
   $$("[data-set-scope]", v).forEach((s) => (s.onchange = () => act(async () => { S.state = await api("set_task_scope", { set: s.dataset.setScope, scope: s.value }); toast(s.value ? `Набор назначен: ${s.value}` : "Набор — для всех групп"); })));
+  $$("[data-set-semester]", v).forEach(sel => sel.onchange = async () => {
+    const set = sets().find(s => s.id === sel.dataset.setSemester);
+    if (!set) return;
+    const old = set.semester || "", semester = await selectedTerm(sel, old);
+    if (semester == null || semester === old) return;
+    const n = works().filter(w => w.assignment_id === set.id).length;
+    if (n && !await askConfirm(`Перенести набор «${set.code}» и связанные работы (${n}) в «${semester || "Без семестра"}»? Записанные ранее оценки в журнале останутся на прежнем месте.`, {ok:"Перенести"})) {
+      sel.value = old; return;
+    }
+    await act(async () => {
+      S.state = await api("set_task_semester", { set: set.id, semester });
+      S.filters.taskTerm = null;
+      if (n) batchScope(semester);
+      toast(semester ? `Набор: ${semester}` : "Семестр убран", "ok");
+    });
+    sel.value = old;
+  });
   $$("[data-code-of]", v).forEach((s) => (s.onchange = () => act(async () => {
     const t = S.state.tasks.find((x) => x.id === s.dataset.codeOf);
     S.state = await api("set_doc_kind", { id: t.id, kind: t.kind, code: trimText(s.value) || t.code });
@@ -1423,7 +1510,7 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-gen]", v).forEach((b) => (b.onclick = () => openGenerator(b.dataset.gen)));
   $$("[data-remove-set]",v).forEach(b=>b.onclick=async()=>{
     const set=sets().find(s=>s.id===b.dataset.removeSet);
-    if(!set || !await askConfirm(`Удалить набор «${set.code}» (${set.scope||"для всех"})? Из приложения будут удалены варианты, эталоны, образцы, ловушки и настройки проверки. Работы студентов, журнал и исходные файлы сохранятся.`,{title:"Удаление набора",ok:"Удалить"}))return;
+    if(!set || !await askConfirm(`Удалить набор «${termCaption(set)}» (${set.scope||"для всех"})? Из приложения будут удалены варианты, эталоны, образцы, ловушки и настройки проверки. Работы студентов, журнал и исходные файлы сохранятся.`,{title:"Удаление набора",ok:"Удалить"}))return;
     await act(async()=>{
       S.state=await api("remove",{kind:"set",id:set.id});
       if(!sets().some(s=>fit(s.scope))) S.filters.tasks="all";
@@ -1483,9 +1570,9 @@ async function exportDebtors(group) {
 }
 
 /** План устной защиты: недостающие вопросы составит нейросеть, затем — документ Word. */
-async function exportDefensePlan(group) {
+async function exportDefensePlan(group, set = S.filters.rSet || "") {
   let ids = [];
-  try { ids = (await api("defense_candidates", { group })).ids; } catch (e) { /* без вопросов */ }
+  try { ids = (await api("defense_candidates", { group, set })).ids; } catch (e) { /* без вопросов */ }
   if (ids.length && await askConfirm(`У ${ids.length} работ из плана защиты ещё нет вопросов. Составить их нейросетью сейчас? Это займёт немного времени. «Отмена» — план будет без этих вопросов.`)) {
     toast(`Составляю вопросы для ${ids.length} работ — это займёт немного времени…`);
     let ok = 0;
@@ -1497,7 +1584,7 @@ async function exportDefensePlan(group) {
   const path = await pickSave(`План_защиты${group ? "_" + group : ""}.docx`, "docx");
   if (!path) return;
   try {
-    const r = await api("defense_plan", { path, group });
+    const r = await api("defense_plan", { path, group, set });
     toast(r.students ? `План защиты: студентов ${r.students}` : "Защита не нужна — работ с признаками нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
   } catch (e) { toast(String(e), "err"); }
 }
@@ -1510,7 +1597,7 @@ async function openArchive() {
   let r;
   try { r = await api("archive_summary"); } catch (e) { toast(String(e), "err"); return; }
   const st = r.settings || {};
-  const codes = [...new Set([...sets().map((x) => x.code), ...r.codes.map((c) => c.code)])];
+  const codes = [...new Set([...sets().map(termCaption), ...r.codes.map((c) => c.code)])];
   const y = new Date().getFullYear();
   openDrawer(`<h2>Архив прошлых лет</h2>
     <p class="small muted" style="margin-top:0">Когда вы записываете проверку в журнал, работы попадают в архив — не сами тексты, а их «отпечатки» и подпись (ФИО, группа, год). Новые работы сравниваются с архивом: если студент сдал работу прошлогоднего студента, в карточке работы появится предупреждение. Оценку приложение из-за архива само не снижает.</p>
@@ -1845,11 +1932,11 @@ async function openSubjectChecks(id) {
   draw();
 }
 
-function subjectReport(data) {
+function subjectReport(data, remarks) {
   if (!data) return "";
-  const row = x => `<div class="ev"><span class="w ${x.status==="pass"?"ok":x.status==="fail"?"bad":"medium"}"></span><div>${esc(x.message)}</div></div>`;
+  const row = (x,excel) => `<div class="ev"><span class="w ${x.status==="pass"?"ok":x.status==="fail"?"bad":"medium"}"></span><div>${excel && remarks && x.status!=="pass" ? remarks.render(x.message,null,x) : esc(x.message)}</div></div>`;
   const group=(title,rows)=>rows?.length ? `<details class="sub-result" ${rows.some(r=>r.status!=="pass")?"open":""}>
-    <summary>${title} · подтверждено ${rows.filter(x=>x.status==="pass").length} из ${rows.length}</summary>${rows.map(row).join("")}</details>` : "";
+    <summary>${title} · подтверждено ${rows.filter(x=>x.status==="pass").length} из ${rows.length}</summary>${rows.map(x=>row(x,title==="Excel")).join("")}</details>` : "";
   const code=data.code;
   return `<h3 class="sec">Предметная проверка</h3>
     ${data.info||data.warning ? `<p class="muted small">${esc(data.info||data.warning)}</p>` : ""}
@@ -1898,9 +1985,9 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   let rows=Array.isArray(catalog) ? catalog.map(learningRow) : [];
   const md=simpleModal("Результаты обучения · "+subject,`<p class="small">Справочник общий для дисциплины. ${id?"Галочками отметьте результаты для этого задания. Если баллы выключены, в матрице используется доля (оценка − 2) / 3.":"После сохранения выберите проверяемые результаты в карточках заданий."}</p>
     <div class="section-actions"><button class="btn sm" id="leFile">Загрузить компетенции / результаты из файла РПД</button><button class="btn sm" id="leEdit">Изменить справочник</button></div>
-    <p class="small" id="leModel">DOCX, PDF, RTF, TXT · ${model?`Модель шага 3 — <b>${esc(model)}</b> (${esc(provider.name||provider.kind)})`:"Выберите модель на шаге 3"}
-      ${external?"<br>Раздел 1 будет отправлен внешнему провайдеру после автоматического обезличивания.":""}</p>
-    <p class="small muted" id="leStatus" role="status"></p><details id="leSource" hidden><summary>Текст раздела 1</summary><pre class="edu-sql"></pre></details>
+    <p class="small" id="leModel">DOCX, DOC, ODT, PDF, RTF, TXT · Перечни результатов СОО читаются локально. Для других форматов: ${model?`Модель шага 3 — <b>${esc(model)}</b> (${esc(provider.name||provider.kind)})`:"Выберите модель на шаге 3"}
+      ${external?"<br>При разборе моделью раздел результатов будет отправлен внешнему провайдеру после автоматического обезличивания.":""}</p>
+    <p class="small muted" id="leStatus" role="status"></p><details id="leSource" hidden><summary>Исходный текст результатов</summary><pre class="edu-sql"></pre></details>
     <div id="leRows"></div><button class="btn sm" id="leAdd">+ Результат</button>`,
     {width:860,foot:'<button class="btn primary" id="leSave">Сохранить</button>'});
   const q=sel=>$(sel,md.el);
@@ -1935,12 +2022,11 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   q("#leAdd").onclick=()=>{rows.push(learningRow({}));editCode(rows.length-1);};
   q("#leFile").onclick=async()=>{
     try{
-      if(!model) return toast("Выберите провайдера и модель на шаге 3","err");
-      const [path]=await pickFiles({multiple:false,title:"Рабочая программа",only:[{name:"РПД",extensions:["pdf","docx","rtf","txt"]}]});
+      const [path]=await pickFiles({multiple:false,title:"Рабочая программа",only:[{name:"РПД",extensions:["pdf","docx","doc","odt","rtf","txt"]}]});
       if(!path)return;
       q("#leFile").disabled=q("#leSave").disabled=true;
-      q("#leStatus").textContent="Извлекаю результаты из раздела 1…";
-      const r=await api("learning_parse",{text:await readSyllabus(path),provider:provider.id,model:provider.model});
+      q("#leStatus").textContent="Ищу результаты обучения в тексте РПД…";
+      const r=await api("learning_parse",{text:await readSyllabus(path),provider:provider?.id||"",model:provider?.model||""});
       for(const item of r.items) {
         const row=learningRow(item);
         const prev=rows.find(x=>trimText(x.code).toUpperCase()===row.code);
@@ -1948,7 +2034,7 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
         else rows.push(row);
       }
       q("#leSource").hidden=false;q("#leSource pre").textContent=r.section;
-      q("#leStatus").textContent=`Распознано записей — ${r.items.length}. Проверьте текст и коды перед сохранением.`;
+      q("#leStatus").textContent=`Распознано${r.local?" без отправки модели":""} записей — ${r.items.length}. ${r.temporary?"Для пунктов без кода добавлены условные метки «ТЕКСТ-…». ":""}Проверьте текст и коды перед сохранением.`;
       edit=true;draw();
     }catch(e){q("#leStatus").textContent=String(e);}
     finally{q("#leFile").disabled=q("#leSave").disabled=false;}
@@ -1986,7 +2072,7 @@ function openRubric(setId, enable = false) {
     <p class="small muted">Для привязки отдельных критериев отметьте коды в разделе «Компетенции предмета и результаты» на карточке задания.</p>
     <label class="idea"><input class="cbx" type="checkbox" id="rbEnabled" ${active?"checked":""}>Использовать критерии и баллы рубрики</label>
     <div id="rbRows"></div>
-    <div class="section-actions"><button class="btn sm" id="rbAdd">+ критерий</button>${others.length ? `<select class="select input sm" id="rbCopy" style="width:auto"><option value="">взять рубрику из…</option>${others.map((x) => `<option value="${esc(x.id)}">${esc(x.code)}</option>`).join("")}</select>` : ""}</div>
+    <div class="section-actions"><button class="btn sm" id="rbAdd">+ критерий</button>${others.length ? `<select class="select input sm" id="rbCopy" style="width:auto"><option value="">взять рубрику из…</option>${others.map((x) => `<option value="${esc(x.id)}">${esc(termCaption(x))}</option>`).join("")}</select>` : ""}</div>
     <h3 class="sec">Пороги оценок</h3>
     <div class="rb-scale">«5» — от <input class="input sm" id="rb5" type="number" min="1" max="100" value="${sc[5]}"> %, «4» — от <input class="input sm" id="rb4" type="number" min="1" max="100" value="${sc[4]}"> %, «3» — от <input class="input sm" id="rb3" type="number" min="1" max="100" value="${sc[3]}"> %, ниже — «2».</div>
     <p class="small muted">Если включены оценки с половинками: выше середины между порогами — «с половиной» (например, 80 % при порогах 70 и 85 — «4,5»).</p>
@@ -2039,6 +2125,7 @@ function setCard(s) {
     <div class="set-title" title="${esc(s.title)}">${esc(s.title)}</div>
     <div class="set-scope"><span class="muted">Для кого:</span><select class="select input" data-set-scope="${esc(s.id)}">${scopeOptions(s.scope)}</select></div>
     <div class="set-scope"><span class="muted">Предмет:</span><select class="select input" data-set-subj="${esc(s.id)}">${subjectOptions((settings().set_subjects || {})[s.id] || "")}</select></div>
+    <label class="set-scope"><span class="muted">Семестр:</span><select class="select input" data-set-semester="${esc(s.id)}">${termOptions(s.semester, true)}</select></label>
     <div class="set-stats">
       <div><b>${s.variant_count}</b><span>вариантов</span></div>
       <div><b>${s.hidden_total}</b><span>скрытых ловушек</span></div>
@@ -2065,7 +2152,7 @@ async function openSet(code) {
   try { s = await api("assignment", { code }); } catch (e) { toast(String(e), "err"); return; }
   const vars = [...s.variants].sort((a, b) => (+a.id || 0) - (+b.id || 0));
   openDrawer(`
-    <h2>${esc(s.code)}: варианты и ловушки</h2>
+    <h2>${esc(termCaption(s))}: варианты и ловушки</h2>
     <p class="muted small" style="margin-top:0">Фиолетовым показан текст, который студент не видит (белый, 1 пт), а нейросеть видит. Включите УФ-лампу внизу слева — он засветится.</p>
     <div class="field" style="max-width:220px;margin:14px 0"><span>Вариант</span>
       <select class="select input" id="varSel">${vars.map((v) => `<option value="${esc(v.id)}">Вариант ${esc(v.id)}${v.has_key ? "" : " (без ответов)"}</option>`).join("")}</select></div>
@@ -2109,7 +2196,7 @@ VIEWS.works = (v, opts = {}) => {
   v.innerHTML = `
     <div class="page-head"><div>
       <h1 class="page-title">Работы студентов</h1>
-      <p class="page-lead">Добавьте файлы по одному или целой папкой. Подпапки становятся группами, а группу можно выбрать и вручную. Выберите задание, оставьте автоматический подбор по группе или проверьте работу без задания.</p>
+      <p class="page-lead">Выберите семестр один раз на всю партию. Задания подбираются только в этом семестре. Для прежних наборов выберите «Без семестра». Работы также можно проверить без задания.</p>
     </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
     ${dropzone("works", "Перетащите сюда работы или папку с работами", "Word, PDF, Excel, Access, PowerPoint, фото и скриншоты. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
@@ -2172,6 +2259,7 @@ async function openPhotoWork() {
     <div class="modal-body" style="display:grid;gap:12px">
       <p class="small muted" style="margin:0">Выберите фото всех страниц работы одного студента — они станут одной работой. Нейросеть с поддержкой изображений перепишет текст (неразборчивый почерк восстановит по смыслу и пометит [?…]) и поставит оценку.</p>
       <label class="field"><span>Группа</span><select class="input" id="pwGroup">${groups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}<option value="">— без группы —</option></select></label>
+      <div class="small muted">Семестр выбран на шаге 2: ${esc(S.workSemester || "без семестра")}</div>
       <label class="field"><span>Студент</span><input class="input" id="pwStudent" list="pwList" placeholder="Фамилия Имя"><datalist id="pwList"></datalist></label>
       <div><button class="btn" id="pwPick">Выбрать фото страниц…</button> <span class="small muted" id="pwN">фото не выбраны</span></div>
       <div class="pw-thumbs" id="pwThumbs"></div>
@@ -2205,7 +2293,8 @@ async function openPhotoWork() {
   };
   $("#pwOk", m).onclick = async () => {
     try {
-      S.state = await api("add_photo_work", { paths: photos, ...workAssignment(newWorkAssignment()), free_note: S.addFreeNote || "", group: $("#pwGroup", m).value, student: trimText($("#pwStudent", m).value) });
+      S.state = await api("add_photo_work", { paths: photos, semester: S.workSemester, ...workAssignment(newWorkAssignment()), free_note: S.addFreeNote || "", group: $("#pwGroup", m).value, student: trimText($("#pwStudent", m).value) });
+      batchScope(S.workSemester);
       close(); updateRail(); SND.play("add"); extractPdfs();
       toast(`Работа добавлена: ${photos.length} фото. Текст распознает нейросеть при проверке.`, "ok");
       go("works");
@@ -2222,9 +2311,10 @@ function renderBulk() {
       <label class="bulk-field"><span>В группу</span>
         <select class="select input" id="bulkGroup"><option value="">выберите…</option>${groupsList().map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}<option value="__new">+ новая группа…</option></select>
       </label>
-      <label class="bulk-field"><span>Задание</span>
-        <select class="select input" id="bulkSet"><option value="-">не менять</option><option value="">автоматически</option>${freeOption()}${sets().map((s) => `<option value="${esc(s.id)}">${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>
+      <label class="bulk-field"><span>Семестр</span>
+        <select class="select input" id="bulkSemester"><option value="-" selected>не менять</option>${termOptions(null)}</select>
       </label>
+      <label class="bulk-field"><span>Задание</span><select class="select input" id="bulkSet"></select></label>
       <button class="btn sm primary" id="bulkApply">Применить</button>
     </div>
     <div class="bulk-actions">
@@ -2235,6 +2325,16 @@ function renderBulk() {
       <button class="btn sm ghost lock-ok" id="bulkClear">Снять выбор</button>
     </div>
   </div>`;
+  const selected = works().filter(w => S.sel.has(w.id));
+  const refreshBulkSets = () => {
+    const term = $("#bulkSemester").value;
+    const available = term === "-" ? sets().filter(s => selected.every(w => w.semester === s.semester)) : setsInSemester(term);
+    $("#bulkSet").innerHTML = (term === "-" ? '<option value="-">не менять</option>' : "") +
+      `<option value="">автоматически</option>${freeOption()}` +
+      available.map(s => `<option value="${esc(s.id)}">${esc(termCaption(s))}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("");
+  };
+  $("#bulkSemester").onchange = refreshBulkSets;
+  refreshBulkSets();
   $("#bulkGroup").onchange = (e) => { if (e.target.value === "__new") { e.target.value = ""; editGroup(""); } };
   $("#bulkClear").onclick = () => { S.sel.clear(); VIEWS.works($("#view")); applyLock(); };
   $("#bulkDeadline").onclick = async () => {
@@ -2260,9 +2360,13 @@ function renderBulk() {
   });
   $("#bulkApply").onclick = async () => {
     const g = $("#bulkGroup").value, st = $("#bulkSet").value, ids = [...S.sel];
+    const term = $("#bulkSemester").value;
+    const reset = term !== "-" && selected.some(w => w.semester !== term && w.outcome.final_grade != null);
+    if (reset && !await askConfirm("При смене семестра результаты перенесённых работ будут сброшены для новой проверки. Записанные ранее оценки в журнале сохранятся.", {ok:"Перенести"})) return;
     try {
+      if (st !== "-") S.state = await api("set_work_assignment", { ids, ...workAssignment(st), ...(term !== "-" ? {semester: term, reset_results: reset} : {}) });
       if (g) S.state = await api("set_work_group", { ids, group: g });
-      if (st !== "-") for (const id of ids) S.state = await api("set_work_assignment", { id, ...workAssignment(st) });
+      if (term !== "-") batchScope(term);
       toast(`Изменено работ: ${ids.length}`);
       S.sel.clear(); updateRail(); VIEWS.works($("#view")); applyLock();
     } catch (e) { toast(String(e), "err"); }
@@ -2305,14 +2409,15 @@ function workRow(w, i, fresh) {
   const xl = w.excel_findings?.length ? ` <span class="chip bad" title="${esc(w.excel_findings.join("\n"))}">Excel: ${w.excel_findings.some((x) => x.includes("формул")) ? "без формул" : "нет диаграммы"}</span>` : "";
   const look = miss + xl + (aiPending(w) ? ` <span class="chip solid-bad" title="Признаки ИИ — решите: по содержанию или «2»">ИИ? решить</span>` : "") + (w.outcome.review?.length ? ` <span class="chip look" title="${esc(w.outcome.review.join("\n"))}">нужен ваш взгляд</span>` : "");
   const signs = (w.strong ? `<span class="chip solid-bad" title="Найдены ловушки">ловушки: ${w.strong}</span>` : w.evidence_count ? `<span class="chip uv">подозрения: ${w.evidence_count}</span>` : `<span class="muted small">—</span>`) + look;
-  const fitting = sets().filter((s) => !s.scope || s.scope === w.group || s.scope === w.program);
+  const termSets = setsInSemester(w.semester || "");
+  const fitting = termSets.filter((s) => !s.scope || s.scope === w.group || s.scope === w.program || w.assignment_manual === s.id);
   return `<tr class="row ${fresh ? "in" : ""}" data-id="${w.id}" style="animation-delay:${Math.min(i, 20) * 25}ms">
     <td class="check"><input type="checkbox" class="cbx lock-ok" data-id="${w.id}" ${S.sel.has(w.id) ? "checked" : ""}></td>
     <td>${fileIco(w.name)}</td>
     <td style="max-width:260px"><div class="item-title">${esc(w.student_in_roster ? w.student : w.name)}${w.authors?.length > 1 ? ` <span class="chip uv" title="Работа в паре: оценка ставится обоим">пара</span>` : ""}${w.team_twin?.length ? ` <span class="chip" title="Эту же работу сдал напарник: ${esc(w.team_twin.join(", "))}. Списыванием не считается">та же у напарника</span>` : ""}</div>${w.student_in_roster ? `<div class="item-sub">${esc(w.name)}</div>` : ""}${pagesChip(w)}${w.notes.length ? `<div class="item-sub" title="${esc(w.notes.join("\n"))}">${esc(w.notes[0])}</div>` : ""}</td>
     <td><div>${esc(w.group || "—")}</div>${w.program ? `<div class="item-sub">${esc(w.program)}</div>` : ""}</td>
     <td>${varCell}</td>
-    <td>${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:235px"><option value="">${w.free_check ? "автоматически" : "авто: " + esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${freeOption(w.free_check)}${(fitting.length ? fitting : sets()).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>${w.free_check ? `<label class="field small muted" style="max-width:235px">${FREE_HINT}<input class="input sm" maxlength="500" data-free-note="${w.id}" value="${esc(w.free_note || "")}" placeholder="Например, проверь расчёты"></label>` : ""}</td>
+    <td>${w.semester ? `<div class="small muted">${esc(w.semester)}</div>` : ""}${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:235px"><option value="">${w.free_check ? "автоматически" : "авто: " + esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${freeOption(w.free_check)}${(fitting.length ? fitting : termSets).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>${w.free_check ? `<label class="field small muted" style="max-width:235px">${FREE_HINT}<input class="input sm" maxlength="500" data-free-note="${w.id}" value="${esc(w.free_note || "")}" placeholder="Например, проверь расчёты"></label>` : ""}</td>
     <td class="num">${w.pages && !w.transcribed && w.words < 20 ? `<span class="muted small" title="Текст с изображений распознает модель при проверке">фото</span>` : w.words}</td>
     <td>${signs}</td>
     <td>${gradeSvg(w.outcome.final_grade, null, "sm")}</td>
@@ -2356,8 +2461,25 @@ function highlightWork(raw, ev, llm, o) {
   // 2) доводы нейросети об ИИ, подтверждённые текстом
   for (const a of o.ai_evidence || []) for (const q of quotes(a)) add(find(q), "m-ai", a);
   // 3) ошибки
-  const errIds = (llm.errors || []).map((e) => { let id = null; for (const q of quotes(e)) id = id || add(find(q), "m-err", e); return id; });
-  for (const t of llm.tasks || []) if (!t.hallucinated && t.status !== "верно") for (const q of quotes(t.comment)) add(find(q), "m-err", `Задание ${t.n}: ${t.comment}`);
+  // Ошибка ведёт только к однозначной цитате, а не к совпадению её середины.
+  const markError = (item,title) => {
+    if (item.hallucinated) return null;
+    const phrases = (item.quotes || []).filter(q=>!q.hallucinated && q.text).map(q=>q.text);
+    for (const q of new Set([...phrases,...quotes(title)])) {
+      const phrase = norm(q);
+      if (phrase.length<6 || phrase.length>600) continue;
+      const pattern = phrase.split(" ").map(s=>s.replace(/[.*+?^\x24{}()|[\]\\]/g,"\\$&")).join("\\s+");
+      const re = new RegExp(pattern,"gu"), match = re.exec(low);
+      if (!match || re.exec(low)) continue;
+      const span = [match.index,match.index+match[0].length];
+      const same = ranges.find(r=>r[0]===span[0] && r[1]===span[1]);
+      const id = same?.[4] || add(span,"m-err",title);
+      if (id) return id;
+    }
+    return null;
+  };
+  const errIds = (llm.error_details || llm.errors.map(text=>({text}))).map(e=>markError(e,e.text));
+  const taskIds = (llm.tasks || []).map(t=>t.status!=="верно" && markError(t,`Задание ${t.n}: ${t.comment}`));
   ranges.sort((a, b) => a[0] - b[0]);
   let html = "", pos = 0;
   for (const [st, en, cls, title, id] of ranges) {
@@ -2368,7 +2490,7 @@ function highlightWork(raw, ev, llm, o) {
   const cnt = (c) => ranges.filter((r) => r[2] === c);
   const item = (c, label) => { const r = cnt(c); return r.length ? `<a href="#" class="hl-key ${c}" data-first="${r[0][4]}">${label}: ${r.length}</a>` : ""; };
   const legend = ranges.length ? `<div class="hl-legend">${item("m-err", "Ошибки")}${item("m-ai", "Признаки ИИ")}${item("m-inj", "Приписки для проверяющего")}<span class="small muted">наведите на выделение — будет пояснение</span></div>` : "";
-  return { html, legend, errIds };
+  return { html, legend, errIds, taskIds };
 }
 
 /** Генератор вариантов: нейросеть по образцу составляет N новых вариантов с ответами и ловушками. */
@@ -2437,7 +2559,7 @@ async function openTaskEditor(setId = "") {
   const m = document.createElement("div");
   m.className = "modal-veil";
   m.innerHTML = `<div class="modal te-modal" role="dialog" aria-modal="true">
-    <div class="modal-head"><h2>${base ? `Ответы к заданию ${esc(base.code)}` : "Задание с фото"}</h2></div>
+    <div class="modal-head"><h2>${base ? `Ответы к заданию ${esc(termCaption(base))}` : "Задание с фото"}</h2></div>
     <div class="modal-body te-body">
       ${base ? `<p class="small muted" style="margin:0">Эталонных ответов у этого задания нет. Впишите их, прочитайте с фото или попросите нейросеть решить задания — потом проверьте и сохраните.</p>` : `<p class="small muted" style="margin:0">Сфотографируйте или отсканируйте задание — по любому предмету: математика, информатика, физика, русский язык… Нейросеть с поддержкой изображений перепишет условие; неразборчивое восстановит по смыслу и пометит [?…]. Проверьте текст перед сохранением.</p>
       <div class="grid3">
@@ -2445,6 +2567,7 @@ async function openTaskEditor(setId = "") {
         <label class="field"><span>Название</span><input class="input" id="teTitle" placeholder="Контрольная по дробям"></label>
         <label class="field"><span>Для кого</span><select class="select input" id="teScope"><option value="">для всех групп</option>${progs.map((p) => `<option>${esc(p)}</option>`).join("")}</select></label>
       </div>`}
+      ${base ? "" : `<label class="field"><span>Семестр</span><select class="select input" id="teSemester">${termOptions(S.taskSemester)}</select></label>`}
       <div class="grid2">
         <label class="field"><span>Предмет (необязательно)</span><input class="input" id="teSubj" placeholder="математика, информатика…"></label>
         <label class="field"><span>Кто выполняет</span><select class="select input" id="teLevel"><option value="">не важно</option>${progs.map((p) => `<option ${base?.scope === p ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label>
@@ -2530,9 +2653,9 @@ async function openTaskEditor(setId = "") {
     try {
       if (base) {
         if (!key) { toast("Впишите или сгенерируйте ответы", "err"); return; }
-        S.state = await api("save_task_text", { code: base.code, title: "", scope: base.scope, task: "", key });
+        S.state = await api("save_task_text", { code: base.code, title: "", scope: base.scope, semester: base.semester, task: "", key });
       } else {
-        S.state = await api("save_task_text", { code: trimText($("#teCode", m).value), title: trimText($("#teTitle", m).value), scope: $("#teScope", m).value, task: trimText($("#teTask", m).value), key, trap });
+        S.state = await api("save_task_text", { code: trimText($("#teCode", m).value), title: trimText($("#teTitle", m).value), scope: $("#teScope", m).value, semester: $("#teSemester", m).value, task: trimText($("#teTask", m).value), key, trap });
       }
       updateRail(); SND.play("add"); toast(base ? "Ответы добавлены" : "Задание добавлено"); close(); go("tasks");
     } catch (e) { toast(String(e), "err"); }
@@ -2586,7 +2709,7 @@ function openGenerator(setId, many = false, focus = "") {
       <p class="small muted" style="margin:0">Нейросеть берёт образец и составляет новые варианты: та же структура и сложность, другие данные и примеры, к каждому — эталонные ответы. Скрытые приписки против ИИ при включении набираются белым шрифтом 1 пт. Получатся два файла Word с заданиями и ответами.</p>
       <div class="te-row"><b>Образец</b><div class="seg" id="gnSrc">${focus ? `<button data-src="topic" class="${byTopic ? "on" : ""}">По темам</button>` : ""}<button data-src="app" class="${all.length && !byTopic ? "on" : ""}" ${all.length ? "" : "disabled"}>Задания из приложения</button><button data-src="photo" class="${all.length || focus ? "" : "on"}">С фото…</button></div></div>
       <div id="gnApp" ${all.length && !byTopic ? "" : "hidden"}>
-        <div class="gn-sets">${all.map((x) => `<label class="gn-set"><input type="checkbox" class="cbx" data-gs="${esc(x.id)}" ${x.id === set?.id ? "checked" : ""}><b>${esc(x.code)}</b><span class="small muted">${esc(x.title || "")}</span><span class="small muted">вариантов: ${x.variant_count}</span></label>`).join("")}</div>
+        <div class="gn-sets">${all.map((x) => `<label class="gn-set"><input type="checkbox" class="cbx" data-gs="${esc(x.id)}" ${x.id === set?.id ? "checked" : ""}><b>${esc(termCaption(x))}</b><span class="small muted">${esc(x.title || "")}</span><span class="small muted">вариантов: ${x.variant_count}</span></label>`).join("")}</div>
         <div class="section-actions" style="margin-top:6px"><button class="btn sm ghost" id="gnAllOn">Выбрать все</button><button class="btn sm ghost" id="gnAllOff">Снять все</button></div>
       </div>
       <div id="gnPhoto" ${all.length || focus ? "hidden" : ""}><div class="small muted" id="gnPhotoNote">Выберите фото задания-образца — нейросеть перепишет его и составит новые варианты.</div>
@@ -2674,7 +2797,7 @@ function openGenerator(setId, many = false, focus = "") {
         const r = await api("gen_variants", j.custom
           ? { ...payload, sample: j.custom.task, key: j.custom.key, code: src() === "topic" ? "Отработка" : trimText($("#gnCode", m).value) || "Задание", title: src() === "topic" ? "Индивидуальная отработка" : trimText($("#gnTitle", m).value), start: +$("#gnStart", m).value }
           : { ...payload, set: j.set.id, variant: "", start: jobs.length > 1 ? nextOf(j.set) : +$("#gnStart", m).value });
-        results.push({ ...r, scope: j.set?.scope || "", code: j.set?.code || (src() === "topic" ? "Отработка" : trimText($("#gnCode", m).value)) });
+        results.push({ ...r, scope: j.set?.scope || "", semester: j.set?.semester ?? S.taskSemester, code: j.set?.code || (src() === "topic" ? "Отработка" : trimText($("#gnCode", m).value)) });
       } catch (e) { results.push({ error: String(e), code: j.set?.code || "" }); }
     }
     const ok = results.filter((r) => !r.error);
@@ -2698,7 +2821,7 @@ function openGenerator(setId, many = false, focus = "") {
     });
     $("#gnAdd", m)?.addEventListener("click", async () => {
       try {
-        for (const r of ok) S.state = await api("add_paths", { kind: "tasks", paths: [r.tasks, r.answers], scope: r.scope || "" });
+        for (const r of ok) S.state = await api("add_paths", { kind: "tasks", paths: [r.tasks, r.answers], scope: r.scope || "", semester: r.semester });
         updateRail(); SND.play("add"); toast("Варианты добавлены в задания"); close(); go("tasks");
       } catch (e) { toast(String(e), "err"); }
     });
@@ -2729,7 +2852,8 @@ function calHtml(c) {
 async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup) ? S.filters.rGroup : "", assignment = "") {
   let r, cal = null;
   try { r = await api("analytics", { group, assignment }); } catch (e) { toast(String(e), "err"); return; }
-  try { cal = await api("calibration", { code: sets().find((x) => x.id === assignment)?.code || "" }); } catch (e) { /* сверки нет */ }
+  const selected = sets().find(x => x.id === assignment);
+  try { if (!assignment || selected) cal = await api("calibration", { code: selected ? termCaption(selected) : "" }); } catch (e) { /* сверки нет */ }
   const groups = groupsInWorks();
   const pct = (x, n) => (n ? Math.round((x / n) * 100) : 0);
   const bar = (parts) => `<div class="an-bar">${parts.map(([v, c, t]) => (v > 0 ? `<i class="${c}" style="flex:${v}" title="${esc(t)}"></i>` : "")).join("")}</div>`;
@@ -2756,7 +2880,7 @@ async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup)
   m.innerHTML = `<div class="modal an-modal" role="dialog" aria-modal="true">
     <div class="modal-head"><h2>Аналитика</h2><div class="an-filters">
       ${groups.length > 1 ? `<select class="select input" id="anGroup"><option value="">все группы</option>${groups.map((g) => `<option ${g === group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>` : ""}
-      ${sets().length > 1 ? `<select class="select input" id="anSet"><option value="">все работы</option>${sets().map((x) => `<option value="${esc(x.id)}" ${x.id === assignment ? "selected" : ""}>${esc(x.code)}${x.scope ? ` • ${esc(x.scope)}` : ""}</option>`).join("")}</select>` : ""}
+      ${sets().length > 1 || assignment ? `<select class="select input" id="anSet"><option value="">все работы</option>${checkScopes(works()).filter(x => x !== "__none").map(x => `<option value="${esc(x)}" ${x === assignment ? "selected" : ""}>${esc(setShort(x))}</option>`).join("")}</select>` : ""}
       <button class="btn ghost sm" id="anClose">Закрыть</button></div></div>
     <div class="modal-body">${calHtml(cal)}${r.sets.length ? r.sets.map(setHtml).join("") : emptyArt("Пока нечего считать", "Аналитика появится, когда нейросеть проверит работы.")}</div></div>`;
   document.body.appendChild(m);
@@ -2997,7 +3121,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   if (Array.isArray(llm.tasks)) llm.tasks = llm.tasks.map((t) => ({ ...t, n: itemText(t.n), status: itemText(t.status), comment: itemText(t.comment) }));
   const hl = highlightWork(w.text || "", ev, llm, o);
   const details = llm.error_details || llm.errors.map((text) => ({ text }));
-  let markIndex = 0;
+  const remarks = workRemarks(w);
   const text = hl.html;
   openDrawer(`
     ${pos >= 0 ? `<div class="small muted">Работа ${pos + 1} из ${order.length}</div>` : ""}
@@ -3015,7 +3139,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     ${o.review?.length ? `<div class="review"><b>Нужен ваш взгляд.</b> ${o.review.map(esc).join(" ")}</div>` : ""}
     ${aiPending(w) ? `<div class="ai-ask"><b>Признаки ИИ — решите, как оценить.</b> По содержанию «${fmtG(o.ai_suspect.content_grade)}».<div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="aiOpen">Посмотреть, где замечено</button></div></div>` : o.ai_decision ? `<div class="small muted" style="margin:6px 0 10px">Решение по ИИ: ${o.ai_decision === "two" ? "поставлена «2»" : "оценено по содержанию"}. <a href="#" id="aiUndo">Пересмотреть</a></div>` : ""}
     ${(llm.opinions?.length ? llm.opinions : llm.second_opinion ? [llm.second_opinion] : []).map((op, k) => `<div class="ev"><span class="w weak"></span><div>Модель ${k + 2} (${esc(op.model)}) поставила «${fmtG(op.grade)}»${op.ai_detected ? `, подозревает ИИ (${Math.round((op.ai_confidence > 1 ? op.ai_confidence / 100 : op.ai_confidence || 0) * 100)} %)` : ""}.${op.summary ? `<small>${esc(op.summary)}</small>` : ""}${[op.summary_detail, ...op.error_details || [], ...op.tasks || [], ...op.rubric || [], ...op.ai_details || []].filter((x) => x?.hallucinated).map((x) => `<small>${esc(x.text || x.comment || x.name || "")}${quoteWarning(x)}</small>`).join("")}</div></div>`).join("")}
-    ${subjectReport(llm.subject_check)}
+    ${subjectReport(llm.subject_check,remarks)}
     ${[w.name,...(w.sources||[])].some(n=>/\.xlsx$/i.test(n)) && Object.values(settings().subject_checks?.[w.assignment_id]||{}).some(c=>c.excel) ?
       '<button class="btn sm" id="wdSubExcel">Проверить подстановки Excel без нейросети</button>' : ""}
     ${o.reasons?.length ? `<h3 class="sec">Применённые правила</h3>${o.reasons.map((r) => `<div class="ev"><span class="w strong"></span><div>${esc(r)}</div></div>`).join("")}` : ""}
@@ -3023,11 +3147,9 @@ async function openWork(id, order = works().map((w) => w.id)) {
       <p class="small muted">Индикатор показывает уверенность модели. Нажмите на критерий с цитатой, чтобы увидеть её в документе. Зелёный — от 80 % баллов, жёлтый — от 50 %, красный — ниже 50 %.</p>
       <table class="tp-table rub-table"><tbody>${llm.rubric.map(rubricRow).join("")}</tbody></table>
       <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.raw_grade == null && llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. Пороги и критерии — кнопка «Рубрика» на карточке задания.` : "Рубрика неполная. Итог по баллам не рассчитан. Проверьте оценку модели."}</div>` : ""}
-    ${llm.tasks?.length ? `<h3 class="sec">Разбор по заданиям</h3>${llm.tasks.map((t) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${esc(t.comment)}${quoteWarning(t)}</span></div>`).join("")}` : ""}
-    ${details.length ? `<h3 class="sec">Ошибки</h3><ul>${details.map((e) => {
-      const mark = e.hallucinated ? null : hl.errIds[markIndex++];
-      return `<li>${e.type ? `<b>${esc(e.type)}</b> · ` : ""}${esc(e.text)}${quoteWarning(e)}${mark ? ` <a href="#" class="to-mark" data-mark="${esc(mark)}">показать в тексте</a>` : ""}</li>`;
-    }).join("")}</ul>` : ""}
+    ${llm.tasks?.length ? `<h3 class="sec">Разбор по заданиям</h3>${llm.tasks.map((t,i) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${t.hallucinated || t.status==="верно" ? esc(t.comment) : remarks.render(t.comment,hl.taskIds[i])}${quoteWarning(t)}</span></div>`).join("")}` : ""}
+    ${details.length ? `<h3 class="sec">Ошибки</h3><ul>${details.map((e,i) =>
+      `<li>${e.type ? `<b>${esc(e.type)}</b> · ` : ""}${e.hallucinated ? esc(e.text) : remarks.render(e.text,hl.errIds[i])}${quoteWarning(e)}</li>`).join("")}</ul>` : ""}
     <h3 class="sec">Признаки ИИ и списывания <span class="count">${ev.length + (w.plag || []).length + (w.archive_hits || []).length}</span></h3>
     ${(w.archive_hits || []).map((h) => `<div class="ev"><span class="w medium"></span><div>Совпадение с работой прошлых лет: <b>${esc(h.who)}</b> — ${Math.round(h.score * 100)} %<small>Работа из архива («Работы студентов» → «Архив прошлых лет»). Оценку приложение само не снижает: решите, списана ли работа, и поставьте оценку вручную.</small></div></div>`).join("")}
     ${ev.map((e) => `<div class="ev"><span class="w ${e.weight}"></span><div>${esc(e.what)}${e.snippet ? `<small>${esc(e.snippet)}</small>` : ""}</div></div>`).join("") || `<p class="muted">Ловушки не сработали, следов скрытого текста нет.</p>`}
@@ -3042,7 +3164,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     ${w.deadline ? `<div class="ev" style="margin:10px 0"><span class="w ${w.late ? "strong" : "ok"}"></span><div>${w.late ? "<b>Сдано позже срока.</b> " : "Сдано в срок. "}Сдано: ${esc(fmtWhen(w.submitted_at))}, срок: ${esc(fmtWhen(w.deadline))}.</div></div>` : ""}
     ${w.missing_files?.length ? `<div class="ev" style="margin:10px 0"><span class="w strong"></span><div><b>Не сдан обязательный файл: ${esc(w.missing_files.join(", "))}</b><small>По условию нужно сдать: ${esc((w.required_files || []).join(", "))}.</small></div></div>` : ""}
     ${w.excel_findings?.length || w.excel_ok?.length ? `<h3 class="sec">Проверка Excel без нейросети</h3>
-      ${(w.excel_findings || []).map((x) => `<div class="ev"><span class="w strong"></span><div>${esc(x)}</div></div>`).join("")}
+      ${(w.excel_findings || []).map((x) => `<div class="ev"><span class="w strong"></span><div>${remarks.render(x,null,"formula")}</div></div>`).join("")}
       ${(w.excel_ok || []).map((x) => `<div class="ev"><span class="w ok"></span><div>${esc(x)}</div></div>`).join("")}` : ""}
     ${w.file_meta?.length ? `<h3 class="sec">Свойства файла</h3>
       <div class="small muted" style="margin-bottom:6px">Прочитаны из самого файла: автор, кто последним изменял, в какой программе создан, сколько минут правился, примечания. Нейросеть их тоже видит.</div>
@@ -3086,6 +3208,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     <div id="fbBox"><div class="section-actions"><button class="btn" id="fbOpen">Показать отзыв</button></div></div>
     <h3 class="sec">Текст работы</h3>${hl.legend}<div class="work-text" id="wdText">${pipeTablesHtml(text)}</div>`);
   $$("[data-cmp]").forEach((b) => (b.onclick = () => openCompare(id, b.dataset.cmp)));
+  remarks.bind($("#drawerBody"));
   $$("[data-rubric-jump]").forEach(row => {
     row.onclick = () => openDocView(w.path, {title:w.name, criterion:llm.rubric[+row.dataset.rubricJump], sourceText:w.text || ""});
     row.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.click(); } };
@@ -3094,8 +3217,9 @@ async function openWork(id, order = works().map((w) => w.id)) {
     e.preventDefault();
     const m = document.getElementById(a.dataset.mark || a.dataset.first);
     if (!m) return;
-    m.scrollIntoView({ behavior: "smooth", block: "center" });
-    m.classList.remove("flash"); void m.offsetWidth; m.classList.add("flash");
+    m.scrollIntoView({ behavior: reducedMotion() ? "instant" : "smooth", block: "center" });
+    $$(".work-text mark.flash").forEach(prev => prev.classList.remove("flash"));
+    void m.offsetWidth; m.classList.add("flash");
   }));
   bindOral(id, w);
   remarkChips($("#ovrRemarks"), $("#ovrComment"), { id });
@@ -3133,6 +3257,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   advance.onclick = () => saveGrade(true);
   $("#recheck").onclick = () => { closeDrawer(); checkWorks([id]); };
   $("#openFile").hidden=/\.(mdb|accdb)$/i.test(w.path);
+  if ($("#openFile").hidden) $("#viewFile").title = "Таблицы, связи, запросы, формы и отчёты Access";
   $("#openFile").onclick = () => api("open_path", { path: w.path });
   $("#wdSubExcel")?.addEventListener("click", async function () {
     this.disabled=true;
@@ -4380,8 +4505,9 @@ VIEWS.check = (v) => {
     <div class="run-area">
       <div id="runBtnWrap"></div>
       <div class="progress-wrap">
-        <div class="pen-line"><i id="penLine"></i></div>
+        <div class="pen-line" role="progressbar" aria-label="Обработано работ" aria-valuemin="0"><i id="penLine"></i></div>
         <div class="progress-meta"><span id="progText">${ws.length ? `Работ: ${ws.length}, проверено: ${done}` : "Сначала загрузите работы"}</span><span id="progEta"></span></div>
+        <div id="progNow" class="q-current" role="status" hidden></div>
         <div class="progress-meta tok-line"><span id="tokText"></span></div>
       </div>
     </div>
@@ -4647,10 +4773,10 @@ function renderRunBtn() {
     if (S.checkGroup && !groups.includes(S.checkGroup)) S.checkGroup = "";
     const g = S.checkGroup || "";
     const inG = works().filter((x) => !g || x.group === g);
-    const setsHere = [...new Set(inG.map(setKey))];
+    const setsHere = checkScopes(inG);
     if (S.checkSet && !setsHere.includes(S.checkSet)) S.checkSet = "";
     const k = S.checkSet || "";
-    const ws = inG.filter((x) => !k || setKey(x) === k);
+    const ws = inG.filter(x => scopeMatches(x, k));
     const scoped = !!(g || k);
     const leftIds = ws.filter((x) => x.outcome.status !== "done").map((x) => x.id);
     const left = leftIds.length;
@@ -4673,7 +4799,7 @@ function renderRunBtn() {
     }
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       ${groups.length > 1 ? `<label class="run-group"><span class="small muted">Группа</span><select class="select input" id="runGroup"><option value="">все группы (${works().length})</option>${groups.map((x) => `<option value="${esc(x)}" ${x === g ? "selected" : ""}>${esc(x)} (${works().filter((y) => y.group === x).length})</option>`).join("")}</select></label>` : ""}
-      ${setsHere.length > 1 || k ? `<label class="run-group"><span class="small muted">Задание</span><select class="select input" id="runSet" title="Проверять и показывать в очереди только работы по этому заданию"><option value="">все задания (${inG.length})</option>${setsHere.map((x) => `<option value="${esc(x)}" ${x === k ? "selected" : ""}>${esc(setShort(x))} (${inG.filter((y) => setKey(y) === x).length})</option>`).join("")}</select></label>` : ""}
+      ${setsHere.length > 1 || k ? `<label class="run-group"><span class="small muted">Задание</span><select class="select input" id="runSet" title="Проверять и показывать в очереди только работы по этому заданию"><option value="">все задания (${inG.length})</option>${setsHere.map((x) => `<option value="${esc(x)}" ${x === k ? "selected" : ""}>${esc(setShort(x))} (${inG.filter(y => scopeMatches(y, x)).length})</option>`).join("")}</select></label>` : ""}
       <button class="run-btn" id="runBtn" ${ws.length ? "" : "disabled"}><span class="pen">${ICON.pen}</span>${left && left < ws.length ? `Проверить оставшиеся (${left})` : `Проверить ${what}`}</button>
       ${left && left < ws.length ? `<button class="btn" id="runAll">Перепроверить ${what}</button>` : ""}
       <button class="btn" id="runPick" ${ws.length ? "" : "disabled"}>Выбрать работы…</button>
@@ -4968,7 +5094,7 @@ async function resumeCheck() {
   catch (e) { toast(String(e), "err"); }
 }
 
-const PHASE = { queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
+const PHASE = { second: "перепроверка", vision: "распознавание", links: "открытие ссылок", squeeze: "сокращение текста", queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
 
 // фильтры очереди: состояние, работа (задание), группа, поиск
 const QF_ST = [["all", "Все"], ["active", "Проверяются"], ["done", "Готово"], ["error", "Ошибки"], ["look", "Нужен взгляд"], ["pending", "Не проверены"]];
@@ -4978,7 +5104,7 @@ function renderQueueFilters() {
   S.qf = S.qf || { st: "all", set: "", group: "", q: "" };
   S.qf.set = S.checkSet || ""; S.qf.group = S.checkGroup || "";
   const ws = works();
-  const setsIn = [...new Set(ws.filter((w) => !S.qf.group || w.group === S.qf.group).map(setKey))];
+  const setsIn = checkScopes(ws.filter(w => !S.qf.group || w.group === S.qf.group));
   const groupsIn = [...new Set(ws.map((w) => w.group).filter(Boolean))];
   if (!ws.length) { box.innerHTML = ""; return; }
   box.innerHTML = `${S.qf.issue ? `<button class="btn sm" id="clearIssue">${esc(READY_REASONS[S.qf.issue])} ✕</button>` : ""}<div class="group-tabs" role="tablist">${QF_ST.map(([k, t]) => `<button data-qst="${k}" class="${S.qf.st === k ? "on" : ""}">${t}</button>`).join("")}</div>
@@ -4995,12 +5121,22 @@ function renderQueueFilters() {
 }
 /** Задание работы для фильтров: id набора или «__none». */
 const setKey = (w) => w.free_check ? "__free" : w.assignment_id || "__none";
+// В очередь и ведомость можно выбрать целый семестр либо конкретный набор.
+function checkScopes(rows) {
+  const keys = [...new Set(rows.map(setKey))];
+  if (!rows.some(w => w.semester)) return keys;
+  return [...new Set(rows.map(w => "__semester:" + w.semester)), ...keys];
+}
+function scopeMatches(w, key) {
+  return !key || (key.startsWith("__semester:") ? w.semester === key.slice(11) : setKey(w) === key);
+}
 /** Короткое название задания: «ПР1» (или «без задания»). */
 function setShort(k) {
+  if (k.startsWith("__semester:")) return "Все работы: " + (k.slice(11) || "без семестра");
   if (k === "__free") return "Свободная проверка";
   if (k === "__none") return "без задания";
   const st = sets().find((x) => x.id === k);
-  return st ? `${st.code}${st.scope ? ` (${st.scope})` : ""}` : "задание";
+  return st ? `${termCaption(st)}${st.scope ? ` (${st.scope})` : ""}` : "задание";
 }
 /** Выбор группы/задания на шаге «Проверка»: кнопки запуска и очередь — согласно. */
 function syncCheckScope() {
@@ -5011,7 +5147,7 @@ function syncCheckScope() {
   renderQueue();
   updateProgress();
 }
-const inCheckScope = (w) => (!S.checkGroup || w.group === S.checkGroup) && (!S.checkSet || setKey(w) === S.checkSet);
+const inCheckScope = (w) => (!S.checkGroup || w.group === S.checkGroup) && scopeMatches(w, S.checkSet);
 function renderCheckProgress() {
   const el = $("#progText");
   if (!el || S.run.running) return;
@@ -5020,9 +5156,10 @@ function renderCheckProgress() {
   el.textContent = all ? `Работ: ${ws.length}${ws.length < all ? ` из ${all}` : ""}, проверено: ${ws.filter((w) => w.outcome.status === "done").length}` : "Сначала загрузите работы";
 }
 function setTitle(id) {
+  if (id.startsWith("__semester:")) return setShort(id);
   if (id === "__free") return "Свободная проверка";
   const st = sets().find((x) => x.id === id);
-  return st ? `${st.code}${st.title && st.title !== st.code ? " — " + st.title : ""}${st.scope ? ` (${st.scope})` : ""}` : "Задание";
+  return st ? `${termCaption(st)}${st.title && st.title !== st.code ? " — " + st.title : ""}${st.scope ? ` (${st.scope})` : ""}` : "Задание";
 }
 function qfMatch(w) {
   const f = S.qf || { st: "all" }, o = w.outcome, s = o.status;
@@ -5046,10 +5183,13 @@ function renderQueue() {
   if (!q) return;
   const ws = works();
   if ($("#qFilters") && !$("#qFilters").children.length && ws.length) renderQueueFilters();
-  const order = { running: 0, queued: 1, error: 2, done: 3, pending: 4 };
-  const list = [...ws].filter(qfMatch).sort((a, b) => (order[a.outcome.status] ?? 5) - (order[b.outcome.status] ?? 5));
+  // Статус не определяет порядок: при обновлении строка остаётся на месте.
+  const list = ws.filter(qfMatch);
+  const old = new Map($$(".q-item", q).map(el => [el.dataset.id,el.dataset.status]));
+  const restore = queueFocus(q);
   const sc = ws.filter(inCheckScope);
-  $("#qCount").textContent = sc.length ? `${sc.filter((w) => w.outcome.status === "done").length} из ${sc.length}` : "";
+  const errors = sc.filter(w => w.outcome.status === "error").length;
+  $("#qCount").textContent = sc.length ? `готово ${sc.filter(w=>w.outcome.status==="done").length} из ${sc.length}${errors ? ` · ошибок: ${errors}` : ""}` : "";
   // разделы: работа (задание) и группа — чтобы было видно, что к чему относится
   const multiGroup = new Set(ws.map((w) => w.group)).size > 1;
   const sections = new Map();
@@ -5069,17 +5209,28 @@ function renderQueue() {
       const done = all.filter((w) => w.outcome.status === "done").length;
       const active = all.filter((w) => ["running", "queued"].includes(w.outcome.status)).length;
       const closed = S.qOpen[key] === false;
-      const lim = S.qMore[key] ? 400 : 40;
+      const lim = S.qMore[key] ? items.length : 40;
       const head = one ? "" : `<button class="q-sec" data-qsec="${esc(key)}" aria-expanded="${!closed}">
           <span class="q-sec-t">${esc(code !== "__none" ? setTitle(code) : "Без задания")}${grp ? ` <span class="q-sec-g">${esc(grp)}</span>` : ""}</span>
           <span class="q-sec-n">${active ? `проверяется ${active} • ` : ""}готово ${done} из ${all.length}</span><span class="q-sec-arrow">${closed ? "▸" : "▾"}</span></button>`;
-      const body = closed ? "" : items.slice(0, lim).map((w) => queueItem(w)).join("") + (items.length > lim ? `<button class="btn sm ghost q-more" data-qmore="${esc(key)}">Показать ещё ${items.length - lim}</button>` : "");
+      const body = closed ? "" : items.slice(0, lim).map((w) => queueItem(w,old.get(w.id))).join("") + (items.length > lim ? `<button class="btn sm ghost q-more" data-qmore="${esc(key)}">Показать ещё ${items.length - lim}</button>` : "");
       return `<div class="q-group">${head}${body}</div>`;
     }).join("");
   $$("[data-qsec]", q).forEach((b) => (b.onclick = () => { const k = b.dataset.qsec; S.qOpen[k] = S.qOpen[k] === false; renderQueue(); }));
   $$("[data-qmore]", q).forEach((b) => (b.onclick = () => { S.qMore[b.dataset.qmore] = true; renderQueue(); }));
   S.queueOrder = [...sections.values()].flat().map((w) => w.id);
-  $$(".q-item", q).forEach((el) => (el.onclick = (e) => { if (!e.target.closest(".q-btn") && Date.now() - (S.qBtnAt || 0) > 600) openWork(el.dataset.id, S.queueOrder); }));
+  restore();
+  q.onclick = e => {
+    const row = e.target.closest(".q-item");
+    if (!row) return;
+    if (e.target.closest(".q-btn")) {
+      // Для мыши это уже сделано при нажатии, здесь остаются клавиатура и экранный диктор.
+      if (e.detail === 0) {
+        const b = e.target.closest(".q-btn");
+        if (b.dataset.deq) dequeueWorks([b.dataset.deq]); else checkWorks([b.dataset.enq]);
+      }
+    } else if (Date.now() - (S.qBtnAt || 0) > 600) openWork(row.dataset.id, S.queueOrder);
+  };
   // очередь перерисовывается на каждом шаге проверки — кнопки ловим на нажатии, на самом контейнере
   q.onpointerdown = (e) => {
     const b = e.target.closest("[data-deq],[data-enq]");
@@ -5091,34 +5242,65 @@ function renderQueue() {
   };
   updateProgress();
 }
-function queueItem(w) {
+function queueFocus(q) {
+  const active = document.activeElement;
+  const id = active?.closest(".q-item")?.dataset.id;
+  const section = active?.dataset.qsec;
+  const action = active?.matches(".q-btn");
+  return () => {
+    if (id) $(`.q-item[data-id="${CSS.escape(id)}"] ${action ? ".q-btn" : ".q-name"}`,q)?.focus({preventScroll:true});
+    else if (section) $(`[data-qsec="${CSS.escape(section)}"]`,q)?.focus({preventScroll:true});
+  };
+}
+function queueItem(w, oldStatus) {
   const o = w.outcome, s = o.status;
   const state = s === "running" ? `<div class="spinner"></div>` : s === "done" || o.override_grade ? gradeSvg(o.final_grade, "q" + w.id, "sm") : s === "error" ? `<span class="chip bad">!</span>` : `<span class="muted small">${s === "queued" ? "…" : ""}</span>`;
   const phase = s === "running" ? (o.message || PHASE[o.phase] || "") : s === "error" ? o.message : s === "done" ? (o.violation === "ai" ? "Использование ИИ" : o.violation === "plagiarism" ? "Списывание" : (o.llm?.summary || "проверено")) : s === "queued" ? "в очереди" : "не проверена";
   const issues = S.qf?.issue ? readinessIssues(w).map((k) => READY_REASONS[k]).join(" · ") : "";
   const when = s === "done" && o.checked_at ? `<span class="q-when" title="Проверка закончилась${o.tokens_in || o.tokens_out ? `; токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}">${esc(fmtWhen(o.checked_at))}</span>` : "";
-  return `<div class="q-item ${s}" data-id="${w.id}" style="cursor:pointer">
+  const student = w.student_in_roster && w.student ? w.student + " · " + w.name : w.name;
+  return `<div class="q-item ${s}${oldStatus && oldStatus!==s ? " q-changed" : ""}" data-id="${w.id}" data-status="${s}" style="cursor:pointer">
     <div class="q-state">${state}</div>
-    <div style="min-width:0"><div class="q-name">${esc(w.group ? w.group + " / " : "")}${esc(w.name)}</div><div class="q-phase">${when}${esc(issues || phase)}</div></div>
+    <div style="min-width:0"><button class="q-name lock-ok" title="${esc(w.name)}">${esc([w.group,student].filter(Boolean).join(" / "))}</button><div class="q-phase" title="${esc(issues || phase)}">${when}${esc(issues || phase)}</div></div>
     <div class="q-act">${S.run.running ? (s === "queued" || s === "running" ? `<button class="q-btn lock-ok" data-deq="${w.id}" title="Снять с проверки${s === "running" ? " (прервать)" : ""}" aria-label="Снять с проверки">✕</button>` : `<button class="q-btn lock-ok" data-enq="${w.id}" title="Добавить в проверку" aria-label="Добавить в проверку">+</button>`) : ""}${o.violation && s === "done" ? `<span class="chip solid-bad">${o.violation === "ai" ? "ИИ" : "списано"}</span>` : ""}${o.review?.length && s === "done" ? `<span class="chip look" title="${esc(o.review.join("\n"))}">взгляд</span>` : ""}</div></div>`;
+}
+function updateCurrentWork() {
+  const box = $("#progNow");
+  if (!box) return;
+  box.hidden = !S.run.running;
+  if (box.hidden) { box.textContent = box.title = ""; return; }
+  const active = works().filter(w=>w.outcome.status==="running").map(w=>{
+    const who = w.student_in_roster && w.student ? w.student : w.name;
+    return who + ": " + (w.outcome.message || PHASE[w.outcome.phase] || "проверка");
+  });
+  const text = active.length ? active[0] + (active.length>1 ? ` · ещё ${active.length-1}${active.length>2 ? " параллельно" : ""}` : "")
+    : S.run.stopping ? "Остановка проверки" : S.run.pausing ? "Переход на паузу" : "Подготовка очереди";
+  box.title = active.join("\n");
+  if (box.textContent!==text) box.textContent = text;
 }
 function updateProgress() {
   const line = $("#penLine");
   if (!line) return;
   const ws = works();
+  updateCurrentWork();
+  const bar = line.parentElement;
   if (S.run.running) {
     const pct = S.run.total ? (S.run.done / S.run.total) * 100 : 0;
-    line.style.width = Math.max(3, pct) + "%";
-    $("#progText").textContent = `Проверено ${S.run.done} из ${S.run.total}`;
+    line.style.width = pct + "%";
+    bar.setAttribute("aria-valuenow",S.run.done);
+    bar.setAttribute("aria-valuemax",Math.max(1,S.run.total));
+    $("#progText").textContent = `Обработано ${S.run.done} из ${S.run.total}`;
     if (S.run.done > 0) {
       const per = (Date.now() - S.run.started) / S.run.done;
       const left = Math.round((per * (S.run.total - S.run.done)) / 1000);
       $("#progEta").textContent = left > 0 ? `осталось ≈ ${left > 90 ? Math.round(left / 60) + " мин" : left + " с"}` : "";
-    } else $("#progEta").textContent = "первая работа самая долгая — модель загружается";
+    } else $("#progEta").textContent = "";
   } else {
     const sc = ws.filter(inCheckScope);
     const done = sc.filter((w) => w.outcome.status === "done").length;
     line.style.width = sc.length ? (done / sc.length) * 100 + "%" : "0";
+    bar.setAttribute("aria-valuenow",done);
+    bar.setAttribute("aria-valuemax",Math.max(1,sc.length));
     renderCheckProgress();
     $("#progEta").textContent = "";
   }
@@ -5181,12 +5363,22 @@ onEvent("progress", (p) => {
   }
   if (p.status === "error") SND.play("error");
   if (p.status === "done" || p.status === "error") scheduleRefresh();
-  else if (S.view === "check") {
-    const el = $(`.q-item[data-id="${CSS.escape(p.work_id)}"]`);
-    if (el && w) el.outerHTML = queueItem(w);
-    else renderQueue();
-    const nel = $(`.q-item[data-id="${CSS.escape(p.work_id)}"]`);
-    if (nel) nel.onclick = () => openWork(p.work_id, S.queueOrder);
+  if (S.view === "check") {
+    updateCurrentWork();
+    // Готовую оценку и разбор получим вместе в снимке. До него не показываем старый балл.
+    if (p.status === "done" || p.status === "error") return;
+    const q = $("#queue");
+    if (!q) return;
+    const el = $(`.q-item[data-id="${CSS.escape(p.work_id)}"]`,q);
+    if (!el || !w || !qfMatch(w)) { renderQueue(); return; }
+    if (p.status==="running" && el.dataset.status==="running") {
+      const phase = $(".q-phase",el);
+      phase.title = phase.textContent = p.message || PHASE[p.phase] || "проверка";
+      return;
+    }
+    const restore = queueFocus(q);
+    el.outerHTML = queueItem(w,el.dataset.status);
+    restore();
   }
 });
 onEvent("run_state", (r) => {
@@ -5335,6 +5527,7 @@ function openAiDecide(ids) {
 
 function celebrate() {
   SND.play("batch");
+  if (reducedMotion()) return;
   const s = $("#stamp");
   $("#stampDate").textContent = new Date().toLocaleDateString("ru-RU");
   s.classList.remove("go");
@@ -5362,13 +5555,13 @@ VIEWS.report = async (v) => {
       const multiG = groupsInWorks().length > 1;
       const rg0 = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
       const inG = works().filter((w) => !rg0 || w.group === rg0 || w.program === rg0);
-      const ks = [...new Set(inG.map(setKey))];
+      const ks = checkScopes(inG);
       if (S.filters.rSet && !ks.includes(S.filters.rSet)) S.filters.rSet = "";
       const multiS = ks.length > 1 || S.filters.rSet;
       if (!multiG && !multiS) return "";
       return `<div class="toolbar" style="margin-bottom:14px"><span class="small muted">Ведомость для:</span>
         ${multiG ? `<select class="select input" id="rGroup" style="width:auto">${reportScopeOptions()}</select>` : ""}
-        ${multiS ? `<select class="select input" id="rSet" style="width:auto" title="Только работы по этому заданию"><option value="">все задания (${inG.length})</option>${ks.map((k) => `<option value="${esc(k)}" ${S.filters.rSet === k ? "selected" : ""}>${esc(setShort(k))} (${inG.filter((w) => setKey(w) === k).length})</option>`).join("")}</select>` : ""}
+        ${multiS ? `<select class="select input" id="rSet" style="width:auto" title="Только работы по этому заданию"><option value="">все задания (${inG.length})</option>${ks.map((k) => `<option value="${esc(k)}" ${S.filters.rSet === k ? "selected" : ""}>${esc(setShort(k))} (${inG.filter(w => scopeMatches(w, k)).length})</option>`).join("")}</select>` : ""}
         <span class="small muted">В строки ведомости и в выгрузку попадают только выбранные работы.</span></div>`;
     })()}
     <div class="grid3" style="margin-bottom:20px">
@@ -5405,14 +5598,14 @@ VIEWS.report = async (v) => {
     const path = await pickSave(`Отзывы_${sets().map((s) => s.code).join("_") || "работы"}.docx`, "docx");
     if (!path) return;
     const rg1 = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
-    const ids = rg1 || S.filters.rSet ? works().filter((w) => (!rg1 || w.group === rg1 || w.program === rg1) && (!S.filters.rSet || setKey(w) === S.filters.rSet)).map((w) => w.id) : [];
+    const ids = rg1 || S.filters.rSet ? works().filter((w) => (!rg1 || w.group === rg1 || w.program === rg1) && scopeMatches(w, S.filters.rSet)).map((w) => w.id) : [];
     if ((rg1 || S.filters.rSet) && !ids.length) { toast("Нет работ для отзывов", "err"); return; }
     try { const r = await api("export_feedback", { path, ids }); toast(`Отзывы сохранены: ${r.count}`, "ok", { label: "Открыть", run: () => api("open_path", { path }) }); }
     catch (e) { toast(String(e), "err"); }
   };
   $("#aiOpenRep")?.addEventListener("click", () => openAiDecide());
   $("#toMoodle").onclick = moodleGrades;
-  $("#anBtn").onclick = () => openAnalytics();
+  $("#anBtn").onclick = () => openAnalytics(undefined, S.filters.rSet || "");
   $("#defBtn").onclick = () => exportDefensePlan(S.filters.rGroup === "all" ? "" : S.filters.rGroup);
   $("#toJournal").onclick = async () => {
     // только то, что выбрано в «Ведомость для»: группа (или направление) и задание
@@ -5420,6 +5613,8 @@ VIEWS.report = async (v) => {
     const k = S.filters.rSet || "";
     const what = [g ? `группа ${g}` : "", k ? setShort(k) : ""].filter(Boolean).join(", ");
     const r = await api("journal_add", { only_group: g, only_set: k });
+    const terms = new Set(works().filter(w => scopeMatches(w, k) && (!g || w.group === g || w.program === g)).map(w => w.semester));
+    if (works().some(w => w.semester)) S.jFilter.semester = terms.size === 1 ? [...terms][0] : "";
     toast(`Записано в журнал${what ? ` (${what})` : ""}: ${r.added}`, "ok", { label: "Открыть журнал", run: () => { if (g && groupsList().some((x) => x.name === g)) S.jGroup = g; go("journal"); } });
   };
   const rg = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
@@ -5494,7 +5689,8 @@ VIEWS.report = async (v) => {
 };
 
 async function exportReport(fmt) {
-  const codes = S.filters.rSet === "__free" || works().every(w => w.free_check) ? "Свободная проверка" : (S.filters.rSet && S.filters.rSet !== "__none" ? sets().filter((s) => s.id === S.filters.rSet) : sets()).map((s) => s.code).join("_") || "ПР";
+  const selected = works().filter(w => scopeMatches(w, S.filters.rSet));
+  const codes = [...new Set(selected.map(w => termCaption({code: w.assignment || "ПР", semester: w.semester})))].join("_").replace(/[\\/:*?"<>|]/g, "");
   const g = ((S.filters.rGroup !== "all" && S.filters.rGroup) || settings().group_name || "").replace(/[\\/:*?"<>|]/g, "");
   const name = `Ведомость_${codes}${g ? "_" + g : ""}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}.${fmt}`;
   const path = await pickSave(name, fmt);
@@ -5642,6 +5838,8 @@ function openMoodleImport() {
   openDrawer(`
     <h2>Импорт из Moodle</h2>
     <p class="small muted">В задании Moodle откройте «Просмотр всех ответов» → «Действия с ответами» → <b>«Скачать все ответы»</b>. Получится .zip-архив, его и выберите здесь — распаковывать не нужно. Приложение само возьмёт ФИО из имён файлов («Лесовиков Иван_123456_assignsubmission_file_…»), выберет главный файл каждого студента и добавит работы в группу.</p>
+    <div class="grid2"><label class="field"><span>Семестр для всей партии</span><select class="select input" id="mdSemester">${termOptions(S.workSemester)}</select></label>
+    <label class="field"><span>Задание</span><select class="select input" id="mdAssignment">${assignmentOptions()}</select></label></div>
     <label class="field" style="margin-top:14px"><span>Группа</span>
       <select class="select input ${groups.length ? "need" : ""}" id="mdGroup">
         ${groups.length ? `<option value="" disabled selected>Выберите группу…</option>` : ""}
@@ -5661,7 +5859,9 @@ function openMoodleImport() {
       <button class="btn" id="mdDir">Выбрать распакованную папку</button>
     </div>
     <div id="mdOut" style="margin-top:14px"></div>`);
-  const sel = $("#mdGroup");
+  const sel = $("#mdGroup"), mdTerm = $("#mdSemester"), mdAssignment = $("#mdAssignment");
+  mdTerm.onchange = () => { mdAssignment.innerHTML = assignmentOptions(mdTerm.value, mdAssignment.value === "__free" ? "__free" : ""); };
+  const selection = () => ({ semester: mdTerm.value, ...workAssignment(mdAssignment.value), free_note: S.addFreeNote || "" });
   if (!groups.length) sel.value = "__new";
   sel.onchange = () => { $("#mdNew").style.display = sel.value === "__new" ? "" : "none"; sel.classList.toggle("need", !sel.value); if (sel.value === "__new") $("#mdNew").focus(); };
   const go2 = async (directory) => {
@@ -5674,8 +5874,8 @@ function openMoodleImport() {
     try {
       if (sel.value === "__new" && !groupsList().some((g) => g.name === group)) await api("group_save", { name: group, program: "" });
       const dlv = $("#mdDeadline").value;
-      const st = await api("moodle_import", { path: picked[0], group, roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : 0 });
-      S.state = st; updateRail(); SND.play("add");
+      const st = await api("moodle_import", { path: picked[0], group, ...selection(), roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : 0 });
+      S.state = st; batchScope(mdTerm.value); updateRail(); SND.play("add");
       extractPdfs();
       const m = st.moodle;
       ($("#mdOut") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>${m.updated ? `Дополнено работ: <b>${m.updated}</b> — к ним присоединены недостающие файлы студентов (Excel, PowerPoint, PDF, фото); проверьте их заново. ` : ""}${m.students || !m.updated ? `Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».` : ""}${m.extra ? ` Ещё ${m.extra} файлов (Excel, PowerPoint, PDF, фото) присоединены к работам своих студентов и проверяются вместе с ними.` : ""}${m.no_files?.length ? `<div class="small" style="color:var(--pen)">Нет файлов, которые можно проверить (студенты добавлены в список группы): ${m.no_files.slice(0, 6).map((x) => `<b>${esc(x.student)}</b>${x.files.length ? ` — ${esc(x.files.slice(0, 3).join(", "))}` : ""}`).join("; ")}${m.no_files.length > 6 ? "…" : ""}. Откройте их ответы в Moodle или попросите прислать документ.</div>` : ""}${m.skipped_count ? `<small>Пропущено файлов (не документы или без ФИО): ${m.skipped_count}${m.skipped.length ? ` — ${m.skipped.slice(0, 5).map(esc).join(", ")}${m.skipped_count > 5 ? "…" : ""}` : ""}</small>` : ""}</div></div>${st.errors?.length ? `<div class="small" style="color:var(--pen)">Не удалось прочитать: ${st.errors.slice(0, 3).map(esc).join("; ")}</div>` : ""}`;
@@ -5700,8 +5900,8 @@ function openMoodleImport() {
       try {
         if (!groupsList().some((g) => g.name === group)) await api("group_save", { name: group, program: "" });
         const dlv = $("#mdDeadline").value;
-        const st = await api("moodle_ws_fetch", { ...x, group, roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : x.due || 0 });
-        S.state = st; updateRail(); SND.play("add"); extractPdfs();
+        const st = await api("moodle_ws_fetch", { ...x, group, ...selection(), roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : x.due || 0 });
+        S.state = st; batchScope(mdTerm.value); updateRail(); SND.play("add"); extractPdfs();
         const m = st.moodle, f = st.fetched || {};
         ($("#mdOut") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>Скачано из Moodle: ответов <b>${f.students}</b>, файлов ${f.files}. ${m.updated ? `Дополнено работ: ${m.updated}. ` : ""}Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».${f.errors?.length ? `<small>Не скачались: ${f.errors.slice(0, 3).map(esc).join("; ")}</small>` : ""}</div></div>`;
         S.filters.wGroup = m.group;
@@ -5796,7 +5996,7 @@ async function moodleGrades() {
   const picked = await pickFiles({ multiple: false, title: "Таблица оценок Moodle (.csv)", only: [{ name: "Таблица оценок", extensions: ["csv"] }] });
   if (!picked.length) return;
   try {
-    const r = await api("moodle_grades", { path: picked[0], group: S.filters.rGroup === "all" ? "" : S.filters.rGroup, feedback: true });
+    const r = await api("moodle_grades", { path: picked[0], group: S.filters.rGroup === "all" ? "" : S.filters.rGroup, set: S.filters.rSet || "", feedback: true });
     toast(`Заполнено оценок: ${r.filled}${r.not_found.length ? `. Не найдены в таблице Moodle: ${r.not_found.slice(0, 4).join(", ")}${r.not_found.length > 4 ? "…" : ""}` : ""}`, r.filled ? "ok" : "err", { label: "Открыть папку", run: () => api("open_path", { path: r.path.replace(/[\\/][^\\/]+$/, "") }) });
   } catch (e) { toast(String(e), "err"); }
 }
@@ -5977,7 +6177,7 @@ function openMoodleJournal() {
   const st = settings();
   const groups = j.groups.map((g) => g.name);
   const g0 = S.jGroup || groups[0] || "";
-  const codes = [...new Set([...(j.codes || []), ...sets().map((x) => x.code)])];
+  const codes = [...new Set([...(j.codes || []), ...sets().map(termCaption)])];
   const enc = st.csv_encoding || "utf8bom", sep = st.csv_sep || ";";
   let pref = "auto";
   try { pref = localStorage.getItem("mjPrefer") || "auto"; } catch (e) { /* нет хранилища */ }
@@ -6355,7 +6555,8 @@ VIEWS.journal = async (v) => {
       if (!how) return;
       only = how === "__all" ? "" : how;
     }
-    const r = await loadJournal("journal_add", { only_group: only });
+    const only_set = S.jFilter.semester && works().some(w => w.semester) ? "__semester:" + S.jFilter.semester : "";
+    const r = await loadJournal("journal_add", { only_group: only, only_set });
     toast(`Записано оценок${only ? ` (${only})` : ""}: ${r.added}`); SND.play("add"); renderJournal();
   };
   $$("[data-jexp]", v).forEach((b) => (b.onclick = () => exportJournal(b.dataset.jexp)));
@@ -6375,7 +6576,7 @@ function renderJournal() {
   if (!body || !j) return;
   const filt = j.filter || {};
   const filterBar = `<div class="j-filter">
-      <label>Семестр <select class="select input sm" id="jfSem"><option value="">все</option>${(j.semesters || []).map((x) => `<option ${x === filt.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
+      <label>Семестр <select class="select input sm" id="jfSem"><option value="">все</option>${[...new Set([...(j.semesters || []), ...works().map(w => w.semester), filt.semester].filter(Boolean))].map((x) => `<option ${x === filt.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
       <button class="btn sm ghost" id="jfSemCal" title="Когда начинается и заканчивается каждый семестр — общий календарь или свой для группы">Даты семестров…</button>
       <label>Предмет <select class="select input sm" id="jfSub"><option value="">все</option>${(j.subjects || []).map((x) => `<option ${x === filt.subject ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
       <label>Порядок <select class="select input sm" id="jfSort">${JSORT.map(([v, t]) => `<option value="${v}" ${v === jSort() ? "selected" : ""}>${t}</option>`).join("")}</select></label>
@@ -6416,6 +6617,7 @@ function renderJournal() {
     ${S.jMode === "att" ? attHtml(g) : `<div class="section-actions j-actions">
       <button class="btn sm" id="jRoster">Список и варианты${g.roster.length ? ` (${g.roster.length})` : ""}</button>
       ${g.roster.length ? `<button class="btn sm" id="jVariants" title="Раздать варианты всей группе (по алфавиту, по порядку, случайно…) и выгрузить список с вариантами">Варианты…</button>` : ""}
+      <button class="btn sm" id="jPractice" title="Сдано, не сдано и требует внимания по каждой ПР">График по практическим</button>
       <button class="btn sm" id="jFgos">Компетенции ФГОС</button>
       <button class="btn sm" id="jTopics" title="Вид тем (работа, тест, свой столбец), предмет, семестр, свои средние">Темы и средние</button>
       <button class="btn sm" id="jNewCol" title="Столбец не для оценок: пропуски, посещения… В средний балл и долги не входит">${ICON.plus}Свой столбец</button>
@@ -6461,6 +6663,7 @@ function renderJournal() {
   $("#jComments")?.addEventListener("click", () => openCommentReview());
   if (S.jMode === "att") { bindAttendance(g); return; }
   $("#jRoster").onclick = () => editRoster(S.jGroup);
+  $("#jPractice").onclick = () => openPracticeChart(g);
   $("#jFgos")?.addEventListener("click", () => openCompetencies(g.name));
   $("#jVariants")?.addEventListener("click", () => openVariants(S.jGroup));
   $$(".jt td[data-var]").forEach((td) => (td.onclick = () => openVariantOne(S.jGroup, td.dataset.var)));
@@ -7425,7 +7628,7 @@ async function openCalendar(start) {
     $$(".cal-row", m).forEach((b) => (b.onclick = () => edit(items[+b.dataset.ci])));
   };
   const edit = (it, day = "") => {
-    const codes = [...new Set([...sets().map((x) => x.code), ...(S.journal?.codes || [])])];
+    const codes = [...new Set([...sets().map(termCaption), ...(S.journal?.codes || [])])];
     const f = document.createElement("div");
     f.className = "modal-veil";
     f.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)"><div class="modal-head"><h2>${it ? `${esc(it.code)} — ${esc(it.group)}` : "Выдать задание"}</h2></div>
@@ -7712,10 +7915,10 @@ function svgScatter(points, o = {}) {
 
 /** Анимация графиков и чисел при появлении на экране (и в приложении, и в HTML-отчёте). */
 function animateCharts(root) {
-  if (!root || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) return;
+  if (!root || reducedMotion()) return;
   const ease = "cubic-bezier(.2,.8,.2,1)";
   const run = (fig) => {
-    if (fig.dataset.animated) return;
+    if (fig.dataset.animated || reducedMotion()) return;
     fig.dataset.animated = "1";
     const kind = fig.dataset.anim || "v";
     const svg = fig.querySelector("svg");
@@ -7741,14 +7944,14 @@ function animateCharts(root) {
     svg.querySelectorAll("text").forEach((t, k) => t.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 500, delay: 250 + Math.min(k, 40) * 8, fill: "backwards" }));
   };
   const count = (el) => {
-    if (el.dataset.animated) return;
+    if (el.dataset.animated || reducedMotion()) return;
     el.dataset.animated = "1";
-    const txt = trimText(el.textContent);
+    const txt = el.textContent.trim();
     const m = txt.match(/^(-?\d+(?:[.,]\d+)?)(.*)$/);
     if (!m) return;
     const end = parseFloat(m[1].replace(",", ".")), dec = (m[1].split(/[.,]/)[1] || "").length, tail = m[2];
     const t0 = performance.now(), dur = 900;
-    const step = (now) => { const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3); el.textContent = (end * e).toFixed(dec).replace(".", ",") + tail; if (k < 1) requestAnimationFrame(step); else el.textContent = txt; };
+    const step = (now) => { const k = reducedMotion() ? 1 : Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3); el.textContent = (end * e).toFixed(dec).replace(".", ",") + tail; if (k < 1) requestAnimationFrame(step); else el.textContent = txt; };
     requestAnimationFrame(step);
   };
   const items = [...root.querySelectorAll("[data-anim], .js-chart, figure.card")];
@@ -8416,7 +8619,7 @@ footer{height:60px}
 .look-panel{position:fixed;right:18px;bottom:66px;z-index:20;width:min(300px,calc(100vw - 36px));background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 20px 50px -20px rgba(0,0,0,.5);display:grid;gap:9px;font-size:14px}
 .look-panel[hidden]{display:none}.look-panel label{display:grid;gap:3px;color:var(--ink2);font-size:12.5px}.look-panel select,.look-panel button{font:14px var(--fb);color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 8px}.look-panel button{cursor:pointer}
 @media (max-width:640px){nav.toc .wrap{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent);mask-image:linear-gradient(90deg,#000 85%,transparent)}.grid{grid-template-columns:1fr}.how{grid-template-columns:1fr}.wrap{padding:0 16px}.kpis{margin-top:-26px}.sd-facts{grid-template-columns:1fr}.look-btn span{display:none}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal,.card[data-anim]{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.reveal,.card[data-anim]{opacity:1;transform:none}}
 @media print{body{background:#fff;color:#000}header.hero{background:#fff!important;color:#000;padding:0 0 12px;border-bottom:3px solid #000}header.hero::before,header.hero::after,.look-btn,.look-panel,.sd-tools{display:none!important}header p.sub,.eyebrow{color:#444}nav.toc{display:none}.kpis{margin:14px 0}.card,.kpi,.ins li,.tw,.sd-card{box-shadow:none}.tw,.sd-tw{max-height:none;overflow:visible}.reveal,.card[data-anim]{opacity:1!important;transform:none!important}h2{break-after:avoid}.sd-card{break-inside:avoid}}
 </style></head><body>
 <header class="hero"><div class="wrap"><p class="eyebrow">Статистика журнала · ${esc(date)}</p><h1>${esc(scope)}</h1><p class="sub">Средний балл ${f(total.avg)}${totW.n && totT.n ? ` · работы ${f(totW.avg)} · тесты ${f(totT.avg)}` : ""}${totE && totE.n ? ` · итоговая ${f(totE.avg)}` : ""}${attAvg != null ? ` · посещаемость ${Math.round(attAvg)} %` : ""}</p></div></header>
@@ -8425,6 +8628,10 @@ footer{height:60px}
 <main class="wrap">${sections}</main><footer></footer>
 ${panel}
 <script>
+const motionMq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+${reducedMotion.toString()}
+${stopChartMotion.toString()}
+motionMq?.addEventListener?.("change", stopChartMotion);
 ${animateCharts.toString()}
 (function () {
   var root = document.documentElement, saved = { theme: root.dataset.theme, look: root.dataset.look, font: root.dataset.font, head: root.dataset.head, size: root.dataset.size };
@@ -8443,7 +8650,7 @@ ${animateCharts.toString()}
   function filt() { var t = (q?.value ?? '').toString().trim().toLowerCase(); [].slice.call(document.querySelectorAll("#who .sd-card")).forEach(function (c) { var n = (c.querySelector(".sd-name") || {}).textContent || ""; var ok = (!t || n.toLowerCase().indexOf(t) >= 0) && (!fr || !fr.checked || c.classList.contains("risk")) && (!fd || !fd.checked || c.querySelector(".sd-chip.miss, .sd-chip.d")); c.style.display = ok ? "" : "none"; }); }
   [q, fr, fd].forEach(function (e) { if (e) e.addEventListener("input", filt); if (e) e.addEventListener("change", filt); });
   animateCharts(document.body);
-  var rm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var rm = reducedMotion();
   var els = [].slice.call(document.querySelectorAll(".reveal, .card[data-anim]"));
   if (rm || !("IntersectionObserver" in window)) { els.forEach(function (e) { e.classList.add("in"); }); }
   else { var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } }); }, { threshold: 0.08 }); els.forEach(function (e) { io.observe(e); }); }
@@ -8452,7 +8659,7 @@ ${animateCharts.toString()}
   var navH = function () { var n = document.querySelector("nav.toc"); return n ? n.offsetHeight : 0; };
   [].slice.call(document.querySelectorAll("section")).forEach(function (s) { s.style.scrollMarginTop = (navH() + 16) + "px"; });
   var last = -1;
-  function spy() { var y = window.scrollY + navH() + 30, k = 0; secs.forEach(function (s, i) { if (s && s.offsetTop <= y) k = i; }); links.forEach(function (a, i) { a.classList.toggle("on", i === k); }); if (k !== last) { last = k; var a = links[k], w = a && a.parentNode; if (w && w.scrollWidth > w.clientWidth) w.scrollTo({ left: a.offsetLeft - 16, behavior: "smooth" }); } }
+  function spy() { var y = window.scrollY + navH() + 30, k = 0; secs.forEach(function (s, i) { if (s && s.offsetTop <= y) k = i; }); links.forEach(function (a, i) { a.classList.toggle("on", i === k); }); if (k !== last) { last = k; var a = links[k], w = a && a.parentNode; if (w && w.scrollWidth > w.clientWidth) w.scrollTo({ left: a.offsetLeft - 16, behavior: reducedMotion() ? "instant" : "smooth" }); } }
   window.addEventListener("scroll", spy, { passive: true }); spy();
   window.addEventListener("beforeprint", function () { els.forEach(function (e) { e.classList.add("in"); }); });
 })();
@@ -8466,7 +8673,7 @@ function hasFlag(x, f) { return !!x?.flag && String(x.flag).split(",").includes(
 
 /** Сколько вариантов в задании группы — по умолчанию для раздачи. */
 function variantsOfGroup(group) {
-  const fit = sets().filter((x) => !x.scope || x.scope === group);
+  const fit = sets().filter(x => (!S.jFilter.semester || x.semester === S.jFilter.semester) && (!x.scope || x.scope === group));
   return Math.max(0, ...fit.map((x) => x.variant_count || 0)) || 10;
 }
 
@@ -8638,7 +8845,7 @@ function editRoster(group) {
   const vmap = g?.variants || {}, tmap = g?.teams || {};
   let rows = (g?.roster || []).map((n) => ({ name: n, variant: vmap[n] || "", team: tmap[n] || "" }));
   // сколько вариантов в задании этой группы — по умолчанию для раздачи
-  const fit = sets().filter((x) => !x.scope || x.scope === group);
+  const fit = sets().filter(x => (!S.jFilter.semester || x.semester === S.jFilter.semester) && (!x.scope || x.scope === group));
   const nVar = Math.max(0, ...fit.map((x) => x.variant_count || 0)) || 10;
   openDrawer(`<h2>${group ? `Список группы ${esc(group)}` : "Новая группа"}</h2>
     <p class="muted small" style="margin-top:0">Список можно загрузить из Excel, Word или с фото (фото читает нейросеть с поддержкой изображений), вставить текстом или заполнить вручную. Варианты раздаются по порядку, по кругу, случайно или вписываются руками. Если студент не указал вариант в работе, проверка возьмёт вариант из этого списка.</p>
@@ -8852,7 +9059,7 @@ async function studentGaps(group, student, root) {
     $("#gapPractice",root).onclick=()=>{
       const selected=$$("[data-gap]:checked",root).map(el=>gaps[+el.dataset.gap]);
       if (!selected.length) return toast("Выберите хотя бы одну тему","err");
-      const sample=sets().find(x=>selected.some(g=>g.works.includes(x.code)));
+      const sample=sets().find(x=>selected.some(g=>g.works.includes(termCaption(x))));
       const focus=selected.map(g=>`${g.topic} (${g.kinds.join(", ")})`).join("; ");
       openGenerator(sample?.id,true,focus);
     };
@@ -9433,8 +9640,10 @@ const THEMES = [
 ];
 // Стили меняют форму всего интерфейса: фон, панели, рамки, тени, кнопки, заголовки.
 // У части стилей свои цвета — цветовая схема к ним не применяется.
+const WORK_UI = ["Segoe UI", "Segoe UI Variable Text", "Inter"];
 const STYLES = [
-  { id: "notebook", name: "Тетрадь", note: "клетка, красные поля, мягкие карточки", palette: true, ui: ["Inter"], head: ["Lora"] },
+  { id: "notebook", name: "Тетрадь", note: "классическая тема с клеткой и красными полями", palette: true, ui: WORK_UI, head: ["Lora"] },
+  { id: "liquid", name: "Liquid Glass", note: "стеклянные панели, непрозрачные таблицы и отзывы", palette: true, ui: WORK_UI, head: WORK_UI },
   { id: "glass", name: "Стекло", note: "матовые полупрозрачные панели на цветном фоне", palette: true, theme: "lavender", ui: ["Segoe UI Variable Text", "Inter"], head: ["Segoe UI Variable Text", "Inter"] },
   { id: "fluent", name: "Windows 11", note: "светлая панель и плоский лист, как в системных окнах", palette: true, theme: "sky", ui: ["Segoe UI Variable Text", "Segoe UI", "Inter"], head: ["Segoe UI Variable Text", "Segoe UI", "Inter"] },
   { id: "swiss", name: "Минимализм", note: "белый лист, линии вместо карточек, крупные заголовки", palette: true, theme: "mono", ui: ["Inter"], head: ["Inter"] },
@@ -9527,7 +9736,8 @@ const FONTS = [
   { id: "JetBrains Mono", name: "JetBrains Mono", kind: "mono", built: true, headOnly: true },
 ];
 const FONT_PAIRS = [
-  { name: "Тетрадь", ui: "Inter", head: "Lora", note: "по умолчанию" },
+  { name: "Классическая", ui: "Segoe UI", head: "Lora", note: "системный текст и книжные заголовки" },
+  { name: "Тетрадь", ui: "Inter", head: "Lora", note: "встроенные шрифты" },
   { name: "Windows 11", ui: "Segoe UI Variable Text", head: "Segoe UI Variable Text", note: "как системные окна" },
   { name: "Строгий", ui: "Segoe UI", head: "Bahnschrift", note: "чёткие заголовки" },
   { name: "Технический", ui: "Bahnschrift", head: "Bahnschrift", note: "узкий, как на табло" },
@@ -9679,6 +9889,7 @@ function splash(msg, frac) {
 function splashDone() {
   const s = $("#splash");
   if (!s || s.classList.contains("done")) return;
+  if (reducedMotion()) { s.remove(); return; }
   splash("Готово", 1);
   setTimeout(() => { s.classList.add("done"); setTimeout(() => s.remove(), 450); }, 120);
 }
@@ -9738,7 +9949,7 @@ darkMq?.addEventListener?.("change", () => { if ((settings().theme || "paper") =
 
 function applyFonts(st = settings()) {
   const r = document.documentElement.style;
-  const ui = st.font_ui && fontAvailable(st.font_ui) ? st.font_ui : "Inter";
+  const ui = st.font_ui && fontAvailable(st.font_ui) ? st.font_ui : firstFont(WORK_UI);
   const head = st.font_head && fontAvailable(st.font_head) ? st.font_head : "Lora";
   r.setProperty("--font-ui", fontStack(ui));
   r.setProperty("--font-head", fontStack(head));
@@ -9795,7 +10006,7 @@ function stylePreviewCss(st, theme) {
 function stylePreview(st) {
   const theme = allThemes().find((x) => x.id === document.documentElement.dataset.theme) || THEMES[0];
   const f = stylePreviewCss(st, theme);
-  return `<div class="pv-frame"><div class="pv" data-style="${skinOf(st)}" ${st.custom ? `data-cstyle="${esc(st.id)}"` : ""} style="${esc(f)}">
+  return `<div class="pv-frame" aria-hidden="true"><div class="pv" data-style="${skinOf(st)}" ${st.custom ? `data-cstyle="${esc(st.id)}"` : ""} style="${esc(f)}">
     <aside class="rail"><div class="brand"><div><div class="brand-name">Проверка заданий</div><div class="brand-sub">проверка работ</div></div></div>
       <nav class="steps"><div class="ribbon"></div>${["Задания", "Работы", "Нейросеть", "Проверка"].map((t, i) => `<div class="step ${i === 1 ? "active" : i === 0 ? "done" : ""}"><span class="step-n">${i + 1}</span><span class="step-t">${t}</span></div>`).join("")}</nav></aside>
     <div class="sheet-wrap"><div class="sheet"><div class="margin-line"></div><div class="view">
@@ -9939,7 +10150,7 @@ async function exportLook(onlyTheme = null) {
     if (cs) { out.custom_style = cs; out.style = cs.base; }
     const tid = st.theme || "paper";
     out.theme = customThemes().find((x) => x.id === tid) || tid;
-    out.font_ui = st.font_ui || "Inter"; out.font_head = st.font_head || "Lora"; out.font_size = +st.font_size || 14.5;
+    out.font_ui = st.font_ui || firstFont(WORK_UI); out.font_head = st.font_head || "Lora"; out.font_size = +st.font_size || 14.5;
     out.fonts = [];
     for (const f of customFonts().filter((f) => [out.font_ui, out.font_head].includes(f.id))) {
       try { const { b64 } = await api("font_b64", { file: f.file }); out.fonts.push({ id: f.id, kind: f.kind, file: f.file, b64 }); } catch (e) { /* без файла */ }
@@ -10039,7 +10250,7 @@ function openLook() {
   const st = settings();
   const cur = st.theme || "paper";
   const curStyle = styleOf(st.look_style).id;
-  const ui0 = st.font_ui || "Inter", head0 = st.font_head || "Lora";
+  const ui0 = st.font_ui && fontAvailable(st.font_ui) ? st.font_ui : firstFont(WORK_UI), head0 = st.font_head || "Lora";
   const avail = allFonts().filter((f) => fontAvailable(f.id));
   const m = document.createElement("div");
   m.className = "modal-veil";
@@ -10115,9 +10326,14 @@ function openLook() {
     $("#lkPalStyle", m).textContent = s0.name;
   };
   syncPal();
+  const syncStyle = (id) => m.querySelectorAll("[data-st]").forEach(b => {
+    b.classList.toggle("on", b.dataset.st === id);
+    b.setAttribute("aria-pressed", String(b.dataset.st === id));
+  });
+  syncStyle(curStyle);
   m.querySelectorAll("[data-st]").forEach((b) => (b.onclick = () => {
     const x = styleOf(b.dataset.st);
-    m.querySelectorAll("[data-st]").forEach((y) => y.classList.toggle("on", y === b));
+    syncStyle(x.id);
     const patch = { look_style: x.id, font_ui: firstFont(x.ui), font_head: firstFont(x.head) };
     // у стиля с цветовой схемой — подходящая схема, если сейчас стоит схема по умолчанию
     if (x.palette && x.theme && (settings().theme || "paper") === "paper") patch.theme = x.theme;
@@ -10188,7 +10404,7 @@ function openLook() {
     if (!(await askConfirm(`Удалить шрифт «${f.id}»?`))) return;
     await api("font_delete", { file: f.file });
     const patch = { custom_fonts: (settings().custom_fonts || []).filter((x) => x.file !== f.file) };
-    if (settings().font_ui === f.id) patch.font_ui = "Inter";
+    if (settings().font_ui === f.id) patch.font_ui = firstFont(WORK_UI);
     if (settings().font_head === f.id) patch.font_head = "Lora";
     await saveSettings(patch); applyFonts(); reopen();
   }));
@@ -10201,7 +10417,7 @@ function openLook() {
   $("#lkImport", m).onclick = async () => { if (await importLook()) reopen(); };
   $("#lkSample", m).onclick = () => showLookSample();
   $("#lkReset", m).onclick = async () => {
-    await saveSettings({ theme: "paper", look_style: "notebook", font_ui: "Inter", font_head: "Lora", font_size: 14.5 });
+    await saveSettings({ theme: "paper", look_style: "notebook", font_ui: firstFont(WORK_UI), font_head: "Lora", font_size: 14.5 });
     applyTheme("paper", "notebook"); applyFonts();
     close(); openLook();
   };
@@ -10630,6 +10846,7 @@ function perfPatch(v, st = settings()) {
 /** Применить к окну то, что видно сразу: анимации и эффекты. */
 function applyPerfUi(st = settings()) {
   document.body.classList.toggle("no-anim", st.animations === false);
+  stopChartMotion();
   document.body.classList.toggle("no-fx", st.perf?.effects === false);
 }
 function perfHtml2() {
@@ -10643,8 +10860,8 @@ function perfHtml2() {
     <p class="small muted" id="pfHint" style="margin:6px 0 0">${prof === "custom" ? "Свои настройки — ниже можно поменять любую." : esc(PERF_PRESETS[prof].hint)}</p>
     <details class="adv" id="pfMore" ${prof === "custom" ? "open" : ""}><summary>Все настройки производительности</summary><div class="adv-body pf-body">
       <div class="pf-grp">Окно приложения</div>
-      ${chk("pfAnim", v.animations, "Анимации", "Плавные переходы, появление строк, штамп «Проверено»")}
-      ${chk("pfFx", v.effects, "Эффекты стекла и размытия", "Размытие под окнами и в теме «Стекло» — на слабой видеокарте заметно тормозит")}
+      ${chk("pfAnim", v.animations, "Анимации", "Переходы и штамп «Проверено» работают, только если в Windows включены эффекты анимации.")}
+      ${chk("pfFx", v.effects, "Эффекты стекла и размытия", "Размытие под окнами и в стилях «Стекло» и Liquid Glass. Выключите для снижения нагрузки.")}
       ${chk("pfThumbs", v.thumbs, "Загружать миниатюры заранее", "Если выключено, миниатюры загрузятся при прокрутке к фотографиям")}
       ${row("Журнал MCP хранит", sel("pfLog", [[300, "300 сообщений"], [1500, "1500 сообщений"], [5000, "5000 сообщений"]], v.log_limit), "чем больше, тем больше памяти занимает окно")}
       ${row("Скорость и видеопамять обновлять", sel("pfPoll", [[0, "только при запуске и окончании проверки"], [10, "каждые 10 секунд"], [30, "каждые 30 секунд"]], v.poll))}
@@ -11057,7 +11274,7 @@ async function openSettings({ installSubject = false } = {}) {
     <div class="set-sec" id="sVault"><h3>Приватность и шифрование</h3><p class="small muted">Загрузка…</p></div>
     <div class="set-sec"><h3>Внешний вид</h3>
       <button class="btn sm" id="sLook" style="justify-self:start">Темы и шрифты…</button>
-      ${sw("sAnim", st.animations !== false, "Анимации", "Плавные переходы, оценки красной ручкой, штамп «Проверено».")}
+      ${sw("sAnim", st.animations !== false, "Анимации", "Переходы и штамп «Проверено» работают, только если в Windows включены эффекты анимации.")}
     </div>
     <div class="set-sec"><h3>Звук</h3>
       ${sw("sSnd", SND.enabled(), "Звуки", "Громкость всех сигналов, включая свои файлы и звуки ИИ.")}
@@ -11119,7 +11336,7 @@ async function openSettings({ installSubject = false } = {}) {
   bindPerf($("#sPerf"));
   subjectStatus($("#sSubjects"), installSubject);
   renderVault($("#sVault"));
-  $("#sAnim").onchange = async (e) => { document.body.classList.toggle("no-anim", !e.target.checked); await saveSettings({ animations: e.target.checked }); };
+  $("#sAnim").onchange = async (e) => { applyPerfUi({ ...settings(), animations: e.target.checked }); await saveSettings({ animations: e.target.checked }); };
   $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
   $("#sVol").oninput = (e) => { S.volPreview = +e.target.value; };
   $("#sVol").onchange = async (e) => { await saveSettings({ sound_volume: +e.target.value }); SND.play("pop"); };
@@ -11919,26 +12136,31 @@ function openPictures(w, start = 0) {
 }
 
 function accessViewer(root, db) {
-  const tabs = ["Таблицы", "Связи (Схема данных)", "SQL-запросы"];
+  const tabs = ["Таблицы", "Связи (Схема данных)", "SQL-запросы", "Формы", "Отчёты"];
+  let stop;
   const table = (heads, rows) => labTable(heads, rows.map(row =>
     `<tr>${row.map(v=>`<td>${v == null ? '<span class="muted">NULL</span>' : esc(v)}</td>`).join("")}</tr>`).join(""));
   function draw(tab, index = 0) {
+    stop?.();
     const t = db.tables[index];
-    let html;
+    let html = tab >= 3 ? '<div data-db-object></div>' : "";
     if (tab===0) html = !t ? "Нет локальных пользовательских таблиц" :
       `<label class="field"><span>Первые 100 записей · ${esc(db.driver)}</span><select id="dbTable" class="input select">${db.tables.map((x,i)=>labOption(i,x.name,index)).join("")}</select></label>
        ${table(t.fields.map(f=>f.name+" · "+f.type), t.rows)}`;
     if (tab===1) html = db.relations.length ? table(["Главная таблица и поле","Зависимая таблица и поле","Связь","Целостность"],
       db.relations.map(r=>[r.from,r.to,r.type,r.integrity?"Да":"Нет"])) : "Связей нет";
     if (tab===2) html = db.queries.map(q=>`<h3>${esc(q.name)}</h3><pre class="edu-sql">${esc(q.sql)}</pre>`).join("") || "Сохранённых запросов нет";
+    if (db.read_error && tab < 3) html = `<p class="small">${esc(db.read_error)}. Для просмотра статических выгрузок откройте «Формы» или «Отчёты».</p>`;
     root.innerHTML=`<div class="card edu-panel"><div class="section-actions">${tabs.map((s,i)=>`<button class="btn sm ${i===tab?"primary":""}" data-db-tab="${i}">${s}</button>`).join("")}</div>${html}</div>`;
-    $$("[data-db-tab]",root).forEach(b=>b.onclick=()=>draw(+b.dataset.dbTab));
+    if (tab >= 3) stop = accessPreview.open($("[data-db-object]",root), db, tab === 3);
+    $$("[data-db-tab]",root).forEach(b=>{b.setAttribute("aria-pressed", String(+b.dataset.dbTab===tab));b.onclick=()=>draw(+b.dataset.dbTab);});
     $("#dbTable",root)?.addEventListener("change",e=>draw(0,+e.target.value));
   }
   draw(0);
+  return () => stop?.();
 }
 
-async function openDocView(path, { title = "", criterion = null, sourceText = "" } = {}) {
+async function openDocView(path, { title = "", criterion = null, sourceText = "", targetCell = null } = {}) {
   const owner = !criterion && works().find(w => w.pages && (w.path === path || w.source_paths?.includes(path)));
   async function gallery() {
     if (owner) {
@@ -11981,6 +12203,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (st.dirty && !(await askConfirm("Изменения не сохранены. Закрыть без сохранения?", { ok: "Закрыть", cancel: "Вернуться" }))) return;
     document.removeEventListener("keydown", key, true);
     window.removeEventListener("resize", resize);
+    st.stopAccess?.();
     m.classList.remove("on"); setTimeout(() => m.remove(), 250);
   };
   $("#dvClose", m).onclick = close;
@@ -12016,6 +12239,11 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     const M = st.M;
     st.codeText = null;
     $("#dvSub", m).textContent = [{ access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
+    if (targetCell) {
+      const cell = targetCell;
+      targetCell = null;
+      return openRemarkCell(st,body,cell,draw);
+    }
     if (criterion) {
       // Показ цитаты только для чтения. Разметка никогда не попадёт в редактор.
       if (["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
@@ -12070,7 +12298,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     drawTools();
     body.classList.toggle("dv-showhid", st.hid);
     body.classList.toggle("dv-editing", st.edit);
-    if (M.kind === "access") accessViewer(body,M);
+    if (M.kind === "access") st.stopAccess = accessViewer(body,M);
     else if (M.kind === "docx") dvDrawWord(body, st, markDirty);
     else if (M.kind === "pptx") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
@@ -12210,16 +12438,23 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     $$("[data-sh]", body).forEach((b) => (b.onclick = () => { st.sheet = +b.dataset.sh; st.sel = null; st.rowsShown = 0; drawSheet(); }));
     const fx = $("#dvFx", body);
     const rawOf = (ref) => (ch[ref] != null ? ch[ref] : sh.cells[ref] ? sh.cells[ref].raw || sh.cells[ref].v : "");
-    const select = (ref) => {
-      $$(".dv-grid td.on", body).forEach((t) => t.classList.remove("on"));
+    const select = (ref, jump = false) => {
+      $$(".dv-grid td.on", body).forEach((t) => t.classList.remove("on","error-location"));
       const td = $(`td[data-ref="${ref}"]`, body);
-      if (!td) return;
+      if (!td) {
+        if (jump) {
+          $("#dvRef",body).textContent = "—";
+          $("#dvSub",m).textContent = `${sh.name}!${ref} · Ячейка скрыта или объединена, точный переход невозможен.`;
+        }
+        return;
+      }
       td.classList.add("on");
       st.sel = ref;
       $("#dvRef", body).textContent = ref;
       fx.value = rawOf(ref);
       fx.title = sh.cells[ref]?.shared && ch[ref] == null ? "Формула протянута из первой ячейки диапазона (общая формула Excel)" : "";
-      td.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (jump) showErrorCell(td);
+      else td.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     const commit = (ref, val) => {
       const orig = sh.cells[ref] ? (sh.cells[ref].shared ? null : sh.cells[ref].raw) : "";
@@ -12279,7 +12514,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       else if ((k === "Delete" || k === "Backspace") && st.edit && st.sel) { e.preventDefault(); commit(st.sel, ""); }
       else if (k.length === 1 && !e.ctrlKey && !e.metaKey && st.edit && st.sel) { e.preventDefault(); inline(st.sel, k); }
     };
-    if (st.sel) select(st.sel); else select("A1");
+    select(st.jumpRef || st.sel || "A1", !!st.jumpRef);
+    st.jumpRef = null;
     grid.focus({ preventScroll: true });
   };
 

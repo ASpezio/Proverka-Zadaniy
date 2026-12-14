@@ -43,6 +43,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "set_work_assignment",
     "set_work_group",
     "set_task_scope",
+    "set_task_semester",
     "set_pdf_text",
     "set_pages",
     "set_pdf_images",
@@ -186,7 +187,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let paths = p.get("paths").str_list();
             let before: std::collections::HashSet<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner())
                 .works.iter().map(|w| w.id.clone()).collect();
-            let errors = if kind == "tasks" { core.add_tasks(&paths, None, &p.get("scope").str_or("")) } else { core.add_works_selected(&paths, None, &p.get("group").str_or(""), true, Some(p)) };
+            let errors = if kind == "tasks" {
+                core.add_tasks_in(&paths, None, &p.get("scope").str_or(""), &p.get("semester").str_or(""))
+            } else {
+                Core::check_work_selection(&core.ws.lock().unwrap_or_else(|e| e.into_inner()), p, "")?;
+                core.add_works_selected(&paths, None, &p.get("group").str_or(""), true, Some(p))
+            };
             let added: Vec<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter()
                 .filter(|w| !before.contains(&w.id)).map(|w| w.id.clone()).collect();
             if core.running.load(Ordering::SeqCst) {
@@ -277,9 +283,27 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let id = p.get("id").str_or("");
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                for w in ws.works.iter_mut().filter(|w| w.id == id || id == "*") {
+                let ids = p.get("ids").str_list();
+                let selected = |w: &super::core::Work| w.id == id || id == "*" || ids.contains(&w.id);
+                let mut reset = Vec::new();
+                for w in ws.works.iter().filter(|w| selected(w)) {
+                    Core::check_work_selection(&ws, p, &w.semester)?;
+                    if p.get("semester").as_str().is_some_and(|s| s.trim() != w.semester) {
+                        if ws.outcomes.get(&w.id).is_some_and(|o| o.final_grade().is_some()) && !p.get("reset_results").bool_or(false) {
+                            return Err("При смене семестра оценённую работу нужно проверить заново.".into());
+                        }
+                        reset.push(w.id.clone());
+                    }
+                }
+                for w in ws.works.iter_mut().filter(|w| selected(w)) {
                     w.select_assignment(p);
                 }
+                for id in reset {
+                    ws.outcomes.insert(id, Outcome { status: "pending".into(), ..Default::default() });
+                }
+            }
+            if p.get("semester").as_str().is_some() {
+                core.compute_plagiarism();
             }
             core.save_session();
             Ok(core.state_json())
@@ -291,12 +315,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if group.is_empty() {
                 return Err("Укажите группу".into());
             }
-            let mut moved: Vec<(String, String)> = Vec::new();
+            let mut moved = Vec::new();
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 for w in ws.works.iter_mut() {
                     if ids.contains(&w.id) && w.group != group {
-                        moved.push((w.group.clone(), w.name.clone()));
+                        moved.push((w.group.clone(), w.name.clone(), w.semester.clone()));
                         w.group = group.clone();
                     }
                 }
@@ -304,16 +328,37 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // оценки этих работ, уже записанные в журнал, переезжают вместе с ними
             if !moved.is_empty() {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
-                let mut changed = false;
-                for e in j.entries.iter_mut() {
-                    if moved.iter().any(|(g, f)| &e.group == g && &e.file == f) {
-                        e.group = group.clone();
-                        changed = true;
+                // У студента в разных семестрах часто совпадают даже имена файлов.
+                let mut targets = Vec::new();
+                for (i, e) in j.entries.iter().enumerate() {
+                    if moved.iter().any(|(g, f, term)| &e.group == g && &e.file == f && j.topic(g, &e.code).semester == *term) {
+                        targets.push((i, e.code.clone(), j.topic(&e.group, &e.code)));
                     }
                 }
-                if changed {
+                for (i, code, topic) in &targets {
+                    j.entries[*i].group = group.clone();
+                    if !topic.semester.is_empty() && j.topic(&group, code).semester.is_empty() {
+                        let mut t = j.topic(&group, code);
+                        t.semester = topic.semester.clone();
+                        j.set_topic(&group, code, t);
+                        j.touch_topic(&group, code, &topic.kind, &topic.title, &topic.subject);
+                    }
+                }
+                if !targets.is_empty() {
                     j.save()?;
                 }
+            }
+            core.compute_plagiarism();
+            core.save_session();
+            Ok(core.state_json())
+        }
+
+        "set_task_semester" => {
+            let set = p.get("set").str_or("");
+            let semester = p.get("semester").as_str().ok_or("Укажите семестр")?.trim();
+            {
+                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                core.move_set_semester(&mut ws, &set, semester)?;
             }
             core.compute_plagiarism();
             core.save_session();
@@ -327,10 +372,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let ids = p.get("ids").str_list();
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let set_files: Vec<(String, String)> = ws.sets.iter().filter(|s| s.id == set_id).map(|s| (s.code.clone(), s.scope.clone())).collect();
                 for t in ws.tasks.iter_mut() {
-                    let in_set = set_files.iter().any(|(c, sc)| &t.code == c && &t.scope == sc);
-                    if ids.contains(&t.id) || in_set {
+                    if ids.contains(&t.id) || (!set_id.is_empty() && t.set_id() == set_id) {
                         t.scope = scope.clone();
                     }
                 }
@@ -555,6 +598,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                let main = ws.works.iter().find(|w| w.id == ids[0]).ok_or("Работа не найдена")?;
+                if ws.works.iter().any(|w| ids.contains(&w.id) && w.semester != main.semester) {
+                    return Err("Нельзя объединить в одну работу файлы разных семестров.".into());
+                }
                 let mut extra: Vec<String> = Vec::new();
                 for id in &ids[1..] {
                     if let Some(w) = ws.works.iter().find(|w| &w.id == id) {
@@ -617,7 +664,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "assignment" => {
             let code = p.get("code").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-            let s = ws.sets.iter().find(|s| s.id == code).or_else(|| ws.sets.iter().find(|s| s.code == code)).ok_or("набор не найден")?;
+            let s = ws.sets.iter().find(|s| s.id == code)
+                .or_else(|| ws.sets.iter().find(|s| s.code == code && s.semester.is_empty())).ok_or("набор не найден")?;
             Ok(s.to_json(true))
         }
 
@@ -905,7 +953,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let code = match p.get("id").as_str() {
                 Some(id) => {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                    ws.works.iter().find(|w| w.id == id).and_then(|w| core.set_for_work(&ws, w)).map(|s| s.code.clone()).unwrap_or_default()
+                    ws.works.iter().find(|w| w.id == id).and_then(|w| core.set_for_work(&ws, w)).map(|s| s.topic()).unwrap_or_default()
                 }
                 None => p.get("code").str_or(""),
             };
@@ -937,7 +985,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let mut added = 0;
             let mut error = String::new();
             if core.settings().get("journal_auto").bool_or(false) {
-                match core.journal_add_current() {
+                let decided = ids.into_iter().collect();
+                match core.journal_add_selected("", "", Some(&decided)) {
                     Ok(n) => added = n,
                     Err(e) => error = e,
                 }
@@ -1045,7 +1094,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     if let Some(o) = ws.outcomes.get_mut(&id) {
                         o.feedback = t.clone();
                     }
-                    let (code, student) = ws.works.iter().find(|w| w.id == id).map(|w| (core.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_default(), format!("{} {}", w.student, core.authors(&ws, w).0.join(" ")))).unwrap_or_default();
+                    let (code, student) = ws.works.iter().find(|w| w.id == id).map(|w| (core.set_for_work(&ws, w).map(|s| s.topic()).unwrap_or_default(), format!("{} {}", w.student, core.authors(&ws, w).0.join(" ")))).unwrap_or_default();
                     drop(ws);
                     super::lessons::remarks_learn(&core.data_dir, &code, &t, &before, &student);
                     core.save_session();
@@ -1245,6 +1294,10 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         "moodle_import" => {
+            let semester = p.get("semester").str_or("").trim().to_owned();
+            let selection = Json::obj().with("semester", semester.as_str()).with("code", p.get("code").str_or(""))
+                .with("free_check", p.get("free_check").bool_or(false)).with("free_note", p.get("free_note").str_or(""));
+            Core::check_work_selection(&core.ws.lock().unwrap_or_else(|e| e.into_inner()), &selection, "")?;
             // архив «Скачать все ответы» (.zip) или уже распакованная папка
             let path = p.get("path").str_or("");
             if path.is_empty() {
@@ -1287,7 +1340,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 for s in subs {
                     let h = super::vault::read(&s.main).map(|b| super::core::fnv(&b)).unwrap_or(0);
                     let name = super::core::file_name(&s.main);
-                    match ws.works.iter_mut().find(|w| w.student == s.student && w.hash == h && super::core::file_name(&w.path) == name) {
+                    match ws.works.iter_mut().find(|w| w.semester == semester && w.student == s.student && w.hash == h && super::core::file_name(&w.path) == name) {
                         Some(w) => {
                             let have: Vec<String> = w.sources.iter().map(|x| super::core::file_name(x)).collect();
                             let missing: Vec<String> = s.extra.iter().filter(|x| !have.contains(&super::core::file_name(x))).cloned().collect();
@@ -1320,19 +1373,19 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             let mut subs = subs;
             let paths: Vec<String> = subs.iter().map(|s| s.main.clone()).collect();
-            let mut errors = core.add_works_ex(&paths, None, &group, false);
+            let mut errors = core.add_works_selected(&paths, None, &group, false, Some(&selection));
             // главный файл не прочитался (повреждён, пустой, под паролем) — студента не теряем:
             // берём следующий его файл, а остальные присоединяем как обычно
             let mut failed: Vec<String> = Vec::new();
             for s in subs.iter_mut() {
-                let added = |c: &super::core::Core, path: &str| c.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter().any(|w| w.path == path);
+                let added = |c: &super::core::Core, path: &str| c.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter().any(|w| w.path == path && w.semester == semester);
                 if added(core, &s.main) {
                     continue;
                 }
                 let mut ok = false;
                 for i in 0..s.extra.len() {
                     let cand = s.extra[i].clone();
-                    let _ = core.add_works_ex(&[cand.clone()], None, &group, false);
+                    let _ = core.add_works_selected(&[cand.clone()], None, &group, false, Some(&selection));
                     if added(core, &cand) {
                         let old = std::mem::replace(&mut s.main, cand);
                         s.extra.remove(i);
@@ -1351,7 +1404,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 for s in &subs {
-                    if let Some(w) = ws.works.iter_mut().find(|w| w.path == s.main) {
+                    if let Some(w) = ws.works.iter_mut().find(|w| w.path == s.main && w.semester == semester) {
                         w.student = s.student.clone();
                         // срок сдачи, указанный при импорте: время сдачи берётся из архива
                         let dl = p.get("deadline").f64_or(0.0);
@@ -1367,7 +1420,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
                 // срок, указанный при импорте, — и в календарь журнала группы
                 if p.get("deadline").f64_or(0.0) > 0.0 {
-                    let ids: Vec<String> = ws.works.iter().filter(|w| subs.iter().any(|s| s.main == w.path)).map(|w| w.id.clone()).collect();
+                    let ids: Vec<String> = ws.works.iter().filter(|w| w.semester == semester && subs.iter().any(|s| s.main == w.path)).map(|w| w.id.clone()).collect();
                     core.deadlines_to_journal(&ws, &ids)?;
                 }
             }
@@ -2093,6 +2146,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let c_fb = super::moodle::col(&head, &["отзыв в виде комментария", "feedback comments"]);
             let with_fb = p.get("feedback").bool_or(true);
             let only = p.get("group").str_or("");
+            let only_set = p.get("set").str_or("");
             // оценки по студентам: из текущей проверки или из журнала группы (по коду работы)
             let mut graded: Vec<(String, f64, String)> = Vec::new();
             if p.get("source").str_or("") == "journal" {
@@ -2110,6 +2164,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                         continue;
                     }
                     let Some(o) = ws.outcomes.get(&w.id) else { continue };
+                    if !report::set_matches(core, &ws, w, &only_set) { continue; }
                     let Some(g) = o.final_grade() else { continue };
                     // работа в паре — оценка каждому напарнику
                     for student in core.authors(&ws, w).0 {
@@ -2449,11 +2504,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     continue;
                 }
                 let Some(set) = core.set_for_work(&ws, w) else { continue };
-                if !only.is_empty() && set.id != only {
+                if !only.is_empty() && !report::set_matches(core, &ws, w, &only) {
                     continue;
                 }
                 let a = acc.entry(set.id.clone()).or_default();
-                a.code = set.code.clone();
+                a.code = set.topic();
                 a.title = set.title.clone();
                 let Some(o) = ws.outcomes.get(&w.id).filter(|o| o.status == "done" && !o.llm.is_null()) else {
                     a.pending += 1;
@@ -2724,7 +2779,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(core.state_json().with("path",path).with("backup",backup.to_string_lossy().to_string()))
         }
         "save_task_text" => {
-            let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""),p.get("trap"))?;
+            let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("semester").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""),p.get("trap"))?;
             Ok(core.state_json().with("task_path", tp).with("key_path", kp))
         }
         "work_task" => {
@@ -2756,7 +2811,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 Json::Arr(
                     ws.tasks
                         .iter()
-                        .filter(|t| set.files.contains(&t.name) && t.kind == kind)
+                        .filter(|t| t.set_id() == set.id && t.kind == kind)
                         .filter(|t| match (super::text::find_variant(&t.name), vid.as_deref()) {
                             (Some(fv), Some(v)) => fv == v,
                             _ => true,
@@ -2767,6 +2822,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             };
             Ok(Json::obj()
                 .with("code", set.code.as_str())
+                .with("semester", set.semester.as_str())
                 .with("title", set.title.as_str())
                 .with("variant", vid.clone())
                 .with("variants", set.variants.len())
@@ -2798,7 +2854,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     key.push_str("\n\n");
                 }
             }
-            Ok(Json::obj().with("task", task.trim()).with("key", key.trim()).with("code", set.code.as_str()).with("title", set.title.as_str()).with("scope", set.scope.as_str()))
+            Ok(Json::obj().with("task", task.trim()).with("key", key.trim()).with("code", set.code.as_str()).with("title", set.title.as_str()).with("scope", set.scope.as_str()).with("semester", set.semester.as_str()))
         }
         "gen_plan" => {
             let (sample, key) = if !p.get("sample").str_or("").trim().is_empty() {
@@ -2814,7 +2870,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
 
         "learning_text" => {
             let path=p.get("path").str_or("");
-            if !matches!(super::core::ext_of(&path).as_str(),"docx"|"txt"|"rtf"){return Err("Выберите DOCX, RTF или TXT".into())}
+            if !matches!(super::core::ext_of(&path).as_str(),"docx"|"doc"|"odt"|"txt"|"rtf"){return Err("Выберите DOCX, DOC, ODT, RTF или TXT".into())}
             let b=super::vault::read_document(&path).map_err(|e|e.to_string())?;
             let text=super::core::extract_safe(&path,&b)?.visible();
             Ok(Json::obj().with("text",super::docx::learning_section(&text)?))
@@ -2949,6 +3005,13 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let student = p.get("student").str_or("").trim().to_string();
             if paths.is_empty() {
                 return Err("Выберите фото страниц работы".into());
+            }
+            {
+                let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                Core::check_work_selection(&ws, p, "")?;
+                if ws.works.iter().any(|w| w.path == paths[0] || w.sources.contains(&paths[0])) {
+                    return Err("Это фото уже загружено в другую работу".into());
+                }
             }
             let errors = core.add_works_selected(&paths[..1], None, &group, false, Some(p));
             if let Some(e) = errors.first() {
@@ -3235,7 +3298,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let files = super::core::Core::expand(&p.get("paths").str_list());
             let (task_sh, title): (std::collections::HashSet<u64>, String) = {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let set = ws.sets.iter().find(|s| s.code == code);
+                let set = ws.sets.iter().find(|s| s.topic() == code);
                 (
                     set.map(|s| s.variants.values().flat_map(|v| super::detect::shingle_set(&format!("{}\n{}", v.task_visible, v.key))).collect()).unwrap_or_default(),
                     set.map(|s| s.title.clone()).unwrap_or_default(),
@@ -3575,8 +3638,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let only = p.get("group").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let mut items: Vec<(String, String, String, Vec<String>, Json)> = Vec::new(); // группа, студент, работа, причины, вопросы
+            let only_set = p.get("set").str_or("");
             for w in &ws.works {
-                if !only.is_empty() && w.group != only {
+                if !report::set_matches(core, &ws, w, &only_set) || (!only.is_empty() && w.group != only && core.program_of(&w.group) != only) {
                     continue;
                 }
                 let Some(o) = ws.outcomes.get(&w.id) else { continue };
@@ -3596,7 +3660,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     continue;
                 }
                 let (who, _) = core.authors(&ws, w);
-                let code = core.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_default();
+                let code = core.set_for_work(&ws, w).map(|s| s.topic()).unwrap_or_default();
                 items.push((w.group.clone(), who.join(", "), if code.is_empty() { w.name.clone() } else { format!("{} ({})", code, w.name) }, why, o.oral.get("questions").clone()));
             }
             drop(ws);
@@ -3629,11 +3693,13 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "defense_candidates" => {
             // работы для защиты без вопросов — интерфейс составит вопросы по очереди
             let only = p.get("group").str_or("");
+            let only_set = p.get("set").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<String> = ws
                 .works
                 .iter()
-                .filter(|w| only.is_empty() || w.group == only)
+                .filter(|w| only.is_empty() || w.group == only || core.program_of(&w.group) == only)
+                .filter(|w| report::set_matches(core, &ws, w, &only_set))
                 .filter(|w| {
                     ws.outcomes.get(&w.id).map(|o| (!o.violation.is_empty() || (!o.ai_suspect.is_null() && o.ai_decision.is_empty()) || ws.archive_hits.contains_key(&w.id)) && o.oral.get("questions").as_arr().is_empty() && !o.llm.is_null()).unwrap_or(false)
                 })
@@ -4563,7 +4629,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
             let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
-            let mut m = if super::docview::kind_of(&path) == "access" { super::access::read(core, &super::core::ext_of(&path), &bytes, &Json::Null)? } else { super::docview::model(&path, &bytes)? };
+            let mut m = if super::docview::kind_of(&path) == "access" { super::access::preview(core, &super::core::ext_of(&path), &bytes) } else { super::docview::model(&path, &bytes)? };
             let kind = super::docview::kind_of(&path);
             let ro = std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(true);
             m.set("name", super::core::file_name(&path));
@@ -5985,6 +6051,139 @@ fn moodle_ws_of(core: &Arc<Core>) -> Result<(super::moodle_ws::Ws, i64), String>
         return Err("Moodle не подключён: Настройки → «Moodle напрямую»".into());
     }
     Ok((ws, c.get("userid").f64_or(0.0) as i64))
+}
+
+#[cfg(test)]
+mod semester_tests {
+    use super::*;
+    use super::super::http::StdHttp;
+    use std::{fs, path::Path};
+
+    fn file(dir: &Path, name: &str, content: &str) -> String {
+        fs::create_dir_all(dir).unwrap();
+        let file = dir.join(name);
+        fs::write(&file, content).unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn same_number_and_filenames_keep_separate_references_grades_and_exports() {
+        let dir = std::env::temp_dir().join(format!("pv-semesters-{}-{}", std::process::id(), super::super::core::now_s()));
+        let open = || Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let core = open();
+        let terms = ["1 семестр 2026/27", "2 семестр 2026/27"];
+        let keys = ["РешениеБарс", "РешениеИрбис"];
+        let mut sets = Vec::new();
+        let mut works = Vec::new();
+        for (i, term) in terms.iter().enumerate() {
+            let folder = dir.join(i.to_string());
+            let task = file(&folder, "ПР3.txt", "Вариант 1\nОпишите метод контрольного расчёта.");
+            let key = file(&folder, "ПР3_ответы.txt", &format!("Вариант 1\n{}", keys[i]));
+            let params = Json::obj().with("semester", *term);
+            let state = handle(&core, "add_paths", &params.clone().with("kind", "tasks").with("paths", vec![task, key.clone()])).unwrap();
+            let set = state.get("sets").as_arr().iter().find(|s| s.get("semester").as_str() == Some(*term)).unwrap();
+            let sid = set.get("id").str_or("");
+            handle(&core, "set_subject", &Json::obj().with("set", sid.clone()).with("subject", "Базы данных")).unwrap();
+            sets.push(sid);
+            let work = file(&folder, "ПР3 Лесовиков.txt", "Вариант 1\nМой пример контрольного расчёта с пояснением.");
+            let state = handle(&core, "add_paths", &params.with("kind", "works").with("group", "Т-1").with("paths", vec![work])).unwrap();
+            let id = state.get("added_ids").str_list().remove(0);
+            let pick = Json::obj().with("id", id.clone());
+            let doc = handle(&core, "work_task", &pick).unwrap();
+            assert_eq!(doc.get("key_files").as_arr().len(), 1);
+            assert_eq!(doc.get("key_files").idx(0).get("path").as_str(), Some(key.as_str()));
+            assert!(doc.to_string().contains(keys[i]));
+            handle(&core, "set_override", &pick.with("grade", 4 + i as i32)).unwrap();
+            works.push(id);
+        }
+        assert_ne!(sets[0], sets[1]);
+        core.compute_plagiarism();
+        assert!(core.ws.lock().unwrap().plag.is_empty());
+        let first = Json::obj().with("id", works[0].clone());
+        assert!(handle(&core, "set_work_assignment", &first.clone().with("code", sets[1].clone())).is_err());
+        assert!(handle(&core, "set_work_assignment", &first.clone().with("semester", "несуществующий")).is_err());
+        assert!(handle(&core, "set_work_assignment", &first.with("semester", terms[1])).is_err());
+        assert!(handle(&core, "set_task_semester", &Json::obj().with("set", sets[0].clone()).with("semester", terms[1])).is_err());
+        for (i, term) in terms.iter().enumerate() {
+            let scope = format!("__semester:{term}");
+            let report = handle(&core, "report_preview", &Json::obj().with("set", scope.clone())).unwrap();
+            assert_eq!(report.get("rows").as_arr().len(), 1);
+            assert!(report.get("rows").idx(0).get("file").str_or("").contains(*term));
+            assert_eq!(core.journal_add_scoped("", &scope).unwrap(), 1);
+            assert_eq!(core.journal.lock().unwrap().entries.len(), i + 1);
+        }
+        drop(core);
+        let core = open();
+        assert_eq!(core.ws.lock().unwrap().sets.len(), 2);
+        // Временные id работ выдаются заново, сессия хранит путь.
+        let works = terms.map(|term| core.ws.lock().unwrap().works.iter().find(|w| w.semester == term).unwrap().id.clone());
+        for (i, term) in terms.iter().enumerate() {
+            let pick = Json::obj().with("id", works[i].clone());
+            let doc = handle(&core, "work_task", &pick).unwrap();
+            assert_eq!(doc.get("semester").as_str(), Some(*term));
+            assert!(doc.to_string().contains(keys[i]));
+            assert!(!doc.to_string().contains(keys[1-i]));
+            let prompt = handle(&core, "prompt_preview", &pick).unwrap().get("user").str_or("");
+            assert!(prompt.contains(keys[i]) && !prompt.contains(keys[1-i]), "{prompt}");
+            let params = Json::obj().with("group", "Т-1").with("f_semester", *term).with("f_subject", "Базы данных");
+            let view = handle(&core, "journal", &params).unwrap();
+            let group = view.get("groups").idx(0);
+            let codes = group.get("codes").str_list();
+            assert_eq!(codes.len(), 1);
+            assert!(codes[0].contains(*term));
+            let student = group.get("students").idx(0);
+            assert_eq!(student.get("cells").get(&codes[0]).get("grade").as_f64(), Some(4.0 + i as f64));
+            for fmt in ["xlsx", "docx"] {
+                let export = handle(&core, "journal_preview", &params.clone().with("format", fmt)).unwrap().to_string();
+                assert!(export.contains(*term) && !export.contains(terms[1-i]), "{export}");
+            }
+        }
+        let change = Json::obj().with("ids", vec![works[1].clone()]).with("group", "Т-2");
+        handle(&core, "set_work_group", &change).unwrap();
+        let j = core.journal.lock().unwrap();
+        assert!(j.entries.iter().any(|e| e.group == "Т-1" && j.topic(&e.group, &e.code).semester == terms[0]));
+        assert!(j.entries.iter().any(|e| e.group == "Т-2" && j.topic(&e.group, &e.code).semester == terms[1]));
+        drop(j);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unassigned_legacy_set_moves_only_when_requested_and_free_check_stays_free() {
+        let dir = std::env::temp_dir().join(format!("pv-legacy-term-{}-{}", std::process::id(), super::super::core::now_s()));
+        let open = || Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let core = open();
+        let task = file(&dir, "ПР1.txt", "Опишите метод расчёта.");
+        core.add_tasks(&[task], None, "");
+        let set = core.ws.lock().unwrap().sets[0].id.clone();
+        let work = file(&dir, "ПР1 Лесовиков.txt", "Решение.");
+        let state = handle(&core, "add_paths", &Json::obj().with("kind", "works").with("paths", vec![work]).with("code", set.clone())).unwrap();
+        let id = state.get("added_ids").str_list().remove(0);
+        let p = Json::obj().with("set", set.clone()).with("subject", "Базы данных");
+        handle(&core, "set_subject", &p).unwrap();
+        drop(core);
+        let core = open();
+        let pick = Json::obj().with("id", id);
+        assert_eq!(handle(&core, "work_task", &pick).unwrap().get("semester").as_str(), Some(""));
+        let term = "2 семестр 2026/27";
+        let state = handle(&core, "set_task_semester", &p.with("semester", term)).unwrap();
+        let sid = state.get("sets").idx(0).get("id").str_or("");
+        assert_ne!(sid, set);
+        assert_eq!(core.settings().get("set_subjects").get(&sid).as_str(), Some("Базы данных"));
+        assert_eq!(handle(&core, "work_task", &pick).unwrap().get("semester").as_str(), Some(term));
+        let free = file(&dir, "Иванова.txt", "Свободная тема.");
+        let state = handle(&core, "add_paths", &Json::obj().with("kind", "works").with("paths", vec![free])
+            .with("semester", "3 семестр").with("free_check", true)).unwrap();
+        let free_id = state.get("added_ids").str_list().remove(0);
+        assert!(core.free_check(&free_id));
+        assert!(handle(&core, "work_task", &Json::obj().with("id", free_id.clone())).is_err());
+        drop(core);
+        let core = open();
+        let by_name = |name| core.ws.lock().unwrap().works.iter().find(|w| w.name == name).unwrap().id.clone();
+        assert!(core.free_check(&by_name("Иванова.txt")));
+        let pick = Json::obj().with("id", by_name("ПР1 Лесовиков.txt"));
+        assert_eq!(handle(&core, "work_task", &pick).unwrap().get("semester").as_str(), Some(term));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

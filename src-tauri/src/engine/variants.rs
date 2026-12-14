@@ -465,7 +465,7 @@ pub fn trap_source(core: &Core, p: &Json) -> Result<(String, String, Vec<u8>), S
         .iter()
         .find(|t| {
             if t.kind != super::assign::DocKind::Task
-                || super::assign::set_key(&t.code, &t.scope) != set
+                || t.set_id() != set
                 || super::core::ext_of(&t.path) != "docx"
             {
                 return false;

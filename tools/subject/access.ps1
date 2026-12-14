@@ -7,6 +7,20 @@ $job = Get-Content -Raw -Encoding UTF8 job.json | ConvertFrom-Json
 [string]$path = [IO.Path]::Combine([string](Get-Location).Path, [string]$job.file)
 $db = $null
 $con = $null
+# Только имена документов DAO. Не запускаем Access или код из базы.
+# Пустой массив означает отсутствие объектов, null — каталог недоступен.
+function Read-ObjectNames([string]$kind) {
+    try {
+        $names = [Collections.ArrayList]::new()
+        $documents = $db.Containers.Item([string]$kind).Documents
+        if ($null -eq $documents -or $documents.Count -gt 1024) {return $null}
+        foreach ($document in $documents) {
+            [string]$name = $document.Name
+            if ($name -and $name -notmatch '^(MSys|~)') { [void]$names.Add($name) }
+        }
+        return ,$names
+    } catch {return $null}
+}
 function Read-Rows([string]$sql, [int]$limit) {
     $cmd = $con.CreateCommand()
     $cmd.CommandTimeout = 6
@@ -58,10 +72,15 @@ try {
             [void]$links.Add(@([string]$r.Table,[string]$f.Name,[string]$r.ForeignTable,[string]$f.ForeignName,[int]$r.Attributes))
         }
     }
+    $meta = @{local=$local;links=$links;queries=$queries}
+    if ($job.phase -eq 'meta' -and $job.preview) {
+        $meta.forms = Read-ObjectNames 'Forms'
+        $meta.reports = Read-ObjectNames 'Reports'
+    }
     $db.Close()
     $db=$null
     if ($job.phase -eq 'meta') {
-        @{local=$local;links=$links;queries=$queries} | ConvertTo-Json -Compress -Depth 6
+        $meta | ConvertTo-Json -Compress -Depth 6
         exit
     }
     $builder=[System.Data.OleDb.OleDbConnectionStringBuilder]::new()

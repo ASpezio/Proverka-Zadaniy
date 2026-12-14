@@ -119,6 +119,9 @@ pub fn set_matches(core: &Core, ws: &super::core::Workspace, w: &super::core::Wo
     if set.is_empty() {
         return true;
     }
+    if let Some(term) = set.strip_prefix("__semester:") {
+        return w.semester == term;
+    }
     if w.free_check() {
         return set == "__free";
     }
@@ -160,7 +163,10 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
             plag += 1;
         }
         let (student, in_roster) = core.student_of(&ws, w);
-        let tag = if w.free_check() { format!(" · {}", super::core::FREE_LABEL) } else { String::new() };
+        let mut tag = if w.free_check() { format!(" · {}", super::core::FREE_LABEL) } else { String::new() };
+        if !w.semester.is_empty() {
+            tag.push_str(&format!(" · {}", w.semester));
+        }
         let review = if o.review.is_empty() { String::new() } else { format!(" Требует внимания преподавателя: {}.", o.review.join("; ").trim_end_matches('.')) };
         let (checked, bad) = super::evidence::counts(&o.llm);
         quotes += checked;
@@ -274,11 +280,10 @@ fn title_of(core: &Core, only: &str, set: &str) -> (String, String) {
         (only.is_empty() || w.group == only || core.program_of(&w.group) == only) && set_matches(core, &ws, w, set)
     );
     let free = selected().any(|w| w.free_check());
-    let used: std::collections::HashSet<_> = if free {
-        selected().filter_map(|w| core.set_for_work(&ws, w).map(|s| s.id.as_str())).collect()
-    } else { Default::default() };
-    let picked = |x: &&super::assign::AssignmentSet| if free { used.contains(x.id.as_str()) } else { set.is_empty() || x.id == set };
-    let mut codes: Vec<String> = ws.sets.iter().filter(picked).map(|s| s.code.clone()).collect();
+    let used: std::collections::HashSet<_> = selected()
+        .filter_map(|w| core.set_for_work(&ws, w).map(|s| s.id.as_str())).collect();
+    let picked = |x: &&super::assign::AssignmentSet| used.contains(x.id.as_str());
+    let mut codes: Vec<String> = ws.sets.iter().filter(picked).map(|s| s.topic()).collect();
     if free {
         codes.push(super::core::FREE_LABEL.into());
     }

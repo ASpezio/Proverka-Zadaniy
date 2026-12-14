@@ -58,6 +58,8 @@ pub struct Work {
     pub hash: u64,
     pub size: u64,
     pub assignment: Option<String>,
+    /// Выбор преподавателя для всей загружаемой партии. Пусто — без семестра.
+    pub semester: String,
     /// Some("") — свободная проверка без пожелания, None — обычный подбор задания.
     pub free_note: Option<String>,
     /// ФИО студента, если известно точно (например, из Moodle)
@@ -272,6 +274,9 @@ impl Work {
     }
 
     pub fn select_assignment(&mut self, p: &Json) {
+        if let Some(term) = p.get("semester").as_str() {
+            self.semester = term.trim().to_owned();
+        }
         if p.get("free_check").bool_or(false) {
             self.assignment = None;
             let note = p.get("free_note").as_str().or(self.free_note.as_deref()).unwrap_or("");
@@ -1294,11 +1299,15 @@ pub fn program_in_path(path: &str, programs: &[String]) -> Option<String> {
     }).cloned()
 }
 
-/// Метаданные файла задания при восстановлении сессии: (вид, для кого, код).
-pub type TaskMeta = HashMap<String, (String, String, String)>;
+/// Метаданные файла задания при восстановлении сессии: (вид, для кого, код, семестр).
+pub type TaskMeta = HashMap<String, (String, String, String, String)>;
 
 impl Core {
     pub fn add_tasks(&self, paths: &[String], kinds: Option<&TaskMeta>, scope: &str) -> Vec<String> {
+        self.add_tasks_in(paths, kinds, scope, "")
+    }
+
+    pub fn add_tasks_in(&self, paths: &[String], kinds: Option<&TaskMeta>, scope: &str, semester: &str) -> Vec<String> {
         // выбрали папку дисциплины целиком («СПО-9»), а в ней есть «Задания» —
         // берём только её: программы, графики и прочие файлы в корне — не задания
         let paths: Vec<String> = paths
@@ -1327,7 +1336,7 @@ impl Core {
             (
                 ws.tasks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
                 ws.tasks.iter().filter(|t| ext_of(&t.path) != "pdf").map(|t| Path::new(&t.path).with_extension("").to_string_lossy().to_lowercase()).collect::<Vec<_>>(),
-                ws.tasks.iter().filter_map(|t| super::vault::read_document(&t.path).ok().map(|b| (fnv(&b), b.len()))).collect::<Vec<_>>(),
+                ws.tasks.iter().filter_map(|t| super::vault::read_document(&t.path).ok().map(|b| (fnv(&b), b.len(), t.semester.clone()))).collect::<HashSet<_>>(),
             )
         };
         // pdf пропускаем, если рядом есть docx/odt с тем же именем
@@ -1354,12 +1363,12 @@ impl Core {
                 }
             };
             // одинаковые файлы в разных папках («Ответы\ПР1_Ответы.docx» и «ПР1…\ПР1_Ответы.docx»)
-            let h = (fnv(&bytes), bytes.len());
-            if known_hashes.contains(&h) {
+            let meta = kinds.and_then(|k| k.get(&p)).cloned();
+            let semester = meta.as_ref().map(|m| m.3.clone()).unwrap_or_else(|| semester.trim().to_owned());
+            if !known_hashes.insert((fnv(&bytes), bytes.len(), semester.clone())) {
                 dupes += 1;
                 continue;
             }
-            known_hashes.push(h);
             let ex = match extract_safe(&p, &bytes) {
                 Ok(x) => x,
                 Err(e) => {
@@ -1368,7 +1377,6 @@ impl Core {
                 }
             };
             let name = file_name(&p);
-            let meta = kinds.and_then(|k| k.get(&p)).cloned();
             let kind = meta.as_ref().map(|m| DocKind::from_str(&m.0)).unwrap_or_else(|| DocKind::guess_path(&p));
             let scope = meta
                 .as_ref()
@@ -1384,13 +1392,13 @@ impl Core {
                 .unwrap_or_else(|| Path::new(&name).with_extension("").to_string_lossy().to_string());
             let code = meta.as_ref().map(|m| m.2.clone()).filter(|c| !c.is_empty()).unwrap_or(code);
             let id = self.new_id("t");
-            fresh.push(TaskDoc { id, path: p.clone(), name, kind, code, scope, marked: ex.marked, notes: ex.notes, needs_pdf: ex.needs_pdf });
+            fresh.push(TaskDoc { id, path: p.clone(), name, kind, code, scope, semester, marked: ex.marked, notes: ex.notes, needs_pdf: ex.needs_pdf });
         }
         // один и тот же файл в двух папках в разных редакциях — оставляем более новый
         let mtime = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let mut keep: Vec<TaskDoc> = Vec::new();
         for t in fresh {
-            match keep.iter().position(|k| k.name.to_lowercase() == t.name.to_lowercase() && k.code == t.code && k.scope == t.scope) {
+            match keep.iter().position(|k| k.name.to_lowercase() == t.name.to_lowercase() && k.code == t.code && k.scope == t.scope && k.semester == t.semester) {
                 Some(i) => {
                     dupes += 1;
                     if mtime(&t.path) > mtime(&keep[i].path) {
@@ -1456,7 +1464,7 @@ impl Core {
         n
     }
 
-    /// Убираем только один набор (код + область действия). Варианты, ключи
+    /// Убираем только один набор (код + область действия + семестр). Варианты, ключи
     /// и маркеры формируются из его файлов, снимок для отмены уже сделан в API.
     pub(super) fn remove_set(&self, ws: &mut Workspace, id: &str) -> Result<(), String> {
         if id.is_empty() || !ws.sets.iter().any(|s| s.id == id) {
@@ -1472,11 +1480,53 @@ impl Core {
         self.write_settings_file(&next)?;
         *settings = next;
         drop(settings);
-        ws.tasks.retain(|t| assign::set_key(&t.code, &t.scope) != id);
+        ws.tasks.retain(|t| t.set_id() != id);
         for work in &mut ws.works {
             if work.assignment.as_deref() == Some(id) {
                 work.assignment = None;
             }
+        }
+        self.rebuild_sets(ws);
+        Ok(())
+    }
+
+    /// Смена семестра — перенос всего набора, включая эталон, настройки и
+    /// текущие работы. Уже сохранённый исторический журнал не переписываем.
+    pub(super) fn move_set_semester(&self, ws: &mut Workspace, id: &str, semester: &str) -> Result<(), String> {
+        let set = ws.sets.iter().find(|s| s.id == id).ok_or("Набор не найден")?;
+        if set.semester == semester {
+            return Ok(());
+        }
+        let dest = assign::set_key(&set.code, &set.scope, semester);
+        if ws.sets.iter().any(|s| s.id == dest) {
+            return Err("В этом семестре уже есть такой набор. Укажите другой код, чтобы не смешать задания и ответы.".into());
+        }
+        let works: HashSet<_> = ws.works.iter()
+            .filter(|w| self.set_for_work(ws, w).is_some_and(|s| s.id == id))
+            .map(|w| w.id.clone()).collect();
+        {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = settings.clone();
+            for key in ["set_subjects", "rubrics", "learning_links", "subject_checks"] {
+                let Some(map) = next.get_mut(key) else { continue };
+                let value = map.get(id).clone();
+                if !map.get(&dest).is_null() && map.get(&dest) != &value {
+                    return Err("Для этого набора в выбранном семестре уже сохранены другие настройки. Измените шифр набора.".into());
+                }
+                if !value.is_null() {
+                    map.set(&dest, value);
+                    map.remove(id);
+                }
+            }
+            self.write_settings_file(&next)?;
+            *settings = next;
+        }
+        for doc in ws.tasks.iter_mut().filter(|t| t.set_id() == id) {
+            doc.semester = semester.to_owned();
+        }
+        for w in ws.works.iter_mut().filter(|w| works.contains(&w.id)) {
+            w.semester = semester.to_owned();
+            w.assignment = Some(dest.clone());
         }
         self.rebuild_sets(ws);
         Ok(())
@@ -1551,6 +1601,7 @@ impl Core {
                 hash: fnv(&bytes),
                 size: bytes.len() as u64,
                 assignment,
+                semester: String::new(),
                 free_note: None,
                 student: String::new(),
                 pages: Vec::new(),
@@ -1907,7 +1958,6 @@ impl Core {
         Rubric::from_json(self.settings().get("rubrics").get(&set.id))
     }
 
-    /// Набор заданий, к которому относится работа.
     /// Подходит ли набор заданий группе работы: «для всех», для этой группы или её направления.
     pub fn set_fits(&self, s: &AssignmentSet, group: &str, program: &str) -> bool {
         s.scope.is_empty() || s.scope == group || (!program.is_empty() && s.scope == program)
@@ -1922,25 +1972,55 @@ impl Core {
         ws.works.iter().any(|w| w.id == wid && w.free_check())
     }
 
+    /// Строгая граница семестра действует и при прямом вызове API.
+    pub(super) fn check_work_selection(ws: &Workspace, p: &Json, current: &str) -> Result<(), String> {
+        if p.get("free_check").bool_or(false) {
+            return Ok(());
+        }
+        let semester = p.get("semester").as_str().unwrap_or(current).trim();
+        let code = p.get("code").as_str().unwrap_or("");
+        if !code.is_empty() && !ws.sets.iter().any(|s| s.semester == semester && (s.id == code || (semester.is_empty() && s.code == code))) {
+            return Err("Задание не относится к выбранному семестру. Выберите его заново.".into());
+        }
+        if (!semester.is_empty() || !ws.sets.is_empty()) && !ws.sets.iter().any(|s| s.semester == semester) {
+            return Err("Выберите семестр с загруженными заданиями или режим «Без задания».".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_work_semesters(&self, ws: &Workspace, ids: &[String]) -> Result<(), String> {
+        for w in ws.works.iter().filter(|w| !w.free_check() && ids.contains(&w.id)) {
+            if (!w.semester.is_empty() || ws.sets.iter().any(|s| !s.semester.is_empty())) && self.set_for_work(ws, w).is_none() {
+                return Err(format!("Для «{}» нет задания в выбранном семестре. Уточните семестр на шаге 2 или выберите «Без задания».", w.name));
+            }
+        }
+        Ok(())
+    }
+
     /// Набор заданий, к которому относится работа.
     pub fn set_for_work<'a>(&self, ws: &'a Workspace, w: &Work) -> Option<&'a AssignmentSet> {
         if w.free_check() || ws.sets.is_empty() {
             return None;
         }
+        // Даже запасной подбор по тексту и группе не выходит за границы партии.
+        let in_term = || ws.sets.iter().filter(|s| s.semester == w.semester);
         if let Some(id) = &w.assignment {
-            if let Some(s) = ws.sets.iter().find(|s| &s.id == id).or_else(|| ws.sets.iter().find(|s| &s.code == id)) {
+            if let Some(s) = in_term().find(|s| &s.id == id) {
                 return Some(s);
+            }
+            // В старых сессиях ручной выбор мог хранить шифр, а не ключ.
+            if let Some(s) = in_term().find(|s| w.semester.is_empty() && &s.code == id) {
+                return Some(s);
+            }
+            if ws.sets.iter().any(|s| &s.id == id) {
+                return None;
             }
         }
         let program = self.program_of(&w.group);
-        let cands: Vec<&AssignmentSet> = {
-            let fit: Vec<&AssignmentSet> = ws.sets.iter().filter(|s| self.set_fits(s, &w.group, &program)).collect();
-            if fit.is_empty() {
-                ws.sets.iter().collect()
-            } else {
-                fit
-            }
-        };
+        let mut cands: Vec<_> = in_term().filter(|s| self.set_fits(s, &w.group, &program)).collect();
+        if cands.is_empty() {
+            cands.extend(in_term());
+        }
         // точное совпадение группы важнее направления, направление важнее «для всех»
         let rank = |s: &AssignmentSet| if s.scope == w.group { 0 } else if !s.scope.is_empty() { 1 } else { 2 };
         if let Some(code) = text::find_work_code(&w.name).or_else(|| text::find_work_code(&w.group)) {
@@ -2027,7 +2107,7 @@ impl Core {
         let metas: Vec<super::meta::FileMeta> = std::iter::once(&w.path).chain(w.sources.iter()).filter_map(|p| super::meta::read(p)).collect();
         let task_all: String = set.map(|s| s.variants.values().map(|v| v.task_visible.to_lowercase().replace('ё', "е")).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         let template_gens: Vec<&str> = match set {
-            Some(st) => ws.tasks.iter().filter(|t| st.files.contains(&t.name)).filter_map(|t| super::meta::read(&t.path)).filter_map(|m| m.generator().map(|g| g.label)).collect(),
+            Some(st) => ws.tasks.iter().filter(|t| t.set_id() == st.id).filter_map(|t| super::meta::read(&t.path)).filter_map(|m| m.generator().map(|g| g.label)).collect(),
             None => Vec::new(),
         };
         detect::meta_evidence(&metas, sc.word_count, &task_all, &template_gens, &mut sc);
@@ -2205,15 +2285,31 @@ impl Core {
             .iter()
             .map(|w| if matches!(ext_of(&w.path).as_str(),"accdb"|"mdb"){String::new()} else if w.transcribed && w.embedded_pictures() && w.visible.split_whitespace().count() > 80 { w.visible.strip_suffix(&w.transcript).unwrap_or(&w.visible).to_string() } else { w.visible.clone() })
             .collect();
-        let tasks: Vec<String> = ws.sets.iter().flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).collect();
-        let mut pairs: Vec<(String, String, f64)> = detect::plagiarism(&texts, &tasks, threshold)
-            .into_iter()
-            .map(|p| (ws.works[p.a].id.clone(), ws.works[p.b].id.clone(), p.score))
-            .collect();
+        // Похожие работы и тексты заданий группируем по семестрам. Сверка
+        // с архивом прошлых лет настраивается отдельно.
+        let mut batches = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        for (i, w) in ws.works.iter().enumerate() {
+            batches.entry(&w.semester).or_default().push(i);
+        }
+        let mut pairs = Vec::new();
+        let mut task_sh = HashMap::new();
+        for (term, indices) in batches {
+            let tasks: Vec<String> = ws.sets.iter().filter(|s| s.semester == term)
+                .flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).collect();
+            let subset: Vec<_>;
+            let subset = if indices.len() == texts.len() { &texts } else {
+                subset = indices.iter().map(|&i| texts[i].clone()).collect();
+                &subset
+            };
+            for p in detect::plagiarism(subset, &tasks, threshold) {
+                pairs.push((ws.works[indices[p.a]].id.clone(), ws.works[indices[p.b]].id.clone(), p.score));
+            }
+            task_sh.insert(term.to_owned(), tasks.iter().flat_map(|t| detect::shingle_set(t)).collect::<HashSet<_>>());
+        }
         // одинаковые файлы
         for i in 0..ws.works.len() {
             for j in i + 1..ws.works.len() {
-                if ws.works[i].hash == ws.works[j].hash && ws.works[i].size > 0 {
+                if ws.works[i].semester == ws.works[j].semester && ws.works[i].hash == ws.works[j].hash && ws.works[i].size > 0 {
                     let (a, b) = (ws.works[i].id.clone(), ws.works[j].id.clone());
                     if !pairs.iter().any(|p| p.0 == a && p.1 == b) {
                         pairs.push((a, b, 1.0));
@@ -2237,14 +2333,13 @@ impl Core {
         // архив прошлых лет: та же работа (шифр) у студентов прежних групп
         let arch = self.settings().get("archive").clone();
         ws.archive_hits = if arch.get("enabled").bool_or(true) {
-            let task_sh: HashSet<u64> = tasks.iter().flat_map(|t| detect::shingle_set(t)).collect();
             let items: Vec<(String, String, String, HashSet<u64>)> = ws
                 .works
                 .iter()
                 .zip(texts.iter())
                 .map(|(w, t)| {
-                    let code = self.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_else(|| if w.free_check() { FREE_LABEL.into() } else { String::new() });
-                    let sh: HashSet<u64> = detect::shingle_set(t).difference(&task_sh).copied().collect();
+                    let code = self.set_for_work(&ws, w).map(AssignmentSet::topic).unwrap_or_else(|| if w.free_check() { assign::semester_code(FREE_LABEL, &w.semester) } else { String::new() });
+                    let sh: HashSet<u64> = detect::shingle_set(t).difference(&task_sh[&w.semester]).copied().collect();
                     (w.id.clone(), code, format!("{:x}", w.hash), sh)
                 })
                 .collect();
@@ -2639,7 +2734,7 @@ impl Core {
         let Some(set) = self.set_for_work(ws, w) else { return String::new() };
         let sc = self.scan(ws, w);
         let variant = sc.variant_used.or(sc.variant_in_name).or(sc.variant_in_text).unwrap_or_default();
-        let list = super::lessons::lessons_for(&self.data_dir, &set.code, &variant, &format!("{:x}", w.hash), &w.visible, n);
+        let list = super::lessons::lessons_for(&self.data_dir, &set.topic(), &variant, &format!("{:x}", w.hash), &w.visible, n);
         super::lessons::lessons_prompt(&list, fmt_grade)
     }
 
@@ -2650,7 +2745,7 @@ impl Core {
         let Some(w) = ws.works.iter().find(|w| w.id == id) else { return };
         let Some(o) = ws.outcomes.get(id) else { return };
         let key = format!("{:x}", w.hash);
-        let code = self.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_default();
+        let code = self.set_for_work(&ws, w).map(AssignmentSet::topic).unwrap_or_default();
         let names = format!("{} {}", w.student, self.authors(&ws, w).0.join(" "));
         super::lessons::remarks_learn(&self.data_dir, &code, &o.override_comment, before_comment, &names);
         let model = o.grade;
@@ -2684,6 +2779,9 @@ impl Core {
         let mut parts: Vec<String> = vec!["cache-v1".into(), super::evidence::PROMPT_VERSION.into(), format!("{:x}", w.hash)];
         for src in &w.sources {
             parts.push(super::vault::read_document(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
+        }
+        if !w.semester.is_empty() {
+            parts.push(format!("semester:{}", w.semester));
         }
         if let Some(note) = &w.free_note {
             parts.push(format!("free-v1:{}", note));
@@ -2923,12 +3021,14 @@ impl Core {
         }
         let mut tasks = Json::arr();
         for t in &ws.tasks {
-            tasks.push(Json::obj().with("path", t.path.as_str()).with("kind", t.kind.as_str()).with("scope", t.scope.as_str()).with("code", t.code.as_str()));
+            tasks.push(Json::obj().with("path", t.path.as_str()).with("kind", t.kind.as_str()).with("scope", t.scope.as_str())
+                .with("code", t.code.as_str()).with("semester", t.semester.as_str()));
         }
         let mut works = Json::arr();
         let pause_order: HashMap<_, _> = ws.paused.iter().enumerate().map(|(i, id)| (id, i)).collect();
         for w in &ws.works {
-            let mut o = Json::obj().with("path", w.path.as_str()).with("group", w.group.as_str()).with("assignment", w.assignment.clone());
+            let mut o = Json::obj().with("path", w.path.as_str()).with("group", w.group.as_str())
+                .with("assignment", w.assignment.clone()).with("semester", w.semester.as_str());
             if let Some(note) = &w.free_note {
                 o.set("free_note", note.as_str());
             }
@@ -3015,7 +3115,7 @@ impl Core {
         let mut tpaths = Vec::new();
         for t in doc.get("tasks").as_arr() {
             let p = t.get("path").str_or("");
-            kinds.insert(p.clone(), (t.get("kind").str_or("task"), t.get("scope").str_or(""), t.get("code").str_or("")));
+            kinds.insert(p.clone(), (t.get("kind").str_or("task"), t.get("scope").str_or(""), t.get("code").str_or(""), t.get("semester").str_or("")));
             tpaths.push(p);
         }
         self.add_tasks(&tpaths, Some(&kinds), "");
@@ -3023,6 +3123,7 @@ impl Core {
         let mut wpaths = Vec::new();
         let mut saved_out: HashMap<String, Json> = HashMap::new();
         let mut free_notes = HashMap::new();
+        let mut semesters = HashMap::new();
         let mut students: HashMap<String, String> = HashMap::new();
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut deadlines: HashMap<String, u64> = HashMap::new();
@@ -3043,6 +3144,9 @@ impl Core {
             if !src.is_empty() {
                 sources.insert(p.clone(), src);
             }
+            if let Some(semester) = w.get("semester").as_str() {
+                semesters.insert(p.clone(), semester.to_string());
+            }
             if let Some(note) = w.get("free_note").as_str() {
                 free_notes.insert(p.clone(), note.to_string());
             }
@@ -3060,6 +3164,7 @@ impl Core {
         let mut repaired: Vec<String> = Vec::new();
         for w in ws.works.iter_mut() {
             w.free_note = free_notes.remove(&w.path);
+            w.semester = semesters.remove(&w.path).unwrap_or_default();
             if let Some(s) = students.get(&w.path) {
                 w.student = s.clone();
             }
@@ -3124,6 +3229,7 @@ impl Core {
             .with("name", w.name.as_str())
             .with("path", w.path.as_str())
             .with("group", w.group.as_str())
+            .with("semester", w.semester.as_str())
             .with("free_check", w.free_check())
             .with("free_note", w.free_note.clone())
             .with("assignment", if w.free_check() { Some(FREE_LABEL.to_string()) } else { set.map(|s| s.code.clone()) })
@@ -3244,6 +3350,7 @@ impl Core {
                     .with("kind", t.kind.as_str())
                     .with("code", t.code.as_str())
                     .with("needs_pdf", t.needs_pdf && t.marked.trim().is_empty())
+                    .with("semester", t.semester.as_str())
                     .with("scope", t.scope.as_str())
                     .with("hidden_count", docx::hidden_of(&t.marked).len())
                     .with("chars", t.marked.chars().count()),
@@ -3257,11 +3364,15 @@ impl Core {
                 .map(|(a, b, s)| Json::obj().with("a", a.as_str()).with("b", b.as_str()).with("score", (s * 100.0).round()))
                 .collect(),
         );
-        let (read_error, save_error) = {
+        let (read_error, save_error, semesters) = {
             let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-            (j.read_error.clone(), j.save_error.clone())
+            let names = j.sem_periods.iter().map(|p| &p.name)
+                .chain(j.topics.values().flat_map(|m| m.values().map(|t| &t.semester)))
+                .filter(|s| !s.is_empty()).cloned().collect::<std::collections::BTreeSet<_>>();
+            (j.read_error.clone(), j.save_error.clone(), names.into_iter().collect::<Vec<_>>())
         };
         Json::obj()
+            .with("semesters", semesters)
             .with("journal_read_error", read_error)
             .with("journal_save_error", save_error)
             .with("tasks", tasks)
@@ -3450,7 +3561,7 @@ impl Core {
         if cur.is_empty() {
             return;
         }
-        let code = self.set_for_work(ws, w).map(|s| s.code.clone()).unwrap_or_default();
+        let code = self.set_for_work(ws, w).map(AssignmentSet::topic).unwrap_or_default();
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         // без вызова scan: ФИО — из Moodle или по фамилии в имени файла / варианту
         let student = if !w.student.is_empty() {
@@ -3568,23 +3679,33 @@ impl Core {
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).student_for(&w.group, &w.name, v.as_deref())
     }
 
-    /// Записывает текущие оценки в журнал группы. Возвращает число записей.
-    pub fn journal_add_current(&self) -> Result<usize, String> {
-        self.journal_add_scoped("", "")
-    }
-
     /// Записывает в журнал оценки только части работ: `group` — группа или направление
     /// («» — все), `set` — задание (id набора, «__none» — без задания, «» — любое).
     pub fn journal_add_scoped(&self, group: &str, set: &str) -> Result<usize, String> {
+        self.journal_add_selected(group, set, None)
+    }
+
+    pub(super) fn journal_add_selected(&self, group: &str, set: &str, ids: Option<&HashSet<String>>) -> Result<usize, String> {
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = Vec::new();
-        let mut topics: Vec<(String, String, String, String)> = Vec::new();
+        let mut topics = Vec::new();
+        let mut picked = Vec::new();
         let mut cal: Vec<super::history::CalRec> = Vec::new();
         let mut arc: Vec<super::history::ArcEntry> = Vec::new();
         let arch_on = self.settings().get("archive").get("enabled").bool_or(true);
-        let task_sh: HashSet<u64> = ws.sets.iter().flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).flat_map(|t| detect::shingle_set(&t)).collect();
+        let mut task_sh: HashMap<&str, HashSet<u64>> = HashMap::new();
+        if arch_on {
+            for s in &ws.sets {
+                task_sh.entry(&s.semester).or_default().extend(
+                    s.variants.values().flat_map(|v| detect::shingle_set(&format!("{}\n{}", v.task_visible, v.key)))
+                );
+            }
+        }
         for w in &ws.works {
+            if ids.is_some_and(|ids| !ids.contains(&w.id)) {
+                continue;
+            }
             let no_group = group == "Без группы" && w.group.trim().is_empty();
             if !group.is_empty() && !no_group && w.group != group && self.program_of(&w.group) != group {
                 continue;
@@ -3592,10 +3713,15 @@ impl Core {
             if !super::report::set_matches(self, &ws, w, set) {
                 continue;
             }
+            picked.push(w.id.clone());
             let Some(o) = ws.outcomes.get(&w.id) else { continue };
             let Some(g) = o.final_grade() else { continue };
             let set = self.set_for_work(&ws, w);
-            let code = set.map(|s| s.code.clone()).unwrap_or_else(|| if w.free_check() { FREE_LABEL.into() } else { "Работа".into() });
+            if set.is_none() && !w.free_check() && !w.semester.is_empty() {
+                return Err(format!("Для «{}» нет задания в выбранном семестре. Уточните выбор на шаге 2.", w.name));
+            }
+            let base = set.map(|s| s.code.as_str()).unwrap_or(if w.free_check() { FREE_LABEL } else { "Работа" });
+            let code = assign::semester_code(base, &w.semester);
             // работа без группы — в группу «Без группы», а не в безымянную вкладку журнала
             let wgroup = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
             let title = set.map(|s| s.title.clone()).unwrap_or_default();
@@ -3615,13 +3741,13 @@ impl Core {
                     student: who.join(", "),
                     date: if o.checked_at > 0 { o.checked_at } else { now_s() },
                     hash: format!("{:x}", w.hash),
-                    shingles: detect::shingle_set(&w.visible).difference(&task_sh).copied().collect(),
+                    shingles: detect::shingle_set(&w.visible).difference(task_sh.entry(&w.semester).or_default()).copied().collect(),
                     ..Default::default()
                 });
             }
             let subject = set.map(|s| self.settings().get("set_subjects").get(&s.id).str_or("")).unwrap_or_default();
             let learning = super::curriculum::learning(self, set, o, &title, &code);
-            topics.push((wgroup.clone(), code.clone(), title, subject));
+            topics.push((wgroup.clone(), code.clone(), title, subject, w.semester.clone()));
             let (students, _) = self.authors(&ws, w);
             let scan = self.scan(&ws, w);
             // работа в паре — оценка каждому из напарников
@@ -3643,17 +3769,29 @@ impl Core {
             }
         }
         // сроки сдачи (Moodle, «Срок сдачи…») — в календарь журнала, если там ещё пусто
-        let picked: Vec<String> = ws.works.iter().filter(|w| (group.is_empty() || w.group == group || self.program_of(&w.group) == group || (group == "Без группы" && w.group.trim().is_empty())) && super::report::set_matches(self, &ws, w, set)).map(|w| w.id.clone()).collect();
         let deadlines = if picked.is_empty() { Vec::new() } else { self.journal_deadlines(&ws, &picked) };
         drop(ws);
         let n = entries.len();
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        // Если преподаватель вручную поменял семестр столбца, нельзя
+        // незаметно перенести уже выставленные оценки в другой семестр.
+        for (g, c, _, _, sem) in &topics {
+            let prev = j.topic(g, c);
+            if !sem.is_empty() && !prev.semester.is_empty() && prev.semester != *sem {
+                return Err(format!("Тема «{c}» группы «{g}» уже относится к другому семестру. Проверьте столбцы журнала."));
+            }
+        }
         for e in entries {
             j.upsert(e);
         }
-        for (g, c, t, sub) in topics {
+        for (g, c, t, sub, sem) in topics {
             j.ensure_group(&g);
             j.touch_topic(&g, &c, "", &t, &sub);
+            if !sem.is_empty() {
+                let mut topic = j.topic(&g, &c);
+                topic.semester = sem;
+                j.set_topic(&g, &c, topic);
+            }
         }
         Self::apply_deadlines(&mut j, deadlines, false);
         j.save()?;
@@ -3678,31 +3816,37 @@ impl Core {
         Ok(())
     }
 
-    fn journal_deadlines(&self, ws: &Workspace, ids: &[String]) -> Vec<(String, String, String)> {
+    fn journal_deadlines(&self, ws: &Workspace, ids: &[String]) -> Vec<(String, String, String, String)> {
         let tz = super::report::TZ_MIN.load(Ordering::Relaxed) * 60;
         // группа + задание → самый частый срок у её работ
-        let mut by: BTreeMap<(String, String), BTreeMap<u64, usize>> = BTreeMap::new();
+        let mut by: BTreeMap<(String, String, String), BTreeMap<u64, usize>> = BTreeMap::new();
         for w in ws.works.iter().filter(|w| w.deadline > 0 && (ids.is_empty() || ids.contains(&w.id))) {
             let Some(set) = self.set_for_work(ws, w) else { continue };
             let g = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
-            *by.entry((g, set.code.clone())).or_default().entry(w.deadline).or_default() += 1;
+            *by.entry((g, set.topic(), w.semester.clone())).or_default().entry(w.deadline).or_default() += 1;
         }
-        by.into_iter().filter_map(|((g, code), m)| {
+        by.into_iter().filter_map(|((g, code, semester), m)| {
             let (&dl, _) = m.iter().max_by_key(|(_, c)| **c)?;
             let loc = dl as i64 + tz;
             let s = format!("{}T{:02}:{:02}", ymd(loc), loc.rem_euclid(86400) / 3600, loc.rem_euclid(3600) / 60);
-            Some((g, code, s))
+            Some((g, code, semester, s))
         }).collect()
     }
 
-    fn apply_deadlines(j: &mut Journal, deadlines: Vec<(String, String, String)>, overwrite: bool) -> bool {
+    fn apply_deadlines(j: &mut Journal, deadlines: Vec<(String, String, String, String)>, overwrite: bool) -> bool {
         let mut changed = false;
-        for (g, code, s) in deadlines {
+        for (g, code, semester, s) in deadlines {
             let mut t = j.topic(&g, &code);
+            if !semester.is_empty() && !t.semester.is_empty() && t.semester != semester {
+                continue;
+            }
             if t.deadline == s || (!t.deadline.is_empty() && !overwrite) {
                 continue;
             }
             t.deadline = s;
+            if !semester.is_empty() {
+                t.semester = semester;
+            }
             j.ensure_group(&g);
             j.set_topic(&g, &code, t);
             changed = true;
@@ -3715,8 +3859,16 @@ impl Core {
         if w.deadline > 0 {
             return w.deadline;
         }
-        let Some(code) = self.set_for_work(ws, w).map(|s| s.code.clone()) else { return 0 };
-        let t = self.journal.lock().unwrap_or_else(|e| e.into_inner()).topic(&w.group, &code);
+        let Some(set) = self.set_for_work(ws, w) else { return 0 };
+        let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = j.topic(&w.group, &set.topic());
+        if !w.semester.is_empty() {
+            if t.deadline.is_empty() {
+                // Срок мог быть введён в календаре ещё до загрузки файлов.
+                t = j.topic(&w.group, &set.code);
+            }
+            if t.semester != w.semester { return 0; }
+        }
         super::journal::parse_local(&t.deadline).map(|x| (x - super::report::TZ_MIN.load(Ordering::Relaxed) * 60).max(0) as u64).unwrap_or(0)
     }
 

@@ -35,18 +35,23 @@ function journalPreview(form, readOptions, closeForm) {
     area.replaceChildren();
     if (!p) return;
     let row = 0;
-    const line = html => `<tr>${doc?"":`<th scope="row">${++row}</th>`}${html}</tr>`;
+    const line = (html, fields = false) => `<tr${fields && !doc ? ' class="jp-fields"' : ""}>${doc?"":`<th scope="row">${++row}</th>`}${html}</tr>`;
+    // На одном листе у оценок, посещаемости и компетенций могут быть разные шапки.
+    // Закрепляем до столбца с именем включительно, учитывая необязательный «№».
+    const lead = b => b.heads[0] === "№" ? 2 : 1;
+    const pin = (b, j, css = "") => doc || j >= lead(b) ? (css ? ` style="${css}"` : "") :
+      ` class="jp-fixed${j === lead(b)-1 ? " jp-name" : ""}" style="${css};--jp-left:${54 + (j ? p.widths[0]*7+6 : 0)}px"`;
     const table = (b, index) => {
       const blank = index ? line(`<td colspan="${p.widths.length}"></td>`) : "";
       const title = doc ? "" : line(`<td class="jp-title" colspan="${p.widths.length}">${esc(b.title)}</td>`);
-      const heads = line(b.heads.map(h=>`<th>${esc(h)}</th>`).join(""));
+      const heads = line(b.heads.map((h,j)=>`<th scope="col"${pin(b,j)}>${esc(h)}</th>`).join(""), true);
       const rows = b.rows.map((r,i)=>line(r.map((v,j)=>{
         const fill = b.fills[i][j], formula = b.formulas?.[i+":"+j];
         const color = fill==="HEAD"?"D9E1F2":fill==="E2F0D9"&&!doc?"C6EFCE":fill;
         const style = (/^[0-9A-F]{6}$/.test(color)?`background:#${color};font-weight:bold;`:"") +
           (doc ? (j && p.widths[j]<3000?"text-align:center":"text-align:left") : fill?"text-align:center":/^-?\d+(,\d+)?$/.test(v)?"text-align:right":"");
         const label = doc ? "" : `${column(j)}${row+1} · ${b.heads[j]}: ${v}${formula?" ="+formula:""}`;
-        return `<td style="${style}" ${doc?"":`tabindex="0" data-cell="${esc(label)}" title="${esc(label)}"`}>${esc(v)}</td>`;
+        return `<td${pin(b,j,style)} ${doc?"":`tabindex="0" data-cell="${esc(label)}" title="${esc(label)}"`}>${esc(v)}</td>`;
       }).join(""))).join("");
       return blank+title+heads+rows;
     };
@@ -57,8 +62,8 @@ function journalPreview(form, readOptions, closeForm) {
        <table><colgroup>${cols}</colgroup><tbody>${table(p,0)}</tbody></table>
        ${p.stats?`<p>${esc(p.stats)}</p>`:""}<p>${esc(p.signature)}</p></article>` :
       `<table class="jp-grid" style="width:${total*7+p.widths.length*6+54}px"><colgroup><col style="width:54px">${cols}</colgroup>
-       <thead><tr><th></th>${p.widths.map((_,i)=>`<th>${column(i)}</th>`).join("")}</tr></thead>
-       <tbody>${p.blocks.map(table).join("")}</tbody></table>`;
+       <thead><tr><th scope="row"></th>${p.widths.map((_,i)=>`<th${pin(p.blocks[0],i)}>${column(i)}</th>`).join("")}</tr></thead>
+       ${p.blocks.map((b,i)=>`<tbody>${table(b,i)}</tbody>`).join("")}</table>`;
     info.textContent = doc ? "А4 · альбомная ориентация. Переносы зависят от шрифтов Word." : "Выберите ячейку, чтобы увидеть значение или формулу.";
     area.scrollTo(0,0);
   }

@@ -176,10 +176,12 @@ pub fn check(bytes: &[u8], cases: &[Case], tol: f64) -> Vec<Json> {
             } else {
                 &c.sheet
             };
-            out.push(Json::obj().with("status", status).with(
-                "message",
-                format!("Набор {} · {sheet} · {addr}: {result}", i + 1),
-            ));
+            // Адрес в отчёте не зависит от текста пояснения. Пустое имя — первый лист.
+            out.push(Json::obj()
+                .with("status", status)
+                .with("sheet", c.sheet.as_str())
+                .with("cell", addr.as_str())
+                .with("message", format!("Набор {} · {sheet} · {addr}: {result}", i + 1)));
         }
     }
     out
@@ -218,6 +220,9 @@ mod tests {
             ["pass", "pass", "pass", "pass", "fail"],
             "{rows:?}"
         );
+        assert_eq!(rows[0].get("sheet").as_str(), Some("Расчёт"));
+        assert_eq!(rows[4].get("sheet").as_str(), Some(""));
+        assert_eq!(rows[4].get("cell").as_str(), Some("D1"));
         assert_eq!(b, book());
     }
     #[test]

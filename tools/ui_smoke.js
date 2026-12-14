@@ -11,6 +11,57 @@ const base = process.argv[2] || "http://127.0.0.1:8790";
 const shots = process.argv[3] || "";
 
 let token;
+async function checkLookAndMotion(browser) {
+  // Отдельное окно и локальные ответы на запись настроек: остальные проверки
+  // увидят исходную тему, даже если этот сценарий прервётся на середине.
+  const page = await browser.newPage({ reducedMotion: "reduce", viewport: { width: 1100, height: 680 } });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.setDefaultTimeout(8000);
+  let prefs;
+  await page.route("**/api/state", async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    prefs ??= { ...state.settings, look_style: "notebook", theme: "paper", animations: true, perf: { effects: true } };
+    await route.fulfill({ response, json: { ...state, settings: prefs } });
+  });
+  await page.route("**/api/set_settings", route => {
+    Object.assign(prefs, route.request().postDataJSON().settings);
+    return route.fulfill({ json: prefs });
+  });
+  await page.goto(base);
+  await page.locator('#app[data-style="notebook"] .page-head').waitFor();
+  await page.click("#lookBtn");
+  await page.click('[data-st="liquid"]');
+  await page.waitForFunction(() => settings().look_style === "liquid");
+  await page.reload();
+  await page.locator('#app[data-style="liquid"] .page-head').waitFor();
+  await page.evaluate(() => {
+    if (!reducedMotion() || getComputedStyle($("#drawer")).transitionDuration !== "0s")
+      throw Error("Анимации окна не отключились вместе с Windows");
+    const probe = document.createElement("div");
+    probe.innerHTML = gradeSvg(4.5, "motion") + '<div class="work-text"><mark class="flash">Факт</mark></div><b></b>';
+    $("#app").appendChild(probe);
+    const style = sel => getComputedStyle(probe.querySelector(sel));
+    if (style(".digit").strokeDashoffset !== "0px" || style(".half").opacity !== "1")
+      throw Error("Без анимации не видна дробная оценка");
+    if (style("mark").animationName !== "none" || style("mark").outlineStyle !== "solid")
+      throw Error("Вместо неподвижной рамки замечания включена анимация");
+    countUp(probe.querySelector("b"), 99, 900);
+    if (probe.querySelector("b").textContent !== "99") throw Error("Счётчик не показал итог мгновенно");
+    probe.remove();
+  });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.waitForFunction(() => !reducedMotion());
+  await page.evaluate(() => {
+    applyPerfUi({ animations: false, perf: { effects: false } });
+    if (!reducedMotion() || getComputedStyle($(".page-head")).backdropFilter !== "none")
+      throw Error("Не отключились эффекты и анимации в настройках приложения");
+  });
+  await page.close();
+  if (errors.length) throw Error("Оформление: " + errors.join("; "));
+}
+
 async function checkTeachingEditors(page) {
   // При открытии окно сдвигается. Дождёмся конца перехода до первого клика.
   const waitForModal = () => page.locator(".modal-veil.on .modal").last()
@@ -54,7 +105,7 @@ async function checkTeachingEditors(page) {
 async function checkTeaching(page) {
   const pattern = "**/api/doc_view";
   await page.route(pattern, route=>route.fulfill({json:{
-    kind:"access",editable:false,driver:"ODBC",
+    kind:"access",editable:false,driver:"ODBC",forms:["<b>Карточка</b>"],reports:["Оборот"],
     tables:[{name:"Заказы",fields:[{name:"Код",type:"LONG"}],rows:[[42]]}],
     relations:[{from:"Заказы.Код",to:"Строки.Заказ",type:"1:N",integrity:true}],
     queries:[{name:"Сумма",sql:"SELECT '<b>данные</b>' FROM [Заказы]"}]
@@ -67,6 +118,10 @@ async function checkTeaching(page) {
     await page.getByText("Строки.Заказ",{exact:true}).waitFor();
     await page.click('[data-db-tab="2"]');
     if(!(await page.innerText(".edu-sql")).includes("<b>данные</b>"))throw Error("SQL должен выводиться как текст");
+    await page.click('[data-db-tab="3"]');
+    if(await page.innerText("[data-db-names]")!=="<b>Карточка</b>")throw Error("Имена форм должны выводиться как текст");
+    await page.click('[data-db-tab="4"]');
+    await page.locator("[data-db-names]").filter({hasText:"Оборот"}).waitFor();
     await page.click("#dvClose");
     await page.locator("#dvClose").waitFor({state:"detached"});
   }finally{await page.unroute(pattern);}
@@ -321,8 +376,10 @@ async function checkSubjectLaunch(browser) {
     await page.unroute(docRoute);
   }
   await checkPictures(page);
+  await require("./access_rpd_smoke")(page);
   await checkTeaching(page);
   await checkTeachingEditors(page);
+  await require("./workflow_smoke")(page);
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 
   for (const v of ["tasks", "works", "model", "check", "report", "mcplog", "journal"]) {
@@ -405,6 +462,7 @@ async function checkSubjectLaunch(browser) {
   await page.waitForTimeout(600);
   await shot("archive");
 
+  await checkLookAndMotion(browser);
   await checkSubjectLaunch(browser);
   await browser.close();
   if (errors.length) {

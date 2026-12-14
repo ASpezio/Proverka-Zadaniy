@@ -209,6 +209,29 @@ fn powershell(dir: &Scratch, job: &Json) -> Result<Json, String> {
     })
 }
 pub fn read(core: &Core, ext: &str, bytes: &[u8], cfg: &Json) -> Result<Json, String> {
+    read_db(core, ext, bytes, cfg, false)
+}
+
+// Список объектов нужен только преподавателю. Не передаём его проверяющей
+// модели или MCP. Даже без ACE в окне можно открыть статическую выгрузку.
+pub fn preview(core: &Core, ext: &str, bytes: &[u8]) -> Json {
+    read_db(core, ext, bytes, &Json::Null, true).unwrap_or_else(|error| {
+        Json::obj()
+            .with("kind", "access")
+            .with("read_error", error)
+            .with("tables", Json::arr())
+            .with("queries", Json::arr())
+            .with("relations", Json::arr())
+    })
+}
+
+fn read_db(
+    core: &Core,
+    ext: &str,
+    bytes: &[u8],
+    cfg: &Json,
+    preview: bool,
+) -> Result<Json, String> {
     validate(cfg)?;
     if !cfg!(windows) || !matches!(ext, "accdb" | "mdb") {
         return Err("Чтение Access требует Windows и Microsoft Access Database Engine x64".into());
@@ -228,6 +251,7 @@ pub fn read(core: &Core, ext: &str, bytes: &[u8], cfg: &Json) -> Result<Json, St
     let mut job = Json::obj()
         .with("file", name)
         .with("phase", "meta")
+        .with("preview", preview)
         .with("mode", "access");
     let meta = powershell(&dir, &job)?;
     let names = meta.get("local").str_list();
@@ -270,6 +294,10 @@ pub fn read(core: &Core, ext: &str, bytes: &[u8], cfg: &Json) -> Result<Json, St
     let results = merge_answers(&plan, db.get("results"));
     db.set("results", results);
     db.set("queries", meta.get("queries").clone());
+    if preview {
+        db.set("forms", meta.get("forms").clone());
+        db.set("reports", meta.get("reports").clone());
+    }
     db.set("relations", relations(db.get("links")));
     db.remove("links");
     db.set("kind", "access");
@@ -434,4 +462,32 @@ mod tests {
             .all(|x| x.get("status").str_or("") == "pass"));
         assert_eq!(r.as_arr()[6].get("status").str_or(""), "review");
     }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn preview_without_ace_does_not_change_grading() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("pv-access-view-{}", std::process::id()));
+    let core = Core::new(
+        dir.clone(),
+        Arc::new(super::http::StdHttp),
+        Arc::new(|_, _| {}),
+    );
+    let path = dir.join("База.accdb");
+    fs::write(&path, b"fixture").unwrap();
+    let data = super::api::dispatch(
+        &core,
+        "doc_view",
+        &Json::obj()
+            .with("path", path.to_string_lossy().to_string())
+            .to_string(),
+    )
+    .unwrap();
+    let model = json::parse(&data).unwrap();
+    assert_eq!(model.get("kind").str_or(""), "access");
+    assert!(!model.get("editable").bool_or(true));
+    assert!(model.get("read_error").as_str().is_some());
+    assert!(read(&core, "accdb", b"fixture", &Json::Null).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

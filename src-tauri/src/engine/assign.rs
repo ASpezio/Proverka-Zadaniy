@@ -66,9 +66,16 @@ pub struct TaskDoc {
     pub code: String, // ПР2 или имя файла
     /// для кого задание: группа или направление («СПО-11», «1гр»); пусто — для всех
     pub scope: String,
+    pub semester: String,
     pub marked: String,
     pub notes: Vec<String>,
     pub needs_pdf: bool,
+}
+
+impl TaskDoc {
+    pub fn set_id(&self) -> String {
+        set_key(&self.code, &self.scope, &self.semester)
+    }
 }
 
 /// Один вариант набора заданий.
@@ -85,10 +92,11 @@ pub struct Variant {
 /// Набор (например, «ПР2») — все варианты задания + ответы.
 #[derive(Clone, Debug, Default)]
 pub struct AssignmentSet {
-    /// уникальный ключ набора: «ПР2» или «ПР2@СПО-9»
+    /// Уникальный ключ набора: шифр, область действия и необязательный семестр.
     pub id: String,
     pub code: String,
     pub scope: String,
+    pub semester: String,
     pub title: String,
     pub variants: BTreeMap<String, Variant>,
     pub general_key: String, // часть файла ответов до первого варианта (описание защиты и т.п.)
@@ -98,6 +106,10 @@ pub struct AssignmentSet {
 }
 
 impl AssignmentSet {
+    pub fn topic(&self) -> String {
+        semester_code(&self.code, &self.semester)
+    }
+
     pub fn variant(&self, id: &str) -> Option<&Variant> {
         self.variants.get(id).or_else(|| self.variants.get("*"))
     }
@@ -128,6 +140,7 @@ impl AssignmentSet {
             .with("id", self.id.as_str())
             .with("code", self.code.as_str())
             .with("scope", self.scope.as_str())
+            .with("semester", self.semester.as_str())
             .with("title", self.title.as_str())
             .with("variants", vars)
             .with("variant_count", self.variants.len())
@@ -139,13 +152,15 @@ impl AssignmentSet {
     }
 }
 
-/// Ключ набора с учётом того, для кого он.
-pub fn set_key(code: &str, scope: &str) -> String {
-    if scope.trim().is_empty() {
-        code.to_string()
-    } else {
-        format!("{}@{}", code, scope.trim())
-    }
+/// Старые ключи без семестра не меняем: на них ссылаются рубрики и эталоны.
+/// В журнале ключ темы виден преподавателю и должен различать одноимённые ПР.
+pub fn semester_code(code: &str, semester: &str) -> String {
+    if semester.is_empty() { code.to_owned() } else { format!("{code} · {semester}") }
+}
+
+pub fn set_key(code: &str, scope: &str, semester: &str) -> String {
+    let base = if scope.trim().is_empty() { code.to_owned() } else { format!("{}@{}", code, scope.trim()) };
+    semester_code(&base, semester)
 }
 
 /// Строка — заголовок варианта? Возвращает номер.
@@ -225,8 +240,8 @@ pub fn build_sets(docs: &[TaskDoc], custom_markers: &[String]) -> Vec<Assignment
     let mut by_code: BTreeMap<String, AssignmentSet> = BTreeMap::new();
     // если в наборе один код у всех — всё в один набор
     for d in docs {
-        let key = set_key(&d.code, &d.scope);
-        let set = by_code.entry(key.clone()).or_insert_with(|| AssignmentSet { id: key.clone(), code: d.code.clone(), scope: d.scope.clone(), ..Default::default() });
+        let key = d.set_id();
+        let set = by_code.entry(key.clone()).or_insert_with(|| AssignmentSet { id: key.clone(), code: d.code.clone(), scope: d.scope.clone(), semester: d.semester.clone(), ..Default::default() });
         set.files.push(d.name.clone());
         for n in &d.notes {
             set.notes.push(format!("{}: {}", d.name, n));

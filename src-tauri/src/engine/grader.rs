@@ -194,6 +194,10 @@ pub fn enqueue(core: &Core, ids: Vec<String>, run_id: Option<u64>) -> Result<Jso
     if !queue.accepting || run_id.is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
         return Err("Очередь уже закрыта для новых работ".into());
     }
+    {
+        let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+        core.check_work_semesters(&ws, &ids)?;
+    }
     let mut added = 0;
     let mut waiting = 0;
     for id in ids {
@@ -724,7 +728,7 @@ fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSe
         pages.sort_unstable();
         let mut urls = x.all_urls();
         urls.sort();
-        (set.map(|s| s.id.clone()), x.free_note.clone(), v, pages, urls)
+        (set.map(|s| s.id.clone()), x.semester.clone(), x.free_note.clone(), v, pages, urls)
     };
     let mine = key(w);
     // кандидаты — пары из антиплагиата и одинаковые работы напарников
@@ -830,6 +834,7 @@ pub fn start(core: &Arc<Core>, ids: Vec<String>, fresh: bool, resume: bool) -> R
         let (mut ids, fresh) = if resume { (ws.paused.clone(), ws.paused_fresh) } else { (ids, fresh) };
         let mut seen = HashSet::new();
         ids.retain(|id| ws.works.iter().any(|w| &w.id == id) && seen.insert(id.clone()));
+        core.check_work_semesters(&ws, &ids)?;
         (ids, fresh)
     };
     if ids.is_empty() {
@@ -1171,7 +1176,8 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     let cancelled = core.cancel.load(Ordering::SeqCst) || paused;
     let mut journal_error = String::new();
     if !cancelled && core.settings().get("journal_auto").bool_or(false) {
-        match core.journal_add_current() {
+        let completed = core.queue.lock().unwrap_or_else(|e| e.into_inner()).completed.clone();
+        match core.journal_add_selected("", "", Some(&completed)) {
             Ok(n) if n > 0 => core.log(&format!("В журнал группы записано оценок: {}", n)),
             Ok(_) => {}
             Err(e) => {
@@ -1802,6 +1808,7 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
     let mut learned: Option<i64> = None;
     let schema = llm::grade_schema();
     let who = if primary { "Нейросеть" } else { "Вторая модель" };
+    let stage = if primary { "Проверка" } else { "Перепроверка" };
     let mut ctx_tries = 0;
     let mut json_tries = 0;
     // ответ оборвался лимитом токенов: до трёх раз увеличиваем лимит сами
@@ -1813,7 +1820,7 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
         }
         let (max_chars, reply) = budget_boost(&p, boost);
         let system = direct_system(core.free_check(wid), max_chars);
-        emit_progress(core, wid, "running", "context", &format!("Собираю контекст через MCP (до {} тыс. символов)", (max_chars / 1000).max(1)));
+        emit_progress(core, wid, "running", "context", &format!("{stage} · {} · сбор контекста через MCP (до {} тыс. символов)", p.model, (max_chars / 1000).max(1)));
         let mode = core.settings().get("compress").str_or("dense");
         let sq = |t: &str, want: usize| summarize_work(core, &p, wid, t, want);
         let prompt = build_direct_prompt_with(client, wid, max_chars.saturating_sub(system.chars().count()), &mode, Some(&sq))?;
@@ -1826,8 +1833,8 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
             core,
             wid,
             "running",
-            "llm",
-            &format!("{} проверяет работу{}", who, if boost > 0 { format!(" (лимит ответа увеличен до {} токенов)", reply) } else if json_tries > 0 { " (повторный запрос)".to_string() } else { String::new() }),
+            if primary { "llm" } else { "second" },
+            &format!("{stage} · {}{}", p.model, if boost > 0 { format!(" (лимит ответа увеличен до {} токенов)", reply) } else if json_tries > 0 { " (повторный запрос)".to_string() } else { String::new() }),
         );
         match chat_cancellable(core, &p2, &msgs, &[], Some(&schema)) {
             Err(LlmError::Context { n_ctx, prompt_tokens, .. }) if ctx_tries < 7 => {
@@ -1994,7 +2001,7 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
         if core.cancel.load(Ordering::SeqCst) {
             return Err(LlmError::Other(STOPPED.into()));
         }
-        emit_progress(core, wid, "running", "llm", "Нейросеть работает с инструментами MCP");
+        emit_progress(core, wid, "running", "llm", &format!("Проверка · {} · инструменты MCP", p.model));
         let r = chat_cancellable(core, &p2, &msgs, &tools, None)?;
         store_tokens(core, wid, r.tokens_in, r.tokens_out);
         if r.tool_calls.is_empty() {
@@ -2402,6 +2409,23 @@ mod tests {
         fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
             Ok(verdict())
         }
+    }
+
+    #[test]
+    fn reviewer_stays_visible_during_request() {
+        let (tx, events) = mpsc::channel();
+        let (core, ids, rx) = fixture("reviewer-progress", Arc::new(MockModel), move |event, payload| {
+            if event == "progress" {
+                let _ = tx.send(payload.clone());
+            }
+        });
+        core.settings.lock().unwrap().set("double_check", Json::obj()
+            .with("enabled", true).with("when", "all").with("provider", "fixture").with("model", "Проверяющий"));
+        start(&core, vec![ids[0].clone()], true, false).unwrap();
+        assert_eq!(finished(&rx).get("done").i64_or(0), 1);
+        let last = events.try_iter().filter(|e| e.get("status").str_or("") == "running").last().unwrap();
+        assert_eq!(last.get("phase").str_or(""), "second");
+        assert!(last.get("message").str_or("").contains("Перепроверка · Проверяющий"));
     }
 
     #[test]
