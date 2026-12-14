@@ -26,24 +26,47 @@ public static class GlassProbe {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Pt p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flag);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int count);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
     [DllImport("gdi32.dll")] static extern int GetPixel(IntPtr dc, int x, int y);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int d, uint flags);
+    public static string Describe(IntPtr h) {
+        var name = new System.Text.StringBuilder(128);
+        GetClassName(h, name, name.Capacity);
+        return $"0x{h.ToInt64():X}[{name}]";
+    }
     public static void Place(IntPtr app, IntPtr panel, int w, int h) {
-        if (!SetWindowPos(app, IntPtr.Zero, 10, 10, w - 20, h - 20, 0x10) ||
-            !SetWindowPos(panel, app, 0, 0, w, h, 0x10))
+        // Keep our two windows together, above shell notifications, without activating either.
+        IntPtr topmost = new IntPtr(-1);
+        const uint flags = 0x210; // SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        if (!SetWindowPos(panel, topmost, 0, 0, w, h, flags) ||
+            !SetWindowPos(app, topmost, 10, 10, w - 20, h - 20, flags) ||
+            !SetWindowPos(panel, app, 0, 0, w, h, flags))
             throw new Exception("Cannot place the synthetic background.");
     }
-    public static int Pixel(IntPtr app) {
+    public static int Pixel(IntPtr app, IntPtr panel) {
         Rect r;
         if (!GetClientRect(app, out r) || r.R < 900 || r.B < 550)
             throw new Exception("No visible application client area.");
         // 252 CSS px of navigation + 16 px of the blank left sheet margin.
         // The right margin may contain a scrollbar or extend beyond the screen.
         Pt p = new Pt { X = (int)(268 * GetDpiForWindow(app) / 96), Y = r.B * 7 / 10 };
-        if (!ClientToScreen(app, ref p) || GetAncestor(WindowFromPoint(p), 2) != app)
-            throw new Exception("Sample would be outside the test application.");
+        if (p.X < 0 || p.X >= r.R || !ClientToScreen(app, ref p))
+            throw new Exception("Cannot map the client sample to the screen.");
+        IntPtr hit = WindowFromPoint(p), root = GetAncestor(hit, 2), behind = GetWindow(app, 2);
+        string info = $"client={r.R}x{r.B} dpi={GetDpiForWindow(app)} screen=({p.X},{p.Y}) " +
+            $"hit={Describe(hit)} root={Describe(root)} next={Describe(behind)}";
+        // A transparent hit-test can reach the synthetic panel. Require both
+        // visible windows, actual screen coverage and the exact GW_HWNDNEXT.
+        if (!IsWindowVisible(app) || !IsWindowVisible(panel) || behind != panel ||
+            !GetWindowRect(panel, out Rect bg) || p.X < bg.L || p.X >= bg.R || p.Y < bg.T || p.Y >= bg.B ||
+            (root != app && root != panel))
+            throw new Exception("No unobstructed test surface. " + info);
+        Console.WriteLine(info);
         IntPtr dc = GetDC(IntPtr.Zero);
         try {
             int rgb = GetPixel(dc, p.X, p.Y);
@@ -72,12 +95,29 @@ $form.ShowInTaskbar = $false
 $form.StartPosition = 'Manual'
 $form.Bounds = $screen
 
+function Wait-Panel([int]$Duration) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt $Duration) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 25
+    }
+}
 function Read-Color([IntPtr]$Handle, [Drawing.Color]$Color) {
     $form.BackColor = $Color
     $form.Refresh()
-    [Windows.Forms.Application]::DoEvents()
-    Start-Sleep -Milliseconds 300
-    return [Drawing.ColorTranslator]::FromWin32([GlassProbe]::Pixel($Handle))
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Wait-Panel 100
+        [GlassProbe]::Place($Handle, $form.Handle, $screen.Width, $screen.Height)
+        Wait-Panel 300
+        try {
+            $rgb = [GlassProbe]::Pixel($Handle, $form.Handle)
+            Write-Host "$Style effects=$Effects stage=$stage RGB=$rgb"
+            return [Drawing.ColorTranslator]::FromWin32($rgb)
+        } catch {
+            Write-Host "$Style effects=$Effects stage=$stage attempt=$attempt $($_.Exception.Message)"
+            if ($attempt -eq 3) { throw }
+        }
+    }
 }
 function Test-Style([string]$Style, [bool]$Effects) {
     @{
@@ -86,6 +126,8 @@ function Test-Style([string]$Style, [bool]$Effects) {
         ui = @{ glass_percent = 24 }
     } | ConvertTo-Json | Set-Content (Join-Path $data 'settings.json') -Encoding utf8NoBOM
     $p = Start-Process -FilePath $bin -WorkingDirectory $dir -PassThru
+    $stage = 'startup'
+    $hwnd = [IntPtr]::Zero
     try {
         $wait = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -95,11 +137,17 @@ function Test-Style([string]$Style, [bool]$Effects) {
             if ($p.HasExited -or $wait.Elapsed.TotalSeconds -gt 45) { throw "Нет главного окна: $Style." }
         } until ($p.MainWindowHandle -ne [IntPtr]::Zero)
         $hwnd = $p.MainWindowHandle
+        Write-Host "$Style effects=$Effects app=$([GlassProbe]::Describe($hwnd)) panel=$([GlassProbe]::Describe($form.Handle))"
         [GlassProbe]::Place($hwnd, $form.Handle, $screen.Width, $screen.Height)
-        Start-Sleep -Seconds 5
+        # Не оставляем форму без обработки сообщений на пороге тайм-аута Windows.
+        Wait-Panel 5000
+        $stage = 'black'
         $black = Read-Color $hwnd Black
+        $stage = 'white'
         $white = Read-Color $hwnd White
+        $stage = 'repeat-black'
         $repeat = Read-Color $hwnd Black
+        $stage = 'stability'
         $delta = [Math]::Round((($white.R - $black.R) + ($white.G - $black.G) + ($white.B - $black.B)) / 3, 1)
         if ([Math]::Abs($repeat.R - $black.R) -gt 3 -or [Math]::Abs($repeat.G - $black.G) -gt 3 -or
             [Math]::Abs($repeat.B - $black.B) -gt 3 -or $black.R -lt 120) {
@@ -107,6 +155,12 @@ function Test-Style([string]$Style, [bool]$Effects) {
         }
         [PSCustomObject]@{ style = $Style; effects = $Effects; black = $black.ToArgb().ToString("X8")
             white = $white.ToArgb().ToString("X8"); delta = $delta }
+    } catch {
+        $detail = "$Style effects=$Effects stage=$stage app=$([GlassProbe]::Describe($hwnd)) panel=$([GlassProbe]::Describe($form.Handle)) screen=$screen " +
+            "$($_.Exception.Message) $($_.ScriptStackTrace)"
+        $detail | Set-Content (Join-Path $Out 'probe-error.txt')
+        Write-Host $detail
+        throw
     } finally {
         if (!$p.HasExited) {
             [void]$p.CloseMainWindow()
