@@ -110,7 +110,10 @@ pub fn emit_progress(core: &Core, wid: &str, status: &str, phase: &str, msg: &st
         if !msg.is_empty() {
             o.log.push(msg.to_string());
         }
-        run_event(core, Json::obj().with("work_id", wid).with("status", status).with("phase", phase).with("message", msg))
+        let warning = status == "done" && (!o.violation.is_empty() || !o.ai_evidence.is_empty()
+            || !o.ai_suspect.get("signs").as_arr().is_empty() || !o.plag.is_empty()
+            || o.scan.get("evidence").as_arr().iter().any(|e| matches!(e.get("kind").as_str(), Some("marker" | "leak" | "injection"))));
+        run_event(core, Json::obj().with("work_id", wid).with("status", status).with("phase", phase).with("message", msg).with("warning", warning))
     };
     (core.emit)("progress", event.to_string());
 }

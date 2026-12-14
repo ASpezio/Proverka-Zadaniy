@@ -4,6 +4,7 @@
 
 
 pub mod api;
+mod sounds;
 mod agreement;
 mod validation;
 pub mod assign;

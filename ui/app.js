@@ -721,15 +721,19 @@ const SND = {
     },
   },
   /** Какие события звучат (настройка «Звук» → «Когда звучать»). */
-  groups: { click: "ui", toggle: "ui", page: "ui", drawer: "ui", pop: "ui", add: "files", delete: "files", grade: "check", checked: "check", start: "check", stamp: "finish", success: "finish", error: "errors", notify: "notify", uv: "ui" },
+  groups: { click: "ui", toggle: "ui", page: "ui", drawer: "ui", pop: "ui", add: "files", delete: "files", grade: "check", checked: "check", batch: "finish", warning: "warning", start: "check", stamp: "finish", success: "finish", error: "errors", notify: "notify", uv: "ui" },
   play(name, arg) {
-    if (!this.enabled() || this.volume() <= 0) return;
+    if (!this.enabled() || this.volume() <= 0 || SoundStudio.scheme() === "silent") return;
     const ev = settings().sound_events || {};
     if (ev[this.groups[name]] === false) return;
     const now = performance.now();
-    const gap = { click: 40, grade: 140, pop: 120, toggle: 60, page: 80, checked: 250, drawer: 150 }[name] || 0;
-    if (gap && now - (this.last[name] || 0) < gap) return;
+    const gap = { warning: 500, error: 500, click: 40, grade: 140, pop: 120, toggle: 60, page: 80, checked: 250, drawer: 150 }[name] || 0;
+    if (gap && now - (this.last[name] ?? -Infinity) < gap) return;
     this.last[name] = now;
+    if (["checked", "batch", "warning", "error"].includes(name)) {
+      SoundStudio.play(name).catch(() => { /* не прерывать проверку из-за звука */ });
+      return;
+    }
     this.jit = 1 + (Math.random() - 0.5) * 0.035;
     try {
       const pack = this.packs[settings().sound_pack || ""];
@@ -4231,6 +4235,7 @@ function editProvider(id) {
     await upd();
     ($("#testRes") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Отправляю короткий вопрос модели…</span></div>`;
     const r = await api("test_provider", { provider: (settings().providers || []).find((x) => x.id === id) });
+    if (!r.ok) SND.play("error");
     if (r.ok && r.n_ctx) {
       const all = (settings().providers || []).map((x) => (x.id === id ? { ...x, num_ctx: r.n_ctx } : x));
       await saveSettings({ providers: all });
@@ -5172,9 +5177,9 @@ onEvent("progress", (p) => {
     w.outcome.message = p.message;
   }
   if (p.status === "done" && !["removed", "stopped", "paused"].includes(p.phase)) {
-    const m = /оценка\s+(\d(?:,5)?)/.exec(p.message || "");
-    SND.play("checked", m ? +m[1].replace(",", ".") : 0);
+    SND.play(p.warning && settings().sound_events?.warning !== false ? "warning" : "checked");
   }
+  if (p.status === "error") SND.play("error");
   if (p.status === "done" || p.status === "error") scheduleRefresh();
   else if (S.view === "check") {
     const el = $(`.q-item[data-id="${CSS.escape(p.work_id)}"]`);
@@ -5329,8 +5334,7 @@ function openAiDecide(ids) {
 }
 
 function celebrate() {
-  SND.play("stamp");
-  setTimeout(() => SND.play("success"), 420);
+  SND.play("batch");
   const s = $("#stamp");
   $("#stampDate").textContent = new Date().toLocaleDateString("ru-RU");
   s.classList.remove("go");
@@ -6329,6 +6333,7 @@ VIEWS.journal = async (v) => {
       <button class="btn" id="jAn" title="Средние, успеваемость, качество, СОУ, графики по темам и студентам, группа риска — с выгрузкой в Word, Excel и HTML">Статистика</button>
       <button class="btn" id="jGroups">Группы и направления</button>
       <button class="btn" id="jImp" title="Готовый журнал из Excel — оценки и посещаемость сразу в журнал группы">${ICON.plus}Из Excel…</button>
+      <button class="btn" data-jexp="preview">👁 Предпросмотр выгрузки</button>
       <button class="btn" data-jexp="xlsx">${ICON.down}Excel</button>
       <button class="btn" data-jexp="docx">${ICON.down}Word</button>
     </div></div>
@@ -8972,7 +8977,7 @@ function editCell(group, student, code) {
 
 const JEXP_COLS = [
   ["num", "№ по порядку"], ["avg", "Средний"], ["avg_works", "Средний по работам"], ["avg_tests", "Средний по тестам"],
-  ["final", "Итог по среднему — оценка (как округлять — в «Семестры и итоги» выше)", false], ["avg_own", "Свои средние"], ["calc", "Расчётные столбцы (формулы)"], ["custom", "Свои столбцы (пропуски, посещения)"], ["viol_ai", "ИИ — сколько работ с ИИ", false], ["viol_copy", "Списано — сколько списанных работ", false], ["violations", "Нарушения (ИИ и списывание вместе)"], ["missing", "Долги"],
+  ["completion", "Сдано работ и тестов, %"], ["final", "Итог по среднему — оценка (как округлять — в «Семестры и итоги» выше)"], ["avg_own", "Свои средние"], ["calc", "Расчётные столбцы (формулы)"], ["custom", "Свои столбцы (пропуски, посещения)"], ["viol_ai", "ИИ — сколько работ с ИИ", false], ["viol_copy", "Списано — сколько списанных работ", false], ["violations", "Нарушения (ИИ и списывание вместе)"], ["missing", "Долги"],
 ];
 const JEXP_MARKS = [
   ["violation", "«*» — нарушение: ИИ или списывание (по проверке или по отзыву)", true],
@@ -9289,11 +9294,14 @@ function openSemesterCalendar() {
 }
 
 async function exportJournal(fmt) {
+  const showPreview = fmt === "preview";
+  if (showPreview) fmt = "xlsx";
   let cols = {}, marks = {};
   try { cols = JSON.parse(localStorage.getItem("jexpCols") || "{}"); marks = JSON.parse(localStorage.getItem("jexpMarks") || "{}"); } catch (e) { /* нет хранилища */ }
   const groups = S.journal?.groups || [];
   const m = document.createElement("div");
   m.className = "modal-veil";
+  m.dataset.format = fmt;
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(620px,100%)"><div class="modal-head"><h2>Журнал в ${fmt === "docx" ? "Word" : "Excel"}</h2></div>
     <div class="modal-body" style="display:grid;gap:10px">
       <label class="field"><span>Группа</span><select class="select input" id="jeGroup">${groups.map((g) => `<option ${g.name === S.jGroup ? "selected" : ""}>${esc(g.name)}</option>`).join("")}<option value="">все группы в одной таблице</option></select></label>
@@ -9320,12 +9328,14 @@ async function exportJournal(fmt) {
         <label class="idea"><input type="checkbox" class="cbx" data-jp="attendance" ${(cols.__parts || []).includes("attendance") ? "checked" : ""}><span>Посещаемость — отметки по датам, «был / пропустил» и итог по дням</span></label></div>
         <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${esc(k)}" style="width:72px"></label>`).join("")}</div>
         ${fmt === "xlsx" ? `<select class="select input sm" id="jeLayout" style="margin-top:6px"><option value="one" ${cols.__layout !== "sheets" ? "selected" : ""}>всё на одном листе, блоками друг под другом</option><option value="sheets" ${cols.__layout === "sheets" ? "selected" : ""}>каждый блок — своим листом</option></select>` : `<small class="muted">В Word — каждый блок своей таблицей.</small>`}</div>
+      <label class="idea"><input class="cbx" type="checkbox" id="jeSkills" checked>Включить аналитику компетенций</label>
+      <label class="idea"><input class="cbx" type="checkbox" id="jeRoundAvg">Округлять средний балл (только отображение)</label>
       <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${(cols[k] ?? d !== false) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div></div>
       <div class="field"><span>Пометки у оценок</span><div class="snd-ev">${JEXP_MARKS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jm="${k}" ${(marks[k] ?? d) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
         <small class="muted">Если в отзыве просто комментарий к работе, без ИИ и списывания, — оценка выгружается без пометки.</small></div>
       <p class="small muted" style="margin:0">Предмет — по фильтру журнала${S.jFilter.subject ? ` (${esc(S.jFilter.subject)})` : " (все предметы)"}. Цветом выделяются только оценки, дробные — по ближайшей целой.</p>
     </div>
-    <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="jeNo">Отмена</button><button class="btn primary" id="jeOk">${ICON.down}Сохранить…</button></div></div>`;
+    <div class="modal-foot"><button class="btn" id="jePreview">👁 Предпросмотр выгрузки</button><span style="flex:1"></span><button class="btn ghost" id="jeNo">Отмена</button><button class="btn primary" id="jeOk">${ICON.down}Сохранить…</button></div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
@@ -9354,27 +9364,38 @@ async function exportJournal(fmt) {
   $('[data-jc="final"]', m)?.addEventListener("change", semUi);
   $("#jeCal", m).onclick = (e) => { e.preventDefault(); openSemesterCalendar(); };
   semUi();
-  $("#jeOk", m).onclick = async () => {
+  const readOptions = () => {
     cols = Object.fromEntries($$("[data-jc]", m).map((c) => [c.dataset.jc, c.checked]));
     const parts = $$("[data-jp]", m).filter((c) => c.checked).map((c) => c.dataset.jp);
-    if (!parts.length) { toast("Отметьте, что выгрузить", "err"); return; }
+    if (!parts.length) throw new Error("Отметьте, что выгрузить");
     const layout = $("#jeLayout", m)?.value || "sheets";
     cols.__parts = parts; cols.__layout = layout;
     cols.__sem = $("#jeSemMode", m).value; cols.__sum = $("#jeSum", m).checked; cols.__round = $("#jeRound", m).value; cols.__year = $("#jeYear", m).value; cols.__na = $("#jeNa", m).checked;
     marks = Object.fromEntries($$("[data-jm]", m).map((c) => [c.dataset.jm, c.checked]));
-    try { localStorage.setItem("jexpCols", JSON.stringify(cols)); localStorage.setItem("jexpMarks", JSON.stringify(marks)); } catch (e) { /* нет хранилища */ }
     const grp = $("#jeGroup", m).value;
+    const sm = $("#jeSemMode", m).value;
+    const multi = ["each", "joined", "summary"].includes(sm);
+    const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
+    if (multi && !semesters.length) throw new Error("Отметьте хотя бы один семестр");
+    const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
+    return { competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+  };
+  $("#jePreview",m).onclick = () => journalPreview(m,readOptions,close);
+  if (showPreview) {
+    for (const k of ["grades","attendance"]) $(`[data-jp="${k}"]`,m).checked = true;
+    attUi(); $("#jePreview",m).click();
+  }
+  $("#jeOk", m).onclick = async () => {
+    let payload;
+    try { payload = readOptions(); } catch(e) { toast(e.message,"err"); return; }
+    const {group:grp,att_labels} = payload;
+    try { localStorage.setItem("jexpCols", JSON.stringify(cols)); localStorage.setItem("jexpMarks", JSON.stringify(marks)); } catch (e) { /* нет хранилища */ }
     const name = `Журнал_${(grp || "все_группы").replace(/[\\/:*?"<>|]/g, "")}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}.${fmt}`;
     const path = await pickSave(name, fmt);
     if (!path) return;
     try {
-      const sm = $("#jeSemMode", m).value;
-      const multi = ["each", "joined", "summary"].includes(sm);
-      const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
-      if (multi && !semesters.length) { toast("Отметьте хотя бы один семестр", "err"); return; }
-      const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
       try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
-      const payload = { path, format: fmt, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+      Object.assign(payload, {path,format:fmt});
       close();
       await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
     } catch (e) { toast(String(e), "err"); }
@@ -11039,10 +11060,11 @@ async function openSettings({ installSubject = false } = {}) {
       ${sw("sAnim", st.animations !== false, "Анимации", "Плавные переходы, оценки красной ручкой, штамп «Проверено».")}
     </div>
     <div class="set-sec"><h3>Звук</h3>
-      ${sw("sSnd", SND.enabled(), "Звуки", "Щелчки, добавление файлов, «колокольчик» после каждой проверенной работы, штамп в конце.")}
+      ${sw("sSnd", SND.enabled(), "Звуки", "Громкость всех сигналов, включая свои файлы и звуки ИИ.")}
       <div class="set-vol"><span class="small muted">Громкость</span><input type="range" class="snd-vol" id="sVol" min="0" max="1" step="0.05" value="${SND.volume()}" ${SND.enabled() ? "" : "disabled"}><button class="btn sm ghost" id="sTest">Проверить</button></div>
-      <div class="set-sub"><span class="small muted">Когда звучать</span><div class="snd-ev">${[["ui", "щелчки и переключатели"], ["files", "добавление и удаление"], ["check", "каждая проверенная работа"], ["finish", "конец проверки"], ["errors", "ошибки"], ["notify", "уведомления"]].map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-sev="${k}" ${(settings().sound_events || {})[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
-      <div class="set-vol"><span class="small muted">Набор звуков</span><select class="select input" id="sPack" style="width:auto">${[["", "Тетрадь — колокольчики и шелест"], ["soft", "Мягкий — тихие колокольчики"], ["crystal", "Стекло — хрустальный звон"], ["retro", "8 бит — как в старых играх"], ["typewriter", "Печатная машинка"], ["kalimba", "Калимба — звонкие щипки"], ["piano", "Пианино — аккорды"], ["drops", "Капли — вода и пузырьки"], ["space", "Космос — синтезатор и эхо"]].map(([v, t]) => `<option value="${v}" ${(settings().sound_pack || "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+      <div class="set-sub"><span class="small muted">Когда звучать</span><div class="snd-ev">${[["ui", "щелчки и переключатели"], ["files", "добавление и удаление"], ["check", "каждая проверенная работа"], ["finish", "конец проверки"], ["warning", "признаки нарушений"], ["errors", "ошибки"], ["notify", "уведомления"]].map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-sev="${k}" ${(settings().sound_events || {})[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
+      <div class="set-vol"><span class="small muted">Звуки интерфейса</span><select class="select input" id="sPack" style="min-width:0">${[["", "Тетрадь — колокольчики и шелест"], ["soft", "Мягкий — тихие колокольчики"], ["crystal", "Стекло — хрустальный звон"], ["retro", "8 бит — как в старых играх"], ["typewriter", "Печатная машинка"], ["kalimba", "Калимба — звонкие щипки"], ["piano", "Пианино — аккорды"], ["drops", "Капли — вода и пузырьки"], ["space", "Космос — синтезатор и эхо"]].map(([v, t]) => `<option value="${v}" ${(settings().sound_pack || "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+      <div id="soundStudio"></div>
     </div>
     <div class="set-sec"><h3>Окно и трей</h3>
       ${!desk ? `<p class="small muted">Эти настройки работают в приложении для Windows.</p>` : ""}
@@ -11104,10 +11126,11 @@ async function openSettings({ installSubject = false } = {}) {
   $("#sPack").onchange = async (e) => {
     await saveSettings({ sound_pack: e.target.value });
     // короткая демонстрация набора
-    ["add", "checked", "success"].forEach((n, i) => setTimeout(() => SND.play(n, 5), i * 450));
+    ["add", "toggle", "notify"].forEach((n, i) => setTimeout(() => SND.play(n, 5), i * 450));
   };
   $$("[data-sev]").forEach((c) => (c.onchange = () => saveSettings({ sound_events: { ...(settings().sound_events || {}), [c.dataset.sev]: c.checked } })));
-  $("#sTest").onclick = () => { SND.play("checked", 5); setTimeout(() => SND.play("checked", 2), 700); };
+  SoundStudio.mount($("#soundStudio"));
+  $("#sTest").onclick = () => SND.play("checked");
   const saveTray = () => saveSettings({ tray: { close_to_tray: $("#sCloseTray").checked, minimize_to_tray: $("#sMinTray").checked, progress: $("#sTrayProg").value } });
   $("#sTrayProg").onchange = saveTray;
   $("#sCloseTray").onchange = saveTray;

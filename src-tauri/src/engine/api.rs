@@ -90,7 +90,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
             let s = p.get("settings");
-            s.as_obj().iter().any(|(k, _)| !matches!(k.as_str(), "theme" | "look_style" | "font_ui" | "font_head" | "font_size" | "sound" | "sound_volume" | "sound_pack" | "animations" | "tray" | "notify" | "updates" | "ui" | "custom_themes" | "custom_styles" | "custom_fonts" | "llama" | "teacher" | "programs" | "journal_auto" | "sound_events" | "journal_opts" | "csv_encoding" | "csv_sep" | "subjects" | "reminders" | "backup" | "perf"))
+            s.as_obj().iter().any(|(k, _)| !matches!(k.as_str(), "theme" | "look_style" | "font_ui" | "font_head" | "font_size" | "sound" | "sound_volume" | "sound_pack" | "sound_scheme" | "sound_bindings" | "sound_library" | "animations" | "tray" | "notify" | "updates" | "ui" | "custom_themes" | "custom_styles" | "custom_fonts" | "llama" | "teacher" | "programs" | "journal_auto" | "sound_events" | "journal_opts" | "csv_encoding" | "csv_sep" | "subjects" | "reminders" | "backup" | "perf"))
         };
         let append = match method {
             "add_paths" => p.get("kind").str_or("works") == "works",
@@ -621,6 +621,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(s.to_json(true))
         }
 
+        "sound_generate" | "sound_store" | "sound_read" => super::sounds::handle(core, method, p),
         "set_settings" => {
             let new = p.get("settings").clone();
             {
@@ -4032,7 +4033,20 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(journal_view(core, &p))
         }
 
-        "journal_export" => {
+        "journal_export" | "journal_preview" => {
+            let preview = method == "journal_preview";
+            let teacher = core.settings().get("teacher").str_or("");
+            let teacher = if teacher.trim().is_empty() { "________________" } else { teacher.trim() };
+            let mut subject = p.get("f_subject").str_or("");
+            if subject.is_empty() {
+                let j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let subjects = j.topics.iter().filter(|(g,_)| p.get("group").as_str().is_none_or(|name|name==g.as_str()))
+                    .flat_map(|(_,m)|m.values()).map(|t|t.subject.as_str()).filter(|s|!s.is_empty()).collect::<std::collections::BTreeSet<_>>();
+                if subjects.len()==1 {subject = subjects.first().unwrap().to_string();}
+            }
+            let meta = format!("Дисциплина: {}   ·   Группа: {}   ·   Преподаватель: {}   ·   {}",
+                if subject.is_empty() { "все дисциплины" } else { &subject },
+                p.get("group").str_or("все группы"), teacher, super::report::today_str());
             // журнал в Excel или Word: столбцы — по галочкам (`cols`), темы — по фильтру семестра и предмета.
             // `semesters` — выгрузить по семестрам: каждый своим листом (Word — своей таблицей)
             // со своими средними, и при нескольких — сводка «средний по семестрам и за все»
@@ -4085,23 +4099,33 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     list.push(sh);
                     p2.set("missing_two", false);
                 }
-                if want("attendance") {
-                    list.extend(attendance_sheets(core, &p2));
-                }
+                let mut add = |filter: &Json| {
+                    let before = list.len();
+                    if want("attendance") { list.extend(attendance_sheets(core, filter)); }
+                    if p.get("competencies").bool_or(false) { list.extend(layout::competencies(core, filter)); }
+                    if let Some(s) = filter.get("f_semester").as_str().filter(|s| !s.is_empty()) {
+                        for sh in &mut list[before..] { sh.title.push_str(&format!(" · {s}")); }
+                    }
+                };
+                if matches!(mode.as_str(), "joined" | "summary") {
+                    for s in &sems {
+                        add(&p2.clone().with("f_semester", s));
+                    }
+                } else { add(&p2); }
                 more.push((sem.clone(), list));
             }
             if !want("grades") && !parts.is_empty() && !only_totals {
                 // только дополнительные блоки — без основного журнала
                 for (i, (_, sh)) in sheets.iter_mut().enumerate() {
                     if let Some((_, list)) = more.get_mut(i) {
-                        if !list.is_empty() {
-                            *sh = list.remove(0);
+                        if list.is_empty() || (!want("twos") && !list[0].title.starts_with("Посещаемость")) {
+                            return Err("Для выгрузки посещаемости добавьте занятия или выберите оценки.".into());
                         }
+                        *sh = list.remove(0);
                     }
                 }
             }
             let bytes = if fmt == "docx" {
-                let mut blocks: Vec<Block> = Vec::new();
                 let mut all: Vec<&JSheet> = Vec::new();
                 for (i, (_, sh)) in sheets.iter().enumerate() {
                     all.push(sh);
@@ -4111,19 +4135,13 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 }
                 all.extend(summary.iter());
                 let doc_title = all.first().map(|s| s.title.clone()).unwrap_or_default();
-                for (i, sh) in all.iter().enumerate() {
-                    if i > 0 {
-                        blocks.push(Block::PageBreak);
-                    }
-                    blocks.push(Block::Title(sh.title.clone()));
-                    blocks.push(Block::Sub(format!("Сформировано {}. {}", super::report::today_str(), sh.legend)));
-                    let trows: Vec<Vec<(String, String)>> = sh.rows.iter().zip(&sh.fills).map(|(r, f)| r.iter().cloned().zip(f.iter().cloned()).collect()).collect();
-                    blocks.push(Block::Table { heads: sh.heads.clone(), widths: sh.wd.clone(), rows: trows });
-                }
+                let (pages, blocks) = layout::word(&all, &meta, teacher);
+                let view = layout::snapshot(pages, p)?;
+                if preview { return Ok(view); }
                 super::report::docx_blocks(&doc_title, &blocks, true)
             } else {
-                use super::report::{XBlock, XPage};
-                let blk = |sh: &JSheet| XBlock { title: if sh.legend.is_empty() { sh.title.clone() } else { format!("{}  ({})", sh.title, sh.legend) }, heads: sh.heads.clone(), rows: sh.rows.clone(), fills: sh.fills.clone() };
+                use super::report::XPage;
+                let blk = |sh: &JSheet| layout::block(sh, &meta);
                 // ширины столбцов листа — наибольшие из блоков
                 let widest = |list: &[&JSheet]| -> Vec<u32> {
                     let n = list.iter().map(|s| s.wx.len()).max().unwrap_or(0);
@@ -4148,6 +4166,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                 if let Some(sh) = &summary {
                     pages.push(XPage { name: "Итог по семестрам".into(), widths: sh.wx.clone(), frozen: sh.frozen, blocks: vec![blk(sh)] });
                 }
+                let view = layout::snapshot(layout::excel(&pages), p)?;
+                if preview { return Ok(view); }
                 super::report::xlsx_pages(&pages)
             };
             std::fs::write(&path, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
@@ -4626,8 +4646,14 @@ fn write_like(path: &str, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[path = "journal_layout.rs"]
+mod layout;
+
 /// Одна таблица журнала для выгрузки (Excel/Word): темы — по фильтру семестра/предмета в `p`.
+#[derive(Default)]
 struct JSheet {
+    stats: String,
+    formulas: super::report::Formulas,
     title: String,
     legend: String,
     heads: Vec<String>,
@@ -4697,7 +4723,7 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
             let gname = g.get("name").str_or("");
             let graded: Vec<String> = g.get("topics").as_arr().iter().filter(|t| !matches!(t.get("kind").str_or("").as_str(), "custom" | "exam")).map(|t| t.get("code").str_or("")).collect();
             let held = g.get("lessons_held").i64_or(0);
-            has_att |= held > 0;
+            has_att |= held > 0 && (p.get("parts").is_null() || p.get("parts").str_list().iter().any(|k| k=="attendance"));
             has_exam |= g.get("has_exam").bool_or(false);
             for st in g.get("students").as_arr() {
                 let key = (gname.clone(), st.get("name").str_or(""));
@@ -4712,12 +4738,13 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
     }
     let with_group = only.is_none();
     let short = |s: &str| semester_short(s);
-    let f2 = |x: f64| format!("{:.2}", x).replace('.', ",");
+    let f2 = |x: f64| if p.get("round_average").bool_or(false) { x.round().to_string() } else { format!("{:.2}", x).replace('.', ",") };
     let mut heads: Vec<String> = vec!["№".into(), "Студент".into()];
     if with_group {
         heads.push("Группа".into());
     }
     let base = heads.len();
+    let mut avgs = Vec::new();
     let mut grade_cols: Vec<usize> = Vec::new();
     for sem in sems {
         let sh = short(sem);
@@ -4783,6 +4810,7 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
             held += s.held;
         }
         let all_avg = if year_by_finals && !finals.is_empty() { Some(finals.iter().sum::<f64>() / finals.len() as f64) } else if cnt > 0 { Some(sum / cnt as f64) } else { None };
+        avgs.extend(all_avg);
         r.push(all_avg.map(f2).unwrap_or_default());
         r.push(debts.to_string());
         if has_att {
@@ -4811,7 +4839,7 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
         legend.push(format!("итог — средний, округлённый с {} вверх{}", format!("{:.1}", thr).replace('.', ","), if na { "; при долгах — «н/а»" } else { "" }));
     }
     (
-        JSheet { title: format!("Журнал группы{} — итоги по семестрам: {}", gtitle, sems.join(", ")), legend: legend.join("; "), heads, rows, fills, wd, wx, frozen: base - 1 },
+        JSheet { title: format!("Журнал группы{} — итоги по семестрам: {}", gtitle, sems.join(", ")), legend: legend.join("; "), heads, rows, fills, wd, wx, frozen: base, stats: layout::summary(&avgs, order.len(), p.get("round_average").bool_or(false)), ..Default::default() },
         order,
         per,
     )
@@ -4917,7 +4945,7 @@ fn joined_sheet(core: &Arc<Core>, p: &Json, sems: &[String]) -> JSheet {
     }
     let gtitle = only.as_ref().map(|g| format!(" {}", g)).unwrap_or_default();
     let leg = [legend, sum_sheet.legend.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("; ");
-    JSheet { title: format!("Журнал группы{} — {} (у каждого семестра свои итоги)", gtitle, sems.join(", ")), legend: leg, heads, rows, fills, wd, wx, frozen: lead - 1 }
+    JSheet { title: format!("Журнал группы{} — {} (у каждого семестра свои итоги)", gtitle, sems.join(", ")), legend: leg, heads, rows, fills, wd, wx, frozen: lead, stats: sum_sheet.stats, ..Default::default() }
 }
 
 fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
@@ -4982,7 +5010,8 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     let first_grade = heads.len();
     heads.extend(codes.iter().cloned());
     let last_grade = heads.len();
-    let fmt2 = |x: &Json| x.as_f64().map(|a| format!("{:.2}", a).replace('.', ",")).unwrap_or_default();
+    let rounded = p.get("round_average").bool_or(false);
+    let fmt2 = |x: &Json| x.as_f64().map(|a| if rounded { a.round().to_string() } else { format!("{:.2}", a).replace('.', ",") }).unwrap_or_default();
     let mut extra: Vec<(&str, String)> = Vec::new();
     if on("avg", true) {
         extra.push(("avg", if has_works && has_tests { "Средний по работам и тестам".into() } else { "Средний".into() }));
@@ -4995,7 +5024,8 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     }
     let thr = final_thr(p);
     let final_na = p.get("final_na").bool_or(false);
-    if on("final", false) && thr > 0.0 {
+    if on("completion", true) { extra.push(("completion", "Сдано, %".into())); }
+    if on("final", true) && thr > 0.0 {
         extra.push(("final", "Итог по среднему".into()));
     }
     if on("avg_own", true) {
@@ -5034,8 +5064,12 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     heads.extend(extra.iter().map(|(_, h)| h.clone()));
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut n = 0;
+    let mut formulas = super::report::Formulas::new();
+    let mut avgs = vec![];
     for g in &groups {
         let gname = g.get("name").str_or("");
+        let required = g.get("topics").as_arr().iter().filter(|t| !matches!(t.get("kind").str_or("").as_str(), "custom" | "exam"))
+            .map(|t|t.get("code").str_or("")).collect::<Vec<_>>();
         for st in g.get("students").as_arr() {
             n += 1;
             let mut r: Vec<String> = Vec::new();
@@ -5059,8 +5093,37 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
                     None => String::new(),
                 });
             }
+            avgs.extend(st.get("avg").as_f64());
+            let submitted = required.iter().filter(|c| st.get("cells").get(c).get("raw").as_f64().is_some()).count();
+            let refs = codes.iter().enumerate().filter(|(_, c)| required.contains(c))
+                .map(|(i, _)| format!("{}@",super::report::col(first_grade+i))).collect::<Vec<_>>();
+            // Связанные формулы только там, где Excel может в точности повторить расчёт журнала.
+            // При текстовых пометках, замене пропусков и правилах долгов оставляем значение ядра.
+            let simple = !refs.is_empty() && refs.len() == required.len() && refs.len() <= 200 && required.iter().all(|c| {
+                let cell = st.get("cells").get(c);
+                !cell.get("rule_debt").bool_or(false) && !cell.get("viol_debt").bool_or(false)
+                    && cell.get("grade").as_f64().is_some() == cell.get("raw").as_f64().is_some()
+            }) && codes.iter().zip(&r[first_grade..]).all(|(code,x)| {
+                let grade = st.get("cells").get(code).get("grade").as_f64();
+                !required.contains(code) || (x.is_empty() && grade.is_none())
+                    || (grade.is_some() && x.replace(',',".").parse::<f64>().ok()==grade)
+            });
+            let args = refs.join(",");
+            let mean = format!("ROUND(AVERAGE({args}),2)");
             for (k, name) in &extra {
+                if simple {
+                    let formula = match *k {
+                        "completion" => Some(format!("ROUND(COUNT({args})*100/{},0)",required.len())),
+                        "avg" if submitted>0 => Some(if rounded {format!("ROUND({mean},0)")} else {mean.clone()}),
+                        "final" if submitted>0 && !(final_na && st.get("missing").i64_or(0)>0) =>
+                            Some(format!("MAX(2,MIN(5,INT({mean}+{}+0.000000001)))",1.0-thr)),
+                        _ => None,
+                    };
+                    if let Some(f) = formula { formulas.insert((n-1,r.len()),f); }
+                }
                 r.push(match *k {
+                    "completion" if required.is_empty() => String::new(),
+                    "completion" => (submitted as f64 * 100.0 / required.len() as f64).round().to_string(),
                     "avg" | "avg_works" | "avg_tests" => fmt2(st.get(k)),
                     "own" => fmt2(st.get("avg_own").get(name)),
                     "final" => final_grade(st.get("avg").as_f64(), thr, st.get("missing").i64_or(0), final_na),
@@ -5131,9 +5194,8 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     wd.extend(codes.iter().map(|_| 900u32));
     wx.extend(codes.iter().map(|c| (c.chars().count() as u32 + 2).clamp(8, 22)));
     wd.extend(extra.iter().map(|_| 1100u32));
-    wx.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 2).clamp(9, 22)));
-    let frozen = if on("num", true) { 2 } else { 1 };
-    JSheet { title, legend, heads, rows, fills, wd, wx, frozen }
+    wx.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 4).clamp(11, 24)));
+    JSheet { title, legend, heads, rows, fills, wd, wx, frozen:first_grade, formulas, stats: layout::summary(&avgs, n, rounded) }
 }
 
 /// Посещаемость для выгрузки: по листу на группу — даты занятий, отметки, итоги по студенту и по дню.
@@ -5194,7 +5256,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         let mut wx = vec![5u32, 34];
         let mut wd = vec![500u32, 3400];
         for h in &heads[2..] {
-            wx.push((h.chars().count() as u32 + 2).clamp(7, 16));
+            wx.push((h.chars().count() as u32 + 4).clamp(8, 18));
             wd.push(800);
         }
         out.push(JSheet {
@@ -5220,6 +5282,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             wd,
             wx,
             frozen: 2,
+            ..Default::default()
         });
     }
     out

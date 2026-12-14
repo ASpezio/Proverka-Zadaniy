@@ -355,6 +355,15 @@ async function checkSubjectLaunch(browser) {
   if (!(await page.$(".jt td.cell .nv"))) errors.push("нет значка «в?» у отзыва «Вариант?»");
   if (!(await page.$$eval(".th-code", (x) => x.some((e) => e.textContent === "Тест Р1")))) errors.push("длинное название теста не сократилось до «Тест Р1»");
   await shot("journal");
+  await page.click('[data-jexp="preview"]');
+  await page.locator(".jp-grid").filter({hasText:"Сдано, %"}).waitFor();
+  await shot("journal-xlsx");
+  await page.click('[data-layout="docx"]');
+  await page.locator(".jp-a4").filter({hasText:"Преподаватель"}).waitFor();
+  await page.check("#jp-round_average");
+  await page.locator(".jp-a4").filter({hasText:"Успеваемость"}).waitFor();
+  await shot("journal-docx");
+  await page.click("#jpClose");
   // окна: Moodle ⇄ журнал, должники, тема
   for (const [btn, name] of [["#jMoodle", "moodle"], ["#jTopics", "topics"]]) {
     const b = await page.$(btn);
@@ -374,6 +383,9 @@ async function checkSubjectLaunch(browser) {
   await page.click("#setBtn");
   await page.waitForTimeout(800);
   if (!(await page.$("#sMws"))) errors.push("в настройках нет раздела «Moodle напрямую»");
+  if (await page.locator("#soundStudio [data-signal]").count() !== 4 || !(await page.$("#sndGenerate"))) {
+    errors.push("Недоступны сигналы проверки или генерация звуков");
+  }
   await shot("settings");
   await page.click("#sExp");
   const protection = page.locator('[data-part="encrypt"]');

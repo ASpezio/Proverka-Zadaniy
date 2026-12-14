@@ -431,7 +431,7 @@ pub fn docx(core: &Core, only: &str, set: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------------ XLSX
 
-fn col(i: usize) -> String {
+pub(super) fn col(i: usize) -> String {
     let mut n = i + 1;
     let mut s = String::new();
     while n > 0 {
@@ -731,7 +731,7 @@ fn sheet_xml(sh: &XSheet) -> String {
 }
 
 /// Имя листа Excel: до 31 знака, без []:*?/\, без повторов.
-fn sheet_name(n: &str, used: &mut Vec<String>) -> String {
+pub(super) fn sheet_name(n: &str, used: &mut Vec<String>) -> String {
     let base: String = n.chars().map(|c| if "[]:*?/\\".contains(c) { '-' } else { c }).take(28).collect();
     let base = if base.trim().is_empty() { "Лист".to_string() } else { base.trim().to_string() };
     let mut name = base.clone();
@@ -744,10 +744,13 @@ fn sheet_name(n: &str, used: &mut Vec<String>) -> String {
     name
 }
 
+pub type Formulas = std::collections::BTreeMap<(usize, usize), String>;
+
 /// Блок листа: заголовок, шапка, строки (несколько блоков — друг под другом, как в журнале
 /// «оценки / оценки с „2“ за несданные / посещаемость»).
 #[derive(Clone, Debug, Default)]
 pub struct XBlock {
+    pub formulas: Formulas,
     pub title: String,
     pub heads: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -787,7 +790,7 @@ fn page_xml(pg: &XPage) -> String {
         }
         if !b.title.is_empty() {
             rn += 1;
-            x.push_str(&format!("<row r=\"{}\">{}</row>", rn, s(rn, 0, &b.title, 1)));
+            x.push_str(&format!("<row r=\"{}\" ht=\"{}\" customHeight=\"1\">{}</row>", rn, if b.title.contains('\n') { 105 } else { 22 }, s(rn, 0, &b.title, 1)));
             merges.push(format!("A{}:{}{}", rn, col(width - 1), rn));
         }
         if !b.heads.is_empty() {
@@ -804,7 +807,7 @@ fn page_xml(pg: &XPage) -> String {
             for (c, v) in r.iter().enumerate() {
                 let t = v.trim();
                 let st = match b.fills.get(k).and_then(|f| f.get(c)).map(|f| f.as_str()).unwrap_or("") {
-                    "C6EFCE" => 4,
+                    "C6EFCE" | "E2F0D9" => 4,
                     "DDEBF7" => 5,
                     "FFEB9C" => 6,
                     "F8CBAD" => 7,
@@ -812,7 +815,10 @@ fn page_xml(pg: &XPage) -> String {
                     _ => 3,
                 };
                 match t.replace(',', ".").parse::<f64>() {
-                    Ok(n) if !t.is_empty() && t.len() < 15 && n.is_finite() => x.push_str(&format!("<c r=\"{}{}\" s=\"{}\"><v>{}</v></c>", col(c), rn, st, n)),
+                    Ok(n) if !t.is_empty() && t.len() < 15 && n.is_finite() => {
+                        let f = b.formulas.get(&(k,c)).map(|f| format!("<f>{}</f>", xml_esc(&f.replace('@',&rn.to_string())))).unwrap_or_default();
+                        x.push_str(&format!("<c r=\"{}{}\" s=\"{}\">{}<v>{}</v></c>", col(c), rn, st, f, n));
+                    }
                     _ => x.push_str(&s(rn, c, t, st)),
                 }
             }
@@ -878,7 +884,7 @@ fn xlsx_styles() -> String {
     fill_xml.push_str("</fills>");
     let g = |fill: u32| format!("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"{}\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"top\"/></xf>", fill);
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"8\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"8\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
         fill_xml,
         g(3),
         g(4),

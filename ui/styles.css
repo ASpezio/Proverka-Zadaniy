@@ -2205,3 +2205,33 @@ img.dv-sh { object-fit: fill; }
 #mcList .edu-entry { grid-template-columns: minmax(0, 1fr); }
 #mcList .section-actions { align-items: center; }
 #mcList .section-actions [data-name] { min-width: min(100%, 220px); }
+
+/* Журнал: макеты документов с собственной светлой бумагой при любой теме. */
+.jp .modal { width:min(1440px,calc(100vw - 48px)); height:calc(100vh - 48px); overflow:hidden; }
+.jp-opts, .jp-nav { display:flex; flex-wrap:wrap; gap:10px 24px; padding:12px 24px; align-items:center; }
+.jp-nav { padding-top:0; gap:8px; }
+.jp-nav select { flex:1; min-width:150px; }
+.jp-scroll { background:#e4e9f1; overflow:auto; flex:1; color:#111; padding:18px; }
+.jp-scroll table { border-collapse:collapse; table-layout:fixed; color:#111; background:white; }
+.jp-scroll :is(th,td) { padding:3px 6px; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid #999; vertical-align:top; }
+.jp-scroll th { color:#111; background:#d9e1f2; font-weight:bold; text-align:center; vertical-align:middle; }
+.jp-grid { font:11pt Calibri,Arial,sans-serif; }
+.jp-grid thead th { position:sticky; top:-18px; z-index:2; background:#eee; }
+.jp-grid [scope=row] { position:sticky; left:-18px; background:#eee; }
+.jp-grid [data-cell]:focus { outline:2px solid #14814f; outline-offset:-2px; }
+.jp-grid [data-cell]:hover { cursor:cell; box-shadow:inset 0 0 0 1px #14814f; }
+.jp-grid .jp-title { height:105pt; font:bold 14pt Calibri,Arial,sans-serif; vertical-align:middle; }
+.jp-a4 { width:297mm; min-height:210mm; box-sizing:border-box; margin:auto; padding:15mm 12.7mm; background:white; box-shadow:0 2px 12px #11224422; text-align:center; font:10.5pt "Times New Roman",serif; }
+.jp-a4 strong,.jp-a4 b { display:block; font-size:14pt; margin-bottom:4pt; }
+.jp-a4 b { font-size:12pt; }
+.jp-a4 table { margin:6pt 0; width:100%; font:10pt "Times New Roman",serif; }
+.jp-a4 :is(th,td) { padding:0 5.4pt; border-color:#808080; }
+.jp-a4 p { text-align:left; font-size:11pt; margin:4pt 0; }
+#jpInfo { flex:1; min-width:180px; max-height:54px; overflow:auto; overflow-wrap:anywhere; align-self:center; }
+
+#soundStudio { display:grid; gap:10px; min-width:0; }
+.snd-row { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:12px 0; border-bottom:1px solid var(--line); }
+.snd-row b { flex-basis:100%; overflow-wrap:anywhere; }
+.snd-row select { flex:1; min-width:120px; }
+.snd-row [role=status] { color:var(--pen); }
+#sndLibrary:not(:empty), #sndDrafts:not(:empty) { padding:12px; border:1px solid var(--line); border-radius:14px; }

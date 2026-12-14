@@ -95,6 +95,9 @@ pub fn defaults() -> Json {
         .with("discipline", "")
         .with("group_name", "")
         .with("teacher", "")
+        .with("sound_scheme", "academic")
+        .with("sound_bindings", Json::obj())
+        .with("sound_library", Json::arr())
         .with(
             "double_check",
             Json::obj().with("enabled", false).with("provider", "").with("model", "").with("checkers", Json::arr()).with("policy", "primary").with("max_diff", 2),
