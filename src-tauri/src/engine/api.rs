@@ -186,7 +186,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let paths = p.get("paths").str_list();
             let before: std::collections::HashSet<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner())
                 .works.iter().map(|w| w.id.clone()).collect();
-            let errors = if kind == "tasks" { core.add_tasks(&paths, None, &p.get("scope").str_or("")) } else { core.add_works(&paths, None, &p.get("group").str_or("")) };
+            let errors = if kind == "tasks" { core.add_tasks(&paths, None, &p.get("scope").str_or("")) } else { core.add_works_selected(&paths, None, &p.get("group").str_or(""), true, Some(p)) };
             let added: Vec<_> = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter()
                 .filter(|w| !before.contains(&w.id)).map(|w| w.id.clone()).collect();
             if core.running.load(Ordering::SeqCst) {
@@ -277,14 +277,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let id = p.get("id").str_or("");
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(w) = ws.works.iter_mut().find(|w| w.id == id || id == "*") {
-                    w.assignment = p.get("code").as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
-                }
-                if id == "*" {
-                    let code = p.get("code").as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
-                    for w in ws.works.iter_mut() {
-                        w.assignment = code.clone();
-                    }
+                for w in ws.works.iter_mut().filter(|w| w.id == id || id == "*") {
+                    w.select_assignment(p);
                 }
             }
             core.save_session();
@@ -1016,8 +1010,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             let client = McpClient::new(core.clone(), "предпросмотр");
             let max = grader::active_provider(core).map(|p| grader::budget(&p).0).unwrap_or(40000);
             let mode = core.settings().get("compress").str_or("dense");
-            let prompt = grader::build_direct_prompt_with(&client, &id, max.saturating_sub(grader::SYSTEM_DIRECT.chars().count()), if mode == "summary" { "dense" } else { &mode }, None)?;
-            Ok(Json::obj().with("system", grader::SYSTEM_DIRECT).with("user", prompt))
+            let system = grader::direct_system(core.free_check(&id), max);
+            let prompt = grader::build_direct_prompt_with(&client, &id, max.saturating_sub(system.chars().count()), if mode == "summary" { "dense" } else { &mode }, None)?;
+            Ok(Json::obj().with("system", system).with("user", prompt))
         }
 
         // ---------------------------------------------------------- защита и отзывы
@@ -2954,7 +2949,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if paths.is_empty() {
                 return Err("Выберите фото страниц работы".into());
             }
-            let errors = core.add_works_ex(&paths[..1], None, &group, false);
+            let errors = core.add_works_selected(&paths[..1], None, &group, false, Some(p));
             if let Some(e) = errors.first() {
                 return Err(e.clone());
             }
@@ -5927,6 +5922,95 @@ fn moodle_ws_of(core: &Arc<Core>) -> Result<(super::moodle_ws::Ws, i64), String>
         return Err("Moodle не подключён: Настройки → «Moodle напрямую»".into());
     }
     Ok((ws, c.get("userid").f64_or(0.0) as i64))
+}
+
+#[cfg(test)]
+mod free_check_tests {
+    use super::*;
+    use super::super::{core::FREE_LABEL, http::StdHttp, office::XlsxFacts};
+
+    #[test]
+    fn free_check_without_tasks_survives_restart_and_reaches_journal() {
+        let dir = std::env::temp_dir().join(format!("pv-free-grade-{}", std::process::id()));
+        let open = || Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let core = open();
+        let path = dir.join("Лесовиков.txt");
+        std::fs::write(&path, "Площадь квадрата со стороной два метра равна четырём квадратным метрам.").unwrap();
+        let add = Json::obj().with("kind", "works").with("group", "Т-1")
+            .with("paths", vec![path.to_string_lossy().into_owned()]).with("free_check", true);
+        let state = handle(&core, "add_paths", &add).unwrap();
+        assert!(state.get("sets").as_arr().is_empty());
+        let id = state.get("added_ids").str_list().remove(0);
+        let select = Json::obj().with("id", id.clone()).with("free_check", true);
+        let fingerprint = |c: &Core| {
+            let ws = c.ws.lock().unwrap();
+            c.fingerprint(&ws, &ws.works[0])
+        };
+        let initial = fingerprint(&core);
+        let note = "Проверь единицы измерения";
+        handle(&core, "set_work_assignment", &select.clone().with("free_note", note)).unwrap();
+        assert_ne!(initial, fingerprint(&core));
+        drop(core);
+        let core = open();
+        assert!(core.free_check(&id));
+        let prompt = handle(&core, "prompt_preview", &select).unwrap();
+        assert!(prompt.get("system").str_or("").contains("Свободная проверка"));
+        let user = prompt.get("user").str_or("");
+        assert!(user.contains(note) && user.contains("квадрата"));
+        assert!(!user.contains("ловуш") && !user.contains("# УСЛОВИЕ"));
+        core.settings.lock().unwrap().set("variant_missing_cap", 3);
+        let client = McpClient::new(core.clone(), "тест");
+        let verdict = client.call("submit_grade", Json::obj().with("work_id", id).with("grade", 5)
+            .with("completeness", 100).with("summary", "Вычисление верно.")).unwrap();
+        assert_eq!(verdict.get("final_grade").as_f64(), Some(5.0));
+        let report = handle(&core, "report_preview", &Json::obj().with("set", "__free")).unwrap();
+        assert!(report.get("rows").as_arr()[0].get("file").str_or("").contains(FREE_LABEL));
+        assert_eq!(core.journal_add_scoped("", "__free").unwrap(), 1);
+        assert_eq!(core.journal.lock().unwrap().entries[0].code, FREE_LABEL);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn free_check_is_not_auto_and_keeps_quality_checks() {
+        let dir = std::env::temp_dir().join(format!("pv-free-mixed-{}", std::process::id()));
+        let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let task = dir.join("ПР1.txt");
+        std::fs::write(&task, "Вариант 1\nОпишите метод контрольного расчёта.").unwrap();
+        core.add_tasks(&[task.to_string_lossy().into_owned()], None, "");
+        let paths = ["ПР1 Лесовиков.txt", "ПР1 Громобоева.txt"].map(|name| {
+            let file = dir.join(name);
+            std::fs::write(&file, "Тестомаркер. **Пример решения** с вычислениями.").unwrap();
+            file.to_string_lossy().into_owned()
+        });
+        core.settings.lock().unwrap().set("custom_markers", vec!["Тестомаркер".to_string()]);
+        let state = handle(&core, "add_paths", &Json::obj().with("kind", "works")
+            .with("paths", paths.to_vec()).with("group", "Т-1")).unwrap();
+        let id = state.get("added_ids").str_list().remove(0);
+        let pick = Json::obj().with("id", id.clone());
+        handle(&core, "set_work_assignment", &pick.clone().with("free_check", true)).unwrap();
+        {
+            let mut ws = core.ws.lock().unwrap();
+            assert!(!ws.plag.is_empty());
+            let w = &mut ws.works[0];
+            w.hidden.push("Невидимый комментарий".into());
+            w.xlsx.push(("Смета.xlsx".into(), XlsxFacts { formulas: 2, places: vec!["Лист1!B2:B3".into()], ..Default::default() }));
+            let w = &ws.works[0];
+            assert!(core.set_for_work(&ws, w).is_none());
+            assert!(core.set_for_work(&ws, &ws.works[1]).is_some());
+            let scan = core.scan(&ws, w);
+            assert!(scan.evidence.iter().any(|e| e.kind == "style"));
+            assert!(!scan.evidence.iter().any(|e| matches!(e.kind.as_str(), "marker" | "hidden_copy")));
+            assert!(scan.excel_ok.iter().any(|s| s.contains("Лист1!B2:B3")));
+        }
+        let preview = || handle(&core, "prompt_preview", &pick).unwrap().get("user").str_or("");
+        assert!(!preview().contains("метод контрольного расчёта"));
+        assert_eq!(report::rows(&core, "", "__free").0.len(), 1);
+        handle(&core, "set_work_assignment", &pick.clone().with("code", "")).unwrap();
+        assert!(preview().contains("метод контрольного расчёта"));
+        let ws = core.ws.lock().unwrap();
+        assert!(core.scan(&ws, &ws.works[0]).evidence.iter().any(|e| e.kind == "marker"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

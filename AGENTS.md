@@ -95,6 +95,10 @@ python ../mock_llm.py 18080        # имитация LLM (OpenAI-совмест
 | `docview.rs` | просмотр и правка документов в приложении: модели Word/Excel/PowerPoint/CSV/текста для UI и точечная запись правок (см. «Версия 1.11.0») |
 | `api.rs` | все методы для UI (см. `dispatch`): файлы (`add_paths` с `scope`/`group`, `remove`, `clear`, `set_doc_kind`, `set_task_scope`, `set_work_assignment`, `set_work_group`), группы (`group_save`, `group_delete`, `programs_save`), модели (`list_models`, `provider_info`, `lmstudio_reload`, `test_provider`, `detect_local`), проверка (`start_check`, `cancel_check`, `set_override`), ведомость (`report_preview`/`export` с фильтром `group`), `oral`, `feedback`, `export_feedback`, `export_oral`, журнал (`journal*`), MCP (`mcp_info`, `mcp_call`), `prompt_preview`, `open_path` |
 
+### 2.1.2: «Без задания (свободная проверка)»
+* Шаг 2, добавление файлов и групповое назначение: флаг `free_check: true` отличает явный выбор от автоматического подбора. При отсутствии наборов новые файлы в интерфейсе по умолчанию идут на свободную проверку. В `Work.free_note` и сеансе пустая строка означает свободную проверку без пожелания, отсутствие поля — обычный режим. Пожелание учитывается в кэше и при повторном использовании результатов.
+* Для свободной проверки не подбирать набор по группе или содержимому, не требовать вариант, не использовать ключи, маркеры и ловушки. Сохранять проверки ИИ и заимствований, факты Excel и чтение Access. Отдельная инструкция действует в прямом и агентном режимах и при втором мнении. Ведомость и журнал: «Свободная проверка», фильтр `__free`.
+
 ### Предметные проверки в 2.1.0
 
 * **Access.** При загрузке `docx::extract` вызывает `office::access_document`. Это краткая пометка о формате. При просмотре `docview::kind_of` возвращает `access`, а обработчик `doc_view` в `api.rs` вызывает `access::read`. Тот же метод использует `subject.rs` при проверке. В UI ищите `accessViewer` с вкладками таблиц, связей и SQL.

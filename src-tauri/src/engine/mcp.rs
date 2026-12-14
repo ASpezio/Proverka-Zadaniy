@@ -184,7 +184,7 @@ impl McpServer {
             "resources/read" => {
                 let uri = params.get("uri").str_or("");
                 let (mime, body) = match uri.as_str() {
-                    "proverka://criteria" => ("text/plain", self.criteria_text()),
+                    "proverka://criteria" => ("text/plain", self.criteria_text(false)),
                     "proverka://results" => ("application/json", self.results().pretty()),
                     "proverka://assignments" => {
                         let ws = self.core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,7 +207,7 @@ impl McpServer {
                     "messages",
                     Json::Arr(vec![Json::obj().with("role", "user").with(
                         "content",
-                        Json::obj().with("type", "text").with("text", format!("{}\n\nПроверь работу work_id={}. Сначала получи данные инструментами, затем вызови submit_grade.", super::grader::SYSTEM_AGENT, wid)),
+                        Json::obj().with("type", "text").with("text", format!("{}\n\nПроверь работу work_id={}. Сначала получи данные инструментами, затем вызови submit_grade.", super::grader::agent_system(self.core.free_check(&wid)), wid)),
                     )]),
                 ))
             }
@@ -223,9 +223,19 @@ impl McpServer {
         })
     }
 
-    fn criteria_text(&self) -> String {
+    fn criteria_text(&self, free: bool) -> String {
         let st = self.core.settings();
         let mut s = st.get("criteria").str_or(super::settings::DEFAULT_CRITERIA);
+        if free {
+            if s == super::settings::DEFAULT_CRITERIA {
+                s = "«5» — верно и полно; «4» — отдельные ошибки; «3» — частичное решение с существенными недочётами; «2» — цель не достигнута.".into();
+            }
+            s.push_str(if st.get("half_grades").bool_or(true) {
+                " Используй оценки от 2 до 5 с шагом 0,5."
+            } else {
+                " Используй целые оценки от 2 до 5."
+            });
+        }
         let extra = st.get("extra_instructions").str_or("");
         if !extra.trim().is_empty() {
             s.push_str("\n\nДополнительные указания преподавателя:\n");
@@ -312,6 +322,8 @@ impl McpServer {
                 let scan = core.scan(&ws, w);
                 Ok(Json::obj()
                     .with("work_id", w.id.as_str())
+                    .with("free_check", w.free_check())
+                    .with("free_note", w.free_note.clone())
                     .with("file", w.name.as_str())
                     .with("group", w.group.as_str())
                     .with("variant_in_file_name", scan.variant_in_name)
@@ -378,7 +390,7 @@ impl McpServer {
                     .with("matches", Json::Arr(list.iter().map(|(n, s)| Json::obj().with("work", n.as_str()).with("similarity_percent", (s * 100.0).round())).collect())))
             }
             "get_grading_criteria" => {
-                let mut t = self.criteria_text();
+                let mut t = self.criteria_text(core.free_check(&wid));
                 if !wid.is_empty() {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = ws.works.iter().find(|w| w.id == wid) {

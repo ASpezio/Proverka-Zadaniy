@@ -11,6 +11,7 @@ pub struct Row {
     pub file: String,
     pub group: String,
     pub variant: String,
+    pub free_check: bool,
     pub violation: String,
     pub grade: String,
     pub grade_num: Option<f64>,
@@ -118,6 +119,9 @@ pub fn set_matches(core: &Core, ws: &super::core::Workspace, w: &super::core::Wo
     if set.is_empty() {
         return true;
     }
+    if w.free_check() {
+        return set == "__free";
+    }
     match core.set_for_work(ws, w) {
         Some(s) => s.id == set,
         None => set == "__none",
@@ -156,6 +160,7 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
             plag += 1;
         }
         let (student, in_roster) = core.student_of(&ws, w);
+        let tag = if w.free_check() { format!(" · {}", super::core::FREE_LABEL) } else { String::new() };
         let review = if o.review.is_empty() { String::new() } else { format!(" Требует внимания преподавателя: {}.", o.review.join("; ").trim_end_matches('.')) };
         let (checked, bad) = super::evidence::counts(&o.llm);
         quotes += checked;
@@ -164,10 +169,11 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
             hallucinations: bad,
             n: i + 1,
             id: w.id.clone(),
+            free_check: w.free_check(),
             file: if in_roster || !student.starts_with("Вариант") && Some(student.as_str()) != std::path::Path::new(&w.name).file_stem().and_then(|x| x.to_str()) {
-                format!("{} ({})", student, w.name)
+                format!("{} ({}){}", student, w.name, tag)
             } else {
-                w.name.clone()
+                format!("{}{}", w.name, tag)
             },
             group: w.group.clone(),
             variant: scan.variant_shown().unwrap_or_else(|| if scan.variant_source == "content" { "не указан".into() } else { "—".into() }),
@@ -217,12 +223,14 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
     (rows, stats)
 }
 
-fn principles(core: &Core) -> Vec<String> {
+fn principles(core: &Core, only_free: bool) -> Vec<String> {
     let st = core.settings();
     let pen = st.get("penalties");
     let mut p = Vec::new();
     if pen.get("enabled").bool_or(true) {
-        if pen.get("ai_markers").bool_or(true) || pen.get("ai_model").bool_or(true) {
+        if only_free && pen.get("ai_model").bool_or(true) {
+            p.push("Использование ИИ — по подтверждённым признакам".into());
+        } else if !only_free && (pen.get("ai_markers").bool_or(true) || pen.get("ai_model").bool_or(true)) {
             p.push("Использование ИИ (сработали скрытые ловушки / вывод нейросети) — автоматическая «2»".to_string());
         }
         if pen.get("ai_multi").bool_or(true) {
@@ -239,10 +247,10 @@ fn principles(core: &Core) -> Vec<String> {
     if rules.get("min_words").get("enabled").bool_or(false) {
         p.push(format!("Меньше {} слов — максимум «{}»", rules.get("min_words").get("words").i64_or(150), rules.get("min_words").get("max").i64_or(3)));
     }
-    if rules.get("screenshots").get("enabled").bool_or(false) {
+    if !only_free && rules.get("screenshots").get("enabled").bool_or(false) {
         p.push(format!("Нет скриншотов, которых требует условие — максимум «{}»", rules.get("screenshots").get("max").i64_or(4)));
     }
-    if rules.get("wrong_variant").get("enabled").bool_or(false) {
+    if !only_free && rules.get("wrong_variant").get("enabled").bool_or(false) {
         p.push(format!("Выполнен чужой вариант — максимум «{}»", rules.get("wrong_variant").get("max").i64_or(2)));
     }
     for c in st.get("caps").as_arr() {
@@ -251,7 +259,7 @@ fn principles(core: &Core) -> Vec<String> {
         }
     }
     let v = st.get("variant_missing_cap").i64_or(3);
-    if v > 0 {
+    if !only_free && v > 0 {
         p.push(format!("Не указан номер варианта (ни в названии файла, ни в тексте) — максимум «{}»", v));
     }
     if st.get("completeness_rules").bool_or(true) {
@@ -262,8 +270,18 @@ fn principles(core: &Core) -> Vec<String> {
 
 fn title_of(core: &Core, only: &str, set: &str) -> (String, String) {
     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-    let picked = |x: &&super::assign::AssignmentSet| set.is_empty() || x.id == set;
-    let codes: Vec<String> = ws.sets.iter().filter(picked).map(|s| s.code.clone()).collect();
+    let selected = || ws.works.iter().filter(|w|
+        (only.is_empty() || w.group == only || core.program_of(&w.group) == only) && set_matches(core, &ws, w, set)
+    );
+    let free = selected().any(|w| w.free_check());
+    let used: std::collections::HashSet<_> = if free {
+        selected().filter_map(|w| core.set_for_work(&ws, w).map(|s| s.id.as_str())).collect()
+    } else { Default::default() };
+    let picked = |x: &&super::assign::AssignmentSet| if free { used.contains(x.id.as_str()) } else { set.is_empty() || x.id == set };
+    let mut codes: Vec<String> = ws.sets.iter().filter(picked).map(|s| s.code.clone()).collect();
+    if free {
+        codes.push(super::core::FREE_LABEL.into());
+    }
     let titles: Vec<String> = ws.sets.iter().filter(picked).map(|s| s.title.clone()).collect();
     drop(ws);
     let st = core.settings();
@@ -341,7 +359,11 @@ pub fn docx(core: &Core, only: &str, set: &str) -> Vec<u8> {
     if !sub.is_empty() {
         body.push_str(&p(&sub, false, 22, "center", "404040"));
     }
-    let pr = principles(core);
+    let only_free = !rows.is_empty() && rows.iter().all(|r| r.free_check);
+    let mut pr = principles(core, only_free);
+    if !only_free && rows.iter().any(|r| r.free_check) {
+        pr.push("При свободной проверке требования задания, ловушки и ограничения за вариант не применяются".into());
+    }
     if !pr.is_empty() {
         let txt = pr.iter().enumerate().map(|(i, x)| format!("{}) {}", i + 1, x)).collect::<Vec<_>>().join("; ");
         body.push_str(&p(&format!("Критерии и ограничения: {}.", txt), false, 20, "both", ""));

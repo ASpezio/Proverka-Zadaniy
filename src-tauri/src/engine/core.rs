@@ -58,6 +58,8 @@ pub struct Work {
     pub hash: u64,
     pub size: u64,
     pub assignment: Option<String>,
+    /// Some("") — свободная проверка без пожелания, None — обычный подбор задания.
+    pub free_note: Option<String>,
     /// ФИО студента, если известно точно (например, из Moodle)
     pub student: String,
     /// изображения для распознавания (фото, сканы)
@@ -262,7 +264,24 @@ impl Outcome {
     }
 }
 
+pub const FREE_LABEL: &str = "Свободная проверка";
+
 impl Work {
+    pub fn free_check(&self) -> bool {
+        self.free_note.is_some()
+    }
+
+    pub fn select_assignment(&mut self, p: &Json) {
+        if p.get("free_check").bool_or(false) {
+            self.assignment = None;
+            let note = p.get("free_note").as_str().or(self.free_note.as_deref()).unwrap_or("");
+            self.free_note = Some(note.trim().chars().take(500).collect());
+        } else {
+            self.free_note = None;
+            self.assignment = p.get("code").as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        }
+    }
+
     /// Когда работа сдана (секунды от 1970, UTC). Файлы из архива Moodle хранят время
     /// сдачи «по часам» сервера (без часового пояса) — переводим по поясу компьютера.
     pub fn submitted_at(&self, data_dir: &Path) -> u64 {
@@ -1475,6 +1494,10 @@ impl Core {
     /// `auto_pages`: фото рядом с единственным документом присоединяются к нему,
     /// фото одной работы («Лесовиков_1.jpg», «Лесовиков_2.jpg» или папка студента) — в одну работу.
     pub fn add_works_ex(&self, paths: &[String], meta: Option<&HashMap<String, (String, Option<String>)>>, group: &str, auto_pages: bool) -> Vec<String> {
+        self.add_works_selected(paths, meta, group, auto_pages, None)
+    }
+
+    pub fn add_works_selected(&self, paths: &[String], meta: Option<&HashMap<String, (String, Option<String>)>>, group: &str, auto_pages: bool, selection: Option<&Json>) -> Vec<String> {
         let files: Vec<String> = Core::expand(paths).into_iter().map(|x| x.0).collect();
         let mut errors = Vec::new();
         let known: Vec<String> = {
@@ -1528,6 +1551,7 @@ impl Core {
                 hash: fnv(&bytes),
                 size: bytes.len() as u64,
                 assignment,
+                free_note: None,
                 student: String::new(),
                 pages: Vec::new(),
                 sources: Vec::new(),
@@ -1541,6 +1565,9 @@ impl Core {
                 deadline: 0,
                 submitted: 0,
             };
+            if let Some(p) = selection {
+                w.select_assignment(p);
+            }
             w.submitted = w.file_time(&self.data_dir);
             // файлы в папке студента Moodle, которые не читаются (схема draw.io, архив…), — тоже сданы
             for f in moodle_folder_files(&p) {
@@ -1890,9 +1917,14 @@ impl Core {
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).program_of(group)
     }
 
+    pub fn free_check(&self, wid: &str) -> bool {
+        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        ws.works.iter().any(|w| w.id == wid && w.free_check())
+    }
+
     /// Набор заданий, к которому относится работа.
     pub fn set_for_work<'a>(&self, ws: &'a Workspace, w: &Work) -> Option<&'a AssignmentSet> {
-        if ws.sets.is_empty() {
+        if w.free_check() || ws.sets.is_empty() {
             return None;
         }
         if let Some(id) = &w.assignment {
@@ -1980,8 +2012,17 @@ impl Core {
 
     pub fn scan(&self, ws: &Workspace, w: &Work) -> Scan {
         let set = self.set_for_work(ws, w);
-        let markers = self.settings().get("custom_markers").str_list();
+        let markers = if w.free_check() { Vec::new() } else { self.settings().get("custom_markers").str_list() };
         let mut sc = detect::scan_work(&w.visible, &w.hidden, &w.name, set, &markers);
+        if w.free_check() {
+            // Невидимый текст не является копией условия. Инъекции и признаки ИИ сохраняем.
+            sc.evidence.retain(|e| e.kind != "hidden_copy");
+            sc.variant_notes.clear();
+            sc.variant_source.clear();
+            sc.variant_used = None;
+            sc.variant_in_name = None;
+            sc.variant_in_text = None;
+        }
         // свойства файлов: автор, программа, примечания; следы генераторов и нейросетей
         let metas: Vec<super::meta::FileMeta> = std::iter::once(&w.path).chain(w.sources.iter()).filter_map(|p| super::meta::read(p)).collect();
         let task_all: String = set.map(|s| s.variants.values().map(|v| v.task_visible.to_lowercase().replace('ё', "е")).collect::<Vec<_>>().join("\n")).unwrap_or_default();
@@ -1995,7 +2036,7 @@ impl Core {
             sc.evidence.push(e);
         }
         // вариант, назначенный студенту в списке группы
-        if let Some((student, rv)) = self.roster_variant(w) {
+        if let Some((student, rv)) = self.roster_variant(w).filter(|_| !w.free_check()) {
             let declared = sc.variant_in_name.clone().or(sc.variant_in_text.clone());
             match declared {
                 None => {
@@ -2202,7 +2243,7 @@ impl Core {
                 .iter()
                 .zip(texts.iter())
                 .map(|(w, t)| {
-                    let code = self.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_default();
+                    let code = self.set_for_work(&ws, w).map(|s| s.code.clone()).unwrap_or_else(|| if w.free_check() { FREE_LABEL.into() } else { String::new() });
                     let sh: HashSet<u64> = detect::shingle_set(t).difference(&task_sh).copied().collect();
                     (w.id.clone(), code, format!("{:x}", w.hash), sh)
                 })
@@ -2421,7 +2462,7 @@ impl Core {
             cap(m, format!("Не сдан обязательный файл по условию: {} — максимум «{}»", scan.missing_files.join(", "), g(m)), &mut grade, &mut reasons);
         }
         let vcap = st.get("variant_missing_cap").f64_or(3.0);
-        if vcap > 0.0 && scan.variant_in_text.is_none() && scan.variant_in_name.is_none() {
+        if !w.free_check() && vcap > 0.0 && scan.variant_in_text.is_none() && scan.variant_in_name.is_none() {
             cap(vcap, format!("Номер варианта не указан ни в названии файла, ни в тексте работы — максимум «{}»", g(vcap)), &mut grade, &mut reasons);
         }
         for n in &scan.variant_notes {
@@ -2644,7 +2685,9 @@ impl Core {
         for src in &w.sources {
             parts.push(super::vault::read_document(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
         }
-        if let Some(set) = self.set_for_work(ws, w) {
+        if let Some(note) = &w.free_note {
+            parts.push(format!("free-v1:{}", note));
+        } else if let Some(set) = self.set_for_work(ws, w) {
             parts.push(set.id.clone());
             let sc = self.scan(ws, w);
             let vtext = |v: &super::assign::Variant| format!("{}\n{}\n{}\n{}", v.task_visible, v.key, v.hidden.join("|"), v.ai_row);
@@ -2886,6 +2929,9 @@ impl Core {
         let pause_order: HashMap<_, _> = ws.paused.iter().enumerate().map(|(i, id)| (id, i)).collect();
         for w in &ws.works {
             let mut o = Json::obj().with("path", w.path.as_str()).with("group", w.group.as_str()).with("assignment", w.assignment.clone());
+            if let Some(note) = &w.free_note {
+                o.set("free_note", note.as_str());
+            }
             if !w.student.is_empty() {
                 o.set("student", w.student.as_str());
             }
@@ -2976,6 +3022,7 @@ impl Core {
         let mut meta: HashMap<String, (String, Option<String>)> = HashMap::new();
         let mut wpaths = Vec::new();
         let mut saved_out: HashMap<String, Json> = HashMap::new();
+        let mut free_notes = HashMap::new();
         let mut students: HashMap<String, String> = HashMap::new();
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut deadlines: HashMap<String, u64> = HashMap::new();
@@ -2996,6 +3043,9 @@ impl Core {
             if !src.is_empty() {
                 sources.insert(p.clone(), src);
             }
+            if let Some(note) = w.get("free_note").as_str() {
+                free_notes.insert(p.clone(), note.to_string());
+            }
             if let Some(s) = w.get("student").as_str() {
                 students.insert(p.clone(), s.to_string());
             }
@@ -3009,6 +3059,7 @@ impl Core {
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut repaired: Vec<String> = Vec::new();
         for w in ws.works.iter_mut() {
+            w.free_note = free_notes.remove(&w.path);
             if let Some(s) = students.get(&w.path) {
                 w.student = s.clone();
             }
@@ -3073,7 +3124,9 @@ impl Core {
             .with("name", w.name.as_str())
             .with("path", w.path.as_str())
             .with("group", w.group.as_str())
-            .with("assignment", set.map(|s| s.code.clone()))
+            .with("free_check", w.free_check())
+            .with("free_note", w.free_note.clone())
+            .with("assignment", if w.free_check() { Some(FREE_LABEL.to_string()) } else { set.map(|s| s.code.clone()) })
             .with("assignment_id", set.map(|s| s.id.clone()))
             .with("assignment_scope", set.map(|s| s.scope.clone()))
             .with("assignment_has_key", set.map(|s| s.has_key()).unwrap_or(false))
@@ -3542,7 +3595,7 @@ impl Core {
             let Some(o) = ws.outcomes.get(&w.id) else { continue };
             let Some(g) = o.final_grade() else { continue };
             let set = self.set_for_work(&ws, w);
-            let code = set.map(|s| s.code.clone()).unwrap_or_else(|| "Работа".into());
+            let code = set.map(|s| s.code.clone()).unwrap_or_else(|| if w.free_check() { FREE_LABEL.into() } else { "Работа".into() });
             // работа без группы — в группу «Без группы», а не в безымянную вкладку журнала
             let wgroup = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
             let title = set.map(|s| s.title.clone()).unwrap_or_default();
@@ -3673,7 +3726,7 @@ impl Core {
         let w = ws.works.iter().find(|w| w.id == wid)?;
         let o = ws.outcomes.get(wid)?;
         let (student, in_roster) = self.student_of(&ws, w);
-        let code = self.set_for_work(&ws, w).map(|s| format!("{} «{}»", s.code, s.title)).unwrap_or_else(|| "практическая работа".into());
+        let code = self.set_for_work(&ws, w).map(|s| format!("{} «{}»", s.code, s.title)).unwrap_or_else(|| if w.free_check() { FREE_LABEL.into() } else { "практическая работа".into() });
         let variant = self.scan(&ws, w).variant_shown().unwrap_or_default();
         let mut t = String::new();
         if in_roster || !student.starts_with("Вариант") {

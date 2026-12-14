@@ -890,6 +890,14 @@ function updateRail() {
 }
 
 // ---------------------------------------------------------------- загрузка файлов
+const FREE_HINT = "Краткое пожелание к проверке (необязательно)";
+const freeOption = (selected = false) => `<option value="__free" ${selected ? "selected" : ""}>Без задания (свободная проверка)</option>`;
+const workAssignment = (code) => code === "__free" ? { free_check: true } : { code };
+function newWorkAssignment() {
+  const code = S.addAssignment;
+  return code === "__free" || !sets().length ? "__free" : sets().some(s => s.id === code) ? code : "";
+}
+
 async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
   if (!paths.length) return;
   const before = kind === "tasks" ? S.state.tasks.length : S.state.works.length;
@@ -899,7 +907,9 @@ async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
     const slow = setTimeout(() => toast("Читаю файлы… В большой папке это может занять до минуты"), 700);
     let st;
     const group = kind === "works" && S.addGroup !== "__folder" ? S.addGroup : "";
-    try { st = await api("add_paths", { kind, paths, scope: S.addScope || "", group }); } finally { clearTimeout(slow); }
+    const assignment = kind === "works" ? workAssignment(newWorkAssignment()) : {};
+    if (assignment.free_check) assignment.free_note = S.addFreeNote || "";
+    try { st = await api("add_paths", { kind, paths, scope: S.addScope || "", group, ...assignment }); } finally { clearTimeout(slow); }
     S.state = st;
     updateRail();
     const after = kind === "tasks" ? st.tasks.length : st.works.length;
@@ -1151,7 +1161,15 @@ async function prepareFiles() {
 function dropzone(kind, title, hint) {
   const target = kind === "tasks"
     ? `<select class="select input" id="addScope" title="Для кого эти задания" style="width:auto">${scopeOptions(S.addScope, { allLabel: "Для всех групп" })}</select>`
-    : `<select class="select input lock-ok ${S.addGroup == null ? "need" : ""}" id="addGroup" title="В какую группу добавить работы" style="width:auto">${addGroupOptions(S.addGroup)}</select>`;
+    : `<select class="select input lock-ok ${S.addGroup == null ? "need" : ""}" id="addGroup" title="В какую группу добавить работы" style="width:auto">${addGroupOptions(S.addGroup)}</select>
+      <select class="select input lock-ok" id="addAssignment" aria-label="Задание для новых работ" style="width:auto;max-width:260px">
+        ${sets().length ? '<option value="">Задание: автоматически</option>' : ""}
+        ${freeOption(newWorkAssignment() === "__free")}
+        ${sets().map(s => `<option value="${esc(s.id)}" ${S.addAssignment === s.id ? "selected" : ""}>${esc(s.code)}${s.scope ? " • " + esc(s.scope) : ""}</option>`).join("")}
+      </select>
+      <label id="addFreeBox" class="small muted" style="max-width:260px" ${newWorkAssignment() === "__free" ? "" : "hidden"}>${FREE_HINT}
+        <input id="addFreeNote" class="input sm lock-ok" maxlength="500" value="${esc(S.addFreeNote || "")}" placeholder="Например, проверь расчёты">
+      </label>`;
   return `<div class="dropzone ${kind === "works" ? "lock-ok" : ""}" data-kind="${kind}">
     <div class="dz-icon"><i></i><i></i><i></i></div>
     <div class="dz-text"><b>${esc(title)}</b><span>${esc(hint)}</span></div>
@@ -1168,6 +1186,14 @@ function bindPick(root) {
   }));
   const sc = $("#addScope", root); if (sc) sc.onchange = (e) => (S.addScope = e.target.value);
   const gr = $("#addGroup", root); if (gr) bindAddGroup(gr);
+  const assignment = $("#addAssignment", root);
+  if (assignment) {
+    assignment.onchange = () => {
+      S.addAssignment = assignment.value;
+      $("#addFreeBox", root).hidden = assignment.value !== "__free";
+    };
+    $("#addFreeNote", root).oninput = e => { S.addFreeNote = e.target.value; };
+  }
 }
 
 /** Группа для новых работ. null — ещё не выбрана (дальше не пускаем), "__folder" — по имени папки. */
@@ -2079,7 +2105,7 @@ VIEWS.works = (v, opts = {}) => {
   v.innerHTML = `
     <div class="page-head"><div>
       <h1 class="page-title">Работы студентов</h1>
-      <p class="page-lead">Добавьте файлы по одному или целой папкой. Подпапки становятся группами, а группу можно выбрать и вручную. Задание для каждой работы подбирается по её группе и направлению.</p>
+      <p class="page-lead">Добавьте файлы по одному или целой папкой. Подпапки становятся группами, а группу можно выбрать и вручную. Выберите задание, оставьте автоматический подбор по группе или проверьте работу без задания.</p>
     </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
     ${dropzone("works", "Перетащите сюда работы или папку с работами", "Word, PDF, Excel, Access, PowerPoint, фото и скриншоты. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
@@ -2116,7 +2142,12 @@ VIEWS.works = (v, opts = {}) => {
   $("#wg")?.addEventListener("change", (e) => { F.wGroup = e.target.value; re(); });
   $$("[data-ws]", v).forEach((c) => (c.onclick = () => { F.wStatus = c.dataset.ws; re(); }));
   $$("tr.row", v).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest("select,button,input")) openWork(tr.dataset.id, shown.map((w) => w.id)); }));
-  $$("[data-code-w]", v).forEach((s) => (s.onchange = async () => { try { S.state = await api("set_work_assignment", { id: s.dataset.codeW, code: s.value }); re(); } catch (e) { toast(String(e), "err"); } }));
+  $$("[data-code-w]", v).forEach((s) => (s.onchange = async () => { try { S.state = await api("set_work_assignment", { id: s.dataset.codeW, ...workAssignment(s.value) }); re(); } catch (e) { toast(String(e), "err"); } }));
+  $$("[data-free-note]", v).forEach(input => input.onchange = async () => {
+    try {
+      S.state = await api("set_work_assignment", { id: input.dataset.freeNote, free_check: true, free_note: input.value });
+    } catch (e) { toast(String(e), "err"); }
+  });
   $$("[data-del-w]", v).forEach((b) => (b.onclick = async () => { try { S.state = await api("remove", { kind: "works", id: b.dataset.delW }); SND.play("delete"); updateRail(); re(); } catch (e) { toast(String(e), "err"); } }));
   $$(".row .cbx", v).forEach((c) => (c.onchange = () => { c.checked ? S.sel.add(c.dataset.id) : S.sel.delete(c.dataset.id); renderBulk(); }));
   const all = $("#selAll");
@@ -2170,7 +2201,7 @@ async function openPhotoWork() {
   };
   $("#pwOk", m).onclick = async () => {
     try {
-      S.state = await api("add_photo_work", { paths: photos, group: $("#pwGroup", m).value, student: trimText($("#pwStudent", m).value) });
+      S.state = await api("add_photo_work", { paths: photos, ...workAssignment(newWorkAssignment()), free_note: S.addFreeNote || "", group: $("#pwGroup", m).value, student: trimText($("#pwStudent", m).value) });
       close(); updateRail(); SND.play("add"); extractPdfs();
       toast(`Работа добавлена: ${photos.length} фото. Текст распознает нейросеть при проверке.`, "ok");
       go("works");
@@ -2188,7 +2219,7 @@ function renderBulk() {
         <select class="select input" id="bulkGroup"><option value="">выберите…</option>${groupsList().map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}<option value="__new">+ новая группа…</option></select>
       </label>
       <label class="bulk-field"><span>Задание</span>
-        <select class="select input" id="bulkSet"><option value="-">не менять</option><option value="">автоматически</option>${sets().map((s) => `<option value="${esc(s.id)}">${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>
+        <select class="select input" id="bulkSet"><option value="-">не менять</option><option value="">автоматически</option>${freeOption()}${sets().map((s) => `<option value="${esc(s.id)}">${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>
       </label>
       <button class="btn sm primary" id="bulkApply">Применить</button>
     </div>
@@ -2227,7 +2258,7 @@ function renderBulk() {
     const g = $("#bulkGroup").value, st = $("#bulkSet").value, ids = [...S.sel];
     try {
       if (g) S.state = await api("set_work_group", { ids, group: g });
-      if (st !== "-") for (const id of ids) S.state = await api("set_work_assignment", { id, code: st });
+      if (st !== "-") for (const id of ids) S.state = await api("set_work_assignment", { id, ...workAssignment(st) });
       toast(`Изменено работ: ${ids.length}`);
       S.sel.clear(); updateRail(); VIEWS.works($("#view")); applyLock();
     } catch (e) { toast(String(e), "err"); }
@@ -2262,7 +2293,7 @@ function pagesChip(w) {
 function workRow(w, i, fresh) {
   const VSRC = { name: "из названия файла", text: "из текста работы", roster: "по списку группы", single: "в задании один вариант" };
   const vNotes = (w.variant_notes || []).join("\n");
-  const varCell = w.variant
+  const varCell = w.free_check ? "—" : w.variant
     ? `<span title="${esc(VSRC[w.variant_source] || "")}${vNotes ? "\n" + esc(vNotes) : ""}">${esc(w.variant)}</span>${w.variant_source === "roster" ? ` <span class="chip uv" title="В работе номер не указан — взят из списка группы">по списку</span>` : ""}${vNotes ? ` <span class="chip warn" title="${esc(vNotes)}">расхождение</span>` : ""}`
     : `<span class="chip bad" title="${w.variant_checked ? esc(`Номера нет ни в названии файла, ни в тексте. Для проверки взято условие, похожее по содержанию (вариант ${w.variant_checked}).`) : "Номера нет ни в названии файла, ни в тексте"}">не указан</span>`;
   const late = w.late ? ` <span class="chip bad" title="Сдано ${esc(fmtWhen(w.submitted_at))}, срок ${esc(fmtWhen(w.deadline))}">позже срока</span>` : "";
@@ -2271,14 +2302,13 @@ function workRow(w, i, fresh) {
   const look = miss + xl + (aiPending(w) ? ` <span class="chip solid-bad" title="Признаки ИИ — решите: по содержанию или «2»">ИИ? решить</span>` : "") + (w.outcome.review?.length ? ` <span class="chip look" title="${esc(w.outcome.review.join("\n"))}">нужен ваш взгляд</span>` : "");
   const signs = (w.strong ? `<span class="chip solid-bad" title="Найдены ловушки">ловушки: ${w.strong}</span>` : w.evidence_count ? `<span class="chip uv">подозрения: ${w.evidence_count}</span>` : `<span class="muted small">—</span>`) + look;
   const fitting = sets().filter((s) => !s.scope || s.scope === w.group || s.scope === w.program);
-  const choose = sets().length > 1;
   return `<tr class="row ${fresh ? "in" : ""}" data-id="${w.id}" style="animation-delay:${Math.min(i, 20) * 25}ms">
     <td class="check"><input type="checkbox" class="cbx lock-ok" data-id="${w.id}" ${S.sel.has(w.id) ? "checked" : ""}></td>
     <td>${fileIco(w.name)}</td>
     <td style="max-width:260px"><div class="item-title">${esc(w.student_in_roster ? w.student : w.name)}${w.authors?.length > 1 ? ` <span class="chip uv" title="Работа в паре: оценка ставится обоим">пара</span>` : ""}${w.team_twin?.length ? ` <span class="chip" title="Эту же работу сдал напарник: ${esc(w.team_twin.join(", "))}. Списыванием не считается">та же у напарника</span>` : ""}</div>${w.student_in_roster ? `<div class="item-sub">${esc(w.name)}</div>` : ""}${pagesChip(w)}${w.notes.length ? `<div class="item-sub" title="${esc(w.notes.join("\n"))}">${esc(w.notes[0])}</div>` : ""}</td>
     <td><div>${esc(w.group || "—")}</div>${w.program ? `<div class="item-sub">${esc(w.program)}</div>` : ""}</td>
     <td>${varCell}</td>
-    <td>${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}${choose ? `<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:180px"><option value="">авто: ${esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${(fitting.length ? fitting : sets()).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>` : esc(w.assignment || "—")}</td>
+    <td>${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:235px"><option value="">${w.free_check ? "автоматически" : "авто: " + esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${freeOption(w.free_check)}${(fitting.length ? fitting : sets()).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>${w.free_check ? `<label class="field small muted" style="max-width:235px">${FREE_HINT}<input class="input sm" maxlength="500" data-free-note="${w.id}" value="${esc(w.free_note || "")}" placeholder="Например, проверь расчёты"></label>` : ""}</td>
     <td class="num">${w.pages && !w.transcribed && w.words < 20 ? `<span class="muted small" title="Текст с изображений распознает модель при проверке">фото</span>` : w.words}</td>
     <td>${signs}</td>
     <td>${gradeSvg(w.outcome.final_grade, null, "sm")}</td>
@@ -2968,7 +2998,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   openDrawer(`
     ${pos >= 0 ? `<div class="small muted">Работа ${pos + 1} из ${order.length}</div>` : ""}
     <h2>${esc(w.student_in_roster ? w.student : w.name)}</h2>
-    <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • вариант ${w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан"} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${esc(w.path)}</div>
+    <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • ${w.free_check ? "Свободная проверка" : "вариант " + (w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан")} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${esc(w.path)}</div>
     ${w.assignment_id ? `<div class="wd-task section-actions" style="margin:-8px 0 14px"><button class="btn ghost sm lock-ok" data-wtask="task" title="Условие задания, которое решал студент">Условие${w.variant || w.variant_checked ? ` варианта ${esc(w.variant || w.variant_checked)}` : ""} (${esc(w.assignment)})</button>${w.assignment_has_key ? `<button class="btn ghost sm lock-ok" data-wtask="key" title="Ответы к этому варианту">Ответы${w.variant || w.variant_checked ? ` к варианту ${esc(w.variant || w.variant_checked)}` : ""}</button>` : ""}</div>` : ""}
     ${o.checked_at || o.tokens_in || o.tokens_out ? `<div class="muted small" style="margin:-10px 0 16px">${o.checked_at && (o.status === "done" || o.override_grade != null) ? `Проверено: <b>${esc(fmtWhen(o.checked_at))}</b>` : ""}${o.model ? ` • модель ${esc(o.model)}` : ""}${o.duration_ms ? ` • ${(o.duration_ms / 1000).toFixed(0)} с` : ""}${o.tokens_in || o.tokens_out ? ` • токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}${o.from_cache ? ` • <span title="Работа, задание и модель не менялись — нейросеть не вызывалась">результат прошлой проверки (${esc(fmtWhen(o.from_cache))})</span>` : ""}${o.status === "done" && !S.run.running ? ` <button class="btn ghost sm lock-ok" id="wdFresh" title="Проверить нейросетью ещё раз, не беря сохранённый результат">Проверить заново</button>` : ""}</div>` : ""}
     <div style="display:flex;gap:18px;align-items:center;margin-bottom:8px">
@@ -3120,7 +3150,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   $("#showPrompt").onclick = async () => {
     try {
       const p = await api("prompt_preview", { id });
-      openDrawer(`<h2>Запрос к нейросети</h2><p class="muted small">Собран через MCP-инструменты get_student_work, get_assignment, get_answer_key, get_ai_traps, scan_work, check_plagiarism, get_grading_criteria.</p>
+      openDrawer(`<h2>Запрос к нейросети</h2><p class="muted small">Собран через MCP-инструменты get_student_work, ${w.free_check ? "" : "get_assignment, get_answer_key, get_ai_traps, "}scan_work, check_plagiarism, get_grading_criteria.</p>
         <h3 class="sec">Системная инструкция</h3><div class="work-text">${esc(p.system)}</div><h3 class="sec">Сообщение</h3><div class="work-text" style="max-height:none">${esc(p.user)}</div>`);
     } catch (e) { toast(String(e), "err"); }
   };
@@ -4340,7 +4370,7 @@ VIEWS.check = (v) => {
   v.innerHTML = `
     <div class="page-head"><div>
       <h1 class="page-title">Проверка</h1>
-      <p class="page-lead">Нейросеть сверяет каждую работу с условием и эталоном, ищет следы ловушек и ставит оценку. Правила ниже применяются поверх её решения.</p>
+      <p class="page-lead">Нейросеть проверяет работы по заданию и эталону. В режиме «Без задания» она оценивает содержание без эталона и ловушек. Правила ниже применяются поверх её решения.</p>
     </div></div>
     <div class="run-area">
       <div id="runBtnWrap"></div>
@@ -4534,7 +4564,7 @@ function readinessIssues(w) {
   const reasons = [];
   if (w.missing_files?.length) reasons.push("files");
   if (w.variant_notes?.length || (!w.variant && sets().find((s) => s.id === w.assignment_id)?.variant_count > 1)) reasons.push("variant");
-  if (w.assignment_foreign || !w.assignment_id) reasons.push("assignment");
+  if (!w.free_check && (w.assignment_foreign || !w.assignment_id)) reasons.push("assignment");
   if (!w.student_in_roster && (groupsList().some((g) => g.name === w.group && g.roster > 0) || !w.student || w.student === "не определён")) reasons.push("student");
   if (w.needs_pdf || w.prep?.length || w.pdf_sources?.length || w.notes?.some((n) => /Не удалось прочитать PDF|В PDF нет ни текста/.test(n))) reasons.push("prep");
   return reasons;
@@ -4959,9 +4989,10 @@ function renderQueueFilters() {
   $("#qfQ").oninput = (e) => { S.qf.q = e.target.value; renderQueue(); };
 }
 /** Задание работы для фильтров: id набора или «__none». */
-const setKey = (w) => w.assignment_id || "__none";
+const setKey = (w) => w.free_check ? "__free" : w.assignment_id || "__none";
 /** Короткое название задания: «ПР1» (или «без задания»). */
 function setShort(k) {
+  if (k === "__free") return "Свободная проверка";
   if (k === "__none") return "без задания";
   const st = sets().find((x) => x.id === k);
   return st ? `${st.code}${st.scope ? ` (${st.scope})` : ""}` : "задание";
@@ -4984,6 +5015,7 @@ function renderCheckProgress() {
   el.textContent = all ? `Работ: ${ws.length}${ws.length < all ? ` из ${all}` : ""}, проверено: ${ws.filter((w) => w.outcome.status === "done").length}` : "Сначала загрузите работы";
 }
 function setTitle(id) {
+  if (id === "__free") return "Свободная проверка";
   const st = sets().find((x) => x.id === id);
   return st ? `${st.code}${st.title && st.title !== st.code ? " — " + st.title : ""}${st.scope ? ` (${st.scope})` : ""}` : "Задание";
 }
@@ -5220,7 +5252,7 @@ function aiCard(w) {
     <div class="ai-head">
       ${gradeSvg(sus.content_grade, null, "sm")}
       <div style="min-width:0"><div class="item-title">${esc(w.student_in_roster ? w.student : w.name)}</div>
-        <div class="item-sub">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group || "")}${w.variant ? ` • вариант ${esc(w.variant)}` : ""}</div></div>
+        <div class="item-sub">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group || "")}${w.free_check ? " • Свободная проверка" : w.variant ? ` • вариант ${esc(w.variant)}` : ""}</div></div>
       <button class="btn ghost sm" data-ai-open="${w.id}" title="Открыть разбор работы">Разбор</button>
     </div>
     <div class="ai-why">${(sus.reasons || []).map((r) => `<div>• ${esc(r)}</div>`).join("")}</div>
@@ -5458,7 +5490,7 @@ VIEWS.report = async (v) => {
 };
 
 async function exportReport(fmt) {
-  const codes = (S.filters.rSet && S.filters.rSet !== "__none" ? sets().filter((s) => s.id === S.filters.rSet) : sets()).map((s) => s.code).join("_") || "ПР";
+  const codes = S.filters.rSet === "__free" || works().every(w => w.free_check) ? "Свободная проверка" : (S.filters.rSet && S.filters.rSet !== "__none" ? sets().filter((s) => s.id === S.filters.rSet) : sets()).map((s) => s.code).join("_") || "ПР";
   const g = ((S.filters.rGroup !== "all" && S.filters.rGroup) || settings().group_name || "").replace(/[\\/:*?"<>|]/g, "");
   const name = `Ведомость_${codes}${g ? "_" + g : ""}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}.${fmt}`;
   const path = await pickSave(name, fmt);
@@ -12594,7 +12626,7 @@ document.addEventListener("click", (e) => {
   applyPerfUi();
   setupDragDrop();
   const st = S.state;
-  const first = !st.tasks.length ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
+  const first = !st.tasks.length && !st.works.some(w => w.free_check) ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
   go(first);
   splashDone();
   extractPdfs();
