@@ -7,6 +7,9 @@ use super::{
 };
 use std::{fs, io::Read, path::PathBuf, process::Command};
 
+mod jet;
+mod layout;
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -213,16 +216,45 @@ pub fn read(core: &Core, ext: &str, bytes: &[u8], cfg: &Json) -> Result<Json, St
 }
 
 // Список объектов нужен только преподавателю. Не передаём его проверяющей
-// модели или MCP. Даже без ACE в окне можно открыть статическую выгрузку.
+// модели или MCP. Для макета не нужен драйвер ACE.
 pub fn preview(core: &Core, ext: &str, bytes: &[u8]) -> Json {
-    read_db(core, ext, bytes, &Json::Null, true).unwrap_or_else(|error| {
+    let mut db = read_db(core, ext, bytes, &Json::Null, true).unwrap_or_else(|error| {
         Json::obj()
             .with("kind", "access")
             .with("read_error", error)
             .with("tables", Json::arr())
             .with("queries", Json::arr())
             .with("relations", Json::arr())
-    })
+    });
+    // Каталог самодостаточен и при отсутствии ACE. Данные нужны только
+    // просмотрщику: не отправляем их на проверку, модели или MCP.
+    match jet::catalog(bytes) {
+        Ok(catalog) => {
+            for (key, names) in [("forms", catalog.forms), ("reports", catalog.reports)] {
+                if !names.is_empty() || db.get(key).is_null() {
+                    db.set(key, names);
+                }
+            }
+        }
+        Err(err) => db.set("layout_error", err),
+    }
+    db
+}
+
+// Только по явному выбору объекта в карточке. Работаем с исходными
+// байтами, не запускаем Access или повторное чтение через DAO.
+pub fn object_layout(bytes: &[u8], object: &Json) -> Result<Json, String> {
+    let report = match object.get("kind").as_str() {
+        Some("forms") => false,
+        Some("reports") => true,
+        _ => return Err("Выберите форму или отчёт Access".into()),
+    };
+    let name = object
+        .get("name")
+        .as_str()
+        .ok_or("Не указано имя объекта")?;
+    let blob = jet::blob(bytes, report, name)?;
+    layout::parse(&blob, report).map_err(String::from)
 }
 
 fn read_db(
@@ -234,7 +266,7 @@ fn read_db(
 ) -> Result<Json, String> {
     validate(cfg)?;
     if !cfg!(windows) || !matches!(ext, "accdb" | "mdb") {
-        return Err("Чтение Access требует Windows и Microsoft Access Database Engine x64".into());
+        return Err("Для чтения таблиц, связей и запросов нужны Windows и Microsoft Access Database Engine x64".into());
     }
     let dir = std::env::temp_dir().join(format!(
         "proverka-db-{}-{}",

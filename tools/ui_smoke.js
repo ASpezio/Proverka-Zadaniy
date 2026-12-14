@@ -31,11 +31,42 @@ async function checkLookAndMotion(browser) {
   });
   await page.goto(base);
   await page.locator('#app[data-style="notebook"] .page-head').waitFor();
+  // Смотрим итоговый пиксель, не только CSS: любой сплошной предок листа
+  // (например, body или .app) превратил бы его в непрозрачный.
+  async function checkAlpha(mode, expected) {
+    const r = await page.locator("#sheet").boundingBox();
+    const clip = { x: Math.floor(r.x + r.width - 13), y: Math.floor(r.y + r.height * .7), width: 2, height: 2 };
+    const png = await page.screenshot({ omitBackground: true, clip });
+    const alpha = await page.evaluate(async src => {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      return ctx.getImageData(0, 0, 1, 1).data[3];
+    }, "data:image/png;base64," + png.toString("base64"));
+    if (Math.abs(alpha - expected) > 3) throw Error(mode + ": альфа листа " + alpha + ", ожидалось " + expected);
+  }
+  await checkAlpha("Классическая тема", 255);
   await page.click("#lookBtn");
   await page.click('[data-st="liquid"]');
   await page.waitForFunction(() => settings().look_style === "liquid");
+  const glass = page.locator("#lkGlassValue");
+  await glass.waitFor();
+  if (!await page.locator(".look-modal").evaluate(el => getComputedStyle(el).backdropFilter.includes("blur")))
+    throw Error("Окно оформления не размывает находящиеся под ним элементы");
+  await glass.press("Home");
+  await page.waitForFunction(() => settings().ui?.glass_percent === 0 && !document.documentElement.hasAttribute("data-glass"));
+  await glass.press("End");
+  await page.waitForFunction(() => settings().ui?.glass_percent === 30);
   await page.reload();
   await page.locator('#app[data-style="liquid"] .page-head').waitFor();
+  await checkAlpha("Liquid Glass после перезапуска, 30 %", 179);
+  await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+  await page.waitForFunction(() => !document.documentElement.hasAttribute("data-glass"));
+  await checkAlpha("Контрастная тема Windows", 255);
+  await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" });
+  await page.waitForFunction(() => document.documentElement.hasAttribute("data-glass"));
   await page.evaluate(() => {
     if (!reducedMotion() || getComputedStyle($("#drawer")).transitionDuration !== "0s")
       throw Error("Анимации окна не отключились вместе с Windows");
@@ -58,6 +89,7 @@ async function checkLookAndMotion(browser) {
     if (!reducedMotion() || getComputedStyle($(".page-head")).backdropFilter !== "none")
       throw Error("Не отключились эффекты и анимации в настройках приложения");
   });
+  await checkAlpha("Эффекты отключены", 255);
   await page.close();
   if (errors.length) throw Error("Оформление: " + errors.join("; "));
 }

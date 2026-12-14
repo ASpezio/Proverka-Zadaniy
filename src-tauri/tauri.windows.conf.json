@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Проверка заданий",
+        "width": 1380,
+        "height": 880,
+        "minWidth": 1040,
+        "minHeight": 680,
+        "center": true,
+        "visible": false,
+        "dragDropEnabled": true,
+        "transparent": true
+      }
+    ]
+  }
+}

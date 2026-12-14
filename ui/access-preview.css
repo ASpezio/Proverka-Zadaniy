@@ -12,3 +12,22 @@
 .db-Label, .db-CheckBox { background: transparent; border: 0; }
 .db-CommandButton, .db-ToggleButton { text-align: center; border-radius: 4px; background: #dce7f8; }
 .db-Rectangle { color: transparent; background: transparent; }
+.db-names { flex-wrap: wrap; gap: 6px; max-height: 20vh; overflow-y: auto; padding: 2px; margin-bottom: 8px; }
+.db-names .btn { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+.db-preview .db-fallback { margin-top: 14px; border-top: 1px solid var(--line); padding: 10px 0 0; }
+.db-fallback summary { color: var(--ink-2); font-size: 13px; cursor: pointer; }
+.db-sheet { width: max-content; margin: 0 auto; background: #fff; padding: 12px 16px 8px; border: 1px solid #d5dce6; border-radius: 6px; }
+.db-sheet.db-report { min-height: 680px; padding: 24px 36px; border-radius: 0; box-shadow: 0 4px 16px #20386012; }
+.db-object-title { font: 600 17px/1.45 var(--font-ui); margin-bottom: 6px; }
+.db-object-title, .db-source { white-space: pre-wrap; max-width: 680px; }
+.db-source { max-height: 5em; overflow: auto; margin-bottom: 12px; font: 12px/1.5 var(--font-ui); color: #455874; }
+.db-sheet h4 { padding: 4px 8px; font: 500 12px/1.25 var(--font-ui); color: #455874; background: #edf2fa; margin: 0; }
+.db-Line { padding: 0; border: 0; background: #7e8ca1; }
+.db-Page, .db-Image, .db-Unsupported, .db-Subform { color: #5a6c85; background: #e9edf5; border-style: dashed; }
+.db-TabCtl, .db-OptionGroup { background: transparent; }
+.db-ComboBox::after { position: absolute; right: 3px; content: "▾"; }
+.db-OptionButton { border: 0; background: transparent; }
+.db-sheet .db-control { white-space: pre; text-overflow: ellipsis; line-height: 1.07; }
+.db-sheet .db-Label { padding: 0 1px; }
+.db-sheet .db-Image { display: grid; place-items: center; }
+.db-names .btn { transition: none; }

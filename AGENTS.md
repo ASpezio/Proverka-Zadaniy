@@ -95,6 +95,11 @@ python ../mock_llm.py 18080        # имитация LLM (OpenAI-совмест
 | `docview.rs` | просмотр и правка документов в приложении: модели Word/Excel/PowerPoint/CSV/текста для UI и точечная запись правок (см. «Версия 1.11.0») |
 | `api.rs` | все методы для UI (см. `dispatch`): файлы (`add_paths` с `scope`/`group`, `remove`, `clear`, `set_doc_kind`, `set_task_scope`, `set_work_assignment`, `set_work_group`), группы (`group_save`, `group_delete`, `programs_save`), модели (`list_models`, `provider_info`, `lmstudio_reload`, `test_provider`, `detect_local`), проверка (`start_check`, `cancel_check`, `set_override`), ведомость (`report_preview`/`export` с фильтром `group`), `oral`, `feedback`, `export_feedback`, `export_oral`, журнал (`journal*`), MCP (`mcp_info`, `mcp_call`), `prompt_preview`, `open_path` |
 
+### 2.1.5: прямой предпросмотр объектов Access и прозрачность Liquid Glass
+
+* В карточке Access щелчок по имени формы или отчёта открывает его статический макет прямо из базы (современный ACCDB и поздний MDB). Не вызывайте Access, не вычисляйте выражения, не запускайте VBA, макросы, ActiveX или события. Для неподдерживаемых форматов и для точной печатной версии остаются готовые TXT/PDF. Движок оценки Access не меняется.
+* Liquid Glass использует прозрачный фон главного окна WebView2 в Windows; степень прозрачности задаётся в оформлении. Другие стили, отключение эффектов и высокий контраст сохраняют непрозрачный интерфейс. Не понижайте контраст оценок и текста: активные таблицы и отзывы остаются читаемыми. Настройка анимаций Windows независима от прозрачности.
+
 ### 2.1.4: семестры, просмотр Access и удобство проверки
 
 * В карточке Access есть вкладки «Формы» и «Отчёты». DAO перечисляет имена локальных объектов при наличии ACE; статическая схема формы читается из выгрузки Access, а точный макет формы или отчёта смотрится по приложенному PDF. Не запускайте Access, макросы, VBA или события формы из студенческой базы. Для PDF используйте согласованную пару сборок legacy из pdfjs-dist 6.2.108 (`legacy/build/pdf.min.mjs` и `legacy/build/pdf.worker.min.mjs`): современная сборка требует API новее Chromium 129.

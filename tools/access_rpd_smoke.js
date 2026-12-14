@@ -14,7 +14,7 @@ module.exports = async function checkAccessAndRpd(page) {
   };
   let id;
   try {
-    fs.writeFileSync(file("Учебная.accdb"), "нет базы: проверяется просмотр без ACE");
+    fs.writeFileSync(file("Учебная.accdb"), require("./access_fixture")());
     fs.writeFileSync(file("Макет.txt"), "\ufeff"+[
       "Version =20", "Begin Form", "Begin", "Begin Section", 'Name ="Область данных"', "Begin",
       "Begin TextBox", "Left =1500", "Top =300", "Width =2100", "Height =330",
@@ -35,6 +35,20 @@ module.exports = async function checkAccessAndRpd(page) {
     }, file("Учебная.accdb"));
     await page.click("#viewFile");
     await page.click('[data-db-tab="3"]');
+    const direct = async title => {
+      await page.locator("[data-db-names] button").filter({hasText:"Заказы"}).click();
+      await page.locator(".db-object-title").filter({hasText:title}).waitFor();
+      if (await page.locator(".db-sheet button, .db-sheet b, .db-sheet [onclick]").count() ||
+          await page.isVisible("[data-db-file]")) throw Error("Нельзя исполнять элементы Access или требовать файл");
+    };
+    await direct("Приём заказа");
+    if (await page.innerText(".db-Label") !== "<b>Итого</b>" ||
+        await page.innerText(".db-CommandButton") !== "Принять" ||
+        await page.innerText(".db-TextBox") !== "Сумма" ||
+        await page.locator(".db-TextBox").evaluate(el=>el.style.left) !== "100px") {
+      throw Error("Не прочитаны элементы формы из базы");
+    }
+    await page.click(".db-fallback summary");
     await pick("[data-db-file]", "Макет.txt");
     await page.locator(".db-TextBox").filter({hasText:"Цена"}).waitFor();
     if (await page.locator(".db-control").count() !== 3 ||
@@ -44,6 +58,9 @@ module.exports = async function checkAccessAndRpd(page) {
       throw Error("Ошибка статического просмотра поля или подписи формы");
     }
     await page.click('[data-db-tab="4"]');
+    await direct("Итог за месяц");
+    if (await page.innerText(".db-report .db-Label") !== "Оборот") throw Error("Перепутаны одноимённые форма и отчёт");
+    await page.click(".db-fallback summary");
     await pick("[data-db-file]", "Отчёт.pdf");
     await page.locator('.db-page canvas[aria-label="Страница 1"]').waitFor();
     await page.click("[data-next]");

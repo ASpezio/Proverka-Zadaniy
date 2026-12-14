@@ -4629,8 +4629,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
             let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть «{}»: {}", super::core::file_name(&path), e))?;
-            let mut m = if super::docview::kind_of(&path) == "access" { super::access::preview(core, &super::core::ext_of(&path), &bytes) } else { super::docview::model(&path, &bytes)? };
             let kind = super::docview::kind_of(&path);
+            if kind == "access" && !p.get("access_object").is_null() {
+                return super::access::object_layout(&bytes, p.get("access_object"));
+            }
+            let mut m = if kind == "access" { super::access::preview(core, &super::core::ext_of(&path), &bytes) } else { super::docview::model(&path, &bytes)? };
             let ro = std::fs::metadata(&path).map(|m| m.permissions().readonly()).unwrap_or(true);
             m.set("name", super::core::file_name(&path));
             m.set("path", path.as_str());

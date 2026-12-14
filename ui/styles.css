@@ -1316,8 +1316,8 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
   :is([data-style="notebook"], [data-style="liquid"]) .page-head { flex-direction: column; align-items: stretch; }
 }
 
-/* Liquid Glass: преломление света только на панели навигации и шапках.
-   Стекло не накладывается на работы, отзывы, ведомость и печатные страницы. */
+/* Liquid Glass. Ниже — непрозрачная основа, в т. ч. для режима высокой
+   контрастности. Отдельный слой [data-glass] открывает альфа-канал WebView2. */
 :root[data-skin="liquid"], .pv[data-style="liquid"] {
   --r-s: 9px; --r-m: 16px; --r-l: 22px;
   --glass-edge: inset 0 1px 0 #ffffff60, inset 0 -1px 0 #ffffff18, 0 6px 24px -16px #0e173470;
@@ -1365,22 +1365,57 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 [data-skin="liquid"] :is(.modal-head, .dv-head) {
   border-radius: var(--r-l) var(--r-l) 0 0; background: var(--paper-2); box-shadow: inset 0 1px 0 #ffffff55;
 }
-@supports (backdrop-filter: blur(1px)) {
-  @media not (prefers-reduced-transparency: reduce) {
-    body:not(.no-fx) [data-style="liquid"] .rail {
-      background: linear-gradient(130deg, #ffffff0f, transparent 38%), color-mix(in srgb, var(--cover) 68%, transparent);
-      backdrop-filter: blur(20px) saturate(1.15);
-    }
-    body:not(.no-fx) [data-style="liquid"] .page-head,
-    [data-skin="liquid"] body:not(.no-fx) :is(.modal-head, .dv-head) {
-      background: linear-gradient(125deg, #ffffff10, transparent 55%), color-mix(in srgb, var(--paper-2) 72%, transparent);
-      backdrop-filter: blur(18px) saturate(1.2);
-    }
-    [data-skin="liquid"] body:not(.no-fx) .modal:has(> :is(.modal-head, .dv-head)) {
-      background: radial-gradient(ellipse 80% 180px at 90% 0, color-mix(in srgb, var(--uv) 22%, transparent), transparent 80%), var(--paper-2);
-    }
-    [data-skin="liquid"] body:not(.no-fx) .modal-body { background: var(--paper-2); }
-  }
+#lkGlass:not([hidden]) {
+  display: grid; grid-template-columns: auto minmax(100px, 1fr) 4em;
+  gap: 4px 16px; align-items: center; padding: 12px 26px;
+  border-bottom: 1px solid var(--line); background: var(--paper-2);
+}
+#lkGlass input { width: 100%; accent-color: var(--action, var(--uv)); }
+#lkGlass output { text-align: right; font-variant-numeric: tabular-nums; }
+#lkGlass small { grid-column: 1 / -1; color: var(--ink-2); }
+
+/* Прозрачность задаётся фону, никогда не opacity для всего окна.
+   Ни одного сплошного слоя между рабочим листом и рабочим столом.
+   backdrop-filter размывает интерфейс под диалогом, но не окна ОС. */
+:root[data-glass], :root[data-glass] body { background: transparent; }
+:root[data-glass] #app {
+  background:
+    radial-gradient(ellipse 42% 86% at 0% 2%, color-mix(in srgb, var(--uv) 26%, transparent), transparent 80%),
+    radial-gradient(ellipse 40% 54% at 18% 105%, color-mix(in srgb, var(--fluo) 16%, transparent), transparent 80%);
+}
+:root[data-glass] #app > .rail {
+  --cover-dim: var(--cover-ink);
+  background: linear-gradient(130deg, #ffffff0f, transparent 38%),
+    color-mix(in srgb, var(--cover) calc(100% - var(--glass-clear) * .78), transparent);
+  backdrop-filter: blur(18px) saturate(1.15);
+}
+:root[data-glass] #sheet {
+  --ink-2: color-mix(in srgb, var(--ink) 92%, var(--paper));
+  --ink-3: color-mix(in srgb, var(--ink) 88%, var(--paper));
+  background: color-mix(in srgb, var(--paper) calc(100% - var(--glass-clear)), transparent);
+  box-shadow: var(--glass-edge); transition: none;
+}
+:root[data-glass] #sheet .page-head {
+  background: linear-gradient(125deg, #ffffff0e, transparent 55%), color-mix(in srgb, var(--paper-2) 38%, transparent);
+  backdrop-filter: blur(18px) saturate(1.15);
+}
+:root[data-glass] #sheet .dropzone:not(.hot) { background: color-mix(in srgb, var(--paper-2) 48%, transparent); }
+:root[data-glass] :is(.modal-veil, .drawer-backdrop) { background: #10152e26; backdrop-filter: none; }
+:root[data-glass] :is(.modal, .drawer) {
+  background: linear-gradient(135deg, #ffffff0e, transparent 40%),
+    color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 1.12), transparent);
+  backdrop-filter: blur(24px) saturate(1.35);
+  box-shadow: var(--glass-edge), 0 24px 80px -30px #060c27aa;
+}
+:root[data-glass] :is(.modal-head, .dv-head) {
+  background: linear-gradient(115deg, color-mix(in srgb, var(--uv) 9%, transparent), transparent);
+}
+:root[data-glass] :is(.jt, .hist-table, .tp-table, .table, .review, .work-text, .ev) { background-color: var(--card); }
+:root[data-glass] .drawer-body:has(.grade, .work-text, .review) {
+  background: var(--paper-2); margin: 6px; padding: 22px 24px 34px; border-radius: 15px;
+}
+@media (forced-colors: active), (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  :root[data-skin="liquid"] :is(.modal-veil, .drawer-backdrop) { backdrop-filter: none; }
 }
 
 /* ---------- превью стилей в окне «Оформление» */

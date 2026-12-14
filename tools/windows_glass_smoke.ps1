@@ -1,0 +1,142 @@
+# Запускать только на пустой виртуальной машине GitHub, без данных преподавателя.
+# Стенд меняет цвет собственного окна позади приложения. Он не снимает рабочий
+# стол или содержимое работ: GetPixel берёт один пиксель на пустом поле листа.
+param(
+    [string] $Exe = 'src-tauri/target/release/ProverkaZadaniy.exe',
+    [string] $Out = 'glass-proof'
+)
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+    throw 'Тест предназначен только для временного Windows runner GitHub.'
+}
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (![Environment]::UserInteractive -or [Windows.Forms.SystemInformation]::HighContrast) {
+    throw 'На этой машине нет интерактивного рабочего стола с обычной контрастностью. Альфа-канал не проверен.'
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GlassProbe {
+    struct Rect { public int L,T,R,B; }
+    struct Pt { public int X,Y; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Pt p);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Pt p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flag);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern int GetPixel(IntPtr dc, int x, int y);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int d, uint flags);
+    public static void Place(IntPtr app, IntPtr panel, int w, int h) {
+        if (!SetWindowPos(app, IntPtr.Zero, 10, 10, w - 20, h - 20, 0x10) ||
+            !SetWindowPos(panel, app, 0, 0, w, h, 0x10))
+            throw new Exception("Cannot place the synthetic background.");
+    }
+    public static int Pixel(IntPtr app) {
+        Rect r;
+        if (!GetClientRect(app, out r) || r.R < 900 || r.B < 550)
+            throw new Exception("No visible application client area.");
+        // 252 CSS px of navigation + 16 px of the blank left sheet margin.
+        // The right margin may contain a scrollbar or extend beyond the screen.
+        Pt p = new Pt { X = (int)(268 * GetDpiForWindow(app) / 96), Y = r.B * 7 / 10 };
+        if (!ClientToScreen(app, ref p) || GetAncestor(WindowFromPoint(p), 2) != app)
+            throw new Exception("Sample would be outside the test application.");
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try {
+            int rgb = GetPixel(dc, p.X, p.Y);
+            if (rgb == -1) throw new Exception("DWM sample unavailable.");
+            return rgb;
+        } finally { ReleaseDC(IntPtr.Zero, dc); }
+    }
+}
+'@
+
+$dir = Join-Path $env:RUNNER_TEMP ("glass-" + [guid]::NewGuid())
+$data = Join-Path $dir 'Данные'
+$bin = Join-Path $dir 'ProverkaZadaniy.exe'
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+New-Item -ItemType Directory -Path $Out -Force | Out-Null
+Copy-Item -LiteralPath $Exe -Destination $bin
+New-Item -ItemType File -Path (Join-Path $dir 'portable.txt') | Out-Null
+$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $dir 'webview'
+# Сравниваем координаты WebView2 и физические пиксели экрана без DPI-виртуализации.
+$oldDpi = [GlassProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
+if ($oldDpi -eq [IntPtr]::Zero) { throw 'Не удалось определить систему координат экрана.' }
+$screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+$form = [Windows.Forms.Form]::new()
+$form.FormBorderStyle = 'None'
+$form.ShowInTaskbar = $false
+$form.StartPosition = 'Manual'
+$form.Bounds = $screen
+
+function Read-Color([IntPtr]$Handle, [Drawing.Color]$Color) {
+    $form.BackColor = $Color
+    $form.Refresh()
+    [Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 300
+    return [Drawing.ColorTranslator]::FromWin32([GlassProbe]::Pixel($Handle))
+}
+function Test-Style([string]$Style, [bool]$Effects) {
+    @{
+        onboarded = $true; sound = $false; animations = $false; updates = @{ mode = 'manual' }
+        look_style = $Style; theme = 'paper'; perf = @{ effects = $Effects }
+        ui = @{ glass_percent = 24 }
+    } | ConvertTo-Json | Set-Content (Join-Path $data 'settings.json') -Encoding utf8NoBOM
+    $p = Start-Process -FilePath $bin -WorkingDirectory $dir -PassThru
+    try {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            [Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 200
+            $p.Refresh()
+            if ($p.HasExited -or $wait.Elapsed.TotalSeconds -gt 45) { throw "Нет главного окна: $Style." }
+        } until ($p.MainWindowHandle -ne [IntPtr]::Zero)
+        $hwnd = $p.MainWindowHandle
+        [GlassProbe]::Place($hwnd, $form.Handle, $screen.Width, $screen.Height)
+        Start-Sleep -Seconds 5
+        $black = Read-Color $hwnd Black
+        $white = Read-Color $hwnd White
+        $repeat = Read-Color $hwnd Black
+        $delta = [Math]::Round((($white.R - $black.R) + ($white.G - $black.G) + ($white.B - $black.B)) / 3, 1)
+        if ([Math]::Abs($repeat.R - $black.R) -gt 3 -or [Math]::Abs($repeat.G - $black.G) -gt 3 -or
+            [Math]::Abs($repeat.B - $black.B) -gt 3 -or $black.R -lt 120) {
+            throw "Пиксель нестабилен либо приложение ещё не запустилось: $Style."
+        }
+        [PSCustomObject]@{ style = $Style; effects = $Effects; black = $black.ToArgb().ToString("X8")
+            white = $white.ToArgb().ToString("X8"); delta = $delta }
+    } finally {
+        if (!$p.HasExited) {
+            [void]$p.CloseMainWindow()
+            if (!$p.WaitForExit(5000)) { $p.Kill(); $p.WaitForExit() }
+        }
+        $p.Dispose()
+    }
+}
+
+try {
+    $form.Show()
+    $cases = @(Test-Style notebook $true; Test-Style liquid $true; Test-Style liquid $false)
+    $cases | Format-Table
+    $cases | ConvertTo-Json | Set-Content (Join-Path $Out 'measurements.json')
+    # Карта замеров: три ряда (классика, Liquid Glass, эффекты отключены);
+    # слева цвет над чёрным фоном, справа — над белым, без снимков экрана.
+    $bmp = [Drawing.Bitmap]::new(2, 3)
+    for ($i = 0; $i -lt 3; $i++) {
+        $bmp.SetPixel(0, $i, [Drawing.Color]::FromArgb([Convert]::ToInt32($cases[$i].black, 16)))
+        $bmp.SetPixel(1, $i, [Drawing.Color]::FromArgb([Convert]::ToInt32($cases[$i].white, 16)))
+    }
+    $bmp.Save((Join-Path $Out 'swatches.png'), [Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    if ([Math]::Abs($cases[0].delta) -gt 3 -or [Math]::Abs($cases[2].delta) -gt 3) {
+        throw 'Цвет подложки виден при отключённой прозрачности.'
+    }
+    if ($cases[1].delta -lt 35 -or $cases[1].delta -gt 85) {
+        throw 'Не подтверждено прохождение фона сквозь WebView2 (ожидается около 61 из 255).'
+    }
+} finally {
+    $form.Dispose()
+    [void][GlassProbe]::SetThreadDpiAwarenessContext($oldDpi)
+}

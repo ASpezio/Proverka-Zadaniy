@@ -1813,7 +1813,7 @@ async function editLocalServers() {
 function checkExtensions(c) {
   const example={tables:{"Заказы":{"Код":"LONG","Сумма":"CURRENCY"}},relations:[{from:"Заказы.Код",to:"Строки.Заказ",type:"1:N",integrity:true}],queries:[{sql:"SELECT Count(*) FROM [Заказы]",expected:10}]};
   return `<details ${c.access?"open":""}><summary>База данных Access (.accdb, .mdb)</summary>
-    <p class="small">Только локальные таблицы. Для просмотра нужен Microsoft Access Database Engine x64. Проверка таблиц, полей и связей по JSON. Контрольный SELECT должен вернуть число, строку или массив строк, например [[1,"А"],[2,"Б"]]. Для таблицы задайте ORDER BY.</p>
+    <p class="small">Только локальные таблицы. Для таблиц нужен Microsoft Access Database Engine x64. Макеты форм и отчётов из ACCDB и MDB 2002–2003 доступны без него. Проверка таблиц, полей и связей по JSON. Контрольный SELECT должен вернуть число, строку или массив строк, например [[1,"А"],[2,"Б"]]. Для таблицы задайте ORDER BY.</p>
     <button class="btn sm" id="dbExample">Вставить пример</button><label class="field"><span>Эталон Access · оставьте пустым, чтобы отключить</span>
       <textarea class="input" rows="8" id="dbRef" placeholder="${esc(JSON.stringify(example,null,2))}">${esc(c.access?JSON.stringify(c.access,null,2):"")}</textarea></label></details>
     <details ${c.mcp?"open":""}><summary>Внешний инструмент MCP</summary>
@@ -9643,7 +9643,7 @@ const THEMES = [
 const WORK_UI = ["Segoe UI", "Segoe UI Variable Text", "Inter"];
 const STYLES = [
   { id: "notebook", name: "Тетрадь", note: "классическая тема с клеткой и красными полями", palette: true, ui: WORK_UI, head: ["Lora"] },
-  { id: "liquid", name: "Liquid Glass", note: "стеклянные панели, непрозрачные таблицы и отзывы", palette: true, ui: WORK_UI, head: WORK_UI },
+  { id: "liquid", name: "Liquid Glass", note: "прозрачное окно в Windows, сплошной фон оценок и отзывов", palette: true, ui: WORK_UI, head: WORK_UI },
   { id: "glass", name: "Стекло", note: "матовые полупрозрачные панели на цветном фоне", palette: true, theme: "lavender", ui: ["Segoe UI Variable Text", "Inter"], head: ["Segoe UI Variable Text", "Inter"] },
   { id: "fluent", name: "Windows 11", note: "светлая панель и плоский лист, как в системных окнах", palette: true, theme: "sky", ui: ["Segoe UI Variable Text", "Segoe UI", "Inter"], head: ["Segoe UI Variable Text", "Segoe UI", "Inter"] },
   { id: "swiss", name: "Минимализм", note: "белый лист, линии вместо карточек, крупные заголовки", palette: true, theme: "mono", ui: ["Inter"], head: ["Inter"] },
@@ -9843,6 +9843,32 @@ function installThemeCss() {
 }
 
 const darkMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+// Настройка Windows «Эффекты прозрачности» независима от «Эффектов анимации».
+// Не стираем выбранное значение при временном отключении эффектов.
+const solidMq = window.matchMedia?.("(forced-colors: active), (prefers-contrast: more), (prefers-reduced-transparency: reduce)");
+const GLASS_DEFAULT = 24;
+const glassAmount = (value = settings().ui?.glass_percent) =>
+  Number.isFinite(value) ? Math.max(0, Math.min(30, Math.round(value))) : GLASS_DEFAULT;
+function syncGlass(amount = glassAmount()) {
+  const root = document.documentElement;
+  const liquid = root.dataset.skin === "liquid";
+  const blocked = solidMq?.matches ? "Прозрачность отключена в системе." :
+    document.body.classList.contains("no-fx") ? "Включите эффекты стекла в настройках производительности." :
+    !CSS.supports("background", "color-mix(in srgb, white 70%, transparent)") || !CSS.supports("backdrop-filter", "blur(1px)") ?
+      "Для прозрачности нужен современный WebView2." : "";
+  root.toggleAttribute("data-glass", liquid && !blocked && amount > 0);
+  root.style.setProperty("--glass-clear", amount + "%");
+  const panel = $("#lkGlass");
+  if (!panel) return;
+  panel.hidden = !liquid;
+  const range = $("#lkGlassValue", panel);
+  range.disabled = !!blocked;
+  range.value = amount;
+  $("output", panel).textContent = (blocked ? 0 : amount) + " %";
+  $("#lkGlassHint", panel).textContent = blocked || "В Windows сквозь окно виден рабочий стол. Оценки и отзывы остаются на сплошном фоне.";
+}
+solidMq?.addEventListener?.("change", () => syncGlass());
+
 function resolveTheme(id) {
   if (id === "auto") return darkMq?.matches ? "midnight" : "paper";
   return allThemes().some((t) => t.id === id) ? id : "paper";
@@ -9859,6 +9885,7 @@ function applyTheme(id, styleId = settings().look_style) {
   // чтобы превью других стилей в «Оформлении» не перекрашивались выбранным
   installCustomStyleCss();
   root.dataset.skin = skinOf(st);
+  syncGlass();
   if (st.custom) root.dataset.cstyle = st.id; else delete root.dataset.cstyle;
   delete root.dataset.style;
   [$("#app"), $("#drawer"), $("#toasts"), ...$$(".modal-veil")].forEach((el) => { if (el && !el.querySelector(".look-modal")) el.dataset.style = skinOf(st); });
@@ -10146,6 +10173,7 @@ async function exportLook(onlyTheme = null) {
   else {
     out.name = "Оформление";
     out.style = st.look_style || "notebook";
+    out.glass_percent = glassAmount();
     const cs = customStyles().find((x) => x.id === out.style);
     if (cs) { out.custom_style = cs; out.style = cs.base; }
     const tid = st.theme || "paper";
@@ -10215,6 +10243,7 @@ async function importLook() {
     }
   } else if (j.theme === THEME_AUTO.id || THEMES.some((t) => t.id === j.theme)) patch.theme = j.theme;
   if (j.style && STYLES.some((x) => x.id === j.style)) patch.look_style = j.style;
+  if (Number.isFinite(j.glass_percent)) patch.ui = { glass_percent: glassAmount(j.glass_percent) };
   // свой стиль (из «Экспорт оформления» или «Экспорт стиля»)
   const cs = j.custom_style;
   if (cs && typeof cs === "object" && STYLES.some((x) => x.id === cs.base)) {
@@ -10257,6 +10286,12 @@ function openLook() {
   const sample = "Лесовиков Иван — вариант 7. Оценка «5»";
   m.innerHTML = `<div class="modal look-modal" role="dialog" aria-modal="true" aria-label="Оформление">
     <div class="modal-head"><h2>Оформление</h2><button class="btn ghost sm" id="lkClose">Готово</button></div>
+    <div id="lkGlass" hidden>
+      <label for="lkGlassValue">Прозрачность окна</label>
+      <input type="range" id="lkGlassValue" min="0" max="30" step="1" aria-describedby="lkGlassHint">
+      <output for="lkGlassValue"></output>
+      <small id="lkGlassHint"></small>
+    </div>
     <div class="modal-body">
       <div class="lk-sec"><h3>Стиль</h3><p class="small muted">Меняет весь вид приложения: фон, панели, рамки, тени, кнопки и заголовки. Вместе со стилем ставятся подходящие шрифты (их можно поменять ниже). Меняется сразу — можно пробовать прямо во время проверки.</p>
         <div class="st-grid">${STYLES.map((x) => `<button class="st-card ${x.id === curStyle ? "on" : ""}" data-st="${x.id}">${stylePreview(x)}<span class="th-name">${esc(x.name)}</span><small>${esc(x.note)}</small></button>`).join("")}</div>
@@ -10313,6 +10348,12 @@ function openLook() {
   document.addEventListener("keydown", onKey);
   m.addEventListener("click", (e) => { if (e.target === m) close(); });
   $("#lkClose", m).onclick = close;
+  const glass = $("#lkGlassValue", m);
+  glass.oninput = () => syncGlass(glassAmount(glass.valueAsNumber));
+  glass.onchange = async () => {
+    if (!await saveSettings({ ui: { glass_percent: glassAmount(glass.valueAsNumber) } })) syncGlass();
+  };
+  syncGlass();
   m.querySelectorAll("[data-th]").forEach((b) => (b.onclick = () => {
     m.querySelectorAll("[data-th]").forEach((x) => x.classList.toggle("on", x === b));
     setTheme(b.dataset.th);
@@ -10417,7 +10458,7 @@ function openLook() {
   $("#lkImport", m).onclick = async () => { if (await importLook()) reopen(); };
   $("#lkSample", m).onclick = () => showLookSample();
   $("#lkReset", m).onclick = async () => {
-    await saveSettings({ theme: "paper", look_style: "notebook", font_ui: firstFont(WORK_UI), font_head: "Lora", font_size: 14.5 });
+    await saveSettings({ theme: "paper", look_style: "notebook", font_ui: firstFont(WORK_UI), font_head: "Lora", font_size: 14.5, ui: { glass_percent: GLASS_DEFAULT } });
     applyTheme("paper", "notebook"); applyFonts();
     close(); openLook();
   };
@@ -10848,6 +10889,7 @@ function applyPerfUi(st = settings()) {
   document.body.classList.toggle("no-anim", st.animations === false);
   stopChartMotion();
   document.body.classList.toggle("no-fx", st.perf?.effects === false);
+  syncGlass();
 }
 function perfHtml2() {
   const v = perfNow();
@@ -12150,7 +12192,7 @@ function accessViewer(root, db) {
     if (tab===1) html = db.relations.length ? table(["Главная таблица и поле","Зависимая таблица и поле","Связь","Целостность"],
       db.relations.map(r=>[r.from,r.to,r.type,r.integrity?"Да":"Нет"])) : "Связей нет";
     if (tab===2) html = db.queries.map(q=>`<h3>${esc(q.name)}</h3><pre class="edu-sql">${esc(q.sql)}</pre>`).join("") || "Сохранённых запросов нет";
-    if (db.read_error && tab < 3) html = `<p class="small">${esc(db.read_error)}. Для просмотра статических выгрузок откройте «Формы» или «Отчёты».</p>`;
+    if (db.read_error && tab < 3) html = `<p class="small">${esc(db.read_error)}. Для просмотра макета из базы откройте «Формы» или «Отчёты».</p>`;
     root.innerHTML=`<div class="card edu-panel"><div class="section-actions">${tabs.map((s,i)=>`<button class="btn sm ${i===tab?"primary":""}" data-db-tab="${i}">${s}</button>`).join("")}</div>${html}</div>`;
     if (tab >= 3) stop = accessPreview.open($("[data-db-object]",root), db, tab === 3);
     $$("[data-db-tab]",root).forEach(b=>{b.setAttribute("aria-pressed", String(+b.dataset.dbTab===tab));b.onclick=()=>draw(+b.dataset.dbTab);});
