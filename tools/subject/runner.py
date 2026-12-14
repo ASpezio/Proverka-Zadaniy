@@ -226,7 +226,7 @@ def access_read(job):
     def rows(sql, limit):
         cur = con.cursor().execute(sql)
         values = cur.fetchmany(limit)
-        return [[None if x is None else "[binary]" if isinstance(x, bytes)
+        return [[None if x is None else "[BLOB]" if isinstance(x, (bytes, bytearray, memoryview))
                  else float(x) if isinstance(x, Decimal) else x if isinstance(x, (int, float))
                  else str(x)[:4096] for x in row] for row in values]
 
@@ -236,10 +236,10 @@ def access_read(job):
         local = set(job["local"])
         tables = []
         for t in con.cursor().tables(tableType="TABLE").fetchall():
-            name = t.table_name
+            name = str(t.table_name)
             if name not in local or name.lower().startswith(("msys", "~")):
                 continue
-            fields = [{"name": f.column_name, "type": f.type_name}
+            fields = [{"name": str(f.column_name), "type": str(f.type_name)}
                       for f in con.cursor().columns(table=name) if f.table_name == name]
             tables.append({"name": name, "fields": fields,
                            "rows": rows("SELECT TOP 100 * FROM [" + name.replace("]", "]]") + "]", 100)})

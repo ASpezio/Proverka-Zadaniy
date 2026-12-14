@@ -449,6 +449,77 @@ mod tests {
     }
 
     #[test]
+    fn remove_one_scoped_set_and_restore_checks() {
+        use engine::{api, http::StdHttp};
+        let root = std::env::temp_dir().join(format!("pv-set-{}", std::process::id()));
+        let core = Core::new(root.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        for (file, scope) in [("ПР2.txt", "А"), ("ПР2 Ответы.txt", "А"),
+                              ("ПР2 Пример.txt", "А"), ("ПР2 Доп.txt", "Б")] {
+            let path = root.join(file);
+            std::fs::write(&path, format!("Вариант 1\nЗадание по теме {file}")).unwrap();
+            core.add_tasks(&[path.to_string_lossy().to_string()], None, scope);
+        }
+        let work = root.join("Лесовиков.txt");
+        std::fs::write(&work, "Ответ").unwrap();
+        core.add_works(&[work.to_string_lossy().to_string()], None, "А");
+        let maps = ["learning_links", "set_subjects", "rubrics", "subject_checks"];
+        {
+            let mut s = core.settings.lock().unwrap();
+            for key in maps {
+                s.set(key, Json::obj().with("ПР2@А", "первый").with("ПР2@Б", "второй"));
+            }
+            s.set("learning_catalogs", Json::obj().with("Предмет", Json::arr()));
+        }
+        core.try_save_settings().unwrap();
+        let remove = r#"{"kind":"set","id":"ПР2@А"}"#;
+        api::dispatch(&core, "remove", remove).unwrap();
+        {
+            let ws = core.ws.lock().unwrap();
+            assert_eq!(ws.tasks.len(), 1);
+            assert_eq!(ws.sets[0].id, "ПР2@Б");
+            assert_eq!(ws.works.len(), 1);
+        }
+        for key in maps {
+            assert!(core.settings().get(key).get("ПР2@А").is_null());
+            assert_eq!(core.settings().get(key).get("ПР2@Б").str_or(""), "второй");
+        }
+        assert!(!core.settings().get("learning_catalogs").get("Предмет").is_null());
+        assert!(api::dispatch(&core, "remove", remove).is_err());
+        api::dispatch(&core, "undo", "{}").unwrap();
+        assert_eq!(core.ws.lock().unwrap().tasks.len(), 4);
+        for key in maps {
+            assert_eq!(core.settings().get(key).get("ПР2@А").str_or(""), "первый");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn curriculum_cloud_masks_contacts_and_limits_section() {
+        use engine::{api, http::{HttpClient, HttpResponse}};
+        struct Cloud;
+        impl HttpClient for Cloud {
+            fn request(&self, _: &str, _: &str, _: &[(String,String)], body: Option<&str>, _: u64) -> Result<HttpResponse,String> {
+                let body = body.unwrap();
+                assert!(body.contains("ОПК-6") && body.contains("study-test"));
+                assert!(!body.contains("test@example.org") && !body.contains("Объем дисциплины"));
+                Ok(HttpResponse { status: 200, body: r#"{"choices":[{"message":{"content":"{\"items\":[{\"code\":\"ОПК-6\"}]}"}}]}"#.into() })
+            }
+        }
+        let root = std::env::temp_dir().join(format!("pv-rpd-{}", std::process::id()));
+        let core = Core::new(root.clone(), Arc::new(Cloud), Arc::new(|_, _| {}));
+        {
+            let mut st = core.settings.lock().unwrap();
+            st.set("active_provider", "example");
+            st.set("providers", vec![Json::obj().with("kind","openai").with("id","example").with("model","study-test")]);
+        }
+        let payload = Json::obj().with("text", "1. Перечень планируемых результатов обучения по дисциплине\nОПК-6. Знает основы теории баз данных и проектирования таблиц. test@example.org\n2. Объем дисциплины");
+        let result = api::dispatch(&core, "learning_parse", &payload.to_string()).unwrap();
+        assert!(result.contains("ОПК-6") && result.contains("test@example.org"));
+        assert!(api::dispatch(&core, "learning_parse", &payload.with("model","other").to_string()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn learning_without_points_and_bulk_undo() {
         use engine::{api, http::StdHttp, json, mcp::McpClient};
         let root = std::env::temp_dir().join(format!("pv-learning-{}", std::process::id()));
@@ -542,6 +613,10 @@ esac"#).unwrap();
             .with("args", vec![script.to_string_lossy().to_string()])
             .with("env", Json::obj().with("TEST_VAR", "sql"))
             .with("active", true);
+        let draft = server.clone().with("active", false);
+        let hello = call("mcp_probe", Json::obj().with("server", draft)).unwrap();
+        assert_eq!(hello.get("protocol").str_or(""), "2025-06-18");
+        assert!(call("mcp_local", Json::obj()).unwrap().as_arr().is_empty());
         call("mcp_local_save", Json::obj().with("servers", vec![server.clone()])).unwrap();
         assert_eq!(
             call("mcp_tools", Json::obj().with("name", "local")).unwrap().str_list(),

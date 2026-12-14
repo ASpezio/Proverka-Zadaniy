@@ -1437,6 +1437,32 @@ impl Core {
         n
     }
 
+    /// Убираем только один набор (код + область действия). Варианты, ключи
+    /// и маркеры формируются из его файлов, снимок для отмены уже сделан в API.
+    pub(super) fn remove_set(&self, ws: &mut Workspace, id: &str) -> Result<(), String> {
+        if id.is_empty() || !ws.sets.iter().any(|s| s.id == id) {
+            return Err("Набор уже удалён".into());
+        }
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = settings.clone();
+        for key in ["set_subjects", "rubrics", "learning_links", "subject_checks"] {
+            if let Some(map) = next.get_mut(key) {
+                map.remove(id);
+            }
+        }
+        self.write_settings_file(&next)?;
+        *settings = next;
+        drop(settings);
+        ws.tasks.retain(|t| assign::set_key(&t.code, &t.scope) != id);
+        for work in &mut ws.works {
+            if work.assignment.as_deref() == Some(id) {
+                work.assignment = None;
+            }
+        }
+        self.rebuild_sets(ws);
+        Ok(())
+    }
+
     pub fn rebuild_sets(&self, ws: &mut Workspace) {
         let markers = self.settings().get("custom_markers").str_list();
         ws.sets = assign::build_sets(&ws.tasks, &markers);

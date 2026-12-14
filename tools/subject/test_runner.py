@@ -52,7 +52,10 @@ class RunnerTests(unittest.TestCase):
                     if ($this.CommandText -like "*MSysRelationships*") { throw "Denied" }
                     $table = [System.Data.DataTable]::new()
                     [void]$table.Columns.Add("ID",[int])
-                    [void]$table.Rows.Add(42)
+                    [void]$table.Columns.Add("Missing",[string])
+                    [void]$table.Columns.Add("Attachment",[byte[]])
+                    [void]$table.Columns.Add("Title",[string])
+                    [void]$table.Rows.Add(42,[DBNull]::Value,([byte[]](3,5)),"Hello")
                     return ,$table.CreateDataReader()
                 }
                 return $c
@@ -68,8 +71,8 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn("error", data)
             self.assertEqual(data["driver"], "OLEDB")
             self.assertEqual(data["tables"][0]["fields"], [{"name":"ID", "type":"LONG"}])
-            self.assertEqual(data["tables"][0]["rows"], [[42]])
-            self.assertEqual(data["results"], [[[42]]])
+            self.assertEqual(data["tables"][0]["rows"], [[42,None,"[BLOB]","Hello"]])
+            self.assertEqual(data["results"], [[[42,None,"[BLOB]","Hello"]]])
             self.assertEqual(data["links"], [["Orders","ID","Lines","OrderID",0]])
 
     def test_access_reader_uses_only_local_tables(self):
@@ -95,7 +98,7 @@ class RunnerTests(unittest.TestCase):
                 return self
 
             def fetchmany(self, n):
-                return [(i,) for i in range(n)] if n == 100 else []
+                return [(i, None, b"photo") for i in range(n)] if n == 100 else []
 
             def close(self):
                 pass
@@ -110,6 +113,7 @@ class RunnerTests(unittest.TestCase):
             db = read({"file": "work.accdb", "local": ["Ответы", "MSysUsers"], "sql": []})
         self.assertEqual(len(db["tables"]), 1)
         self.assertEqual(len(db["tables"][0]["rows"]), 100)
+        self.assertEqual(db["tables"][0]["rows"][0], [0, None, "[BLOB]"])
         self.assertEqual(calls[0], "SELECT TOP 100 * FROM [Ответы]")
         self.assertIn("MSysRelationships", calls[1])
 

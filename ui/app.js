@@ -8,6 +8,21 @@
 const TAURI = window.__TAURI__ || null;
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const trimText = value => (value ?? '').toString().trim();
+function normalizeEntry(data) {
+  const entry = {...data};
+  for (const key of ["code", "title", "description", "kind"]) entry[key] = trimText(entry[key]);
+  return entry;
+}
+
+function normalizeTaskState(state) {
+  if (!Array.isArray(state?.sets) || !Array.isArray(state?.tasks)) return;
+  state.tasks = state.tasks.map(normalizeEntry);
+  state.sets = state.sets.map(data => ({
+    ...normalizeEntry(data), notes: Array.isArray(data?.notes) ? data.notes.map(trimText) : []
+  }));
+}
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -49,6 +64,8 @@ async function api(method, payload = {}) {
   if (method === "open_path" && j && j.copy) toast("Открыта расшифрованная копия файла: правки в ней в приложение не попадут, копия удалится при следующем запуске");
   const undoable = UNDO_LABEL[method] || (method === "journal_roster" && !(payload.names || []).length ? "Список группы удалён" : "");
   if (undoable) setTimeout(() => toast(`${undoable}.`, "ok", { label: "Отменить", run: undoLast }), 350);
+  normalizeTaskState(j);
+  normalizeTaskState(j?.state);
   if (j?.works && j.run_seq != null) j = syncRunSnapshot(j);
   if (j?.state?.works && j.state.run_seq != null) j.state = syncRunSnapshot(j.state);
   if (j?.works && j.run_seq != null) journalWarning(j);
@@ -140,7 +157,7 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
     return Array.isArray(r) ? r : [r];
   }
   const p = prompt(directory ? "Путь к папке:" : "Пути к файлам (через ;):");
-  return p ? p.split(";").map((s) => s.trim()).filter(Boolean) : [];
+  return p ? p.split(";").map((s) => trimText(s)).filter(Boolean) : [];
 }
 
 /** Вопрос «да/нет» — окном внутри приложения (не системным окном Windows). */
@@ -250,7 +267,7 @@ async function remarkChips(box, target, q) {
   $$("[data-rm]", box).forEach((b) => (b.onclick = () => {
     const t = list[+b.dataset.rm].text;
     const v = target.value;
-    const sep = !v.trim() ? "" : target.tagName === "TEXTAREA" ? (v.endsWith("\n") ? "" : "\n") : /[.;!?]\s*$/.test(v) ? " " : "; ";
+    const sep = !trimText(v) ? "" : target.tagName === "TEXTAREA" ? (v.endsWith("\n") ? "" : "\n") : /[.;!?]\s*$/.test(v) ? " " : "; ";
     target.value = v + sep + t;
     target.focus();
     target.dispatchEvent(new Event("input"));
@@ -270,7 +287,7 @@ async function openRemarks(after) {
     $$("[data-rmdel]", md.el).forEach((b) => (b.onclick = async () => { await api("remarks", { action: "delete", text: list[+b.dataset.rmdel].text }); render(); after?.(); }));
   };
   $("#rmAdd", md.el).onclick = async () => {
-    const t = $("#rmNew", md.el).value.trim();
+    const t = trimText($("#rmNew", md.el).value);
     if (!t) return;
     try { await api("remarks", { action: "add", text: t }); $("#rmNew", md.el).value = ""; render(); after?.(); } catch (e) { toast(String(e), "err"); }
   };
@@ -921,7 +938,7 @@ function pdfPageText(tc) {
       return { s: t.str, x: t.transform[4], y: t.transform[5], w: t.width || 0, h };
     })
     // одни пробелы — это промежутки, пробел поставим по расстоянию
-    .filter((t) => t.s.trim().length);
+    .filter((t) => trimText(t.s).length);
   if (!items.length) return "";
   // строки: сверху вниз, близкие по высоте (индексы и степени — в той же строке)
   items.sort((a, b) => b.y - a.y || a.x - b.x);
@@ -1162,7 +1179,7 @@ function addGroupOptions(cur) {
 }
 /** Новая группа по названию; существующая просто выбирается. Возвращает название или null. */
 async function createGroupAsk() {
-  const name = ((await askText("Новая группа", "", "Например, ИТ-21")) || "").trim();
+  const name = trimText(((await askText("Новая группа", "", "Например, ИТ-21")) || ""));
   if (!name) return null;
   if (!isLocked() && !groupsList().some((g) => g.name === name)) {
     try { S.state = await api("group_save", { name, program: "" }); updateRail(); toast(`Группа «${name}» создана`, "ok"); }
@@ -1288,7 +1305,7 @@ function openGroups() {
   });
   $("#gNew").onclick = () => editGroup("");
   $("#progSave").onclick = async () => {
-    const list = $("#progList").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const list = $("#progList").value.split(",").map((s) => trimText(s)).filter(Boolean);
     S.state = await api("programs_save", { programs: list }); toast("Направления сохранены"); openGroups();
   };
 }
@@ -1310,10 +1327,10 @@ async function editGroup(name) {
     <div class="section-actions"><button class="btn primary" id="egSave">Сохранить</button><button class="btn ghost" id="egBack">К списку групп</button></div>`);
   $("#egBack").onclick = openGroups;
   $("#egSave").onclick = async () => {
-    const newName = $("#egName").value.trim();
+    const newName = trimText($("#egName").value);
     if (!newName) { toast("Укажите название группы", "err"); return; }
     try {
-      S.state = await api("group_save", { name: newName, old_name: name, program: $("#egProg").value, roster: $("#egRoster").value.split("\n").map((s) => s.trim()).filter(Boolean) });
+      S.state = await api("group_save", { name: newName, old_name: name, program: $("#egProg").value, roster: $("#egRoster").value.split("\n").map((s) => trimText(s)).filter(Boolean) });
       toast(`Группа «${newName}» сохранена`);
       updateRail(); openGroups(); rerender();
     } catch (e) { toast(String(e), "err"); }
@@ -1345,7 +1362,7 @@ VIEWS.tasks = (v, opts = {}) => {
       <div class="list">${shownTasks.map((t, i) => `
         <div class="item task-file ${opts.fresh && i >= shownTasks.length - opts.fresh ? "in" : ""}" style="animation-delay:${i * 30}ms">
           ${fileIco(t.name)}
-          <div style="min-width:0"><div class="item-title">${esc(t.name)}</div><div class="item-sub">${esc(t.path)}</div></div>
+          <div style="min-width:0"><div class="item-title set-line" title="${esc(t.name)}">${esc(t.name)}</div><div class="item-sub set-line" title="${esc(t.path)}">${esc(t.path)}</div></div>
           <select class="select input" data-kind-of="${t.id}" title="Что это за файл">${Object.entries(kinds).map(([k, l]) => `<option value="${k}" ${t.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>
           <select class="select input" data-scope-of="${t.id}" title="Для кого">${scopeOptions(t.scope)}</select>
           <input class="input" data-code-of="${t.id}" value="${esc(t.code)}" title="Код набора: файлы с одинаковым кодом и одинаковым «для кого» объединяются">
@@ -1369,11 +1386,20 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-set-scope]", v).forEach((s) => (s.onchange = () => act(async () => { S.state = await api("set_task_scope", { set: s.dataset.setScope, scope: s.value }); toast(s.value ? `Набор назначен: ${s.value}` : "Набор — для всех групп"); })));
   $$("[data-code-of]", v).forEach((s) => (s.onchange = () => act(async () => {
     const t = S.state.tasks.find((x) => x.id === s.dataset.codeOf);
-    S.state = await api("set_doc_kind", { id: t.id, kind: t.kind, code: s.value.trim() || t.code });
+    S.state = await api("set_doc_kind", { id: t.id, kind: t.kind, code: trimText(s.value) || t.code });
   })));
   $$("[data-del-task]", v).forEach((b) => (b.onclick = () => act(async () => { S.state = await api("remove", { kind: "tasks", id: b.dataset.delTask }); SND.play("delete"); })));
   $$("[data-set]", v).forEach((b) => (b.onclick = () => openSet(b.dataset.set)));
   $$("[data-gen]", v).forEach((b) => (b.onclick = () => openGenerator(b.dataset.gen)));
+  $$("[data-remove-set]",v).forEach(b=>b.onclick=async()=>{
+    const set=sets().find(s=>s.id===b.dataset.removeSet);
+    if(!set || !await askConfirm(`Удалить набор «${set.code}» (${set.scope||"для всех"})? Из приложения будут удалены варианты, эталоны, образцы, ловушки и настройки проверки. Работы студентов, журнал и исходные файлы сохранятся.`,{title:"Удаление набора",ok:"Удалить"}))return;
+    await act(async()=>{
+      S.state=await api("remove",{kind:"set",id:set.id});
+      if(!sets().some(s=>fit(s.scope))) S.filters.tasks="all";
+      SND.play("delete");
+    });
+  });
   $$("[data-learning]",v).forEach(b=>b.onclick=()=>openLearning(b.dataset.learning));
   $$("[data-trap]",v).forEach(b=>b.onclick=()=>trapDialog(b.dataset.trap));
   $$("[data-rubric-on]",v).forEach(el=>el.onchange=async()=>{
@@ -1389,7 +1415,7 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-set-subj]", v).forEach((sel) => (sel.onchange = async () => {
     let subject = sel.value;
     if (subject === "__new") {
-      subject = (await askText("Новый предмет", "", "например, Компьютерные сети"))?.trim() || "";
+      subject = trimText((await askText("Новый предмет", "", "например, Компьютерные сети"))) || "";
       if (!subject) { sel.value = (settings().set_subjects || {})[sel.dataset.setSubj] || ""; return; }
     }
     S.state = await api("set_subject", { set: sel.dataset.setSubj, subject });
@@ -1480,13 +1506,13 @@ async function openArchive() {
     S.state = await api("state"); openArchive();
   }));
   const add = async (directory) => {
-    const code = $("#arcCode").value.trim();
+    const code = trimText($("#arcCode").value);
     if (!code) { toast("Укажите шифр работы, например ПР3", "err"); $("#arcCode").focus(); return; }
     const picked = await pickFiles({ directory, multiple: !directory, title: "Работы прошлых лет" });
     if (!picked.length) return;
     ($("#arcOut") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю работы…</span></div>`;
     try {
-      const x = await api("archive_add_paths", { paths: picked, code, group: $("#arcGroup").value.trim(), year: +$("#arcYear").value });
+      const x = await api("archive_add_paths", { paths: picked, code, group: trimText($("#arcGroup").value), year: +$("#arcYear").value });
       S.state = await api("state"); updateRail();
       toast(`В архив добавлено работ: ${x.added}${x.skipped.length ? `, пропущено: ${x.skipped.length}` : ""}`);
       openArchive();
@@ -1545,7 +1571,7 @@ async function subjectStatus(root, autoInstall = false) {
       <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
       <datalist id="catalogSubjects">${(settings().subjects||[]).map(s=>labOption(s,s)).join("")}</datalist>
       <button class="btn sm" id="catalogOpen">Загрузить компетенции / результаты из файла РПД</button>`);
-    $("#catalogOpen",root).onclick=()=>openLearning("",$("#catalogSubject",root).value.trim());
+    $("#catalogOpen",root).onclick=()=>openLearning("",trimText($("#catalogSubject",root).value));
     if(status.installed && status.odbc===false)root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="subInstall">Добавить pyodbc для Access</button><span id="subProgress" role="status"></span>');
     if (autoInstall) root.scrollIntoView({ block: "start" });
     const button = $("#subInstall", root);
@@ -1557,35 +1583,113 @@ async function subjectStatus(root, autoInstall = false) {
   } catch(e) { root.textContent = String(e); }
 }
 
+// Разделение аргументов без shell. В путях Windows обратный слеш — часть имени.
+function parseMcpArgs(value) {
+  const raw = trimText(value);
+  if (raw.startsWith("[")) {
+    const args = JSON.parse(raw);
+    if (!Array.isArray(args) || args.some(x => typeof x !== "string")) throw Error("В args нужны строки");
+    return args;
+  }
+  const args = [];
+  let arg = "", quote = "", started = false;
+  for (const c of raw) {
+    if (quote) {
+      if (c === quote) quote = "";
+      else arg += c;
+    } else if (c === '"' || (c === "'" && !started)) {
+      quote = c;
+      started = true;
+    } else if (/\s/.test(c)) {
+      if (started) args.push(arg);
+      arg = ""; started = false;
+    } else {
+      arg += c; started = true;
+    }
+  }
+  if (quote) throw Error("Закройте кавычки в args или используйте JSON-массив");
+  if (started) args.push(arg);
+  return args;
+}
+
 async function editLocalServers() {
   let servers;
-  try { servers=await api("mcp_local"); } catch(e){return toast(String(e),"err");}
-  const md = simpleModal("Локальные MCP-плагины",`<p>Запускайте только доверенные программы. Они работают с вашими правами и получают текст работы и эталон. Параметры запуска хранятся на этом компьютере.</p>
-    <div id="mcList"></div><button class="btn sm" id="mcAdd">+ Сервер</button><p class="review" id="mcError"></p>`,
+  try { servers = await api("mcp_local"); } catch (e) { return toast(String(e), "err"); }
+  const md = simpleModal("Локальные MCP-плагины", `<p>Запускайте только доверенные программы. Они работают с вашими правами и получают текст работы и эталон. Параметры запуска хранятся на этом компьютере.</p>
+    <div class="section-actions"><button class="btn sm" id="mcAdd">+ Сервер</button>
+      <button class="btn sm" id="mcTemplate" aria-expanded="false">Вставить шаблон (Python / Node / EXE)</button></div>
+    <div id="mcTemplates" hidden><div class="section-actions">${["Python","Node","EXE"].map(k=>`<button class="btn sm" data-template="${k}">${k}</button>`).join("")}</div></div>
+    <div id="mcList"></div><p class="small" role="alert" id="mcError" hidden></p>`,
     {width:780,foot:'<button class="btn primary" id="mcSave">Сохранить</button>'});
-  const q = sel=>$(sel,md.el);
-  function add(s={}) {
+  const q = sel => $(sel, md.el);
+  const templates = {
+    Python: {name:"Проверка SQL", command:"C:\\MCP\\sql_server.py", args:["--stdio"]},
+    Node: {name:"Проверка геометрии", command:"C:\\Program Files\\nodejs\\node.exe", args:["C:\\MCP\\geometry.js"]},
+    EXE: {name:"Проверка химии", command:"C:\\MCP\\chemistry.exe", args:["--stdio"]}
+  };
+  function read(el) {
+    const name=trimText($("[data-name]",el).value);
+    const command=trimText($("[data-cmd]",el).value);
+    if (!name || !command) throw Error("Заполните название и путь к программе");
+    const args=parseMcpArgs($("[data-args]",el).value);
+    const env=JSON.parse(trimText($("[data-env]",el).value)||"{}");
+    return {name, command, args, env, active:$("[data-active]",el).checked};
+  }
+  function add(data={}) {
+    const s = data ?? {};
     const item=document.createElement("section");
     item.className="edu-entry";
     item.innerHTML=`<div class="section-actions"><label class="idea"><input class="cbx" type="checkbox" data-active ${s.active?"checked":""}>Активен</label>
-      <input class="input" style="flex:1" data-name placeholder="Название" value="${esc(s.name)}"><button class="btn ghost danger sm" data-del>Убрать</button></div>
-      <label class="field"><span>command · полный путь к программе</span><input class="input" data-cmd value="${esc(s.command)}"></label>
-      <div class="grid2"><label class="field"><span>args · JSON-массив</span><textarea class="input" data-args>${esc(JSON.stringify(s.args||[]))}</textarea></label>
-      <label class="field"><span>env · JSON-объект</span><textarea class="input" data-env>${esc(JSON.stringify(s.env||{}))}</textarea></label></div>`;
+      <input class="input" style="flex:1" data-name aria-label="Название" placeholder="Название, например Проверка SQL" value="${esc(s.name)}"><button class="btn ghost danger sm" data-del>Убрать</button></div>
+      <div class="field"><span>command · путь к программе или скрипту Python</span><div class="mc-command">
+        <input class="input" data-cmd aria-label="command" placeholder="C:\\MCP\\server.exe или C:\\MCP\\server.py" value="${esc(s.command)}">
+        <button class="btn sm" data-browse>Обзор…</button></div></div>
+      <div class="grid2"><label class="field"><span>args · через пробел или JSON-массив</span><textarea class="input" data-args placeholder='--stdio --config "C:\\Мои файлы\\config.json"'>${esc(Array.isArray(s.args)?(s.args.length?JSON.stringify(s.args):""):s.args)}</textarea></label>
+      <label class="field"><span>env · JSON-объект</span><textarea class="input" data-env placeholder="{}">${esc(JSON.stringify(s.env||{}))}</textarea></label></div>
+      <div class="mc-command"><button class="btn sm" data-probe>Проверить запуск</button><span class="small" role="status" data-result></span></div>`;
+    const result=$("[data-result]",item);
+    const button=$("[data-probe]",item);
+    let revision=0;
+    item.oninput=()=>{ revision++; result.textContent=""; };
     $("[data-del]",item).onclick=()=>item.remove();
+    $("[data-browse]",item).onclick=async()=>{
+      try {
+        const [file]=await pickFiles({multiple:false,title:"Программа MCP",only:[{name:"Программа или скрипт Python",extensions:["exe","py"]}]});
+        if(file) {
+          $("[data-cmd]",item).value=file;
+          if(!trimText($("[data-name]",item).value)) $("[data-name]",item).value=file.split(/[\\/]/).pop().replace(/\.(exe|py)$/i,"");
+          item.oninput();
+        }
+      } catch(e) { result.textContent=String(e); }
+    };
+    button.onclick=async()=>{
+      const check=revision;
+      button.disabled=true;
+      result.textContent="Устанавливаю соединение…";
+      try {
+        const hello=await api("mcp_probe",{server:read(item)});
+        if(check===revision) result.textContent=`Связь установлена · ${hello.name||"MCP"} · протокол ${hello.protocol}`;
+      } catch(e) { if(check===revision) result.textContent=String(e); }
+      finally { button.disabled=false; }
+    };
     q("#mcList").append(item);
+    return item;
   }
   servers.forEach(add);
-  q("#mcAdd").onclick=()=>add();
+  q("#mcAdd").onclick=()=>$("[data-name]",add()).focus();
+  q("#mcTemplate").onclick=()=>{
+    q("#mcTemplates").hidden=!q("#mcTemplates").hidden;
+    q("#mcTemplate").setAttribute("aria-expanded",String(!q("#mcTemplates").hidden));
+  };
+  $$("[data-template]",md.el).forEach(b=>b.onclick=()=>{
+    q("#mcTemplate").click();
+    $("[data-cmd]",add(templates[b.dataset.template])).select();
+  });
   q("#mcSave").onclick=async()=>{
     try {
-      const servers=$$(".edu-entry",md.el).map(el=>({
-        name:$("[data-name]",el).value.trim(),active:$("[data-active]",el).checked,command:$("[data-cmd]",el).value.trim(),
-        args:JSON.parse($("[data-args]",el).value),env:JSON.parse($("[data-env]",el).value)
-      }));
-      await api("mcp_local_save",{servers});
+      await api("mcp_local_save",{servers:$$(".edu-entry",md.el).map(read)});
       md.close();toast("Серверы сохранены");
-    } catch(e){q("#mcError").textContent=String(e);}
+    } catch(e){q("#mcError").hidden=false;q("#mcError").textContent=String(e);}
   };
 }
 
@@ -1606,7 +1710,7 @@ function checkExtensions(c) {
 function bindExtensions(fields) {
   const q = sel=>$(sel,fields);
   const input=q("#dbRef"), server=q("#mcServer"), tool=q("#mcTool");
-  q("#dbExample").onclick=()=>{if(!input.value.trim()){input.value=input.placeholder;input.dispatchEvent(new Event("input",{bubbles:true}));}};
+  q("#dbExample").onclick=()=>{if(!trimText(input.value)){input.value=input.placeholder;input.dispatchEvent(new Event("input",{bubbles:true}));}};
   api("mcp_local").then(servers=>{
     for(const s of servers) if(s.active && s.name!==server.value) server.add(new Option(s.name,s.name));
   }).catch(e=>toast(String(e),"err"));
@@ -1624,7 +1728,7 @@ function bindExtensions(fields) {
 }
 function extensionValues(q) {
   const server=q("#mcServer").value,tool=q("#mcTool").value;
-  const raw=q("#dbRef").value.trim();
+  const raw=trimText(q("#dbRef").value);
   if(server&&!tool)throw new Error("Выберите инструмент MCP");
   return {access:raw?JSON.parse(raw):null,mcp:server?{server,tool,reference:JSON.parse(q("#mcRef").value)}:null};
 }
@@ -1704,7 +1808,7 @@ async function openSubjectChecks(id) {
     if (!q("#subTol").reportValidity() || q("#subTol").value==="") return;
     let extra;
     try{extra=extensionValues(q);}catch(e){q("#subIssue").textContent=String(e);return;}
-    save({...extra,excel:q("#subExcel").value.trim(),tolerance:+q("#subTol").value,formula:q("#subFormula").value.trim(),
+    save({...extra,excel:trimText(q("#subExcel").value),tolerance:+q("#subTol").value,formula:trimText(q("#subFormula").value),
       math_off:!q("#subMath").checked,mode:q("#subMode").value,tests});
   };
   q("#subReset").onclick=async()=>{if(await askConfirm("Убрать этот эталон вместе с прикреплёнными тестами?")) save(null);};
@@ -1748,48 +1852,71 @@ async function readSyllabus(path) {
 
 function openLearning(id,subject=settings().set_subjects?.[id]) {
   if(!subject)return toast("Введите или выберите предмет");
+  const provider=activeProvider();
+  const model=trimText(provider?.model);
+  const external=provider && (!isPrivate(provider) || /cloud/i.test(model));
   const link=settings().learning_links?.[id];
-  const checked=new Set(link?.subject===subject?link.codes:[]);
-  let rows=(settings().learning_catalogs?.[subject]||[]).map(r=>({...r,selected:checked.has(r.code)}));
+  const checked=new Set(link?.subject===subject && Array.isArray(link.codes) ? link.codes.map(trimText) : []);
+  function learningRow(data) {
+    const row=normalizeEntry(data);
+    row.description ||= row.title;
+    for(const key of ["parent","know","can","master"]) row[key]=trimText(row[key]);
+    row.selected=checked.has(row.code);
+    return row;
+  }
+  const catalog=settings().learning_catalogs?.[subject];
+  let rows=Array.isArray(catalog) ? catalog.map(learningRow) : [];
   const md=simpleModal("Результаты обучения · "+subject,`<p class="small">Справочник общий для дисциплины. ${id?"Галочками отметьте результаты для этого задания. Если баллы выключены, в матрице используется доля (оценка − 2) / 3.":"После сохранения выберите проверяемые результаты в карточках заданий."}</p>
-    <div class="section-actions"><button class="btn sm" id="leFile">Загрузить компетенции / результаты из файла РПД</button><button class="btn sm ghost" id="leEdit">Изменить справочник</button></div>
-    <p class="small muted" id="leStatus">DOCX, PDF, RTF, TXT · только локальная модель</p><details id="leSource" hidden><summary>Текст раздела 1</summary><pre class="edu-sql"></pre></details>
-    <div id="leRows"></div><button class="btn sm" hidden id="leAdd">+ Результат</button>`,
+    <div class="section-actions"><button class="btn sm" id="leFile">Загрузить компетенции / результаты из файла РПД</button><button class="btn sm" id="leEdit">Изменить справочник</button></div>
+    <p class="small" id="leModel">DOCX, PDF, RTF, TXT · ${model?`Модель шага 3 — <b>${esc(model)}</b> (${esc(provider.name||provider.kind)})`:"Выберите модель на шаге 3"}
+      ${external?"<br>Раздел 1 будет отправлен внешнему провайдеру после автоматического обезличивания.":""}</p>
+    <p class="small muted" id="leStatus" role="status"></p><details id="leSource" hidden><summary>Текст раздела 1</summary><pre class="edu-sql"></pre></details>
+    <div id="leRows"></div><button class="btn sm" id="leAdd">+ Результат</button>`,
     {width:860,foot:'<button class="btn primary" id="leSave">Сохранить</button>'});
   const q=sel=>$(sel,md.el);
   let edit=false;
   const draw=()=>{
     q("#leEdit").textContent=edit?"Предпросмотр":"Изменить справочник";
-    q("#leAdd").hidden=!edit;
     q("#leRows").replaceChildren();
+    if(!rows.length) q("#leRows").innerHTML='<p class="small">В справочнике пока нет результатов. Загрузите файл РПД или нажмите «+ Результат», чтобы добавить их вручную.</p>';
     rows.forEach((r,i)=>{
       const el=document.createElement("div");
       el.className="edu-entry";
-      el.innerHTML=`<label class="idea"><input class="cbx" data-selected type="checkbox" ${r.selected?"checked":""}><b>${esc(r.code||"Новый результат")}</b>
-        ${r.parent?esc(" · "+r.parent+" → "):""} ${esc(r.description)}</label>`;
+      el.innerHTML=`<div class="le-row-head"><label class="idea"><input class="cbx" data-selected type="checkbox" ${r.selected?"checked":""}>
+        ${edit?(id?"Проверять в этом задании":"Результат "+(i+1)):`<b>${esc(r.code||"Код не указан")}</b> ${r.parent?esc(" · "+r.parent+" → "):""} ${esc(r.description)}`}</label>
+        <button class="btn sm edu-remove" data-drop title="Удалить из справочника" aria-label="Удалить результат ${esc(r.code)}">✕</button></div>`;
+      $("[data-drop]",el).onclick=()=>{rows.splice(i,1);draw();};
       $("[data-selected]",el).hidden=!id;
       $("[data-selected]",el).onchange=e=>r.selected=e.target.checked;
-      const fields=[["code","Код"],["parent","Родитель"],["description","Описание"],["know","Знает"],["can","Умеет"],["master","Владеет"]];
+      const fields=[["code","Код"],["description","Наименование"],["parent","Родитель"],["know","Знает"],["can","Умеет"],["master","Владеет"]];
       if(edit){
-        el.insertAdjacentHTML("beforeend",`<div class="grid2">${fields.map(([k,l])=>`<label class="field"><span>${l}</span><textarea class="input" rows="${k==="code"||k==="parent"?1:2}" data-k="${k}">${esc(r[k])}</textarea></label>`).join("")}</div><button class="btn sm ghost danger" data-drop>Убрать из справочника</button>`);
+        el.insertAdjacentHTML("beforeend",`<div class="grid2">${fields.map(([k,l])=>`<label class="field"><span>${l}</span><textarea class="input" rows="${k==="code"||k==="parent"?1:2}" placeholder="${k==="code"?"ОПК-6 или П1":""}" data-k="${k}">${esc(r[k])}</textarea></label>`).join("")}</div>`);
         $$("[data-k]",el).forEach(input=>input.oninput=()=>r[input.dataset.k]=input.value);
-        $("[data-drop]",el).onclick=()=>{rows.splice(i,1);draw();};
       }else for(const [k,l] of fields.slice(3))if(r[k])el.insertAdjacentHTML("beforeend",`<div class="small muted">${l} — ${esc(r[k])}</div>`);
       q("#leRows").append(el);
     });
   };
   q("#leEdit").onclick=()=>{edit=!edit;draw();};
-  q("#leAdd").onclick=()=>{rows.push({});draw();q("#leAdd").scrollIntoView();};
+  function editCode(index) {
+    edit=true;draw();
+    const input=$$('[data-k="code"]',md.el)[index];
+    input?.focus();input?.scrollIntoView({block:"center"});
+  }
+  q("#leAdd").onclick=()=>{rows.push(learningRow({}));editCode(rows.length-1);};
   q("#leFile").onclick=async()=>{
     try{
+      if(!model) return toast("Выберите провайдера и модель на шаге 3","err");
       const [path]=await pickFiles({multiple:false,title:"Рабочая программа",only:[{name:"РПД",extensions:["pdf","docx","rtf","txt"]}]});
       if(!path)return;
       q("#leFile").disabled=q("#leSave").disabled=true;
       q("#leStatus").textContent="Извлекаю результаты из раздела 1…";
-      const r=await api("learning_parse",{text:await readSyllabus(path)});
-      const next=new Map(rows.map(x=>[x.code,x]));
-      for(const row of r.items)next.set(row.code,{...row,selected:next.get(row.code)?.selected});
-      rows=[...next.values()];
+      const r=await api("learning_parse",{text:await readSyllabus(path),provider:provider.id,model:provider.model});
+      for(const item of r.items) {
+        const row=learningRow(item);
+        const prev=rows.find(x=>trimText(x.code).toUpperCase()===row.code);
+        if(prev) Object.assign(prev,row,{selected:prev.selected});
+        else rows.push(row);
+      }
       q("#leSource").hidden=false;q("#leSource pre").textContent=r.section;
       q("#leStatus").textContent=`Распознано записей — ${r.items.length}. Проверьте текст и коды перед сохранением.`;
       edit=true;draw();
@@ -1798,7 +1925,9 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   };
   q("#leSave").onclick=async()=>{
     try{
-      S.state=await api("learning_save",{set:id,subject,items:rows,selected:rows.filter(r=>r.selected).map(r=>r.code.trim().toUpperCase())});
+      const empty=rows.findIndex(r=>!trimText(r.code));
+      if(empty!==-1) { editCode(empty); q("#leStatus").textContent="Укажите код результата или удалите пустую строку.";return; }
+      S.state=await api("learning_save",{set:id,subject,items:rows,selected:rows.filter(r=>r.selected).map(r=>trimText(r.code).toUpperCase())});
       md.close();if(id)rerender();else $("#catalogSubjects")?.append(new Option(subject,subject));toast("Результаты обучения сохранены");
     }catch(e){toast(String(e),"err");}
   };
@@ -1862,7 +1991,7 @@ function openRubric(setId, enable = false) {
     } catch (e) { ($("#rbOut") || {}).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
   };
   $("#rbSave").onclick = () => {
-    const clean = items.filter((c) => c.name.trim() && +c.max > 0).map((c) => ({ name: c.name.trim(), max: +c.max, desc: (c.desc || "").trim(), competencies: competencyList(c.competencies) }));
+    const clean = items.filter((c) => trimText(c.name) && +c.max > 0).map((c) => ({ name: trimText(c.name), max: +c.max, desc: trimText((c.desc || "")), competencies: competencyList(c.competencies) }));
     if (!clean.length) { toast("Добавьте хотя бы один критерий с баллами", "err"); return; }
     if (clean.some(c=>c.competencies.some(k=>!/^[- \p{L}\p{N}_.–—‑−]+$/u.test(k) || new TextEncoder().encode(k).length>80))) {
       toast("Проверьте коды ФГОС. Используйте буквы, цифры, дефис, точку или подчёркивание.", "err"); return;
@@ -1875,8 +2004,9 @@ function openRubric(setId, enable = false) {
 function setCard(s) {
   const n = works().filter((w) => w.assignment_id === s.id).length;
   return `<div class="card set-card"><div class="uvbeam"></div>
-    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px"><div class="set-code">${esc(s.code)}</div>${scopeTag(s.scope)}</div>
-    <div class="set-title">${esc(s.title)}</div>
+    <div class="set-heading"><div class="set-code set-line" title="${esc(s.code)}">${esc(s.code)}</div>${scopeTag(s.scope)}
+      <button class="btn sm edu-remove" data-remove-set="${esc(s.id)}" title="Удалить набор" aria-label="Удалить набор ${esc(s.id)}">✕</button></div>
+    <div class="set-title" title="${esc(s.title)}">${esc(s.title)}</div>
     <div class="set-scope"><span class="muted">Для кого:</span><select class="select input" data-set-scope="${esc(s.id)}">${scopeOptions(s.scope)}</select></div>
     <div class="set-scope"><span class="muted">Предмет:</span><select class="select input" data-set-subj="${esc(s.id)}">${subjectOptions((settings().set_subjects || {})[s.id] || "")}</select></div>
     <div class="set-stats">
@@ -1885,9 +2015,10 @@ function setCard(s) {
       <div><b>${s.has_key ? "есть" : "нет"}</b><span>эталон ответов</span></div>
       <div><b>${n}</b><span>работ</span></div>
     </div>
-    ${s.notes.length ? `<div class="small muted" style="margin-bottom:10px">${s.notes.map(esc).join("<br>")}</div>` : ""}
+    ${s.notes.length ? `<div class="small muted" style="margin-bottom:10px">${s.notes.map(note=>`<div class="set-line" title="${esc(note)}">${esc(note)}</div>`).join("")}</div>` : ""}
     ${s.has_key ? "" : `<div class="nokey"><span>Нет эталона ответов — нейросеть будет проверять «по смыслу».</span><button class="btn sm" data-addkey="${esc(s.id)}">Добавить ответы…</button></div>`}
     ${(() => { const r = (settings().rubrics || {})[s.id]; return r?.enabled!==false && r?.items?.length ? `<div class="small rub-sum">Рубрика: ${r.items.map((c) => `${esc(c.name)} — ${fmtG(c.max)}`).join(", ")}</div>` : ""; })()}
+    <div class="set-actions">
     <label class="idea"><input class="cbx" type="checkbox" data-rubric-on="${esc(s.id)}" ${settings().rubrics?.[s.id]?.items?.length && settings().rubrics[s.id].enabled!==false?"checked":""}>Использовать критерии и баллы рубрики</label>
     <button class="btn sm ghost" data-learning="${esc(s.id)}">Компетенции предмета и результаты</button>
     <button class="btn sm ghost" data-trap="${esc(s.id)}">Сгенерировать и встроить ловушки автоматически</button>
@@ -1895,6 +2026,7 @@ function setCard(s) {
     <button class="btn sm ghost" data-sub-check="${esc(s.id)}">Предметные проверки${settings().subject_checks?.[s.id] ? " ✓" : ""}</button>
     <button class="btn sm ghost" data-rubric="${esc(s.id)}" title="Критерии с баллами: нейросеть ставит баллы по каждому, оценка считается по сумме">${(settings().rubrics || {})[s.id]?.items?.length ? "Рубрика" : "Критерии с баллами…"}</button>
     <button class="btn sm ghost lock-ok" data-gen="${esc(s.id)}" title="Нейросеть составит новые варианты по образцу — с ответами и скрытыми ловушками">Новые варианты…</button>
+    </div>
   </div>`;
 }
 
@@ -1927,7 +2059,7 @@ async function openSet(code) {
 VIEWS.works = (v, opts = {}) => {
   const st = S.state;
   const F = S.filters;
-  const q = F.wQuery.trim().toLowerCase();
+  const q = trimText(F.wQuery).toLowerCase();
   const groups = groupsList();
   const statusOk = (w) => {
     const o = w.outcome;
@@ -2038,7 +2170,7 @@ async function openPhotoWork() {
   };
   $("#pwOk", m).onclick = async () => {
     try {
-      S.state = await api("add_photo_work", { paths: photos, group: $("#pwGroup", m).value, student: $("#pwStudent", m).value.trim() });
+      S.state = await api("add_photo_work", { paths: photos, group: $("#pwGroup", m).value, student: trimText($("#pwStudent", m).value) });
       close(); updateRail(); SND.play("add"); extractPdfs();
       toast(`Работа добавлена: ${photos.length} фото. Текст распознает нейросеть при проверке.`, "ok");
       go("works");
@@ -2158,15 +2290,15 @@ function workRow(w, i, fresh) {
  *  признаки ИИ и ловушки, приписки-инъекции. Возвращает html, легенду и id меток ошибок. */
 function highlightWork(raw, ev, llm, o) {
   const low = raw.toLowerCase().replace(/ё/g, "е");
-  const norm = (q) => q.toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+  const norm = (q) => trimText(q).toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
   const ranges = [];
   const find = (q) => {
-    q = norm(q.replace(/^[…"«»\s]+|[…"«»\s]+$/g, ""));
+    q = norm(trimText(q).replace(/^[…"«»\s]+|[…"«»\s]+$/g, ""));
     if (q.length < 6) return null;
     let i = low.indexOf(q);
     if (i < 0) {
       // пробелы и переносы в тексте работы могут отличаться — ищем по середине цитаты
-      const mid = q.slice(Math.max(0, Math.floor(q.length / 2) - 18), Math.floor(q.length / 2) + 18).trim();
+      const mid = trimText(q.slice(Math.max(0, Math.floor(q.length / 2) - 18), Math.floor(q.length / 2) + 18));
       if (mid.length < 10) return null;
       i = low.indexOf(mid);
       return i < 0 ? null : [i, i + mid.length];
@@ -2182,7 +2314,7 @@ function highlightWork(raw, ev, llm, o) {
   };
   // 1) приписки для проверяющего и ловушки — самые важные
   for (const e of ev) {
-    const sn = (e.snippet || "").replace(/^…|…$/g, "").trim();
+    const sn = trimText((e.snippet || "").replace(/^…|…$/g, ""));
     if (sn.length < 8) continue;
     const cls = e.kind === "injection" ? "m-inj" : "m-ai";
     add(find(sn) || find(sn.slice(Math.max(0, Math.floor(sn.length / 2) - 25), Math.floor(sn.length / 2) + 25)), cls, e.what);
@@ -2223,7 +2355,7 @@ async function pickPhotos(title) {
 
 function trapDialog(setId, task="", done=null) {
   const set=sets().find(s=>s.id===setId);
-  if(!set && !task.trim())return toast("Сначала заполните условие задания");
+  if(!set && !trimText(task))return toast("Сначала заполните условие задания");
   const variants=set?set.variants.map(x=>x.id):[...task.matchAll(/^\s*вариант\s*№?\s*(\d{1,3})[.:]?\s*$/gim)].map(m=>String(+m[1]));
   if(!variants.length)variants.push("*");
   const md=simpleModal("Ловушки · "+(set?.code||"новое задание"),`
@@ -2249,7 +2381,7 @@ function trapDialog(setId, task="", done=null) {
   }
   q("#trVar").onchange=q("#trRetry").onclick=generate;
   q("#trApply").onclick=async()=>{
-    const p={set:setId,variant:q("#trVar").value,hash:plan.hash,marker:q("#trMarker").value.trim(),hidden:q("#trHidden").value.trim(),condition:q("#trVisible").value.trim()};
+    const p={set:setId,variant:q("#trVar").value,hash:plan.hash,marker:trimText(q("#trMarker").value),hidden:trimText(q("#trHidden").value),condition:trimText(q("#trVisible").value)};
     if(done){done(p);md.close();return;}
     q("#trApply").disabled=true;
     try{
@@ -2305,7 +2437,7 @@ async function openTaskEditor(setId = "") {
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); S.genOut = null; };
   $("#teNo", m).onclick = close;
   const busy = (msg) => { S.genOut = $("#teOut", m); $("#teOut", m).innerHTML = msg ? `<div class="thinking"><div class="spinner"></div><span id="gnMsg">${esc(msg)}</span></div>` : ""; };
-  const taskText = () => (base ? base.task : $("#teTask", m).value.trim());
+  const taskText = () => (base ? base.task : trimText($("#teTask", m).value));
   const setMode = (k) => $$("#teKeyMode button", m).forEach((b) => b.classList.toggle("on", b.dataset.km === k));
   $("#tePhoto", m)?.addEventListener("click", async () => {
     const imgs = await pickPhotos("Фото задания");
@@ -2315,7 +2447,7 @@ async function openTaskEditor(setId = "") {
     try {
       const r = await api("photo_text", { images: imgs.map(({ b64, mime }) => ({ b64, mime })), purpose: "task", subject: $("#teSubj", m).value });
       const t = $("#teTask", m);
-      t.value = (t.value.trim() ? t.value.trim() + "\n\n" : "") + r.task;
+      t.value = (trimText(t.value) ? trimText(t.value) + "\n\n" : "") + r.task;
       if (!$("#teCode", m).value) { const c = (r.task.match(/(?:практическ\S*|лабораторн\S*|контрольн\S*|самостоятельн\S*)\s+работ\S*\s*№?\s*(\d+)/i) || [])[1]; if (c) $("#teCode", m).value = `ПР${c}`; }
       if (r.key) { $("#teKey", m).value = r.key; setMode("manual"); $("#teKeyNote", m).textContent = "На фото были ответы — нейросеть переписала их ниже. Проверьте."; }
       else $("#teKeyNote", m).innerHTML = "На фото ответов нет. Впишите их вручную или нажмите «Сгенерировать нейросетью».";
@@ -2346,7 +2478,7 @@ async function openTaskEditor(setId = "") {
       busy("Нейросеть читает ответы с фото…");
       try {
         const r = await api("photo_text", { images: imgs.map(({ b64, mime }) => ({ b64, mime })), purpose: "key", subject: $("#teSubj", m).value });
-        $("#teKey", m).value = ($("#teKey", m).value.trim() ? $("#teKey", m).value.trim() + "\n" : "") + r.key;
+        $("#teKey", m).value = (trimText($("#teKey", m).value) ? trimText($("#teKey", m).value) + "\n" : "") + r.key;
         $("#teKeyNote", m).textContent = "Ответы переписаны с фото — проверьте.";
         busy(""); setMode("manual"); SND.play("done");
       } catch (e) { busy(""); $("#teOut", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; }
@@ -2360,13 +2492,13 @@ async function openTaskEditor(setId = "") {
   $("#teTask",m)?.addEventListener("input",()=>{trap=null;$("#teTrapNote",m).textContent="";});
   $("#teOk", m).onclick = async () => {
     const mode = $("#teKeyMode button.on", m)?.dataset.km;
-    const key = mode === "none" ? "" : $("#teKey", m).value.trim();
+    const key = mode === "none" ? "" : trimText($("#teKey", m).value);
     try {
       if (base) {
         if (!key) { toast("Впишите или сгенерируйте ответы", "err"); return; }
         S.state = await api("save_task_text", { code: base.code, title: "", scope: base.scope, task: "", key });
       } else {
-        S.state = await api("save_task_text", { code: $("#teCode", m).value.trim(), title: $("#teTitle", m).value.trim(), scope: $("#teScope", m).value, task: $("#teTask", m).value.trim(), key, trap });
+        S.state = await api("save_task_text", { code: trimText($("#teCode", m).value), title: trimText($("#teTitle", m).value), scope: $("#teScope", m).value, task: trimText($("#teTask", m).value), key, trap });
       }
       updateRail(); SND.play("add"); toast(base ? "Ответы добавлены" : "Задание добавлено"); close(); go("tasks");
     } catch (e) { toast(String(e), "err"); }
@@ -2395,7 +2527,7 @@ function askPlan(plan) {
       if (b.dataset.r === "cancel") return done(null);
       if (b.dataset.r === "skip") return done("");
       const lines = plan.questions.map((q, i) => {
-        const own = $(`[data-pq-own="${i}"]`, m).value.trim();
+        const own = trimText($(`[data-pq-own="${i}"]`, m).value);
         const pick = $(`[data-pq="${i}"].on`, m)?.dataset.v || "";
         return `${q.q} — ${own || pick}`;
       });
@@ -2480,7 +2612,7 @@ function openGenerator(setId, many = false, focus = "") {
     if (src() === "photo" && !photo) { await loadPhoto(); if (!photo) return; }
     const out = $("#gnOut", m);
     S.genOut = out;
-    let wishes = $("#gnWish", m).value.trim();
+    let wishes = trimText($("#gnWish", m).value);
     const custom = src() === "topic" ? {task:"Тренировочная работа. Составь упражнения по темам из пожеланий преподавателя.",key:""} : src() === "photo" ? photo : null;
     if (src() === "topic" && !wishes) return toast("Укажите темы для отработки","err");
     if ($("#gnAsk", m).checked) {
@@ -2506,9 +2638,9 @@ function openGenerator(setId, many = false, focus = "") {
       const payload = { auto_traps:autoTraps && $("#gnTraps",m).checked && $("#gnSemantic",m).checked, bloom:$("#gnBloom",m)?.value, focus, count: +$("#gnCount", m).value, traps: $("#gnTraps", m).checked, semantic: $("#gnSemantic",m).checked, wishes, dir: dir[0] };
       try {
         const r = await api("gen_variants", j.custom
-          ? { ...payload, sample: j.custom.task, key: j.custom.key, code: src() === "topic" ? "Отработка" : $("#gnCode", m).value.trim() || "Задание", title: src() === "topic" ? "Индивидуальная отработка" : $("#gnTitle", m).value.trim(), start: +$("#gnStart", m).value }
+          ? { ...payload, sample: j.custom.task, key: j.custom.key, code: src() === "topic" ? "Отработка" : trimText($("#gnCode", m).value) || "Задание", title: src() === "topic" ? "Индивидуальная отработка" : trimText($("#gnTitle", m).value), start: +$("#gnStart", m).value }
           : { ...payload, set: j.set.id, variant: "", start: jobs.length > 1 ? nextOf(j.set) : +$("#gnStart", m).value });
-        results.push({ ...r, scope: j.set?.scope || "", code: j.set?.code || (src() === "topic" ? "Отработка" : $("#gnCode", m).value.trim()) });
+        results.push({ ...r, scope: j.set?.scope || "", code: j.set?.code || (src() === "topic" ? "Отработка" : trimText($("#gnCode", m).value)) });
       } catch (e) { results.push({ error: String(e), code: j.set?.code || "" }); }
     }
     const ok = results.filter((r) => !r.error);
@@ -2636,12 +2768,12 @@ async function openCompare(a, b) {
 function itemText(x) {
   if (x == null) return "";
   if (typeof x !== "object") return String(x);
-  const pick = (...ks) => { for (const k of ks) if (x[k] != null && String(x[k]).trim()) return String(x[k]); return ""; };
+  const pick = (...ks) => { for (const k of ks) if (x[k] != null && trimText(String(x[k]))) return String(x[k]); return ""; };
   const main = pick("text", "error", "what", "description", "issue", "message", "ошибка", "описание", "comment", "reason", "evidence");
   const q = pick("quote", "citation", "fragment", "snippet", "цитата");
   const t = pick("task", "n", "задание");
   if (main || q) return `${t ? `Задание ${t}: ` : ""}${main}${main && q ? " — " : ""}${q ? `«${q.replace(/^[«"]|[»"]$/g, "")}»` : ""}`;
-  return Object.values(x).filter((v) => v != null && String(v).trim()).map((v) => (typeof v === "object" ? JSON.stringify(v) : String(v))).join("; ");
+  return Object.values(x).filter((v) => v != null && trimText(String(v))).map((v) => (typeof v === "object" ? JSON.stringify(v) : String(v))).join("; ");
 }
 const textItems = (a) => (Array.isArray(a) ? a : a ? [a] : []).map(itemText).filter(Boolean);
 
@@ -2660,10 +2792,10 @@ function richText(text) {
       while (i < lines.length && isRow(lines[i])) { rows.push(lines[i].replace(/^\s*\|/, "").replace(/\|\s*$/, "").split(/\s*\|\s*/)); i++; }
       const n = Math.max(...rows.map((r) => r.length));
       const head = rows.length > 1 && rows[0].every((c) => c.length < 60);
-      out.push(`<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => { const tag = head && k === 0 ? "th" : "td"; return `<${tag}>${esc((r[c] || "").trim())}</${tag}>`; }).join("")}</tr>`).join("")}</table></div>`);
+      out.push(`<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => { const tag = head && k === 0 ? "th" : "td"; return `<${tag}>${esc(trimText((r[c] || "")))}</${tag}>`; }).join("")}</tr>`).join("")}</table></div>`);
       continue;
     }
-    if (!L.trim()) { out.push(`<div class="rt-gap"></div>`); i++; continue; }
+    if (!trimText(L)) { out.push(`<div class="rt-gap"></div>`); i++; continue; }
     out.push(`<p class="rt-p">${esc(L)}</p>`);
     i++;
   }
@@ -2684,7 +2816,7 @@ function pipeTablesHtml(html) {
       const rows = lines.slice(i, j).map((l) => l.split(/\s\|\s/));
       if (rows.every((r) => r.every(balanced))) {
         const n = Math.max(...rows.map((r) => r.length));
-        out += `<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => `<${k === 0 && rows.length > 1 ? "th" : "td"}>${(r[c] || "").trim()}</${k === 0 && rows.length > 1 ? "th" : "td"}>`).join("")}</tr>`).join("")}</table></div>`;
+        out += `<div class="rt-scroll"><table class="rt-tbl">${rows.map((r, k) => `<tr>${Array.from({ length: n }, (_, c) => `<${k === 0 && rows.length > 1 ? "th" : "td"}>${trimText((r[c] || ""))}</${k === 0 && rows.length > 1 ? "th" : "td"}>`).join("")}</tr>`).join("")}</table></div>`;
         i = j;
         continue;
       }
@@ -2722,7 +2854,7 @@ async function openWorkTask(id, which) {
   try { mode = docx.length ? localStorage.getItem("wtMode") || "doc" : "text"; } catch (e) { /* нет хранилища */ }
   const empty = `<span class="muted">${which === "key" ? "Ответов к этому варианту нет." : "Текст условия пустой (возможно, задание — скан или фото)."}</span>`;
   const md = simpleModal(`${which === "key" ? "Ответы" : "Условие"}: ${t.code}${vtxt ? ` — ${vtxt}` : ""}`, `
-    ${t.title && t.title !== t.code && !(body || "").trim().startsWith(t.title) ? `<div class="small muted" style="margin:-4px 0 8px">${esc(t.title)}</div>` : ""}
+    ${t.title && t.title !== t.code && !trimText((body || "")).startsWith(t.title) ? `<div class="small muted" style="margin:-4px 0 8px">${esc(t.title)}</div>` : ""}
     <div class="wt-bar">${docx.length ? `<div class="seg" id="wtMode"><button data-m="doc">Как в файле</button><button data-m="text">Текстом</button></div>` : ""}
       ${which === "task" && t.hidden ? `<label class="idea" id="wtHidL" title="Белый текст 1 пт и другие ловушки для нейросетей"><input type="checkbox" class="cbx" id="wtHid"><span>показать скрытые ловушки (${t.hidden})</span></label>` : ""}</div>
     <div id="wtBody" class="wt-body"></div>
@@ -2762,10 +2894,10 @@ async function openWorkTask(id, which) {
 }
 
 function competencyList(value) {
-  return (Array.isArray(value) ? value : [String(value||"")]).flatMap(v=>v.split(/[,;]+/)).flatMap(v=>v.trim().match(/(?:ОК|ПК|ОПК|УК)\s+\d+(?:\.\d+)*|\S+/giu)||[]);
+  return (Array.isArray(value) ? value : [String(value||"")]).flatMap(v=>v.split(/[,;]+/)).flatMap(v=>trimText(v).match(/(?:ОК|ПК|ОПК|УК)\s+\d+(?:\.\d+)*|\S+/giu)||[]);
 }
 function rubricRow(c, i) {
-  const jump = !c.hallucinated && c.quote?.trim();
+  const jump = !c.hallucinated && trimText(c.quote);
   const conf = Number.isFinite(c.confidence) ? Math.round(c.confidence * 100) : null;
   return `<tr ${jump ? `data-rubric-jump="${i}" tabindex="0" role="button" title="Показать цитату в работе"` : ""}>
     <td>${esc(c.name)}${c.competencies?.length ? `<div class="small muted">${esc(competencyList(c.competencies).join(", "))}</div>` : ""}</td>
@@ -2778,7 +2910,7 @@ function rubricRow(c, i) {
 // Ищем на копии текста, размечаем только совпавшие участки исходных узлов.
 function markCriterion(root, criterion) {
   if (!root || !criterion?.quote || criterion.hallucinated) return false;
-  const needle = criterion.quote.trim().replace(/^[«"“\x60](.*)[»"”\x60]$/s, "$1").trim();
+  const needle = trimText(trimText(criterion.quote).replace(/^[«"“\x60](.*)[»"”\x60]$/s, "$1"));
   if (!needle) return false;
   const pattern = needle.split(/\s+/).map(s => s.replace(/[.*+?^\x24{}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]")).join("\\s+");
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
@@ -3184,7 +3316,7 @@ function labVersionEditor(subject, source, assignments, saved) {
     for (const d of $$("details",box)) {
       const items = $$(".lab-criterion",d).map(row => {
         const [name,max,desc,codes] = $$("input",row);
-        return {name:name.value.trim(),max:+max.value,desc:desc.value.trim(),competencies:competencyList(codes.value)};
+        return {name:trimText(name.value),max:+max.value,desc:trimText(desc.value),competencies:competencyList(codes.value)};
       });
       if (items.length) rubrics[d.dataset.set] = { items, scale:Object.fromEntries($$("[data-scale]",d).map(x => [x.dataset.scale,+x.value])) };
     }
@@ -3225,9 +3357,9 @@ async function initValidation(root) {
   let db, tab = "gold", subject = "", provider = settings().active_provider, model = "", reportId = "", timer;
   const get = s => $(s,root);
   const own = key => db[key].filter(x => x.subject === subject);
-  const eligible = id => !settings().set_subjects?.[id] || settings().set_subjects[id].trim() === subject;
+  const eligible = id => !settings().set_subjects?.[id] || trimText(settings().set_subjects[id]) === subject;
   const options = () => [...new Set([...Object.values(settings().set_subjects || {}), ...db.gold.map(x=>x.subject),
-    ...db.versions.map(x=>x.subject), ...db.runs.map(x=>x.subject), ...(settings().subjects || [])].map(x=>x.trim()).filter(Boolean))];
+    ...db.versions.map(x=>x.subject), ...db.runs.map(x=>x.subject), ...(settings().subjects || [])].map(x=>trimText(x)).filter(Boolean))];
   function render() {
     const gold = own("gold"), versions = own("versions"), runs = own("runs").reverse();
     const marked = new Map(gold.filter(g => g.work_id).map(g => [g.work_id, g.number]));
@@ -3295,7 +3427,7 @@ async function initValidation(root) {
       <div id="labProgress" role="status"></div><div id="labBody">${body}</div>`;
     if(tab==="ctt")mountCtt(get("#cttRoot"),subject);
     get("#labSubject").onchange = e => {
-      const next = e.target.value.trim();
+      const next = trimText(e.target.value);
       if(subject!==next){subject=next;reportId="";render();}
     };
     get("#labSubject").onkeydown = e => {if(e.key==="Enter") e.target.blur();};
@@ -3620,7 +3752,7 @@ function bindQuickLocal(kind) {
     else if (a === "start") run("local_start", {}, "Запускаю сервер…");
     else if (a === "stop") run("local_stop", {}, "Останавливаю…");
     else if (a === "pull") {
-      const m = $("#lqModel").value.trim();
+      const m = trimText($("#lqModel").value);
       LQ.model = m;
       if (!m) { toast("Впишите название модели или выберите из подсказок", "err"); return; }
       run("local_pull", { model: m }, `Скачиваю ${m}…`);
@@ -3726,7 +3858,7 @@ function renderCtxPrivacy() {
 }
 
 /** Значение поля настроек: пустое число — null (не передавать серверу). */
-const fieldVal = (el) => (el.type === "checkbox" ? el.checked : el.type === "number" ? (el.value === "" ? null : +el.value) : el.value.trim());
+const fieldVal = (el) => (el.type === "checkbox" ? el.checked : el.type === "number" ? (el.value === "" ? null : +el.value) : trimText(el.value));
 
 function renderProviders() {
   const box = $("#provs");
@@ -3923,7 +4055,7 @@ function renderDoubleCheck() {
       const provs = settings().providers || [];
       const pick = await askChoice("Сервер этой модели", provs.map((p) => [p.id, `${p.name} (${KIND_LABEL[p.kind] || p.kind})`]));
       if (!pick) { renderDoubleCheck(); return; }
-      const name = (await askText("Название модели на этом сервере", "", "например qwen2.5:14b или gpt-4o-mini"))?.trim();
+      const name = trimText((await askText("Название модели на этом сервере", "", "например qwen2.5:14b или gpt-4o-mini")));
       if (!name) { renderDoubleCheck(); return; }
       list[i] = { ...list[i], provider: pick, model: name, num_ctx: 0 };
       await save(list);
@@ -4027,7 +4159,7 @@ function editProvider(id) {
       if (x.id !== id) return x;
       const n = { ...x };
       $$("#provEdit [data-f]").forEach((el) => {
-        if (el.dataset.f !== "api_key" || el.value.trim()) n[el.dataset.f] = fieldVal(el);
+        if (el.dataset.f !== "api_key" || trimText(el.value)) n[el.dataset.f] = fieldVal(el);
       });
       return n;
     });
@@ -4362,7 +4494,7 @@ VIEWS.check = (v) => {
   $("#varCap").onchange = (e) => saveSettings({ variant_missing_cap: e.target.checked ? 3 : 0 });
   bindCaps();
   $("#addCap").onclick = () => { $("#caps").insertAdjacentHTML("beforeend", capRow({ pattern: "", max: 3, label: "", enabled: true })); bindCaps(); };
-  $("#saveCrit").onclick = () => saveSettings({ criteria: $("#crit").value, extra_instructions: $("#extra").value, custom_markers: $("#markers").value.split(",").map((s) => s.trim()).filter(Boolean) }, false);
+  $("#saveCrit").onclick = () => saveSettings({ criteria: $("#crit").value, extra_instructions: $("#extra").value, custom_markers: $("#markers").value.split(",").map((s) => trimText(s)).filter(Boolean) }, false);
   $("#resetCrit").onclick = async () => {
     const def = await api("reset_settings");
     // возвращаем только критерии, остальное оставляем
@@ -4384,10 +4516,10 @@ function bindCaps() {
   const save = () => saveSettings({
     caps: $$("#caps .cap").map((r) => ({
       enabled: $('[data-c="enabled"]', r).checked,
-      pattern: $('[data-c="pattern"]', r).value.trim(),
+      pattern: trimText($('[data-c="pattern"]', r).value),
       mode: $('[data-c="rule"]', r).value.split(":")[0],
       max: +$('[data-c="rule"]', r).value.split(":")[1],
-      label: $('[data-c="label"]', r).value.trim() || "Ограничение",
+      label: trimText($('[data-c="label"]', r).value) || "Ограничение",
     })).filter((c) => c.pattern),
   });
   $$("#caps [data-c]").forEach((el) => (el.onchange = save));
@@ -4617,7 +4749,7 @@ VIEWS.mcplog = (v) => {
   renderSpeed();
   renderConsole();
   $$("[data-mlf]").forEach((b) => (b.onclick = () => { ML.filter = b.dataset.mlf; $$("[data-mlf]").forEach((x) => x.classList.toggle("on", x === b)); renderConsole(); }));
-  $("#mlQ").oninput = (e) => { ML.q = e.target.value.trim().toLowerCase(); renderConsole(); };
+  $("#mlQ").oninput = (e) => { ML.q = trimText(e.target.value).toLowerCase(); renderConsole(); };
   $("#mlTag")?.addEventListener("change", (e) => { ML.work = e.target.value; renderConsole(); });
   $("#mlFollow").onchange = (e) => { ML.follow = e.target.checked; };
   const plain = () => mlFiltered().map((m) => m.kind === "log" ? `• ${m.line}` : `[${m.tag}] ${m.dir === "→" ? "клиент →" : "← сервер"} ${m.msg}`).join("\n");
@@ -5072,7 +5204,7 @@ function markSnippet(snippet, what) {
   let s = esc(snippet || "");
   const quotes = [...String(what || "").matchAll(/[«"“]([^»"”]{3,})[»"”]/g)].map((m) => m[1]);
   for (const q of quotes.length ? quotes : [what]) {
-    const qq = esc(String(q).trim());
+    const qq = esc(trimText(String(q)));
     if (qq.length >= 3) {
       const i = s.toLowerCase().indexOf(qq.toLowerCase());
       if (i >= 0) s = s.slice(0, i) + "<mark>" + s.slice(i, i + qq.length) + "</mark>" + s.slice(i + qq.length);
@@ -5213,7 +5345,7 @@ VIEWS.report = async (v) => {
       <label class="field"><span>Преподаватель</span><input class="input" data-s="teacher" value="${esc(st.teacher || "")}" placeholder="Фамилия И. О."></label>
     </div>
     <div id="repBody"><div class="spinner"></div></div>`;
-  $$("[data-s]", v).forEach((el) => (el.onchange = () => saveSettings({ [el.dataset.s]: el.value.trim() })));
+  $$("[data-s]", v).forEach((el) => (el.onchange = () => saveSettings({ [el.dataset.s]: trimText(el.value) })));
   $$("[data-exp]", v).forEach((b) => (b.onclick = () => exportReport(b.dataset.exp)));
   $("#rGroup")?.addEventListener("change", async (e) => {
     S.filters.rGroup = e.target.value;
@@ -5228,7 +5360,7 @@ VIEWS.report = async (v) => {
       g = (await askText("Группа в шапке ведомости", settings().group_name || "", "например, Специалитет 32")) ?? null;
       if (g === null) { VIEWS.report(v); return; }
     }
-    await saveSettings({ group_name: g.trim() });
+    await saveSettings({ group_name: trimText(g) });
     VIEWS.report(v);
   };
   // группы из журнала (списки студентов) — для выбора в шапке
@@ -5434,7 +5566,7 @@ async function renderLlama(refresh = true) {
   }));
   $("#llCtx").onchange = (e) => saveLl({ ctx: +e.target.value });
   $("#llGpu").onchange = (e) => saveLl({ gpu: e.target.value }).then(() => renderLlama(false));
-  $("#llExtra").onchange = (e) => saveLl({ extra: e.target.value.trim() });
+  $("#llExtra").onchange = (e) => saveLl({ extra: trimText(e.target.value) });
   $("#llKv").onchange = (e) => saveLl({ kv_q8: e.target.checked });
   $$("[data-lllog]", box).forEach((a2) => (a2.onclick = (e) => { e.preventDefault(); api("open_path", { path: a2.dataset.lllog }); }));
   $("#llStop")?.addEventListener("click", async () => { await api("llama_stop"); LL.busy = false; LL.msg = "llama.cpp остановлен."; renderLlama(); });
@@ -5445,7 +5577,7 @@ async function renderLlama(refresh = true) {
     if (!LL.status?.bin) { toast("Сначала скачайте llama.cpp или укажите папку с ним", "err"); return; }
     LL.busy = true; LL.msg = "Запускаю…"; LL.pct = null; renderLlama(false);
     try {
-      const st = await api("llama_start", { models: order, ctx: +$("#llCtx").value, gpu: $("#llGpu").value, kv_q8: $("#llKv").checked, extra: $("#llExtra").value.trim() });
+      const st = await api("llama_start", { models: order, ctx: +$("#llCtx").value, gpu: $("#llGpu").value, kv_q8: $("#llKv").checked, extra: trimText($("#llExtra").value) });
       S.state = st; LL.status = st.llama; LL.msg = `Запущено моделей: ${order.length}. Основная — ${st.llama.running[0]?.model || ""}.`;
       S.dcLoaded = false; updateRail(); renderProviders(); renderDoubleCheck(); SND.play("success");
       LL.busy = false; renderLlama(false);
@@ -5498,7 +5630,7 @@ function openMoodleImport() {
   sel.onchange = () => { $("#mdNew").style.display = sel.value === "__new" ? "" : "none"; sel.classList.toggle("need", !sel.value); if (sel.value === "__new") $("#mdNew").focus(); };
   const go2 = async (directory) => {
     if (!sel.value) { toast("Выберите группу, в которую добавить работы", "err"); sel.focus(); return; }
-    const group = sel.value === "__new" ? $("#mdNew").value.trim() : sel.value;
+    const group = sel.value === "__new" ? trimText($("#mdNew").value) : sel.value;
     if (!group) { toast("Впишите название новой группы", "err"); $("#mdNew").focus(); return; }
     const picked = await pickFiles({ directory, multiple: false, title: directory ? "Папка с ответами Moodle" : "Архив Moodle (.zip)", only: [{ name: "Архив Moodle", extensions: ["zip"] }] });
     if (!picked.length) return;
@@ -5526,7 +5658,7 @@ function openMoodleImport() {
       const x = pick();
       if (!x.assign) { toast("Выберите задание", "err"); return; }
       if (!sel.value) { toast("Выберите группу, в которую добавить работы", "err"); sel.focus(); return; }
-      const group = sel.value === "__new" ? $("#mdNew").value.trim() || x.mgroup_name || "" : sel.value;
+      const group = sel.value === "__new" ? trimText($("#mdNew").value) || x.mgroup_name || "" : sel.value;
       if (!group) { toast("Впишите название новой группы", "err"); $("#mdNew").focus(); return; }
       ($("#mdOut") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Скачиваю ответы из Moodle…</span></div>`;
       try {
@@ -5870,7 +6002,7 @@ function openMoodleJournal() {
   $("#mjClose", m).onclick = close;
   const group = async () => {
     let g = $("#mjGroup", m).value;
-    if (g === "__new") { g = (await askText("Название группы", "", "например, 1гр"))?.trim(); if (!g) return null; }
+    if (g === "__new") { g = trimText((await askText("Название группы", "", "например, 1гр"))); if (!g) return null; }
     return g;
   };
   const saveCsv = () => saveSettings({ csv_encoding: $("#mjEnc", m).value, csv_sep: $("#mjSep", m).value });
@@ -5886,7 +6018,7 @@ function openMoodleJournal() {
       const g = await group(); if (!g) return;
       out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Загружаю оценки из Moodle…</span></div>`;
       try {
-        const r = await loadJournal("moodle_ws_grades", { ...pick(), group: g, replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, subject: $("#mjSubj", m).value.trim() });
+        const r = await loadJournal("moodle_ws_grades", { ...pick(), group: g, replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, subject: trimText($("#mjSubj", m).value) });
         S.jGroup = g; if (S.view === "journal") renderJournal();
         S.state = await api("state"); updateRail();
         out.innerHTML = importedHtml(r.imported); SND.play("add");
@@ -5918,7 +6050,7 @@ function openMoodleJournal() {
     if (!picked.length) return;
     if (!$("#mjCode", m).value) { const c = picked[0].match(/(?:ПР|PR|ЛР)\s*[-_№]?\s*(\d+)/i); if (c) $("#mjCode", m).value = c[0].toUpperCase().replace(/[^А-ЯA-Z0-9]/g, "").replace(/^PR/, "ПР"); }
     try {
-      const r = await loadJournal("moodle_import_grades", { path: picked[0], group: g, code: $("#mjCode", m).value.trim(), replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, prefer: $("#mjPrefer", m).value, subject: $("#mjSubj", m).value.trim() });
+      const r = await loadJournal("moodle_import_grades", { path: picked[0], group: g, code: trimText($("#mjCode", m).value), replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, prefer: $("#mjPrefer", m).value, subject: trimText($("#mjSubj", m).value) });
       S.jGroup = g; if (S.view === "journal") renderJournal();
       S.state = await api("state"); updateRail();
       const x = r.imported;
@@ -5937,7 +6069,7 @@ function openMoodleJournal() {
   };
   $("#mjSheet", m).onclick = async () => {
     const g = await group(); if (!g) return;
-    const code = $("#mjCode", m).value.trim() || (await askText("Какую работу выгрузить (код из журнала)", (j.codes || [])[0] || "", "например, ПР2"))?.trim();
+    const code = trimText($("#mjCode", m).value) || trimText((await askText("Какую работу выгрузить (код из журнала)", (j.codes || [])[0] || "", "например, ПР2")));
     if (!code) return;
     const picked = await pickFiles({ multiple: false, title: "Таблица оценок задания Moodle (.csv)", only: [{ name: "Таблица оценок", extensions: ["csv"] }] });
     if (!picked.length) return;
@@ -6080,7 +6212,7 @@ async function openCalcs(group, focus) {
   const test = async (k) => {
     const c = list[k], out = $(`[data-cprev="${k}"]`, m);
     if (!out) return;
-    if (!c.expr.trim()) { out.innerHTML = `<span class="muted">Впишите формулу или выберите готовую ниже</span>`; return; }
+    if (!trimText(c.expr)) { out.innerHTML = `<span class="muted">Впишите формулу или выберите готовую ниже</span>`; return; }
     try {
       const r = await api("journal_calc_test", { group, expr: c.expr, digits: c.digits, index: k, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
       const vals = r.values || [];
@@ -6117,7 +6249,7 @@ async function openCalcs(group, focus) {
   $$("[data-pre]", m).forEach((b) => (b.onclick = () => {
     const p = calcPresets(g)[+b.dataset.pre];
     // пустую заготовку заменяет, иначе — новый столбец
-    const empty = list.findIndex((c) => !c.expr.trim() && !c.name.trim());
+    const empty = list.findIndex((c) => !trimText(c.expr) && !trimText(c.name));
     const c = { name: p[0], expr: p[1], digits: p[2], as_grade: p[2] < 0 };
     if (empty >= 0) list[empty] = c; else list.push(c);
     draw();
@@ -6133,14 +6265,14 @@ async function openCalcs(group, focus) {
   }));
   $("#clNo", m).onclick = close;
   $("#clOk", m).onclick = async () => {
-    const clean = list.filter((c) => c.name.trim() || c.expr.trim());
-    const bad = clean.find((c) => !c.name.trim() || !c.expr.trim());
+    const clean = list.filter((c) => trimText(c.name) || trimText(c.expr));
+    const bad = clean.find((c) => !trimText(c.name) || !trimText(c.expr));
     if (bad) { $("#clMsg", m).textContent = "У каждого столбца нужны название и формула"; return; }
-    const names = clean.map((c) => c.name.trim().toLowerCase());
+    const names = clean.map((c) => trimText(c.name).toLowerCase());
     if (new Set(names).size < names.length) { $("#clMsg", m).textContent = "Названия столбцов повторяются"; return; }
     const to = $$("[data-to]", m).filter((c) => c.checked).map((c) => c.dataset.to);
     try {
-      await loadJournal("journal_calcs", { group, calcs: clean.map(({ name, expr, digits, as_grade }) => ({ name: name.trim(), expr: expr.trim(), digits, as_grade })), to });
+      await loadJournal("journal_calcs", { group, calcs: clean.map(({ name, expr, digits, as_grade }) => ({ name: trimText(name), expr: trimText(expr), digits, as_grade })), to });
       close(); renderJournal();
       toast(clean.length ? `Расчётных столбцов: ${clean.length}${to.length ? ` (и в группах: ${to.join(", ")})` : ""}` : "Расчётные столбцы убраны", "ok", { label: "Отменить", run: undoLast });
     } catch (e) { $("#clMsg", m).textContent = String(e); }
@@ -6519,7 +6651,7 @@ function editLesson(group, idx) {
     if (!date) { toast("Укажите дату", "err"); return false; }
     const issue = $$("[data-lt]", el).filter((c) => c.checked).map((c) => c.dataset.lt);
     const makeup = $("#leMk", el).checked;
-    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: $("#leNote", el).value.trim(), issue: topics.length ? issue : null, makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
+    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: trimText($("#leNote", el).value), issue: topics.length ? issue : null, makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
     // срок сдачи — следующее занятие
     if (issue.length && $("#leDl", el)?.checked) {
       const g2 = S.journal.groups.find((x) => x.name === group);
@@ -6561,7 +6693,7 @@ function genLessons(group) {
   $("#lgOk", el).onclick = async () => {
     const ds = dates();
     if (!ds.length) { toast("Укажите период и дни недели", "err"); return; }
-    const note = $("#lgNote", el).value.trim();
+    const note = trimText($("#lgNote", el).value);
     const r = await loadJournal("journal_lessons_add", { group, dates: ds.map((date) => ({ date, note })) });
     md.close(); renderJournal(); toast(`Добавлено занятий: ${r.added}`, "ok", { label: "Отменить", run: undoLast });
   };
@@ -6634,9 +6766,9 @@ function editTopic(group, code, kindNew = "") {
     $$("[data-les]").forEach((x) => x.classList.toggle("on", x === b));
   }));
   $("#tpKind").onchange = () => ($(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value));
-  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: $("#tpTitle").value.trim(), subject: $("#tpSubj").value.trim(), semester: $("#tpSem").value.trim(), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: $("#tpNote").value.trim(), unit: $("#tpUnit").value.trim(), short: $("#tpShort").value.trim(), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}), ...($("#tpNoDebt") ? { no_debt: $("#tpNoDebt").checked } : {}) });
+  const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: trimText($("#tpTitle").value), subject: trimText($("#tpSubj").value), semester: trimText($("#tpSem").value), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: trimText($("#tpNote").value), unit: trimText($("#tpUnit").value), short: trimText($("#tpShort").value), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}), ...($("#tpNoDebt") ? { no_debt: $("#tpNoDebt").checked } : {}) });
   $("#tpSave").onclick = async () => {
-    const to = $("#tpCode").value.trim();
+    const to = trimText($("#tpCode").value);
     if (!to) { toast("Укажите название", "err"); return; }
     try {
       if (!isNew && to !== code) await api("journal_topic", { group, code, action: "rename", to });
@@ -6713,15 +6845,15 @@ async function editTopics(group) {
   drawAvg();
   $("#avgAdd").onclick = () => { avgs.push({ name: `Средний ${avgs.length + 1}`, codes: [] }); drawAvg(); };
   $("#avgSave").onclick = async () => {
-    const list = avgs.filter((a) => a.name.trim() && a.codes.length);
+    const list = avgs.filter((a) => trimText(a.name) && a.codes.length);
     await loadJournal("journal_averages", { group, averages: list });
     renderJournal(); toast(list.length ? "Свои средние сохранены" : "Свои средние убраны");
   };
   $("#tpsSave").onclick = async () => {
     const sems = {};
     for (const t of topics) {
-      const kind = $(`[data-tk="${CSS.escape(t.code)}"]`).value, subject = $(`[data-ts="${CSS.escape(t.code)}"]`).value.trim();
-      const sem = $(`[data-tsem="${CSS.escape(t.code)}"]`).value.trim();
+      const kind = $(`[data-tk="${CSS.escape(t.code)}"]`).value, subject = trimText($(`[data-ts="${CSS.escape(t.code)}"]`).value);
+      const sem = trimText($(`[data-tsem="${CSS.escape(t.code)}"]`).value);
       if (sem !== (t.semester_set || "")) sems[t.code] = sem;
       const n2 = $(`[data-tn2="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_two;
       const nd = $(`[data-tnd="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_debt;
@@ -6737,7 +6869,7 @@ async function editTopics(group) {
     const codes = picked();
     if (!codes.length) { toast("Отметьте темы галочками", "err"); return; }
     let sem = $("#tpBulkSem").value;
-    if (sem === "__other") { sem = ((await askText("Название семестра", semesterOf(new Date()), "например «1 семестр 2026/27» или «Осень 2026»")) || "").trim(); if (!sem) return; }
+    if (sem === "__other") { sem = trimText(((await askText("Название семестра", semesterOf(new Date()), "например «1 семестр 2026/27» или «Осень 2026»")) || "")); if (!sem) return; }
     await api("journal_semesters", { group, set: Object.fromEntries(codes.map((c) => [c, sem])) });
     await loadJournal(); renderJournal(); editTopics(group); toast(`Семестр «${sem || "по дате выдачи"}» — для тем: ${codes.length}`, "ok", { label: "Отменить", run: undoLast });
   };
@@ -6772,7 +6904,7 @@ const scEmpty = () => ({ title: "График занятий по дисципл
  *  с номерами по порядку. mode: block — лекция со своими работами в один день, even — поровну, one — по одной.
  *  Возвращает {days: [[строки]…], total, empty, note} или {error}. */
 function scDistribute(text, nDays, mode, finalAlone) {
-  let lines = String(text || "").split("\n").map((x) => x.trim()).filter(Boolean);
+  let lines = String(text || "").split("\n").map((x) => trimText(x)).filter(Boolean);
   if (!lines.length) return { error: "Впишите темы — каждую с новой строки" };
   if (!nDays) return { error: "Сначала расставьте даты занятий (выше) — темы лягут на них" };
   // нумерация: строки без шифра — практические работы по порядку
@@ -6956,7 +7088,7 @@ function openSchedule(tab = "load") {
     $$("[data-mp]", el).forEach((sel) => (sel.onchange = () => { st.map[sel.dataset.mp] = +sel.value; later(); }));
     const opt = () => { opts = { deadline: $("#scDl", el).value, days: +$("#scDays", el).value || 0, tests_same: $("#scTests", el).checked, overwrite: $("#scOver", el).checked, create: $("#scCreate", el).checked }; saveOpts(); $("#scDaysL", el).style.display = opts.deadline === "days" ? "" : "none"; later(); };
     ["#scDl", "#scDays", "#scTests", "#scOver", "#scCreate"].forEach((x) => { const i = $(x, el); if (i) i.onchange = opt; });
-    $$("[data-code]", el).forEach((i) => (i.oninput = () => (st.codes[i.dataset.code] = i.value.trim())));
+    $$("[data-code]", el).forEach((i) => (i.oninput = () => (st.codes[i.dataset.code] = trimText(i.value))));
     $("#scToEd", el).onclick = () => { st.ed = JSON.parse(JSON.stringify({ title: st.sched.title, head: st.sched.head?.length ? st.sched.head : [st.sched.title, ""], parts: (st.sched.parts || []).length ? st.sched.parts.map((p) => String(p).split(" — ")[0]) : ["Группа 1"], rows: st.sched.rows })); st.edPart = 0; scSaveDraft(st.ed); setTab("create"); };
     $("#scApply", el).onclick = async () => {
       let total = 0, created = 0, groupsDone = 0;
@@ -7007,7 +7139,7 @@ function openSchedule(tab = "load") {
       <div class="rg-wrap sc-ed"><table class="rg-table"><thead><tr><th>№</th><th>Дата</th><th>День</th><th>Часы</th><th>Вид занятия</th><th>№ работ</th><th>Тема — каждая с новой строки</th><th></th></tr></thead><tbody>
         ${rows.map(({ r, i }, n) => `<tr><td class="rg-i">${n + 1}</td><td><input class="input sm" type="date" data-ed="${i}" data-f="date" value="${esc(r.date || "")}"></td><td class="small">${scWeekday(r.date)}</td>
           <td><input class="input sm" data-ed="${i}" data-f="hours" value="${esc(r.hours || "")}" style="width:48px"></td>
-          <td><div class="sc-kinds">${SC_KINDS.map((k) => `<button class="chip-btn ${String(r.kind || "").split(/\n|\s*\/\s*/).some((x) => x.trim().toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) ? "on" : ""}" data-ek="${i}" data-k="${k}">${k === "Лабораторная" ? "Лаб." : k}</button>`).join("")}</div></td>
+          <td><div class="sc-kinds">${SC_KINDS.map((k) => `<button class="chip-btn ${String(r.kind || "").split(/\n|\s*\/\s*/).some((x) => trimText(x).toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) ? "on" : ""}" data-ek="${i}" data-k="${k}">${k === "Лабораторная" ? "Лаб." : k}</button>`).join("")}</div></td>
           <td><input class="input sm" data-ed="${i}" data-f="nums" value="${esc(r.nums || "")}" placeholder="${esc(scNums(r.topic))}" style="width:72px"></td>
           <td><textarea class="input sm sc-topic" rows="${Math.max(2, String(r.topic || "").split("\n").length)}" data-ed="${i}" data-f="topic" placeholder="Лекция 1. …&#10;ПР 1. …&#10;Тестирование по разделу №1">${esc(r.topic || "")}</textarea></td>
           <td class="sc-rowbtn"><button class="icon-btn" data-up="${i}" title="Выше">↑</button><button class="icon-btn" data-dn="${i}" title="Ниже">↓</button><button class="icon-btn" data-rm="${i}" title="Удалить строку">✕</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small" style="padding:14px">Строк пока нет. Расставьте даты по дням недели, добавьте строку вручную или возьмите темы из журнала.</td></tr>`}
@@ -7058,7 +7190,7 @@ function openSchedule(tab = "load") {
     }));
     $$("[data-ek]", el).forEach((b) => (b.onclick = () => {
       const r = ed.rows[+b.dataset.ek];
-      const cur = String(r.kind || "").split(/\n|\s*\/\s*/).map((x) => x.trim()).filter(Boolean);
+      const cur = String(r.kind || "").split(/\n|\s*\/\s*/).map((x) => trimText(x)).filter(Boolean);
       const k = b.dataset.k, has = cur.some((x) => x.toLowerCase().startsWith(k.slice(0, 4).toLowerCase()));
       const next = has ? cur.filter((x) => !x.toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) : [...cur, k];
       r.kind = SC_KINDS.filter((x) => next.some((y) => y.toLowerCase().startsWith(x.slice(0, 4).toLowerCase()))).join("\n");
@@ -7071,7 +7203,7 @@ function openSchedule(tab = "load") {
     $$("[data-rm]", el).forEach((b) => (b.onclick = () => { ed.rows.splice(+b.dataset.rm, 1); edSave(); renderCreate(); }));
     $("#edAdd", el).onclick = () => { const last = edRows().slice(-1)[0]?.r; ed.rows.push({ date: last?.date ? "" : "", hours: last?.hours || "2", kind: "", nums: "", topic: "", part: st.edPart }); edSave(); renderCreate(); $$(".sc-topic", el).slice(-1)[0]?.focus(); };
     $("#edGen", el).onclick = () => {
-      const from = $("#edFrom", el).value, to = $("#edTo", el).value, hours = $("#edHours", el).value.trim();
+      const from = $("#edFrom", el).value, to = $("#edTo", el).value, hours = trimText($("#edHours", el).value);
       const wd = $$("[data-wd]", el).filter((c) => c.checked).map((c) => +c.dataset.wd);
       if (!from || !to || !wd.length) { toast("Укажите период и дни недели", "err"); return; }
       const dates = [];
@@ -7087,9 +7219,9 @@ function openSchedule(tab = "load") {
       try { const r = await api("schedule_from_journal", { groups: sel, subject: S.jFilter.subject || "" }); st.ed = { title: r.title, head: r.head.length > 1 ? r.head : [r.title, ""], parts: r.parts, rows: r.rows }; st.edPart = 0; edSave(); renderCreate(); toast(`Строк из журнала: ${r.rows.length}. Добавьте лекции, часы и проверьте темы`); } catch (e) { toast(String(e), "err"); }
     });
     $("#edHoursGo", el).onclick = () => {
-      const h = $("#edHoursAll", el).value.trim(), only = $("#edHoursEmpty", el).checked;
+      const h = trimText($("#edHoursAll", el).value), only = $("#edHoursEmpty", el).checked;
       let n = 0;
-      edRows().forEach(({ r }) => { if (!only || !String(r.hours || "").trim()) { r.hours = h; n++; } });
+      edRows().forEach(({ r }) => { if (!only || !trimText(String(r.hours || ""))) { r.hours = h; n++; } });
       edSave(); renderCreate(); toast(`Часы «${h || "—"}» — строк: ${n}`);
     };
     $("#edAutoGo", el).onclick = () => {
@@ -7276,13 +7408,13 @@ async function openCalendar(start) {
     const done = () => { f.classList.remove("on"); setTimeout(() => f.remove(), 250); };
     $("#ceNo", f).onclick = done;
     $("#ceOk", f).onclick = async () => {
-      const code = $("#ceCode", f).value.trim();
+      const code = trimText($("#ceCode", f).value);
       const gs = it ? [it.group] : $$(".cal-gs input:checked", f).map((x) => x.value);
       if (!code || !gs.length) { toast(code ? "Отметьте группу" : "Укажите задание", "err"); return; }
       const g0 = S.journal?.groups.find((x) => x.name === gs[0]);
       const old = (g0?.topics || []).find((t) => t.code === code) || {};
       try {
-        await api("journal_topic", { groups: gs, code, action: "set", topic: { kind: $("#ceKind", f).value || old.kind_set || "", title: $("#ceTitle", f).value.trim(), subject: $("#ceSubj", f).value.trim(), semester: old.semester_set || "", issued: $("#ceIssued", f).value, deadline: $("#ceDeadline", f).value, note: $("#ceNote", f).value.trim(), unit: old.unit || "" } });
+        await api("journal_topic", { groups: gs, code, action: "set", topic: { kind: $("#ceKind", f).value || old.kind_set || "", title: trimText($("#ceTitle", f).value), subject: trimText($("#ceSubj", f).value), semester: old.semester_set || "", issued: $("#ceIssued", f).value, deadline: $("#ceDeadline", f).value, note: trimText($("#ceNote", f).value), unit: old.unit || "" } });
         await loadJournal(); await load(); done(); draw(); toast("Сохранено");
       } catch (e) { toast(String(e), "err"); }
     };
@@ -7574,7 +7706,7 @@ function animateCharts(root) {
   const count = (el) => {
     if (el.dataset.animated) return;
     el.dataset.animated = "1";
-    const txt = el.textContent.trim();
+    const txt = trimText(el.textContent);
     const m = txt.match(/^(-?\d+(?:[.,]\d+)?)(.*)$/);
     if (!m) return;
     const end = parseFloat(m[1].replace(",", ".")), dec = (m[1].split(/[.,]/)[1] || "").length, tail = m[2];
@@ -8271,7 +8403,7 @@ ${animateCharts.toString()}
   }
   // поиск и фильтры в «Подробно по студентам»
   var q = document.getElementById("sdFind"), fr = document.getElementById("sdRisk"), fd = document.getElementById("sdDebt");
-  function filt() { var t = (q && q.value || "").trim().toLowerCase(); [].slice.call(document.querySelectorAll("#who .sd-card")).forEach(function (c) { var n = (c.querySelector(".sd-name") || {}).textContent || ""; var ok = (!t || n.toLowerCase().indexOf(t) >= 0) && (!fr || !fr.checked || c.classList.contains("risk")) && (!fd || !fd.checked || c.querySelector(".sd-chip.miss, .sd-chip.d")); c.style.display = ok ? "" : "none"; }); }
+  function filt() { var t = (q?.value ?? '').toString().trim().toLowerCase(); [].slice.call(document.querySelectorAll("#who .sd-card")).forEach(function (c) { var n = (c.querySelector(".sd-name") || {}).textContent || ""; var ok = (!t || n.toLowerCase().indexOf(t) >= 0) && (!fr || !fr.checked || c.classList.contains("risk")) && (!fd || !fd.checked || c.querySelector(".sd-chip.miss, .sd-chip.d")); c.style.display = ok ? "" : "none"; }); }
   [q, fr, fd].forEach(function (e) { if (e) e.addEventListener("input", filt); if (e) e.addEventListener("change", filt); });
   animateCharts(document.body);
   var rm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -8356,7 +8488,7 @@ function openVariants(group) {
     const pair = hasPairs && q("#vaPair")?.checked;
     const names = orderNames(g.roster, q("#vaOrder").value).filter((n) => !onlyNew || !cur[n]);
     const units = [];
-    names.forEach((n) => { const t = pair && String(teams[n] || "").trim(); const u = t ? units.find((x) => x.team === t) : null; if (u) u.names.push(n); else units.push({ team: t || null, names: [n] }); });
+    names.forEach((n) => { const t = pair && trimText(String(teams[n] || "")); const u = t ? units.find((x) => x.team === t) : null; if (u) u.names.push(n); else units.push({ team: t || null, names: [n] }); });
     const vals = dealVariants(units.length, mode, +q("#vaFrom").value || 1, +q("#vaTo").value || 1);
     const next = { ...cur };
     if (!onlyNew && mode === "clear") for (const n of g.roster) next[n] = "";
@@ -8438,7 +8570,7 @@ function openVariantOne(group, name) {
   q("#v1Clear").onclick = () => { q("#v1Val").value = ""; };
   q("#v1Cancel").onclick = md.close;
   const save = async () => {
-    const v = q("#v1Val").value.trim();
+    const v = trimText(q("#v1Val").value);
     const variants = { [name]: v };
     if (q("#v1Pair")?.checked) for (const n of mate) variants[n] = v;
     try { await loadJournal("journal_variants", { group, variants, merge: true }); md.close(); renderJournal(); toast(v ? `${name}: вариант ${v}` : `${name}: вариант убран`); }
@@ -8526,7 +8658,7 @@ function editRoster(group) {
     const units = [];
     const order = $("#rgAlpha").checked ? [...rows].sort((a, b) => ruCmp(a.name, b.name)) : rows;
     order.forEach((r) => {
-      const t = $("#rgPairVar").checked && String(r.team || "").trim();
+      const t = $("#rgPairVar").checked && trimText(String(r.team || ""));
       const u = t ? units.find((x) => x.team === t) : null;
       if (u) u.rows.push(r); else units.push({ team: t || null, rows: [r] });
     });
@@ -8540,7 +8672,7 @@ function editRoster(group) {
   $("#rgNoPairs").onclick = () => { rows.forEach((r) => (r.team = "")); render(); };
   const merge = (list, from) => {
     let added = 0, upd = 0;
-    const low = (x) => x.toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+    const low = (x) => trimText(x).toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
     for (const r of list) {
       // тот же человек: совпадает ФИО или одно начинается с другого («Лесовиков Иван» и «Лесовиков Иван Иванович»)
       const a = low(r.name);
@@ -8551,7 +8683,7 @@ function editRoster(group) {
       }
       else { rows.push({ name: r.name, variant: r.variant || "", team: "" }); added++; }
     }
-    rows = rows.filter((r) => r.name.trim());
+    rows = rows.filter((r) => trimText(r.name));
     render();
     const withVar = list.filter((r) => r.variant).length;
     ($("#rgStatus") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>Из ${esc(from)}: найдено ${list.length} чел.${withVar ? `, с вариантами — ${withVar}` : ""}. Добавлено ${added}${upd ? `, обновлены варианты у ${upd}` : ""}. Проверьте список и нажмите «Сохранить».</div></div>`;
@@ -8590,18 +8722,18 @@ function editRoster(group) {
   $("#rgPasteNo").onclick = () => ($("#rgPasteBox").hidden = true);
   $("#rgPasteOk").onclick = async () => {
     const t = $("#rgPasteText").value;
-    if (!t.trim()) return;
+    if (!trimText(t)) return;
     try { const r = await api("roster_parse", { text: t }); merge(r.rows, "текста"); $("#rgPasteBox").hidden = true; $("#rgPasteText").value = ""; } catch (e) { fail(e); }
   };
   const save = async (list) => {
-    const name = $("#rgName").value.trim();
+    const name = trimText($("#rgName").value);
     const isNewGroup = !group;
     // новая группа с именем уже существующей затёрла бы её список
     if (isNewGroup && (S.journal?.groups || []).some((g) => g.name.toLowerCase() === name.toLowerCase() && (g.roster || []).length)) {
       toast(`Группа «${name}» уже есть — откройте её и нажмите «Список и варианты»`, "err"); return;
     }
     if (!name) { toast("Укажите название группы", "err"); return; }
-    const clean = list.map((r) => ({ name: r.name.trim(), variant: String(r.variant || "").trim(), team: String(r.team || "").trim() })).filter((r) => r.name);
+    const clean = list.map((r) => ({ name: trimText(r.name), variant: trimText(String(r.variant || "")), team: trimText(String(r.team || "")) })).filter((r) => r.name);
     const variants = {}, teams = {};
     clean.forEach((r) => { if (r.variant) variants[r.name] = r.variant; if (r.team) teams[r.name] = r.team; });
     // одиночная «пара» — не пара
@@ -8626,7 +8758,7 @@ function learningScope(group) {
 }
 
 function openCompetencies(group, rows = null) {
-  const groups = rows ? [...new Set(rows.map(r => r.group?.trim() ? r.group : "Без группы"))] : [group];
+  const groups = rows ? [...new Set(rows.map(r => trimText(r.group) ? r.group : "Без группы"))] : [group];
   const md = simpleModal("Матрица компетенций ФГОС", `
     <div class="section-actions"><label>Группа <select class="select input sm" id="fgGroup" style="width:auto">${groups.map(g=>`<option>${esc(g)}</option>`).join("")}</select></label>
     <span class="muted small">${rows ? "Видимые работы ведомости" : esc(["Журнал",S.jFilter?.subject,S.jFilter?.semester].filter(Boolean).join(" · "))}</span></div>
@@ -8742,8 +8874,8 @@ function editStudent(group, student) {
     } catch (e) { toast(String(e), "err"); }
   };
   $("#esSave").onclick = async () => {
-    const to = $("#esTo").value.trim();
-    const al = $("#esAl").value.split(/[\n;]/).map((x) => x.trim()).filter(Boolean);
+    const to = trimText($("#esTo").value);
+    const al = $("#esAl").value.split(/[\n;]/).map((x) => trimText(x)).filter(Boolean);
     const was = (g?.aliases?.[student] || "").split(/;\s*/).filter(Boolean);
     if (al.join("|") !== was.join("|")) {
       try { await loadJournal("journal_student", { group, student, action: "aliases", aliases: al }); toast("Другие ФИО сохранены", "ok"); } catch (e) { toast(String(e), "err"); return; }
@@ -8770,7 +8902,7 @@ function editCell(group, student, code) {
     $("#jcNum").focus();
     remarkChips($("#jcRemarks"), $("#jcCom"), { code });
     $("#jcSave").onclick = async () => {
-      const v = $("#jcNum").value.trim();
+      const v = trimText($("#jcNum").value);
       await loadJournal("journal_set", { group, student, code, grade: v === "" ? null : +v.replace(",", "."), comment: $("#jcCom").value });
       closeDrawer(); renderJournal();
     };
@@ -8912,7 +9044,7 @@ const cmNorm = (t) => String(t || "").toLowerCase().replace(/ё/g, "е").split(/
 /** Подсказка по тексту: {as, phrase, why} или null. */
 function cmHint(text) {
   const n = cmNorm(text);
-  for (const [re, as, why] of CM_HINTS) { const m = n.match(re); if (m) return { as, phrase: as === "none" ? "" : m[0].trim().replace(/[,.!?):;]+$/, ""), why }; }
+  for (const [re, as, why] of CM_HINTS) { const m = n.match(re); if (m) return { as, phrase: as === "none" ? "" : trimText(m[0]).replace(/[,.!?):;]+$/, ""), why }; }
   return null;
 }
 
@@ -8922,9 +9054,9 @@ function cmCollect(j) {
   const seen = new Set((o.comment_seen || []).map(cmNorm)), ign = new Set((o.comment_ignore || []).map(cmNorm));
   const map = new Map();
   for (const g of j.groups || []) for (const s of g.students || []) for (const [code, c] of Object.entries(s.cells || {})) {
-    if (!c?.comment || !String(c.comment).trim()) continue;
+    if (!c?.comment || !trimText(String(c.comment))) continue;
     const k = cmNorm(c.comment);
-    if (!map.has(k)) map.set(k, { key: k, text: String(c.comment).trim(), uses: [], rules: new Set(), auto: new Set() });
+    if (!map.has(k)) map.set(k, { key: k, text: trimText(String(c.comment)), uses: [], rules: new Set(), auto: new Set() });
     const it = map.get(k);
     it.uses.push({ group: g.name, student: s.name, code, grade: c.grade });
     (c.rules || []).forEach((r) => it.rules.add(r));
@@ -9011,7 +9143,7 @@ async function openCommentReview() {
       if (x.pending || c) if (!seenL.map(cmNorm).includes(x.key)) seenL.push(x.text);
       if (!c || !c.as) continue;
       if (c.as === "ignore") { if (!ignore.map(cmNorm).includes(x.key)) { ignore.push(x.text); ni++; } continue; }
-      const ph = (c.phrase || x.text).trim();
+      const ph = trimText((c.phrase || x.text));
       const i = rules.findIndex((r) => cmNorm(r.text) === cmNorm(ph));
       if (i >= 0) rules[i] = { text: rules[i].text, as: c.as }; else rules.push({ text: ph, as: c.as });
       nr++;
@@ -9066,7 +9198,7 @@ function openJournalRules() {
   $("#jrVd", md.el).onchange = vdUi; vdUi();
   $("[data-close2]", md.el).onclick = md.close;
   $("#jrSave", md.el).onclick = async () => {
-    await saveSettings({ journal_opts: { ...(settings().journal_opts || {}), viol_debt: $("#jrVd", md.el).value, viol_debt_grade: $("#jrVdg", md.el).value, att_excused: $("#jrExc", md.el).value, tests_min2: $("#jrMin2", md.el).checked, text_rules: rules.map((r) => ({ text: r.text.trim(), as: r.as })).filter((r) => r.text) } });
+    await saveSettings({ journal_opts: { ...(settings().journal_opts || {}), viol_debt: $("#jrVd", md.el).value, viol_debt_grade: $("#jrVdg", md.el).value, att_excused: $("#jrExc", md.el).value, tests_min2: $("#jrMin2", md.el).checked, text_rules: rules.map((r) => ({ text: trimText(r.text), as: r.as })).filter((r) => r.text) } });
     md.close();
     await loadJournal();
     if (S.view === "journal") renderJournal();
@@ -9117,7 +9249,7 @@ function openSemesterCalendar() {
   $("#scSpo", md.el).onclick = () => year(true);
   $("[data-close2]", md.el).onclick = () => md.close();
   $("#scSave", md.el).onclick = async () => {
-    const periods = rows.map((r) => ({ ...r, name: (r.name || "").trim() })).filter((r) => r.name || r.start || r.end);
+    const periods = rows.map((r) => ({ ...r, name: trimText((r.name || "")) })).filter((r) => r.name || r.start || r.end);
     try { await loadJournal("journal_semester_periods", { periods }); md.close(); renderJournal(); toast("Даты семестров сохранены", "ok", { label: "Отменить", run: undoLast }); }
     catch (e) { toast(String(e).replace(/^Error:\s*/, ""), "err"); }
   };
@@ -9208,7 +9340,7 @@ async function exportJournal(fmt) {
       const multi = ["each", "joined", "summary"].includes(sm);
       const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
       if (multi && !semesters.length) { toast("Отметьте хотя бы один семестр", "err"); return; }
-      const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, i.value.trim() || i.dataset.al]));
+      const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
       try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
       const payload = { path, format: fmt, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
       close();
@@ -9479,7 +9611,7 @@ function applyTheme(id, styleId = settings().look_style) {
   requestAnimationFrame(() => {
     try {
       const cs = getComputedStyle($("#app") || root);
-      const v = (k) => cs.getPropertyValue(k).trim();
+      const v = (k) => trimText(cs.getPropertyValue(k));
       localStorage.setItem("bootLook", JSON.stringify({ dark: !!dark, vars: { cover: v("--cover"), "cover-ink": v("--cover-ink"), accent: v("--ribbon") || v("--pen"), grid: v("--grid") } }));
     } catch (e) { /* хранилище недоступно */ }
   });
@@ -9663,7 +9795,7 @@ function editTheme(t0, done) {
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#tmNo", m).onclick = close;
   $("#tmOk", m).onclick = async () => {
-    t.name = $("#tmName", m).value.trim() || t.name;
+    t.name = trimText($("#tmName", m).value) || t.name;
     const list = [...(settings().custom_themes || []).filter((x) => x.id !== t.id), { id: t.id, name: t.name, dark: t.dark, c: t.c }];
     await saveSettings({ custom_themes: list, theme: t.id });
     applyTheme(t.id);
@@ -9726,7 +9858,7 @@ function editStyle(c0, done) {
     live();
   }));
   $("#csCaps", m).onchange = (e) => { c.opts.caps = e.target.checked; live(); };
-  $("#csName", m).oninput = (e) => { c.name = e.target.value.trim() || "Мой стиль"; };
+  $("#csName", m).oninput = (e) => { c.name = trimText(e.target.value) || "Мой стиль"; };
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#csNo", m).onclick = () => {
     S.state.settings = { ...settings(), ...before };
@@ -9734,7 +9866,7 @@ function editStyle(c0, done) {
     close();
   };
   $("#csOk", m).onclick = async () => {
-    c.name = $("#csName", m).value.trim() || "Мой стиль";
+    c.name = trimText($("#csName", m).value) || "Мой стиль";
     const list = [...before.custom_styles.filter((x) => x.id !== c.id), c];
     await saveSettings({ custom_styles: list, look_style: c.id });
     applyTheme(settings().theme || "paper", c.id);
@@ -9988,7 +10120,7 @@ function openLook() {
     for (const path of picked) {
       try {
         const r = await api("font_import", { path });
-        const fam = r.file.replace(/\.[^.]+$/, "").replace(/[-_](Regular|Normal|Book|Roman)$/i, "").replace(/[_]+/g, " ").trim();
+        const fam = trimText(trimText(r.file).replace(/\.[^.]+$/, "").replace(/[-_](Regular|Normal|Book|Roman)$/i, "").replace(/[_]+/g, " "));
         if (!list.some((f) => f.file === r.file)) list.push({ id: fam, file: r.file, kind: /mono|code/i.test(fam) ? "mono" : /serif|antiqua|roman/i.test(fam) && !/sans/i.test(fam) ? "serif" : "sans" });
       } catch (e) { toast(String(e), "err"); }
     }
@@ -10189,7 +10321,7 @@ function askPackKey(msg) {
     let done = false;
     const fin = (v) => { done = true; md.close(); resolve(v); };
     $("#pkFile", md.el).onclick = async () => { const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" }); if (f[0]) fin({ key_file: f[0] }); };
-    $("#pkGo", md.el).onclick = () => { const c = $("#pkCode", md.el).value.trim(); if (c) fin({ code: c }); };
+    $("#pkGo", md.el).onclick = () => { const c = trimText($("#pkCode", md.el).value); if (c) fin({ code: c }); };
     $("[data-close2]", md.el).onclick = () => fin(null);
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
@@ -10738,7 +10870,7 @@ async function showLockScreen() {
   });
   $("#lkForgot", el).onclick = (e) => { e.preventDefault(); $("#lkCodeBox", el).hidden = false; $("#lkCode", el).focus(); };
   $("#lkCodeGo", el).onclick = async () => {
-    const c = $("#lkCode", el).value.trim();
+    const c = trimText($("#lkCode", el).value);
     if (!c) return;
     try {
       const st = await api("vault_unlock", { code: c });
@@ -10830,7 +10962,7 @@ function openVaultUnlock() {
     const f = await pickFiles({ multiple: false, only: [{ name: "Файл ключа", extensions: ["pvkey"] }, { name: "Все файлы", extensions: ["*"] }], title: "Файл ключа" });
     if (f[0]) done({ key_file: f[0] });
   };
-  $("#vuGo", md.el).onclick = () => { const c = $("#vuCode", md.el).value.trim(); if (c) done({ code: c }); else $("#vuCode", md.el).focus(); };
+  $("#vuGo", md.el).onclick = () => { const c = trimText($("#vuCode", md.el).value); if (c) done({ code: c }); else $("#vuCode", md.el).focus(); };
   $("[data-close2]", md.el).onclick = () => md.close();
 }
 
@@ -11283,7 +11415,7 @@ function dvPlaceFloats(page, M) {
     if (o.behind) continue;
     // следующий абзац с текстом — ниже рисунка (в Word это делали пустые строки или разрыв страницы)
     let nb = para.closest("table") || para;
-    for (nb = nb.nextElementSibling; nb && !nb.textContent.trim() && !nb.querySelector("img, svg, table"); nb = nb.nextElementSibling);
+    for (nb = nb.nextElementSibling; nb && !trimText(nb.textContent) && !nb.querySelector("img, svg, table"); nb = nb.nextElementSibling);
     if (!nb) { page.style.paddingBottom = `${Math.max(parseFloat(cs.paddingBottom) || 0, y + h - page.clientHeight + 24)}px`; continue; }
     const nTop = (nb.getBoundingClientRect().top - page.getBoundingClientRect().top) / z;
     if (nTop < y + h + 6 && nTop > top) { nb.style.marginTop = `${Math.round(y + h + 6 - nTop + (parseFloat(getComputedStyle(nb).marginTop) || 0))}px`; nb.dataset.flpad = "1"; }
@@ -11361,7 +11493,7 @@ function dvChartFill(ch, sheets, cur) {
   const colN = (s) => [...s].reduce((a, c) => a * 26 + c.charCodeAt(0) - 64, 0);
   const colS = (n) => { let s = ""; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
   const read = (f) => {
-    const m = /^(?:'((?:[^']|'')+)'|([^!]+))?!?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(String(f || "").trim().replace(/^\(|\)$/g, ""));
+    const m = /^(?:'((?:[^']|'')+)'|([^!]+))?!?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(trimText(String(f || "")).replace(/^\(|\)$/g, ""));
     if (!m) return null;
     const name = m[1] ? m[1].replace(/''/g, "'") : m[2] || "";
     const sh = (name && sheets.find((x) => x.name === name)) || cur;
@@ -11621,9 +11753,9 @@ function openPictures(w, start = 0) {
     layout(value, point);
   }
   function showText() {
-    const current = mode === "split" && transcript.trim();
+    const current = mode === "split" && trimText(transcript);
     get(".iv-text h3").textContent = current ? `Текст изображения ${index + 1}` : "Текст работы";
-    const content = current || w.text?.trim();
+    const content = current || trimText(w.text);
     get(".iv-copy").textContent = content || "Текст пока не распознан. После проверки моделью с поддержкой изображений он появится здесь.";
     text.scrollTop = 0;
   }
@@ -11867,7 +11999,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       const doc = st.pdf.doc; if (!doc) return;
       const parts = [];
       for (let i = 1; i <= Math.min(doc.numPages, 300); i++) parts.push(`— страница ${i} —\n` + pdfPageText(await (await doc.getPage(i)).getTextContent()));
-      const txt = parts.join("\n\n").trim();
+      const txt = trimText(parts.join("\n\n"));
       const w = document.createElement("div"); w.className = "modal-veil";
       w.innerHTML = `<div class="modal" style="width:min(820px,100%)"><div class="modal-head"><h2>Текст PDF</h2></div><div class="modal-body"><textarea class="input" style="min-height:60vh;font-size:13px" readonly>${esc(txt || "В PDF нет текстового слоя — это скан. Текст распознаёт нейросеть при проверке.")}</textarea></div><div class="modal-foot"><button class="btn" id="ptCopy">Копировать</button><span style="flex:1"></span><button class="btn ghost" id="ptClose">Закрыть</button></div></div>`;
       document.body.appendChild(w); requestAnimationFrame(() => w.classList.add("on"));
@@ -11943,8 +12075,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     const W = Math.round(Math.min(avail, 1100, Math.max(360, (body.clientHeight - 60) / (M.ratio || 0.5625))) * st.zoom);
     const s = M.slides[st.slide];
     body.innerHTML = `<div class="dv-deck"><div class="dv-thumbs">${M.slides.map((x, i) => {
-      const first = (x.shapes.find((sh) => sh.paras?.some((p) => p.runs?.some((r) => (r.t || "").trim()))) || {}).paras;
-      const t = first ? first.map((p) => (p.runs || []).map((r) => r.t).join("")).join(" ").trim().slice(0, 60) : "";
+      const first = (x.shapes.find((sh) => sh.paras?.some((p) => p.runs?.some((r) => trimText((r.t || ""))))) || {}).paras;
+      const t = first ? trimText(first.map((p) => (p.runs || []).map((r) => r.t).join("")).join(" ")).slice(0, 60) : "";
       return `<button class="dv-thumb ${i === st.slide ? "on" : ""}" data-sl="${i}"><b>${i + 1}</b><span>${esc(t || "без текста")}</span>${x.hidden ? `<small class="muted">скрыт</small>` : ""}</button>`;
     }).join("")}</div>
       <div class="dv-stage">${s ? dvSlide(s, M, W) : `<p class="muted">В презентации нет слайдов.</p>`}
@@ -12376,7 +12508,7 @@ function mdToHtml(src) {
     else if ((mm = /^\s*\d+[.)]\s+(.*)$/.exec(line))) { if (list !== "ol") { flushList(); out.push("<ol>"); list = "ol"; } out.push(`<li>${inline(mm[1])}</li>`); }
     else if ((mm = /^>\s?(.*)$/.exec(line))) { flushList(); out.push(`<blockquote>${inline(mm[1])}</blockquote>`); }
     else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flushList(); out.push("<hr>"); }
-    else if (!line.trim()) flushList();
+    else if (!trimText(line)) flushList();
     else { flushList(); out.push(`<p>${inline(line)}</p>`); }
   }
   if (code) out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`);

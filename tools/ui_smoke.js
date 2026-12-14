@@ -11,6 +11,46 @@ const base = process.argv[2] || "http://127.0.0.1:8790";
 const shots = process.argv[3] || "";
 
 let token;
+async function checkTeachingEditors(page) {
+  // При открытии окно сдвигается. Дождёмся конца перехода до первого клика.
+  const waitForModal = () => page.locator(".modal-veil.on .modal").last()
+    .evaluate(async el => { await Promise.allSettled(el.getAnimations().map(anim => anim.finished)); });
+  await page.evaluate(() => {
+    const row = normalizeEntry({ code: undefined, kind: 2, description: null });
+    if (row.code || row.title || row.description || row.kind !== "2") throw Error("Нормализация полей");
+    const path = "C:\\Мой сервер\\tool.py";
+    const expected = JSON.stringify([path, "--stdio", ""]);
+    if (JSON.stringify(parseMcpArgs(`"${path}" --stdio ""`)) !== expected ||
+        JSON.stringify(parseMcpArgs(expected)) !== expected) throw Error("Аргументы MCP");
+    openLearning("", "Тестовый предмет");
+  });
+  await page.locator("#leRows").filter({hasText:"вручную"}).waitFor();
+  await waitForModal();
+  await page.click("#leAdd");
+  await page.locator('#leRows [data-k="code"]').waitFor();
+  await page.click("#leSave");
+  await page.locator("#leStatus").filter({hasText:"Укажите код"}).waitFor();
+  await page.fill('#leRows [data-k="code"]', "П1");
+  await page.fill('#leRows [data-k="description"]', "Читает диаграммы");
+  await page.click("#leEdit");
+  await page.locator("#leRows").filter({hasText:"Читает диаграммы"}).waitFor();
+  await page.click("#leRows [data-drop]");
+  await page.locator("#leRows").filter({hasText:"вручную"}).waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#leSave").waitFor({state:"detached"});
+
+  await page.evaluate(() => editLocalServers());
+  await waitForModal();
+  await page.click("#mcTemplate");
+  await page.click('[data-template="Python"]');
+  const draft = page.locator("#mcList .edu-entry").last();
+  if (!(await draft.locator("[data-cmd]").inputValue()).endsWith(".py")) throw Error("Шаблон Python");
+  await draft.locator("[data-browse]").waitFor();
+  await draft.locator("[data-probe]").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#mcSave").waitFor({state:"detached"});
+}
+
 async function checkTeaching(page) {
   const pattern = "**/api/doc_view";
   await page.route(pattern, route=>route.fulfill({json:{
@@ -282,6 +322,7 @@ async function checkSubjectLaunch(browser) {
   }
   await checkPictures(page);
   await checkTeaching(page);
+  await checkTeachingEditors(page);
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
 
   for (const v of ["tasks", "works", "model", "check", "report", "mcplog", "journal"]) {

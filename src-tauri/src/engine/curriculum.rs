@@ -37,8 +37,20 @@ fn clean(rows: &Json, common: &Json) -> Result<Vec<Json>, String> {
 pub fn parse(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
     let section = super::docx::learning_section(&p.get("text").str_or(""))?;
     let provider = grader::active_provider(core)
-        .filter(|v| v.is_private() && !v.model.to_lowercase().contains("cloud"))
-        .ok_or("Для РПД выберите активную локальную модель Ollama, LM Studio или llama.cpp")?;
+        .filter(|v| !v.model.trim().is_empty())
+        .ok_or("Выберите провайдера и модель на шаге 3")?;
+    if p.get("provider").as_str().is_some_and(|id| id != provider.id)
+        || p.get("model").as_str().is_some_and(|m| m != provider.model)
+    {
+        return Err("Активная модель изменилась. Откройте справочник заново".into());
+    }
+    // Для облака обезличиваем только отправляемый фрагмент. Оригинал
+    // остаётся на компьютере для сверки в предпросмотре.
+    let anon = if !provider.is_private() || provider.model.to_lowercase().contains("cloud") {
+        grader::anon_for(core)
+    } else {
+        None
+    };
     let mut chunks = vec![];
     let mut chunk = String::new();
     for line in section.lines() {
@@ -62,10 +74,13 @@ pub fn parse(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
         if part.chars().count() > 32000 {
             return Err("Слишком длинный раздел. Проверьте границы разделов 1 и 2".into());
         }
-        let data = super::llm::curriculum_fragment(core.http.as_ref(), &provider, PROMPT, &part)?;
+        let masked = anon.as_ref().map(|a| a.apply(&part));
+        let data = super::llm::curriculum_fragment(
+            core.http.as_ref(), &provider, PROMPT, masked.as_deref().unwrap_or(&part),
+        )?;
         let rows = clean(data.get("items"), data.get("common"))?;
         if rows.is_empty() {
-            return Err("Локальная модель не выделила результаты. Проверьте текст РПД".into());
+            return Err("Модель не выделила результаты. Проверьте текст РПД".into());
         }
         for row in rows {
             items.push(row)

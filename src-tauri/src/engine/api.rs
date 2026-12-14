@@ -68,6 +68,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "rubric_set",
     "subject_save",
     "mcp_local_save",
+    "mcp_probe",
     "learning_save",
     "trap_apply",
     "subject_install",
@@ -103,6 +104,13 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     }
     if (method.starts_with("journal") && method != "journal_retry") || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
         core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+    }
+    if method == "remove" && p.get("kind").as_str() == Some("set") {
+        let id = p.get("id").str_or("");
+        let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+        if id.is_empty() || !p.get("filter").is_null() || !ws.sets.iter().any(|s| s.id == id) {
+            return Err("Набор не найден. Обновите список заданий".into());
+        }
     }
     if method=="remove" && !p.get("filter").is_null(){
         // Устаревший предпросмотр не должен затереть снимок прошлого удаления.
@@ -203,6 +211,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     let ids=ids.into_iter().collect::<std::collections::HashSet<_>>();
                     ws.works.retain(|w|!ids.contains(&w.id));
                     ws.outcomes.retain(|id,_|!ids.contains(id));
+                } else if p.get("kind").as_str() == Some("set") {
+                    core.remove_set(&mut ws, &id)?;
                 } else if p.get("kind").str_or("") == "tasks" {
                     ws.tasks.retain(|t| t.id != id);
                     let mut w2 = std::mem::take(&mut *ws);
@@ -2817,6 +2827,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         "learning_parse" => super::curriculum::parse(core,p),
         "mcp_local_save" => super::hub::servers(core,Some(p.get("servers"))),
         "mcp_local" => super::hub::servers(core,None),
+        "mcp_probe" => super::hub::probe(core, p.get("server")),
         "mcp_tools" => super::hub::call(core,&p.get("name").str_or(""),None),
         "gen_equivalence" => super::variants::equivalence(core, p.get("variants")),
         "gen_variants" => {

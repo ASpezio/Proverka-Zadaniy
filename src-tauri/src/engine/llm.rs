@@ -858,11 +858,8 @@ mod privacy_tests {
     }
 }
 
-/// Строгий локальный запрос по РПД. Провайдер зафиксирован до чтения фрагментов.
+/// Запрос по РПД со схемой JSON. Провайдер зафиксирован до чтения фрагментов.
 pub fn curriculum_fragment(http: &dyn HttpClient, p: &Provider, system: &str, part: &str) -> Result<Json, String> {
-    if !p.is_private() || p.model.trim().is_empty() || p.model.to_lowercase().contains("cloud") {
-        return Err("Для импорта РПД выберите локальную модель".into());
-    }
     let object = |keys: &[&str]| {
         let mut props = Json::obj();
         for key in keys {

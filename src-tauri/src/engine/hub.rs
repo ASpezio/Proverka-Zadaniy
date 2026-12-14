@@ -93,8 +93,27 @@ pub fn call(core: &Core, name: &str, request: Option<(&str, Json)>) -> Result<Js
         .iter()
         .find(|s| s.get("name").as_str() == Some(name) && s.get("active").bool_or(false))
         .ok_or("Сервер MCP отключён или не найден")?;
+    exchange(core, server, request, false)
+}
+
+/// Проверяем черновик без записи параметров и вызова инструментов.
+pub fn probe(core: &Core, server: &Json) -> Result<Json, String> {
+    exchange(core, server, None, true)
+}
+
+fn exchange(core: &Core, server: &Json, request: Option<(&str, Json)>, probe: bool) -> Result<Json, String> {
     validate(server)?;
-    let mut cmd = Command::new(server.get("command").str_or(""));
+    let path = server.get("command").str_or("");
+    let mut cmd = if super::core::ext_of(&path) == "py" {
+        let python = super::subject_runtime::installed_python(core).map_err(|_| {
+            "Для .py установите предметную среду или выберите python.exe и укажите путь к скрипту в args"
+        })?;
+        let mut cmd = Command::new(python);
+        cmd.arg(&path);
+        cmd
+    } else {
+        Command::new(path)
+    };
     cmd.args(server.get("args").as_arr().iter().filter_map(Json::as_str))
         .env_clear();
     for key in [
@@ -171,6 +190,11 @@ pub fn call(core: &Core, name: &str, request: Option<(&str, Json)>) -> Result<Js
             return Err("Не удалось согласовать протокол MCP".into());
         }
         rpc(0, "notifications/initialized", Json::obj())?;
+        if probe {
+            return Ok(Json::obj()
+                .with("protocol", hello.get("protocolVersion").clone())
+                .with("name", hello.get("serverInfo").get("name").str_or("")));
+        }
         if let Some((tool, args)) = request {
             verdict(&rpc(
                 2,
