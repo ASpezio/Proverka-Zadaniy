@@ -29,15 +29,48 @@ public static class GlassProbe {
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    delegate bool Visit(IntPtr h, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr param);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder name, int count);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
     [DllImport("gdi32.dll")] static extern int GetPixel(IntPtr dc, int x, int y);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int d, uint flags);
-    public static string Describe(IntPtr h) {
+    static string ClassName(IntPtr h) {
         var name = new System.Text.StringBuilder(128);
         GetClassName(h, name, name.Capacity);
-        return $"0x{h.ToInt64():X}[{name}]";
+        return name.ToString();
+    }
+    public static string Describe(IntPtr h) => $"0x{h.ToInt64():X}[{ClassName(h)}]";
+    public static string Candidates { get; private set; }
+    public static IntPtr FindMain(uint pid) {
+        // Single-instance control windows (-sic) can be returned as the process's main handle.
+        var log = new System.Text.StringBuilder();
+        IntPtr found = IntPtr.Zero;
+        int matches = 0;
+        bool ok = EnumWindows((h, _) => {
+            if (GetWindowThreadProcessId(h, out uint owner) == 0 || owner != pid) return true;
+            var title = new System.Text.StringBuilder(256);
+            GetWindowText(h, title, title.Capacity);
+            bool visible = IsWindowVisible(h);
+            bool sized = GetClientRect(h, out Rect r) && r.R >= 900 && r.B >= 550;
+            log.Append($"{Describe(h)} visible={visible} size={r.R}x{r.B} title='{title}'; ");
+            if (visible && sized && title.ToString() == "Проверка заданий" &&
+                !ClassName(h).EndsWith("-sic", StringComparison.OrdinalIgnoreCase)) {
+                found = h;
+                matches++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        Candidates = $"pid={pid} enum={ok} matches={matches} {log}";
+        return ok && matches == 1 ? found : IntPtr.Zero;
+    }
+    public static void CloseMain(IntPtr h, uint pid) {
+        if (h != IntPtr.Zero && GetWindowThreadProcessId(h, out uint owner) != 0 && owner == pid)
+            PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
     }
     public static void Place(IntPtr app, IntPtr panel, int w, int h) {
         // Keep our two windows together, above shell notifications, without activating either.
@@ -134,9 +167,10 @@ function Test-Style([string]$Style, [bool]$Effects) {
             [Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 200
             $p.Refresh()
-            if ($p.HasExited -or $wait.Elapsed.TotalSeconds -gt 45) { throw "Нет главного окна: $Style." }
-        } until ($p.MainWindowHandle -ne [IntPtr]::Zero)
-        $hwnd = $p.MainWindowHandle
+            $hwnd = [GlassProbe]::FindMain($p.Id)
+            if ($p.HasExited -or $wait.Elapsed.TotalSeconds -gt 45) { throw "Нет главного окна: $Style. $([GlassProbe]::Candidates)" }
+        } until ($hwnd -ne [IntPtr]::Zero)
+        Write-Host ([GlassProbe]::Candidates)
         Write-Host "$Style effects=$Effects app=$([GlassProbe]::Describe($hwnd)) panel=$([GlassProbe]::Describe($form.Handle))"
         [GlassProbe]::Place($hwnd, $form.Handle, $screen.Width, $screen.Height)
         # Не оставляем форму без обработки сообщений на пороге тайм-аута Windows.
@@ -163,7 +197,7 @@ function Test-Style([string]$Style, [bool]$Effects) {
         throw
     } finally {
         if (!$p.HasExited) {
-            [void]$p.CloseMainWindow()
+            [GlassProbe]::CloseMain($hwnd, $p.Id)
             if (!$p.WaitForExit(5000)) { $p.Kill(); $p.WaitForExit() }
         }
         $p.Dispose()
