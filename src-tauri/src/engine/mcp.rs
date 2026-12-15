@@ -386,7 +386,7 @@ impl McpServer {
                 let list = info.list.clone();
                 Ok(Json::obj()
                     .with("threshold_percent", (core.settings().get("penalties").get("plagiarism_threshold").f64_or(0.6) * 100.0).round())
-                    .with("note", if list.is_empty() { String::new() } else { format!("Решение о списывании принимает приложение по правилу преподавателя ({}). Оценивай работу по содержанию.", if info.note.is_empty() { "совпадение = «2»".to_string() } else { info.note.clone() }) })
+                    .with("note", if list.is_empty() { "" } else { "Совпадение проверяет преподаватель. Оценивай только содержание, не снижай за сходство." })
                     .with("matches", Json::Arr(list.iter().map(|(n, s)| Json::obj().with("work", n.as_str()).with("similarity_percent", (s * 100.0).round())).collect())))
             }
             "get_grading_criteria" => {
@@ -486,8 +486,8 @@ impl McpServer {
         let checks = if self.work_scope.is_some() { self.checks.clone() } else { super::subject::run(core, wid, true) };
         let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
         let w = ws.works.iter().find(|w| w.id == wid).cloned().ok_or("Работа не найдена")?;
-        if args.get("grade").as_f64().is_none() {
-            return Err("Не указана оценка grade (2–5)".into());
+        if super::grading_gate::grade(args).is_none() {
+            return Err(super::grading_gate::INVALID_GRADE.into());
         }
         let scan = core.scan(&ws, &w);
         let pinfo = core.plag_info(&ws, wid);
@@ -498,6 +498,7 @@ impl McpServer {
         let mut answer=args.clone();
         if rub.items.is_empty(){answer.remove("rubric");}
         let mut llm = super::evidence::prepare(&w.visible, &answer, half);
+        llm.set("bundle_key", w.bundle_key());
         if !checks.is_null() { llm.set("subject_check", checks); }
         // новая проверка — прежнее решение по ИИ больше не действует
         let mut wd = w.clone();
@@ -513,6 +514,7 @@ impl McpServer {
         ai_ev.extend(model_ok.into_iter().map(|(x, _)| x));
         let staging = ws.run_originals.contains_key(wid);
         let o = ws.outcomes.entry(wid.to_string()).or_insert_with(Outcome::default);
+        o.review_confirmation.clear();
         o.grade = Some(grade);
         o.llm = llm;
         o.reasons = reasons.clone();
@@ -536,10 +538,7 @@ impl McpServer {
             }
         }
         drop(ws);
-        let mut flags = core.review_flags(&scan, &args_llm, &violation);
-        if args.get("salvaged").bool_or(false) {
-            flags.insert(0, "Модель ответила не по формату — оценка взята из её текста, проверьте вручную".into());
-        }
+        let flags = core.review_flags(&scan, &args_llm, &violation);
         if !flags.is_empty() {
             let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(o) = ws.outcomes.get_mut(wid) {
@@ -608,17 +607,19 @@ pub fn norm_tasks(j: &Json) -> Json {
 pub fn preview_grade(core: &Core, wid: &str, args: &Json, checks: &Json) -> Result<f64, String> {
     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
     let w = ws.works.iter().find(|w| w.id == wid).cloned().ok_or("Работа не найдена")?;
-    if args.get("grade").as_f64().is_none() {
-        return Err("Модель не поставила оценку".into());
+    if super::grading_gate::grade(args).is_none() {
+        return Err(super::grading_gate::INVALID_GRADE.into());
     }
     let scan = core.scan(&ws, &w);
     let pinfo = core.plag_info(&ws, wid);
     let half = core.settings().get("half_grades").bool_or(true);
-    let mut llm = super::evidence::prepare(&w.visible, args, half);
+    let rub = core.rubric_for(&ws, &w);
+    let mut input = args.clone();
+    if rub.items.is_empty() { input.remove("rubric"); }
+    let mut llm = super::evidence::prepare(&w.visible, &input, half);
     llm.set("subject_check", checks.clone());
     let mut wd = w.clone();
     wd.deadline = core.deadline_of(&ws, &w);
-    let rub = core.rubric_for(&ws, &w);
     if w.free_check() { llm.set("free_rubric", core.free_rubric(&w)); }
     rub.apply(&mut llm, half);
     Ok(core.finalize(&wd, &scan, &llm, &pinfo, "").grade)
@@ -702,14 +703,6 @@ impl McpClient {
             return Ok(r.get("structuredContent").clone());
         }
         Ok(Json::Str(text))
-    }
-
-    /// Текст результата инструмента (как его увидит модель).
-    pub fn call_text(&self, name: &str, args: Json) -> String {
-        match self.rpc("tools/call", Json::obj().with("name", name).with("arguments", args)) {
-            Ok(r) => r.get("content").idx(0).get("text").str_or(""),
-            Err(e) => format!("Ошибка: {}", e),
-        }
     }
 
     pub fn raw(&self, method: &str, params: Json) -> Result<Json, String> {

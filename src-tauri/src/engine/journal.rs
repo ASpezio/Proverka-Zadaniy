@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub group: String,
     pub student: String,
+    /// None для ручных оценок и старых записей без доказуемой связи с работой.
+    pub origin: Option<super::submission::Origin>,
     pub code: String,
     pub grade: Option<f64>,
     pub violation: String,
@@ -357,8 +359,8 @@ pub fn semester_of_date(ymd: &str) -> String {
 }
 
 impl Entry {
-    fn to_json(&self) -> Json {
-        Json::obj()
+    pub(super) fn to_json(&self) -> Json {
+        let mut row = Json::obj()
             .with("group", self.group.as_str())
             .with("student", self.student.as_str())
             .with("code", self.code.as_str())
@@ -370,12 +372,17 @@ impl Entry {
             .with("comment", self.comment.as_str())
             .with("style", Json::Arr(self.style.iter().map(|v| Json::Num((v * 1000.0).round() / 1000.0)).collect()))
             .with("flag", self.flag.as_str())
-            .with("learning", self.learning.clone())
+            .with("learning", self.learning.clone());
+        if let Some(origin) = &self.origin {
+            row.set("origin", origin.to_json());
+        }
+        row
     }
     fn from_json(j: &Json) -> Entry {
         Entry {
             group: j.get("group").str_or(""),
             student: j.get("student").str_or(""),
+            origin: super::submission::Origin::read(j.get("origin")),
             code: j.get("code").str_or(""),
             grade: j.get("grade").as_f64(),
             violation: j.get("violation").str_or(""),
@@ -410,6 +417,8 @@ pub struct Journal {
     /// группа → список студентов (порядок = номер варианта, если так принято)
     pub rosters: BTreeMap<String, Vec<String>>,
     pub entries: Vec<Entry>,
+    /// Старые идентификаторы → актуальное ФИО при переименовании или объединении профилей.
+    pub profile_names: BTreeMap<String, BTreeMap<String, String>>,
     pub variant_is_number: bool,
     /// группа → ФИО → вариант, назначенный преподавателем (по списку, вручную, случайно)
     pub assigned: BTreeMap<String, BTreeMap<String, String>>,
@@ -517,7 +526,7 @@ impl Journal {
             let valid = match key.as_str() {
                 "groups" | "semester_periods" => matches!(value, Json::Arr(_)),
                 "rosters" | "topics" | "lessons" | "attendance" | "averages" | "calcs" |
-                "assigned" | "teams" | "emails" | "aliases" => matches!(value, Json::Obj(_)),
+                "assigned" | "teams" | "emails" | "aliases" | "profile_names" => matches!(value, Json::Obj(_)),
                 _ => true,
             };
             if !valid {
@@ -541,7 +550,7 @@ impl Journal {
         }
         j.entries = doc.get("entries").as_arr().iter().map(Entry::from_json).collect();
         j.variant_is_number = doc.get("variant_is_number").bool_or(true);
-        for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails), ("aliases", &mut j.aliases)] {
+        for (key, target) in [("assigned", &mut j.assigned), ("teams", &mut j.teams), ("emails", &mut j.emails), ("aliases", &mut j.aliases), ("profile_names", &mut j.profile_names)] {
             for (g, m) in doc.get(key).as_obj() {
                 let map: BTreeMap<String, String> = m.as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).filter(|(_, v)| !v.is_empty()).collect();
                 if !map.is_empty() {
@@ -668,6 +677,7 @@ impl Journal {
             .with("teams", to_json(&self.teams))
             .with("emails", to_json(&self.emails))
             .with("aliases", to_json(&self.aliases))
+            .with("profile_names", to_json(&self.profile_names))
             .with("variant_is_number", self.variant_is_number)
             .with("rosters", ro)
             .with(
@@ -886,7 +896,7 @@ impl Journal {
                 continue;
             }
             for s in &students {
-                if self.entries.iter().any(|e| e.group == group && &e.student == s && &e.code == c && e.grade.is_some()) {
+                if self.entries.iter().any(|e| e.group == group && &e.student == s && &e.code == c && (e.grade.is_some() || e.stale_grade())) {
                     continue;
                 }
                 self.upsert(Entry { group: group.into(), student: s.clone(), code: c.clone(), grade: Some(grade), date: now, file: "не сдано".into(), comment: "работа не сдана".into(), ..Default::default() });
@@ -916,6 +926,8 @@ impl Journal {
         self.assigned.remove(name);
         self.teams.remove(name);
         if with_entries {
+            self.profile_names.remove(name);
+            self.aliases.remove(name);
             self.emails.remove(name);
             self.topics.remove(name);
             self.averages.remove(name);
@@ -986,6 +998,9 @@ impl Journal {
         if let Some(x) = self.attend.get_mut(group) {
             x.remove(student);
         }
+        if let Some(profiles) = self.profile_names.get_mut(group) {
+            profiles.retain(|_, name| name != student);
+        }
         let before = self.entries.len();
         self.entries.retain(|e| !(e.group == group && e.student == student));
         before - self.entries.len()
@@ -996,6 +1011,7 @@ impl Journal {
         if from == to || to.trim().is_empty() {
             return;
         }
+        self.redirect_profile(group, from, to);
         let exists = self.rosters.get(group).map(|l| l.iter().any(|n| n == to)).unwrap_or(false);
         if let Some(l) = self.rosters.get_mut(group) {
             if exists {
@@ -1034,14 +1050,7 @@ impl Journal {
                 }
             }
         }
-        // оценки: при совпадении работы у обоих остаётся запись нового имени
-        let taken: Vec<String> = self.entries.iter().filter(|e| e.group == group && e.student == to).map(|e| e.code.clone()).collect();
-        self.entries.retain(|e| !(e.group == group && e.student == from && taken.contains(&e.code)));
-        for e in self.entries.iter_mut() {
-            if e.group == group && e.student == from {
-                e.student = to.to_string();
-            }
-        }
+        self.merge_student_grades(group, from, to);
     }
 
     /// Направление группы (если группа зарегистрирована).
@@ -1059,6 +1068,13 @@ impl Journal {
                 g.name = new.to_string();
             }
         }
+        // Даже ещё не переименованные студенты должны сохранить ID старой группы.
+        let names = self.rosters.get(old).into_iter().flatten()
+            .chain(self.entries.iter().filter(|e| e.group == old).map(|e| &e.student))
+            .map(|name| self.author(old, name)).collect::<Vec<_>>();
+        for author in names {
+            self.profile_names.entry(old.into()).or_default().insert(author.id, author.name);
+        }
         if let Some(r) = self.rosters.remove(old) {
             self.rosters.insert(new.to_string(), r);
         }
@@ -1070,6 +1086,12 @@ impl Journal {
         }
         if let Some(a) = self.emails.remove(old) {
             self.emails.insert(new.to_string(), a);
+        }
+        if let Some(a) = self.profile_names.remove(old) {
+            self.profile_names.insert(new.to_string(), a);
+        }
+        if let Some(a) = self.aliases.remove(old) {
+            self.aliases.insert(new.to_string(), a);
         }
         if let Some(a) = self.topics.remove(old) {
             self.topics.insert(new.to_string(), a);

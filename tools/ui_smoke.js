@@ -501,10 +501,18 @@ async function checkSubjectLaunch(browser) {
   await require("./review_filters_smoke")(browser);
   await checkSubjectLaunch(browser);
   await require("./journal_insights_smoke")(browser,base);
+  await require("./submission_smoke")(browser,base);
+  await require("./review_card_smoke")(browser,base);
   await browser.close();
   if (errors.length) {
     console.error("Ошибки интерфейса:\n - " + errors.join("\n - "));
     process.exit(1);
+  }
+  // Отдельные чистые профили: запуск моделей и восстановление копии не изменяют основную сессию.
+  const {execFileSync} = require("node:child_process");
+  const path = require("node:path");
+  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js"]) {
+    execFileSync(process.execPath,[path.join(__dirname,test)],{stdio:"inherit",timeout:180000});
   }
   console.log("Интерфейс: всё открылось без ошибок");
 })().catch((e) => { console.error(e); process.exit(1); });

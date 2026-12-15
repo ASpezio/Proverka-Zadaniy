@@ -208,7 +208,7 @@ pub fn enqueue(core: &Core, ids: Vec<String>, run_id: Option<u64>) -> Result<Jso
         {
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let Some(w) = ws.works.iter().find(|w| w.id == id) else { continue };
-            if (w.needs_pdf && w.visible.is_empty() && w.pages.is_empty()) || !w.pending_pdf.is_empty() || w.pages.iter().any(|p| !p.ready) {
+            if w.needs_pdf || !w.pending_pdf.is_empty() || w.pages.iter().any(|p| !p.ready) {
                 waiting += 1;
                 continue;
             }
@@ -708,10 +708,6 @@ pub fn order_by_variant(core: &Arc<Core>, mut ids: Vec<String>) -> Vec<String> {
     ids
 }
 
-/// Насколько текст копии должен совпадать с проверенной работой, чтобы взять её разбор
-/// (доля общих фрагментов от всех, без текста условия и эталона).
-const COPY_SAME: f64 = 0.9;
-
 enum Reuse {
     No,
     /// похожая работа сейчас проверяется в другом потоке — подождать её
@@ -721,9 +717,10 @@ enum Reuse {
 }
 
 /// Копия уже проверенной в этом запуске работы: тот же набор заданий и вариант, те же
-/// картинки и ссылки, текст (без условия) совпадает почти целиком.
+/// картинки и ссылки, текст и исходный файл должны совпадать полностью.
 fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSet<String>, busy: &std::collections::HashSet<String>) -> Reuse {
-    if !core.settings().get("reuse_copies").bool_or(true) {
+    if !core.settings().get("reuse_copies").bool_or(true)
+        || core.settings().get("double_check").get("enabled").bool_or(false) {
         return Reuse::No;
     }
     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -756,12 +753,6 @@ fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSe
     if cands.is_empty() {
         return Reuse::No;
     }
-    let task_sh: std::collections::HashSet<u64> = core
-        .set_for_work(&ws, w)
-        .map(|s| s.variants.values().flat_map(|v| super::detect::shingle_set(&format!("{}\n{}", v.task_visible, v.key))).collect())
-        .unwrap_or_default();
-    let own = |t: &str| -> std::collections::HashSet<u64> { super::detect::shingle_set(t).difference(&task_sh).copied().collect() };
-    let mine_sh = own(&w.visible);
     let mut wait = false;
     let mut best: Option<(f64, String)> = None;
     for cid in cands {
@@ -769,19 +760,11 @@ fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSe
         if !c.sources.is_empty() || key(c) != mine {
             continue;
         }
-        let same = if c.hash == w.hash && c.size == w.size {
-            1.0
-        } else {
-            let other = own(&c.visible);
-            let union = mine_sh.union(&other).count();
-            if union < 20 {
-                continue;
-            }
-            mine_sh.intersection(&other).count() as f64 / union as f64
-        };
-        if same < COPY_SAME {
+        // Отличие даже в одной цифре требует отдельной проверки.
+        if c.hash != w.hash || c.size != w.size || c.visible != w.visible {
             continue;
         }
+        let same = 1.;
         if done.contains(&cid) {
             if best.as_ref().map(|(s, _)| same > *s).unwrap_or(true) {
                 best = Some((same, cid));
@@ -792,7 +775,7 @@ fn find_copy_source(core: &Arc<Core>, wid: &str, done: &std::collections::HashSe
     }
     if let Some((same, cid)) = best {
         let o = ws.outcomes.get(&cid);
-        if let Some(o) = o.filter(|o| o.status == "done" && !o.llm.is_null()) {
+        if let Some(o) = o.filter(|o| o.status == "done" && !o.llm.is_null() && o.review_reasons().is_empty()) {
             let c = ws.works.iter().find(|x| x.id == cid).map(|x| if x.student.is_empty() { x.name.clone() } else { x.student.clone() }).unwrap_or_default();
             return Reuse::From(c, same, o.llm.clone());
         }
@@ -1030,6 +1013,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
                 if should_stop(&core) {
                     return Some(Err(STOPPED.into()));
                 }
+                if let Err(e) = core.check_source_revision(&wid) { return Some(Err(e)); }
                 cached = !core.no_cache.load(Ordering::SeqCst) && core.cache_restore(&wid);
                 if cached {
                     return Some(Ok(None));
@@ -1082,6 +1066,13 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
                             }
                         }
                     }
+                    let dc = core.settings().get("double_check").clone();
+                    if dc.get("enabled").bool_or(false) {
+                        let expected = checkers_of(&dc).len().max(1);
+                        if let Some(o) = core.ws.lock().unwrap_or_else(|e| e.into_inner()).outcomes.get_mut(&wid) {
+                            o.llm.set("expected_opinions", expected);
+                        }
+                    }
                     for (k, sp) in second.iter().enumerate() {
                         if should_stop(&core) {
                             break;
@@ -1103,7 +1094,9 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
             CURRENT.with(|c| c.borrow_mut().clear());
             let (res, failed) = match res {
                 Ok(None) => continue,
-                Ok(Some(result)) => (result, false),
+                // Пока модель отвечала, студент мог заменить и основной файл,
+                // и вложение. Не сохранять такой ответ ни в журнал, ни в кэш.
+                Ok(Some(result)) => (result.and_then(|v| core.check_source_revision(&wid).map(|_| v)), false),
                 Err(_) => (Err("Внутренняя ошибка рабочего потока".into()), true),
             };
             let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1164,6 +1157,12 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
                     }
                     Err(e) => {
                         revert_outcome(&core, &wid, false);
+                        if e.starts_with("На ручную проверку:") {
+                            let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                            let o = ws.outcomes.entry(wid.clone()).or_default();
+                            o.review_confirmation.clear();
+                            o.review.push(e.clone());
+                        }
                         emit_progress(&core, &wid, "error", "error", &e);
                         core.log(&format!("Ошибка при проверке {}: {}", wid, e));
                     }
@@ -1234,6 +1233,8 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         (paused && !ws.paused.is_empty(), q.failed)
     };
     let cancelled = core.cancel.load(Ordering::SeqCst) || paused;
+    // Все рабочие потоки уже отпустили исходные результаты.
+    core.refresh_revisions(true, |_| true);
     let mut journal_error = String::new();
     if !cancelled && super::recovery::journal_auto_pending(&core) {
         // Берём только полностью проверенные работы, в том числе до паузы,
@@ -1949,6 +1950,12 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
                 }
                 match json::extract_object(&r.content).filter(|j| !j.get("grade").is_null()) {
                     Some(mut j) => {
+                        if super::grading_gate::grade(&j).is_none() {
+                            return Err(super::grading_gate::INVALID_GRADE.into());
+                        }
+                        if r.truncated || json::parse(json::strip_think(&r.content).trim()).is_err() {
+                            j.set("salvaged", true);
+                        }
                         j.set("work_id", wid);
                         return Ok((j, learned));
                     }
@@ -1987,11 +1994,11 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
                             let (_, last) = budget_boost(&p, boost);
                             return Err(if r.truncated {
                                 format!(
-                                    "{} не уложила ответ даже в {} токенов (лимит увеличивался {} раз). Увеличьте контекст модели (сейчас {} токенов) или включите «Без длинных рассуждений» в настройках модели",
+                                    "На ручную проверку: {} не уложила ответ даже в {} токенов (лимит увеличивался {} раз). Увеличьте контекст модели (сейчас {} токенов) или включите «Без длинных рассуждений» в настройках модели",
                                     who, last, boost, p.num_ctx
                                 )
                             } else {
-                                format!("{} трижды ответила не в формате JSON. Попробуйте включить «Строгий JSON-ответ» в настройках модели или выбрать модель покрупнее", who)
+                                format!("На ручную проверку: {} трижды ответила не в формате JSON. Попробуйте включить «Строгий JSON-ответ» в настройках модели или выбрать модель покрупнее", who)
                             });
                         }
                         // просим строгий JSON по схеме
@@ -2072,6 +2079,9 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
         Msg::System(agent_system(free)),
         Msg::User(format!("Проверь работу work_id=\"{}\" (файл «{}»). Получи данные инструментами и в конце вызови submit_grade.", wid, file)),
     ];
+    // Засчитываем только данные из предыдущих ответов инструментов: в одном
+    // пакете запросов модель ещё не видела результаты соседних вызовов.
+    let mut read = HashSet::new();
     let mut nudged = 0;
     for _step in 0..14 {
         if core.cancel.load(Ordering::SeqCst) {
@@ -2080,8 +2090,13 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
         emit_progress(core, wid, "running", "llm", &format!("Проверка · {} · инструменты MCP", p.model));
         let r = chat_cancellable(core, &p2, &msgs, &tools, None)?;
         store_tokens(core, wid, r.tokens_in, r.tokens_out);
+        let ready = read.contains("get_student_work") && read.contains("get_grading_criteria")
+            && (free || read.contains("get_assignment") && read.contains("get_answer_key"));
+        let missing = || LlmError::Other(format!("{NO_SUBMIT}: не прочитаны обязательные материалы"));
         if r.tool_calls.is_empty() {
-            if let Some(j) = verdict_from_text(&r.content) {
+            if let Some(mut j) = verdict_from_text(&r.content) {
+                if !ready { return Err(missing()); }
+                j.set("salvaged", true);
                 client.call("submit_grade", j).map_err(LlmError::Other)?;
                 return Ok(());
             }
@@ -2104,6 +2119,7 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
             emit_progress(core, wid, "running", "tool", &format!("Модель вызывает {}", c.name));
             let out = if permitted(&c.name) {
                 if c.name == "submit_grade" {
+                    if !ready || r.truncated || submitted { return Err(missing()); }
                     match client.call("submit_grade", args) {
                         Ok(v) => {
                             submitted = true;
@@ -2112,7 +2128,14 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
                         Err(e) => format!("Ошибка: {}", e),
                     }
                 } else {
-                    text::clip(&client.call_text(&c.name, args), per_tool)
+                    match client.call(&c.name, args) {
+                        Ok(data) => {
+                            read.insert(c.name.clone());
+                            let value = data.as_str().map(str::to_owned).unwrap_or_else(|| data.to_string());
+                            text::clip(&value, per_tool)
+                        }
+                        Err(e) => format!("Ошибка: {e}"),
+                    }
                 }
             } else {
                 format!("Инструмент {} недоступен", c.name)
@@ -2454,7 +2477,7 @@ mod tests {
         core.add_tasks(&[task.to_string_lossy().into_owned()], None, "");
         let paths = ["ПР1 Вариант 1.txt", "ПР1 Вариант 2.txt"].map(|file| {
             let path = dir.join(file);
-            std::fs::write(&path, "Решение. Обоснование и результат расчёта.").unwrap();
+            std::fs::write(&path, format!("{file}. Решение. Обоснование и результат расчёта.")).unwrap();
             path.to_string_lossy().into_owned()
         });
         assert!(core.add_works(&paths, None, "").is_empty());
@@ -2481,7 +2504,8 @@ mod tests {
 
     struct MockModel;
     fn verdict() -> HttpResponse {
-        HttpResponse { status: 200, body: r#"{"choices":[{"message":{"content":"{\"grade\":4,\"summary\":\"Ответ проверен\"}"}}]}"#.into() }
+        let response = r#"{"grade":4,"summary":"Ответ проверен","tasks":[{"n":"1","status":"есть ошибки","comment":"Уточнить «результат расчёта»"}],"completeness":100,"ai_detected":false,"ai_confidence":0,"ai_evidence":[],"errors":[{"description":"Нет единиц","quote":"результат расчёта","deduction":1}]}"#;
+        HttpResponse { status: 200, body: Json::obj().with("choices",vec![Json::obj().with("message", Json::obj().with("content",response))]).to_string() }
     }
     impl HttpClient for MockModel {
         fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {

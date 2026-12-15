@@ -4,7 +4,7 @@
 use super::{
     anon::Anon,
     api::b64_decode,
-    core::{fmt_grade, Core, Outcome, FREE_LABEL},
+    core::{fmt_grade, Core, Outcome, Work, Workspace, FREE_LABEL},
     crypto, evidence,
     json::Json,
     text, vault,
@@ -13,12 +13,129 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 fn digest(value: &str) -> String {
     crypto::sha256(value.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+const STALE: &str = "Изменились работа, автор, оценка или отзыв. Откройте карточку заново.";
+
+/// Версия именно открытой карточки, а не только временный ID строки.
+/// Включаем прежний отзыв: два окна не должны затирать правки друг друга.
+pub(super) fn card_token(core: &Core, ws: &Workspace, w: &Work) -> String {
+    let (authors, known) = core.authors(ws, w);
+    let mut snapshot = Json::obj()
+        .with("id", w.id.as_str())
+        .with("submission", w.submission_id.as_str())
+        .with("name", w.name.as_str())
+        .with("source_revision", &w.revision)
+        .with("hash", format!("{:x}", w.hash))
+        .with("sources", w.sources.clone())
+        .with(
+            "pages",
+            w.pages
+                .iter()
+                .map(|p| format!("{:x}", p.hash))
+                .collect::<Vec<_>>(),
+        )
+        .with("group", w.group.as_str())
+        .with("semester", w.semester.as_str())
+        .with("assignment", core.set_for_work(ws, w).map(|s| s.id.clone()))
+        .with("authors", authors)
+        .with("known", known);
+    if let Some(o) = ws.outcomes.get(&w.id) {
+        snapshot.set("checked", o.checked_at);
+        snapshot.set("fingerprint", o.fingerprint.as_str());
+        snapshot.set("findings", digest(&o.llm.to_string()));
+        snapshot.set("reasons", o.reasons.clone());
+        snapshot.set("evidence", o.ai_evidence.clone());
+        snapshot.set("review", o.review.clone());
+        snapshot.set("decision", o.ai_decision.as_str());
+        snapshot.set("automatic_grade", o.grade);
+        snapshot.set("grade", o.final_grade());
+        snapshot.set("confirmed", o.journal_grade());
+        snapshot.set("violation", o.violation.as_str());
+        snapshot.set("override", o.override_grade);
+        snapshot.set("comment", o.override_comment.as_str());
+        snapshot.set("feedback", o.feedback.as_str());
+    }
+    digest(&snapshot.to_string())
+}
+
+pub(super) fn check_card(core: &Core, ws: &Workspace, id: &str, token: &str) -> Result<(), String> {
+    let work = ws.works.iter().find(|w| w.id == id).ok_or(STALE)?;
+    if token != card_token(core, ws, work) || work.require_current().is_err() {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+/// Генерация даёт только черновик. Проверяем версию до и после долгой
+/// операции, не удерживая блокировку на время обращения к модели.
+pub(super) fn edit(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
+    let id = p.get("id").as_str().ok_or(STALE)?;
+    let mode = p.get("mode").as_str().unwrap_or("get");
+    let (token, previous) = {
+        let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+        let w = ws.works.iter().find(|w| w.id == id).ok_or(STALE)?;
+        let token = card_token(core, &ws, w);
+        if (mode != "get" || !p.get("review_token").is_null())
+            && p.get("review_token").as_str() != Some(&token)
+        {
+            return Err(STALE.into());
+        }
+        let o = ws.outcomes.get(id).ok_or(STALE)?;
+        (token, o.feedback.clone())
+    };
+    let template = || core.feedback_template(id).ok_or(STALE);
+    let text = match mode {
+        "ai" => super::extras::feedback_ai(core, id)?,
+        "template" => template()?,
+        "get" if previous.trim().is_empty() => template()?,
+        "get" => previous.clone(),
+        "save" => p
+            .get("text")
+            .as_str()
+            .ok_or("Нет текста отзыва.")?
+            .to_owned(),
+        _ => return Err("Неизвестная команда для отзыва.".into()),
+    };
+    let before = if mode == "save" && previous.trim().is_empty() {
+        template()?
+    } else {
+        previous
+    };
+    let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+    check_card(core, &ws, id, &token)?;
+    let reply = Json::obj().with("id", id).with("text", text.as_str());
+    if mode != "save" {
+        return Ok(reply.with("review_token", token));
+    }
+    if ws.run_originals.contains_key(id) {
+        return Err("Дождитесь окончания проверки работы и откройте карточку заново.".into());
+    }
+    let old = std::mem::replace(
+        &mut ws.outcomes.get_mut(id).ok_or(STALE)?.feedback,
+        text.clone(),
+    );
+    if let Err(e) = core.write_session_locked(&ws) {
+        ws.outcomes.get_mut(id).ok_or(STALE)?.feedback = old;
+        return Err(e);
+    }
+    let w = ws.works.iter().find(|w| w.id == id).ok_or(STALE)?;
+    let next = card_token(core, &ws, w);
+    let code = core
+        .set_for_work(&ws, w)
+        .map(|s| s.topic())
+        .unwrap_or_default();
+    let student = format!("{} {}", w.student, core.authors(&ws, w).0.join(" "));
+    drop(ws);
+    super::lessons::remarks_learn(&core.data_dir, &code, &text, &before, &student);
+    Ok(reply.with("review_token", next))
 }
 
 fn filename(group: &str, name: &str) -> String {
@@ -177,9 +294,10 @@ pub(super) fn packet(core: &Core, p: &Json) -> Result<Json, String> {
             .outcomes
             .get(&w.id)
             .ok_or("Обновите ведомость: результат не найден.")?;
+        if !w.unavailable.is_empty() { return Err(w.unavailable.clone()); }
         let grade = o
-            .final_grade()
-            .ok_or("Работа больше не оценена. Обновите ведомость.")?;
+            .journal_grade()
+            .ok_or("Оценка не подтверждена. Сверьте работу в карточке и обновите ведомость.")?;
         let title = core
             .set_for_work(&ws, w)
             .map(|s| format!("{} · {}", s.code, s.title))
@@ -192,6 +310,11 @@ pub(super) fn packet(core: &Core, p: &Json) -> Result<Json, String> {
             });
         let item = Json::obj()
             .with("id", w.id.as_str())
+            .with("source", w.name.as_str())
+            .with(
+                "version",
+                digest(&format!("{}:{}", w.submission_id, w.revision)),
+            )
             .with("title", mask.apply(&text::clip(&title, 240)))
             .with("semester", w.semester.as_str())
             .with("grade", fmt_grade(grade))
@@ -275,8 +398,124 @@ pub(super) fn save(core: &Core, p: &Json) -> Result<Json, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{core::Core, http::StdHttp};
-    use std::sync::Arc;
+    use crate::engine::{
+        api::dispatch,
+        http::{HttpClient, HttpResponse, StdHttp},
+    };
+
+    struct DraftModel;
+    impl HttpClient for DraftModel {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: Option<&str>,
+            _: u64,
+        ) -> Result<HttpResponse, String> {
+            Ok(HttpResponse { status: 200, body: r#"{"choices":[{"message":{"content":"Черновик модели только для этой работы. Прежде чем сохранять, проверьте его."}}]}"#.into() })
+        }
+    }
+
+    #[test]
+    fn model_draft_does_not_replace_saved_feedback_or_enter_pdf() {
+        let root = std::env::temp_dir().join(format!("pv-feedback-draft-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let core = Core::new(root.clone(), Arc::new(DraftModel), Arc::new(|_, _| {}));
+        let paths = ["Первый", "Второй"].map(|s| {
+            let path = root.join(format!("{s}.txt"));
+            fs::write(&path, format!("Пример решения. {s} файл.")).unwrap();
+            path.to_string_lossy().to_string()
+        });
+        assert!(core.add_works(&paths, None, "М1").is_empty());
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.set("active_provider", "fixture");
+            s.set(
+                "providers",
+                vec![Json::obj()
+                    .with("id", "fixture")
+                    .with("kind", "openai")
+                    .with("base_url", "http://127.0.0.1:1234/v1")
+                    .with("model", "fixture")],
+            );
+        }
+        let ids = {
+            let mut ws = core.ws.lock().unwrap();
+            let ids = ws.works.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+            for (i, w) in ws.works.iter_mut().enumerate() {
+                w.student = format!("Образцов {i}");
+                w.confirmed_student = true;
+            }
+            ids
+        };
+        let pick = Json::obj().with("id", ids[0].as_str());
+        let set_grade = |p: &Json| dispatch(&core, "set_override", &p.to_string());
+        set_grade(&pick.clone().with("grade", 4.7)).unwrap();
+        for bad in [
+            Json::from(""),
+            Json::from("4abc"),
+            Json::from(1.9),
+            Json::from(5.01),
+            Json::from(4.567),
+        ] {
+            assert!(set_grade(&pick.clone().with("grade", bad)).is_err());
+        }
+        assert!(set_grade(&pick).is_err());
+        assert!(set_grade(&pick.clone().with("grade", 5).with("violation", "?")).is_err());
+        assert_eq!(
+            core.ws.lock().unwrap().outcomes[&ids[0]].override_grade,
+            Some(4.7)
+        );
+
+        let first = edit(&core, &pick).unwrap();
+        let save = pick
+            .clone()
+            .with("mode", "save")
+            .with("text", "Исправьте подпись к рисунку.");
+        assert!(edit(&core, &save).is_err());
+        let save = save.with("review_token", first.get("review_token").clone());
+        let saved = edit(&core, &save).unwrap();
+        assert!(edit(&core, &save).is_err());
+        let review = pick
+            .clone()
+            .with("review_token", saved.get("review_token").clone());
+        let file = root.join("session.json");
+        let before = fs::read(&file).unwrap();
+        let draft = edit(&core, &review.clone().with("mode", "ai")).unwrap();
+        assert!(draft.get("text").str_or("").contains("Черновик модели"));
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(edit(&core, &review).unwrap(), saved);
+        let packet = packet(&core, &Json::obj().with("ids", vec![ids[0].clone()]))
+            .unwrap()
+            .to_string();
+        assert!(packet.contains("Исправьте подпись") && !packet.contains("Черновик модели"));
+
+        let write = review
+            .clone()
+            .with("mode", "save")
+            .with("text", draft.get("text").clone());
+        assert!(edit(&core, &write.clone().with("id", ids[1].as_str())).is_err());
+        assert!(core.ws.lock().unwrap().outcomes[&ids[1]]
+            .feedback
+            .is_empty());
+        core.ws
+            .lock()
+            .unwrap()
+            .outcomes
+            .get_mut(&ids[0])
+            .unwrap()
+            .llm = Json::obj().with("summary", "Другой разбор");
+        assert!(edit(&core, &write).is_err());
+        assert!(set_grade(&review.with("grade", 5)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        set_grade(&pick.with("grade", Json::Null)).unwrap();
+        assert_eq!(
+            core.ws.lock().unwrap().outcomes[&ids[0]].override_grade,
+            None
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn separate_pdfs_group_students_check_snapshot_and_never_overwrite() {
@@ -339,6 +578,12 @@ mod tests {
         assert!(save(&core, &request)
             .unwrap_err()
             .contains("уже существует"));
+        {
+            let mut ws = core.ws.lock().unwrap();
+            ws.works[0].submission_id.push('x');
+        }
+        assert!(save(&core, &request).unwrap_err().contains("Изменились"));
+        core.ws.lock().unwrap().works[0].submission_id.pop();
         core.ws
             .lock()
             .unwrap()

@@ -123,7 +123,21 @@ fn predict(core: &Core, path: &str, p: &Json) -> Result<Json, String> {
             (j.find_student(&group, &student).unwrap_or(student), true)
         } else {
             let head = w.visible.lines().take(3).collect::<Vec<_>>().join(" ");
-            let words = roster::tokens(&format!("{name} {parent} {head}"));
+            let words = roster::tokens(&format!("{name} {parent}"));
+            let body = roster::tokens(&head);
+            let mentions = roster
+                .iter()
+                .filter(|n| {
+                    roster::mentioned(n, roster, &body) && !roster::mentioned(n, roster, &words)
+                })
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !mentions.is_empty() {
+                warnings.push(format!(
+                    "В тексте упомянуты: {}. Проверьте авторов",
+                    mentions.join(", ")
+                ));
+            }
             let hits: Vec<_> = roster
                 .iter()
                 .filter(|n| roster::mentioned(n, roster, &words))
@@ -223,7 +237,19 @@ pub(super) fn plan(core: &Core, p: &Json) -> Result<Json, String> {
         return Err("Откройте хранилище".into());
     }
     let paths = p.get("paths").str_list();
-    if paths.len() == 1 && Path::new(&paths[0]).is_file() && !p.get("force").bool_or(false) {
+    let check_authors = p.get("review_authors").bool_or(false)
+        && core
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rosters
+            .get(&p.get("group").str_or(""))
+            .is_some_and(|r| r.len() > 1);
+    if paths.len() == 1
+        && Path::new(&paths[0]).is_file()
+        && !p.get("force").bool_or(false)
+        && !check_authors
+    {
         return Ok(Json::obj().with("single", true));
     }
     let (all, mut skipped) = files(core, &paths)?;
@@ -349,7 +375,10 @@ pub(super) fn apply(core: &Core, p: &Json) -> Result<Json, String> {
         return Err("Нет файлов для импорта.".into());
     }
     for rows in groups.values_mut() {
-        if rows.iter().any(|r| ids(r) != ids(rows[0])) {
+        if rows.iter().any(|r| {
+            ids(r) != ids(rows[0])
+                || r.get("partner").str_or("") != rows[0].get("partner").str_or("")
+        }) {
             return Err(
                 "Одна работа не может иметь разные ФИО, группу, семестр или задание.".into(),
             );
@@ -389,8 +418,31 @@ pub(super) fn apply(core: &Core, p: &Json) -> Result<Json, String> {
             Some(&selection),
         )?;
         work.student = student.trim().to_owned();
-        work.confirmed_student =
-            rows.len() > 1 || rows.iter().any(|r| r.get("confirmed").bool_or(false));
+        // Даже неизменённая одиночная строка прошла сверку в окне импорта.
+        // Остальные фамилии из текста не являются подтверждёнными авторами.
+        work.confirmed_student = true;
+        {
+            let journal = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+            let primary = journal.author(&work.group, &work.student);
+            work.approved_authors.push(primary);
+            let partner = row.get("partner").str_or("");
+            if !partner.is_empty() {
+                if !row.get("confirmed").bool_or(false)
+                    || !journal
+                        .rosters
+                        .get(&work.group)
+                        .is_some_and(|list| list.contains(&partner))
+                    || journal.find_student(&work.group, &work.student).as_ref() == Some(&partner)
+                {
+                    return Err(
+                        "Проверьте соавтора: выберите другого студента из списка этой группы."
+                            .into(),
+                    );
+                }
+                work.approved_authors
+                    .push(journal.author(&work.group, &partner));
+            }
+        }
         for src in &rows[1..] {
             let (path, bytes) = checked(src)?;
             core.attach_one(&mut work, &path, &bytes)?;

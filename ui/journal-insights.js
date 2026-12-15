@@ -193,11 +193,18 @@ window.JournalInsights = (() => {
     const scoped = S.sel.size ? selected : rows;
     const ids = scoped.filter(r => r.grade != null).map(r => r.id);
     if (!ids.length) return toast("Среди видимых и выбранных работ нет оценённых. Уточните фильтр или снимите выделение.", "err");
+    const trigger = $("#fbPdf");
+    if (!trigger || trigger.disabled) return;
+    trigger.disabled = true;
     let recipients;
     try { ({recipients} = await api("feedback_packet", {ids})); }
     catch(e) { toast(String(e), "err"); return; }
-    if (window.BlindReview?.active() || S.view !== "report") return;
-    const workPreview = (w,i) => `<div class="ji-review"><small>Исходная работа: ${esc(works().find(x=>x.id===w.id)?.name || "—")}</small><b>${i+1}. ${esc(w.title)} · Оценка: ${esc(w.grade)}</b>
+    finally { trigger.disabled = false; }
+    if (!trigger.isConnected || window.BlindReview?.active() || S.view !== "report") return;
+    if (selected.length !== rows.filter(r => S.sel.has(r.id)).length || selected.some(r => !S.sel.has(r.id))) {
+      return toast("Выбор работ изменился. Откройте отзывы ещё раз.", "err");
+    }
+    const workPreview = (w,i) => `<div class="ji-review"><small>Исходная работа: ${esc(w.source)}</small><b>${i+1}. ${esc(w.title)} · Оценка: ${esc(w.grade)}</b>
       ${w.semester ? `<small>${esc(w.semester)}</small>` : ""}
       <ul>${w.fixes.map(f=>`<li>${esc(f)}</li>`).join("")}</ul></div>`;
     const md = simpleModal("Персональные отзывы · PDF", `
@@ -207,9 +214,10 @@ window.JournalInsights = (() => {
       <div class="ji-packets">${recipients.map((r,i)=>`<div class="ji-packet">
         <input type="checkbox" class="cbx" data-recipient="${i}" ${r.known ? "checked" : ""} aria-label="Сохранить для ${esc(r.name)}">
         <details><summary><b>${esc(r.name)}</b> · ${esc(r.group || "Без группы")} · работ: ${r.works.length}
+          · ${r.works.length === 1 ? "оценка" : "оценки"}: ${r.works.map(w => esc(w.grade)).join("; ")}
           ${!r.known ? `<span class="chip warn">Сверьте автора</span>` : ""}
           <small>${esc(r.file)}</small></summary>${r.works.map(workPreview).join("")}</details></div>`).join("")}</div>`, {
-      width:780, foot:`<label class="idea ji-verify"><input type="checkbox" class="cbx" id="jiVerified">Получатели, имена файлов и отзывы проверены</label>
+      width:780, foot:`<label class="idea ji-verify"><input type="checkbox" class="cbx" id="jiVerified">Получатели, оценки, имена файлов и отзывы проверены</label>
         <div id="jiStatus" role="status" class="small"></div><button class="btn primary" id="jiSave" disabled>Сохранить PDF…</button>`});
     const root = md.el, boxes = $$("[data-recipient]", root);
     const verify = $("#jiVerified",root), save = $("#jiSave",root), status = $("#jiStatus",root);

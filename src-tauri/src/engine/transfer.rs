@@ -200,7 +200,7 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
 }
 
 /// Части журнала, разложенные по группам (группа → …): переносятся и объединяются по группам.
-const JOURNAL_BY_GROUP: [&str; 10] = ["topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
+const JOURNAL_BY_GROUP: [&str; 11] = ["profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
 fn journal_merge(cur: &Json, inc: &Json) -> Json {
@@ -261,38 +261,109 @@ fn session_merge(cur: &Json, inc: &Json) -> Json {
     out
 }
 
-/// Все строки JSON, похожие на путь к существующему файлу.
-fn file_paths(j: &Json, out: &mut Vec<String>) {
-    match j {
-        Json::Str(s) => {
-            let looks_abs = s.starts_with('/') || (s.len() > 3 && s.as_bytes()[1] == b':' && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/')) || s.starts_with("\\\\");
-            if looks_abs && s.len() < 1000 && !out.contains(s) && Path::new(s).is_file() {
-                out.push(s.clone());
+/// Только явные ссылки сессии, в том числе на временно недоступные файлы.
+/// Отзыв, путь внутри ответа модели или пожелание преподавателя не являются вложениями.
+pub(super) fn session_paths(session: &Json) -> Result<Vec<&str>, String> {
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for section in ["tasks", "works"] {
+        let Json::Arr(items) = session.get(section) else {
+            return Err(format!("В session.json повреждён раздел «{section}»"));
+        };
+        for item in items {
+            let sources = match item.get("sources") {
+                Json::Null => &[][..],
+                Json::Arr(list) => list.as_slice(),
+                _ => return Err(format!("В session.json повреждены вложения раздела «{section}»")),
+            };
+            for value in std::iter::once(item.get("path")).chain(sources) {
+                let path = value.as_str().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("В session.json не указан путь в разделе «{section}»"))?;
+                if seen.insert(path) {
+                    paths.push(path);
+                }
             }
         }
-        Json::Arr(v) => v.iter().for_each(|x| file_paths(x, out)),
-        Json::Obj(v) => v.iter().for_each(|(_, x)| file_paths(x, out)),
-        _ => {}
+    }
+    Ok(paths)
+}
+
+/// ZIP без сжатия: не выдаём за успешную копию то, что не сможет прочесть наш импортёр.
+struct Package {
+    zip: ZipWriter,
+    names: std::collections::HashSet<String>,
+    bytes: usize,
+}
+
+impl Package {
+    fn new() -> Self {
+        Self { zip: ZipWriter::new(), names: Default::default(), bytes: 22 }
+    }
+
+    fn add(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        import_path(name)?;
+        if data.len() > super::zip::MAX_ENTRY {
+            return Err(format!("Файл «{name}» превышает лимит 128 МиБ"));
+        }
+        // Вместе с локальным и центральным заголовками, именами и запасом под PVP1.
+        self.bytes += 30 + 46 + name.len() * 2 + data.len();
+        if self.bytes + 48 > super::zip::MAX_ARCHIVE || self.names.len() >= u16::MAX as usize {
+            return Err(format!("Лимит пакета превышен на «{name}» (512 МиБ или 65 535 записей). Выберите меньше данных."));
+        }
+        if !self.names.insert(name.to_lowercase()) {
+            return Err(format!("Повторяется имя файла в пакете: «{name}»"));
+        }
+        self.zip.add(name, data);
+        Ok(())
     }
 }
 
-fn add_dir(z: &mut ZipWriter, dir: &Path, prefix: &str) -> usize {
+fn read_component(path: &Path) -> Result<Vec<u8>, String> {
+    super::vault::read_document(path).map_err(|e| format!("Не удалось прочитать «{}»: {e}", path.display()))
+}
+
+fn add_dir(z: &mut Package, dir: &Path, prefix: &str, groups: Option<&[String]>,
+           originals: &std::collections::HashSet<PathBuf>) -> Result<usize, String> {
     let mut n = 0;
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    for e in rd.flatten() {
-        let p = e.path();
-        let name = format!("{}/{}", prefix, e.file_name().to_string_lossy());
-        if p.is_dir() {
-            n += add_dir(z, &p, &name);
-        } else if let Ok(b) = super::vault::read(&p) {
-            z.add(&name, &b);
+    let err = |e| format!("Не удалось прочитать папку «{}»: {e}", dir.display());
+    let meta = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        result => result.map_err(err)?,
+    };
+    if !meta.is_dir() {
+        return Err(format!("Недоступна папка «{}»", dir.display()));
+    }
+    for entry in std::fs::read_dir(dir).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let p = entry.path();
+        // Вспомогательные разделы не должны повторно упаковывать сами работы.
+        if originals.contains(&p) {
+            continue;
+        }
+        let name = format!("{}/{}", prefix, entry.file_name().to_string_lossy());
+        let kind = entry.file_type().map_err(|e| format!("Не удалось прочитать «{}»: {e}", p.display()))?;
+        if kind.is_dir() {
+            import_path(&name)?;
+            n += add_dir(z, &p, &name, groups, originals)?;
+        } else {
+            if !kind.is_file() {
+                return Err(format!("Ожидается обычный файл: «{}»", p.display()));
+            }
+            let bytes = read_component(&p)?;
+            if let Some(groups) = groups {
+                let first = std::str::from_utf8(&bytes).ok().and_then(|s| s.lines().next())
+                    .and_then(|l| json::parse(l).ok())
+                    .ok_or_else(|| format!("Не удалось прочитать запись архива «{}»", p.display()))?;
+                if !groups.contains(&first.get("group").str_or("")) {
+                    continue;
+                }
+            }
+            z.add(&name, &bytes)?;
             n += 1;
         }
     }
-    n
+    Ok(n)
 }
-
-
 
 /// Собрать файл экспорта.
 /// Ход долгой операции для окна состояния: (что делается, сделано, всего).
@@ -316,14 +387,25 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
         return Err("откройте хранилище перед экспортом данных".into());
     }
     busy(core, "Сохраняю текущие данные", 0, 0);
-    core.save_session();
+    if parts.session {
+        core.ensure_loaded().map_err(|e| format!("Не удалось сохранить session.json: {e}"))?;
+        core.try_save_session().map_err(|e| format!("session.json: {e}"))?;
+    }
     if parts.journal {
         core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
     }
-    core.save_settings();
+    if parts.settings || parts.looks {
+        core.try_save_settings()?;
+    }
     let dd = core.data_dir.clone();
     let dd_s = dd.to_string_lossy().to_string();
-    let mut z = ZipWriter::new();
+    let mut z = Package::new();
+    let originals = {
+        let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+        ws.tasks.iter().map(|t| PathBuf::from(&t.path))
+            .chain(ws.works.iter().flat_map(|w| std::iter::once(&w.path).chain(&w.sources).map(PathBuf::from)))
+            .collect::<std::collections::HashSet<_>>()
+    };
     let mut files: Vec<Json> = Vec::new();
     let mut counts = Json::obj();
     if parts.settings || parts.looks {
@@ -342,88 +424,77 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
             }
             st = only;
         }
-        z.add_str("settings.json", &st.to_string());
+        z.add("settings.json", st.to_string().as_bytes())?;
     }
     if parts.session {
-        let text = super::vault::read_to_string(dd.join("session.json")).unwrap_or_else(|_| "{}".into());
-        let mut sess = json::parse(&text).unwrap_or(Json::Null);
+        let text = super::vault::read_to_string(dd.join("session.json"))
+            .map_err(|e| format!("Не удалось прочитать session.json: {e}"))?;
+        let mut sess = json::parse(&text).map_err(|e| format!("Повреждён session.json: {e}"))?;
+        session_paths(&sess)?;
         if parts.works.is_some() || parts.groups.is_some() {
             // Именованные фильтры могут содержать фамилии невыбранных студентов.
             sess.remove("review_presets");
         }
-        // только выбранные работы
         if let Some(only) = &parts.works {
             let ws: Vec<Json> = sess.get("works").as_arr().iter().filter(|w| only.contains(&w.get("path").str_or(""))).cloned().collect();
+            if let Some(missing) = only.iter().find(|p| !ws.iter().any(|w| w.get("path").as_str() == Some(p.as_str()))) {
+                return Err(format!("Работа «{missing}» больше не в списке. Повторите выбор."));
+            }
             sess.set("works", Json::Arr(ws));
         }
-        let text = sess.to_string();
-        let mut paths = Vec::new();
-        file_paths(&sess, &mut paths);
-        let mut k = 0;
-        let total = paths.len();
-        for (i, p) in paths.into_iter().enumerate() {
-            if i % 5 == 0 {
-                busy(core, &format!("Добавляю файлы работ: {} из {}", i, total), i, total);
+        // Одна и та же граница для Moodle, imported, заданий из фото и внешних документов.
+        if parts.files {
+            let paths = session_paths(&sess)?;
+            let total = paths.len();
+            for (i, p) in paths.into_iter().enumerate() {
+                if i % 5 == 0 {
+                    busy(core, &format!("Добавляю файлы работ: {i} из {total}"), i, total);
+                }
+                let path = Path::new(p);
+                let bytes = read_component(path)?;
+                let entry = match path.strip_prefix(&dd) {
+                    Ok(rel) if ["moodle", "tasks_text", "pages"].iter().any(|dir| rel.starts_with(dir)) => {
+                        format!("data/{}", rel.to_string_lossy().replace('\\', "/"))
+                    }
+                    _ => {
+                        // Сохраняем папку и имя, не наращивая imported/… с каждым переносом.
+                        let parent = path.parent().and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or("_");
+                        format!("files/{:04}/{}/{}", i + 1, parent, super::core::file_name(p))
+                    }
+                };
+                z.add(&entry, &bytes)?;
+                let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                files.push(Json::obj().with("orig", p).with("entry", entry).with("mtime", mtime));
             }
-            let inside = Path::new(&p).starts_with(&dd);
-            if !inside && !parts.files {
-                continue;
-            }
-            let Ok(b) = super::vault::read(&p) else { continue };
-            let entry = if inside {
-                format!("data/{}", Path::new(&p).strip_prefix(&dd).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_default())
-            } else {
-                // папка и имя файла сохраняются: по ним приложение узнаёт группу, студента и вариант
-                k += 1;
-                let parent = Path::new(&p).parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "_".into());
-                format!("files/{:04}/{}/{}", k, parent, super::core::file_name(&p))
-            };
-            z.add(&entry, &b);
-            // время файла = когда работа сдана; без него после импорта все работы «сданы сейчас»
-            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            files.push(Json::obj().with("orig", p.as_str()).with("entry", entry.as_str()).with("mtime", mtime));
         }
-        z.add_str("session.json", &text);
+        z.add("session.json", sess.to_string().as_bytes())?;
+        counts.set("tasks", sess.get("tasks").as_arr().len());
         counts.set("works", sess.get("works").as_arr().len());
         counts.set("files", files.len());
     }
     if parts.journal {
         busy(core, "Добавляю журнал и архив", 0, 0);
-        let mut text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
+        let text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {e}"))?;
+        let mut journal = super::journal::Journal::parse_document(&text)?;
         if let Some(g) = &parts.groups {
-            text = journal_only(&json::parse(&text).unwrap_or(Json::Null), g).pretty();
+            journal = journal_only(&journal, g);
         }
-        z.add_str("journal.json", &text);
-        counts.set("journal", json::parse(&text).map(|j| j.get("entries").as_arr().len()).unwrap_or(0));
-        // сверка с оценками преподавателя и архив прошлых лет — часть истории журнала
-        if let Ok(t) = std::fs::read_to_string(dd.join("calibration.json")) {
-            z.add_str("data/calibration.json", &t);
+        z.add("journal.json", journal.pretty().as_bytes())?;
+        counts.set("journal", journal.get("entries").as_arr().len());
+        // Сверка с оценками преподавателя и архив прошлых лет — часть истории журнала.
+        let calibration = dd.join("calibration.json");
+        if !originals.contains(&calibration) && calibration.try_exists().map_err(|e| format!("calibration.json: {e}"))? {
+            z.add("data/calibration.json", &read_component(&calibration)?)?;
         }
-        match &parts.groups {
-            None => counts.set("archive", add_dir(&mut z, &dd.join("archive"), "data/archive")),
-            Some(g) => {
-                // архив только выбранных групп: группа — в первой строке записи
-                let mut n = 0;
-                if let Ok(rd) = std::fs::read_dir(dd.join("archive")) {
-                    for e in rd.flatten() {
-                        let Ok(b) = super::vault::read(e.path()) else { continue };
-                        let first = String::from_utf8_lossy(&b).lines().next().and_then(|l| json::parse(l).ok()).map(|m| m.get("group").str_or("")).unwrap_or_default();
-                        if g.contains(&first) {
-                            z.add(&format!("data/archive/{}", e.file_name().to_string_lossy()), &b);
-                            n += 1;
-                        }
-                    }
-                }
-                counts.set("archive", n);
-            }
-        }
+        counts.set("archive", add_dir(&mut z, &dd.join("archive"), "data/archive", parts.groups.as_deref(), &originals)?);
     }
-    // кэш результатов не разложен по группам — только при выгрузке всех работ
+    // Кэш результатов не разложен по группам — только при выгрузке всех работ.
     if parts.results && parts.works.is_none() {
-        counts.set("results", add_dir(&mut z, &dd.join("results"), "data/results"));
+        counts.set("results", add_dir(&mut z, &dd.join("results"), "data/results", None, &originals)?);
     }
     if parts.looks {
-        counts.set("fonts", add_dir(&mut z, &dd.join("fonts"), "data/fonts"));
+        counts.set("fonts", add_dir(&mut z, &dd.join("fonts"), "data/fonts", None, &originals)?);
     }
     let manifest = Json::obj()
         .with("type", KIND)
@@ -438,16 +509,17 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
                 .with("keys", parts.keys && parts.settings)
                 .with("session", parts.session)
                 .with("journal", parts.journal)
-                .with("results", parts.results)
+                .with("results", parts.results && parts.works.is_none())
                 .with("looks", parts.looks)
-                .with("files", parts.files)
+                .with("files", parts.session && parts.files)
                 .with("partial", parts.works.is_some() || parts.groups.is_some()),
         )
         .with("counts", counts.clone())
         .with("files", Json::Arr(files));
-    z.add_str("manifest.json", &manifest.to_string());
+    z.add("manifest.json", manifest.to_string().as_bytes())?;
     busy(core, "Упаковываю", 0, 0);
-    let mut bytes = z.finish();
+    let mut bytes = z.zip.finish();
+    ZipArchive::open(&bytes).map_err(|e| format!("Не удалось проверить пакет: {e}"))?;
     // Автокопии всегда следуют настройке хранилища. Ключи нельзя сохранить открыто.
     let vault_on = super::vault::is_on_in(&core.data_dir);
     let encrypted = (parts.settings && parts.keys)
@@ -593,6 +665,19 @@ fn remap_session(
     Ok(session)
 }
 
+fn check_count(manifest: &Json, key: &str, actual: usize) -> Result<(), String> {
+    // Старые пакеты не имели полной сводки.
+    let count = manifest.get("counts").get(key);
+    if !count.is_null() && count.as_f64() != Some(actual as f64) {
+        return Err(format!("Неполный пакет: «{key}», заявлено {}, найдено {actual}", count.str_or("?")));
+    }
+    Ok(())
+}
+
+fn checked_entry(z: &ZipArchive<'_>, name: &str) -> Result<Vec<u8>, String> {
+    z.read_exact(name).ok_or_else(|| format!("В пакете отсутствует или повреждён файл «{name}»"))
+}
+
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
 pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
     busy(core, "Открываю файл переноса", 0, 0);
@@ -622,14 +707,31 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             }
             bundled.push((name, relative, f.get("mtime").f64_or(0.0) as u64));
         }
-        let known = {
+        check_count(&m, "files", files.len())?;
+        let known = if has.files {
+            // Полный пакет проверяем независимо от содержимого текущей папки.
+            HashSet::new()
+        } else {
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             ws.tasks.iter().map(|t| t.path.clone())
                 .chain(ws.works.iter().flat_map(|w| std::iter::once(w.path.clone()).chain(w.sources.iter().cloned())))
                 .collect::<HashSet<_>>()
         };
-        let text = z.read_string("session.json").ok_or("в пакете нет читаемого файла сессии")?;
-        let session = remap_session(json::parse(&text)?, &files, &known)?;
+        let text = String::from_utf8(checked_entry(&z, "session.json")?).map_err(|_| "Повреждён session.json")?;
+        let doc = json::parse(&text).map_err(|e| format!("Повреждён session.json: {e}"))?;
+        let paths = session_paths(&doc)?;
+        check_count(&m, "tasks", doc.get("tasks").as_arr().len())?;
+        check_count(&m, "works", doc.get("works").as_arr().len())?;
+        if has.files {
+            if let Some(p) = paths.iter().find(|p| !files.contains_key(**p)) {
+                return Err(format!("В полной копии не хватает файла «{p}»"));
+            }
+        }
+        let session = remap_session(doc, &files, &known)?;
+        // Проверяем все записи и CRC до снимка и до первой записи на диск.
+        for (name, _, _) in &bundled {
+            checked_entry(&z, name)?;
+        }
         Some(session)
     } else {
         None
@@ -639,16 +741,37 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             continue;
         }
         let prefix = format!("data/{}/", section);
+        let mut count = 0;
         for name in z.names().into_iter().filter(|name| name.starts_with(&prefix) && !name.ends_with('/')) {
             let rel = import_path(name.strip_prefix("data/").unwrap_or_default())?;
             import_target(&dd, &rel, false)?;
+            checked_entry(&z, name)?;
+            count += 1;
         }
+        check_count(&m, section, count)?;
     }
+    let incoming_settings = if (want.settings && has.settings) || (want.looks && has.looks) {
+        if m.get("parts").get("settings").bool_or(false) || m.get("parts").get("looks").bool_or(false)
+            || z.names().contains(&"settings.json")
+        {
+            let text = String::from_utf8(checked_entry(&z, "settings.json")?).map_err(|_| "Повреждён settings.json")?;
+            let st = json::parse(&text).map_err(|e| format!("Повреждён settings.json: {e}"))?;
+            if !matches!(st, Json::Obj(_)) {
+                return Err("Повреждён settings.json".into());
+            }
+            Some(st)
+        } else { None }
+    } else { None };
     // В старых пакетах без флага journal могут быть только работы.
     let journal_present = m.get("parts").get("journal").bool_or(z.names().contains(&"journal.json"));
     let incoming_journal = if want.journal && has.journal && journal_present {
-        let text = z.read_string("journal.json").ok_or("В пакете не найден журнал")?;
-        Some(super::journal::Journal::parse_document(&text)?)
+        let text = String::from_utf8(checked_entry(&z, "journal.json")?).map_err(|_| "Повреждён journal.json")?;
+        let doc = super::journal::Journal::parse_document(&text)?;
+        check_count(&m, "journal", doc.get("entries").as_arr().len())?;
+        if z.names().contains(&"data/calibration.json") {
+            checked_entry(&z, "data/calibration.json")?;
+        }
+        Some(doc)
     } else {
         None
     };
@@ -661,7 +784,7 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             if i % 5 == 0 {
                 busy(core, &format!("Распаковываю файлы работ: {} из {}", i, total), i, total);
             }
-            let bytes = z.read_exact(&name).ok_or("в пакете отсутствует или повреждён файл работы")?;
+            let bytes = checked_entry(&z, &name)?;
             let target = write_import(&dd, &rel, &bytes, true)?;
             if let Some(time) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(mt)).filter(|_| mt > 0) {
                 if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&target) {
@@ -670,7 +793,9 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             }
         }
         let session = if want.merge_session.unwrap_or(want.merge) {
-            let current = super::vault::read_to_string(dd.join("session.json")).ok().and_then(|t| json::parse(&t).ok()).unwrap_or(Json::Null);
+            let text = super::vault::read_to_string(dd.join("session.json")).map_err(|e| format!("session.json: {e}"))?;
+            let current = json::parse(&text).map_err(|e| format!("session.json: {e}"))?;
+            session_paths(&current)?;
             session_merge(&current, &session)
         } else {
             session
@@ -714,62 +839,61 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
     if want.results && has.results && unpack("results")? > 0 {
         done.push("кэш результатов");
     }
-    if (want.settings && has.settings) || (want.looks && has.looks) {
-        if let Some(t) = z.read_string("settings.json") {
-            let mut incoming = json::parse(&t).map_err(|_| "повреждены настройки в файле".to_string())?;
-            super::settings::discard_protected_credentials(&mut incoming);
-            let mut cur = core.settings();
-            if want.settings && has.settings {
-                // ключи API: если в файле их нет — оставляем свои
-                let mine = cur.get("providers").clone();
-                let mut next = incoming.clone();
-                let provs: Vec<Json> = incoming
-                    .get("providers")
-                    .as_arr()
-                    .iter()
-                    .map(|p| {
-                        let mut p = p.clone();
-                        if p.get("api_key").str_or("").is_empty() {
-                            p.remove("api_key");
-                            p = super::settings::provider_with_saved_key(&p, mine.as_arr());
-                        }
-                        p
-                    })
-                    .collect();
-                if !provs.is_empty() {
-                    next.set("providers", Json::Arr(provs));
-                }
-                let moodle = incoming.get("moodle_ws");
-                let previous = cur.get("moodle_ws");
-                if moodle.is_null() || (moodle.get("token").str_or("").is_empty()
-                    && super::moodle_ws::normalize_base(&moodle.get("url").str_or(""))
-                        == super::moodle_ws::normalize_base(&previous.get("url").str_or("")))
-                {
-                    next.set("moodle_ws", previous.clone());
-                }
-                if !(want.looks && has.looks) {
-                    for k in ["theme", "look_style", "font_ui", "font_head", "font_size", "custom_themes", "custom_styles", "custom_fonts"] {
-                        next.set(k, cur.get(k).clone());
+    if let Some(mut incoming) = incoming_settings {
+        super::settings::discard_protected_credentials(&mut incoming);
+        let mut cur = core.settings();
+        if want.settings && has.settings {
+            // ключи API: если в файле их нет — оставляем свои
+            let mine = cur.get("providers").clone();
+            let mut next = incoming.clone();
+            let provs: Vec<Json> = incoming
+                .get("providers")
+                .as_arr()
+                .iter()
+                .map(|p| {
+                    let mut p = p.clone();
+                    if p.get("api_key").str_or("").is_empty() {
+                        p.remove("api_key");
+                        p = super::settings::provider_with_saved_key(&p, mine.as_arr());
                     }
-                }
-                cur = next;
-                done.push("настройки");
-            } else {
+                    p
+                })
+                .collect();
+            if !provs.is_empty() {
+                next.set("providers", Json::Arr(provs));
+            }
+            let moodle = incoming.get("moodle_ws");
+            let previous = cur.get("moodle_ws");
+            if moodle.is_null() || (moodle.get("token").str_or("").is_empty()
+                && super::moodle_ws::normalize_base(&moodle.get("url").str_or(""))
+                    == super::moodle_ws::normalize_base(&previous.get("url").str_or("")))
+            {
+                next.set("moodle_ws", previous.clone());
+            }
+            if !(want.looks && has.looks) {
                 for k in ["theme", "look_style", "font_ui", "font_head", "font_size", "custom_themes", "custom_styles", "custom_fonts"] {
-                    if !incoming.get(k).is_null() {
-                        cur.set(k, incoming.get(k).clone());
-                    }
+                    next.set(k, cur.get(k).clone());
                 }
             }
-            if want.looks && has.looks {
-                unpack("fonts")?;
-                done.push("оформление");
+            cur = next;
+            done.push("настройки");
+        } else {
+            for k in ["theme", "look_style", "font_ui", "font_head", "font_size", "custom_themes", "custom_styles", "custom_fonts"] {
+                if !incoming.get(k).is_null() {
+                    cur.set(k, incoming.get(k).clone());
+                }
             }
-            import_target(&dd, Path::new("settings.json"), false)?;
-            core.write_settings_file(&cur)?;
         }
+        if want.looks && has.looks {
+            unpack("fonts")?;
+            done.push("оформление");
+        }
+        import_target(&dd, Path::new("settings.json"), false)?;
+        core.write_settings_file(&cur)?;
     }
     core.reload_from_disk();
+    core.ensure_loaded().map_err(|_| "Часть данных не удалось восстановить. Исходная копия для отмены сохранена.")?;
+    core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
     if want.wipe {
         // «с концами»: без возможности отменить, и файлы прежних работ, на которые больше ничего не ссылается, — тоже
         let _ = std::fs::remove_dir_all(dd.join("undo"));
@@ -782,6 +906,213 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
 
 #[cfg(test)]
 mod tests {
+
+    use super::super::{api, http::StdHttp, journal::Entry, vault};
+    use std::{fs, sync::Arc};
+
+    fn test_core(dir: &Path) -> Arc<Core> {
+        Core::new(dir.to_path_buf(), Arc::new(StdHttp), Arc::new(|_, _| {}))
+    }
+
+    fn call(core: &Arc<Core>, method: &str, data: Json) -> Result<Json, String> {
+        json::parse(&api::dispatch(core, method, &data.to_string())?)
+    }
+
+    fn export_path(path: &Path, files: bool, encrypt: bool) -> Json {
+        Json::obj().with("path", path.to_string_lossy().as_ref())
+            .with("parts", Json::obj().with("files", files).with("encrypt", encrypt))
+    }
+
+    /// Задание приложения, файл Moodle и два вложения: внешнее и из прежнего импорта.
+    fn example(name: &str) -> (PathBuf, Arc<Core>, Vec<String>) {
+        let root = std::env::temp_dir().join(format!("pv-copy-{name}-{}-{}", std::process::id(), now_s()));
+        let core = test_core(&root.join("data"));
+        let paths: Vec<String> = ["data/tasks_text/ПР1.txt", "data/moodle/Т-1/Ответ.txt", "data/imported/А/Пояснение.txt", "Б/Расчёт.txt"]
+            .iter().enumerate().map(|(i, name)| {
+                let p = root.join(name);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                vault::write(&p, format!("Содержимое-оригинала-{i}")).unwrap();
+                p.to_string_lossy().into_owned()
+            }).collect();
+        let other = root.join("не-вложение.txt");
+        fs::write(&other, "Файл, упомянутый только в пожеланиях").unwrap();
+        core.add_tasks(&paths[..1], None, "");
+        call(&core, "add_paths", Json::obj().with("paths", paths[1..2].to_vec()).with("group", "Т-1")
+            .with("free_check", true).with("free_note", other.to_string_lossy().as_ref())).unwrap();
+        let id = {
+            let mut ws = core.ws.lock().unwrap();
+            assert_eq!(ws.tasks.len(), 1);
+            let work = &mut ws.works[0];
+            core.attach_sources(work, &paths[2..]);
+            assert_eq!(work.sources.len(), 2);
+            work.id.clone()
+        };
+        call(&core, "set_override", Json::obj().with("id", id).with("grade", 4)).unwrap();
+        core.journal.lock().unwrap().entries.push(Entry {
+            group: "Т-1".into(), student: "Образцова Злата".into(), code: "ПР1".into(),
+            grade: Some(4.0), ..Default::default()
+        });
+        (root, core, paths)
+    }
+
+    #[test]
+    fn no_originals_applies_to_internal_external_and_encrypted_packages() {
+        let (root, source, paths) = example("without");
+        let target = test_core(&root.join("empty"));
+        let path = root.join("без-файлов.proverka");
+        vault::enable_in(&source.data_dir).unwrap();
+        for encrypted in [false, true] {
+            let mut p = export_path(&path, false, encrypted);
+            let result = call(&source, "export_all", p.clone()).unwrap();
+            let code = result.get("package_code").str_or("");
+            p.set("code", code.clone());
+            assert_eq!(result.get("encrypted").as_bool(), Some(encrypted));
+            let bytes = pack_bytes(&path.to_string_lossy(), || Ok(code)).unwrap();
+            let zip = ZipArchive::open(&bytes).unwrap();
+            let man = manifest(&zip).unwrap();
+            assert_eq!(man.get("counts").get("files").as_f64(), Some(0.0));
+            assert!(man.get("files").as_arr().is_empty());
+            assert!(!zip.names().iter().any(|name| name.starts_with("files/") || name.starts_with("data/")));
+            assert!(!String::from_utf8_lossy(&bytes).contains("Содержимое-оригинала-"));
+            let session = json::parse(&zip.read_string("session.json").unwrap()).unwrap();
+            assert_eq!(session_paths(&session).unwrap(), paths);
+            // На чистом профиле локальные пути автоматически не принимаются.
+            assert!(call(&target, "import_all", p.clone()).is_err());
+            assert!(target.ws.lock().unwrap().works.is_empty());
+            let journal = p.clone().with("parts", Json::obj().with("session", false));
+            call(&target, "import_all", journal).unwrap();
+            assert_eq!(target.journal.lock().unwrap().entries[0].grade, Some(4.0));
+            call(&source, "import_all", p).unwrap();
+            assert_eq!(source.ws.lock().unwrap().works[0].sources.len(), 2);
+        }
+        let automatic = Parts { session: true, ..Default::default() };
+        export_backup(&source, &path.to_string_lossy(), &automatic).unwrap();
+        let bytes = pack_bytes(&path.to_string_lossy(), || vault::recovery_code_in(&source.data_dir)).unwrap();
+        assert_eq!(ZipArchive::open(&bytes).unwrap().names(), ["session.json", "manifest.json"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_copy_restores_grades_and_bundle_on_new_profile_after_originals_move() {
+        let (root, source, paths) = example("complete");
+        let path = root.join("копия.proverka");
+        let mut p = export_path(&path, true, true);
+        let result = call(&source, "export_all", p.clone()).unwrap();
+        p.set("code", result.get("package_code").clone());
+        let target = test_core(&root.join("new"));
+        let man = call(&target, "import_inspect", p.clone()).unwrap();
+        let actual: Vec<_> = man.get("files").as_arr().iter().map(|f| f.get("orig").str_or("")).collect();
+        assert_eq!(actual, paths); // путь из пожеланий не упакован
+        for path in &paths { fs::remove_file(path).unwrap(); }
+        call(&target, "import_all", p).unwrap();
+        for core in [target, test_core(&root.join("new"))] {
+            let ws = core.ws.lock().unwrap();
+            assert_eq!((ws.tasks.len(), ws.works.len()), (1, 1));
+            let w = &ws.works[0];
+            assert_eq!(w.sources.len(), 2);
+            assert_eq!(ws.outcomes[&w.id].final_grade(), Some(4.0));
+            for (i, path) in [&ws.tasks[0].path, &w.path, &w.sources[0], &w.sources[1]].iter().enumerate() {
+                assert!(Path::new(path).starts_with(core.data_dir.join("imported")));
+                assert_eq!(vault::read_to_string(path).unwrap(), format!("Содержимое-оригинала-{i}"));
+            }
+            drop(ws);
+            let journal = core.journal.lock().unwrap();
+            assert_eq!(journal.entries.len(), 1);
+            assert_eq!(journal.entries[0].student, "Образцова Злата");
+            assert_eq!(journal.entries[0].grade, Some(4.0));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_sources_name_the_file_and_keep_previous_copy() {
+        let (root, core, paths) = example("missing");
+        let path = root.join("резерв.proverka");
+        let req = export_path(&path, true, false);
+        call(&core, "export_all", req.clone()).unwrap();
+        let good = fs::read(&path).unwrap();
+        let backups = root.join("cloud");
+        fs::create_dir(&backups).unwrap();
+        core.settings.lock().unwrap().set("backup", Json::obj().with("dir", backups.to_string_lossy().as_ref()).with("files", true));
+        let ext = call(&core, "backup_now", Json::obj()).unwrap().get("external").str_or("");
+        let external = fs::read(&ext).unwrap();
+        for p in &paths {
+            let moved = Path::new(p).with_extension("hold");
+            fs::rename(p, &moved).unwrap();
+            let error = call(&core, "export_all", req.clone()).unwrap_err();
+            assert!(error.contains(p), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), good);
+            let retry = call(&core, "backup_now", Json::obj()).unwrap();
+            assert!(retry.get("external_error").str_or("").contains(p));
+            assert!(retry.get("external").is_null());
+            assert_eq!(fs::read(&ext).unwrap(), external);
+            fs::rename(moved, p).unwrap();
+        }
+        let malformed = root.join("broken");
+        fs::create_dir(&malformed).unwrap();
+        fs::write(malformed.join("session.json"), "not-json").unwrap();
+        let broken = test_core(&malformed);
+        assert!(call(&broken, "export_all", req).unwrap_err().contains("session.json"));
+        assert_eq!(fs::read(&path).unwrap(), good);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_bundle_is_rejected_before_snapshot_or_restore() {
+        let (root, source, _) = example("preflight");
+        let path = root.join("bundle.proverka");
+        let p = export_path(&path, true, false);
+        call(&source, "export_all", p.clone()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let zip = ZipArchive::open(&bytes).unwrap();
+        let mut partial = ZipWriter::new();
+        for name in zip.names() {
+            if !name.ends_with("Расчёт.txt") { partial.add(name, &zip.read_exact(name).unwrap()); }
+        }
+        fs::write(&path, partial.finish()).unwrap();
+        let target = test_core(&root.join("empty"));
+        let before = vault::read(&target.data_dir.join("session.json")).unwrap();
+        let error = call(&target, "import_all", p).unwrap_err();
+        assert!(error.contains("Расчёт.txt"), "{error}");
+        assert_eq!(vault::read(&target.data_dir.join("session.json")).unwrap(), before);
+        assert!(!target.data_dir.join("undo").exists());
+        assert!(!target.data_dir.join("imported").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_local_copy_preserves_last_good_day_and_validates_before_restore() {
+        let (root, core, _) = example("daily");
+        let result = call(&core, "backup_now", Json::obj()).unwrap();
+        let name = result.get("list").idx(0).get("name").str_or("");
+        let dir = core.data_dir.join("backups").join(&name);
+        let good = fs::read(dir.join("session.json")).unwrap();
+        let tmp = core.data_dir.join("session.json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(call(&core, "backup_now", Json::obj()).unwrap_err().contains("session.json"));
+        assert_eq!(fs::read(dir.join("session.json")).unwrap(), good);
+        fs::remove_dir(tmp).unwrap();
+        fs::remove_file(dir.join("journal.json")).unwrap();
+        assert!(core.backups().idx(0).get("error").str_or("").contains("journal.json"));
+        assert!(core.restore_backup(&name).unwrap_err().contains("journal.json"));
+        assert_eq!(core.journal.lock().unwrap().entries[0].grade, Some(4.0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_looks_only_import_does_not_replace_the_session() {
+        let (root, target, _) = example("looks");
+        let path = root.join("theme.proverka");
+        let mut z = ZipWriter::new();
+        z.add_str("manifest.json", &Json::obj().with("type", KIND)
+            .with("parts", Json::obj().with("looks", true)).to_string());
+        z.add_str("settings.json", r#"{"theme":"mint"}"#);
+        fs::write(&path, z.finish()).unwrap();
+        import(&target, &path.to_string_lossy(), Parts { looks: true, ..Default::default() }, || panic!()).unwrap();
+        assert_eq!(target.settings().get("theme").as_str(), Some("mint"));
+        assert_eq!(target.ws.lock().unwrap().works.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn exporting_only_credentials_uses_independent_codes() {
@@ -908,8 +1239,7 @@ mod tests {
         let f = dir.join("a.txt");
         std::fs::write(&f, "x").unwrap();
         let j = Json::obj().with("works", Json::Arr(vec![Json::obj().with("path", f.to_string_lossy().to_string()).with("name", "a.txt")]));
-        let mut out = Vec::new();
-        file_paths(&j, &mut out);
+        let out = session_paths(&j.with("tasks", Json::arr())).unwrap().into_iter().map(str::to_owned).collect::<Vec<_>>();
         assert_eq!(out, vec![f.to_string_lossy().to_string()]);
         let p = Parts::from_json(&Json::obj());
         assert!(p.settings && !p.keys && !p.files);

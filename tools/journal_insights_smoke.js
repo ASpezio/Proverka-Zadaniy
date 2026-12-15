@@ -42,7 +42,8 @@ module.exports = async function journalInsights(browser, base) {
       for (const [i,id] of imported.added_ids.entries()) {
         await api("set_override",{id,grade:3+i});
         const text = i===2 ? "Исправить заголовок." : "Проверьте формулу "+i+".";
-        await api("feedback",{id,mode:"save",text:i===2 ? text+" ОченьДлинноеСлово".repeat(240) : text});
+        const {review_token} = await api("feedback",{id});
+        await api("feedback",{id,review_token,mode:"save",text:i===2 ? text+" ОченьДлинноеСлово".repeat(240) : text});
       }
       S.jGroup=group; S.sel.clear();
       S.state = await api("state");

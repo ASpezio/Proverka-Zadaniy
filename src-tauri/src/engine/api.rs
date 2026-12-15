@@ -67,6 +67,22 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "undo",
     "backup_restore",
     "local_stop",
+    // Во время прогона ws содержит промежуточные разборы, а исходники
+    // могут смениться до заключительной сверки. Их нельзя публиковать.
+    "journal_add",
+    "journal_export",
+    "journal_preview",
+    "journal_student_report",
+    "report_preview",
+    "export",
+    "export_research",
+    "export_oral",
+    "export_feedback",
+    "moodle_ws_push",
+    "moodle_export_gradebook",
+    "moodle_grades",
+    "learning_export",
+    "stats_export",
     "feedback_packet",
     "feedback_pdf",
     "import_all",
@@ -112,6 +128,32 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     }
     if (method.starts_with("journal") && method != "journal_retry") || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
         core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+    }
+    // Снимки для интерфейса не хешируют все работы на каждом обновлении.
+    // Действия с оценкой проверяют содержимое, не только время и длину файлов.
+    if !core.running.load(Ordering::SeqCst) && !grader::TRIAL.load(Ordering::SeqCst) {
+        match method {
+            "state" => { core.refresh_revisions(false, |_| true); }
+            "work" | "feedback" | "set_override" | "ai_decide" => {
+                let id = p.get("id").as_str().unwrap_or("");
+                let ids = p.get("ids").str_list();
+                let n = core.refresh_revisions(true, |w| w.id == id || ids.contains(&w.id));
+                if n > 0 && matches!(method, "set_override" | "ai_decide") {
+                    return Err("Файлы изменились. Откройте карточку заново.".into());
+                }
+            }
+            "feedback_packet" | "feedback_pdf" | "export_feedback" | "start_check" | "trial_start" | "merge_works" => {
+                let ids = p.get("ids").str_list();
+                core.refresh_revisions(true, |w| ids.is_empty() || ids.contains(&w.id));
+            }
+            "resume_check" | "finish_checkpoint" | "journal" | "journal_add" | "journal_preview"
+            | "journal_export" | "report_preview" | "export" | "moodle_ws_push" | "moodle_export_gradebook"
+            | "journal_student_report" | "export_research" | "export_oral" | "stats_export"
+            | "moodle_import" | "moodle_grades" | "operation_restore" | "operation_apply" | "learning_export" => {
+                core.refresh_revisions(true, |_| true);
+            }
+            _ => {}
+        }
     }
     if method == "remove" && p.get("kind").as_str() == Some("set") {
         let id = p.get("id").str_or("");
@@ -181,10 +223,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
         }
 
         "backup_now" => {
-            core.save_session();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
-            let _ = std::fs::remove_dir_all(core.data_dir.join("backups").join(super::core::ymd(super::core::now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60)));
-            core.backup_daily();
+            core.backup_local(true)?;
             // и в свою папку — заново, даже если сегодня копия уже была
             let ext = core.backup_external(true);
             Ok(Json::obj().with("list", core.backups()).with("external", match &ext { Ok(Some(p)) => Json::from(p.as_str()), _ => Json::Null }).with("external_error", match &ext { Err(e) => Json::from(e.as_str()), _ => Json::Null }))
@@ -325,37 +364,47 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             if group.is_empty() {
                 return Err("Укажите группу".into());
             }
-            let mut moved = Vec::new();
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                for w in ws.works.iter_mut() {
-                    if ids.contains(&w.id) && w.group != group {
-                        moved.push((w.group.clone(), w.name.clone(), w.semester.clone()));
-                        w.group = group.clone();
+                let mut journal = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                journal.ensure_readable()?;
+                let mut j = journal.clone();
+                let mut changed = false;
+                for w in ws.works.iter().filter(|w| ids.contains(&w.id) && w.group != group) {
+                    // Совпадения имени файла недостаточно: нет связи со сдачей —
+                    // оставляем историческую оценку на прежнем месте.
+                    let source = if w.group.is_empty() { "Без группы" } else { &w.group };
+                    let targets: Vec<_> = j.entries.iter().enumerate()
+                        .filter(|(_,e)| e.group == source && e.origin.as_ref().is_some_and(|o|
+                            o.submission_id == w.submission_id && o.semester == w.semester))
+                        .map(|(i,e)| (i, e.code.clone(), e.student.clone())).collect();
+                    for (i, code, name) in targets {
+                        let topic = j.topic(source, &code);
+                        let dest = j.topic(&group, &code);
+                        if j.entries.iter().any(|e| e.group == group && e.code == code && e.student == name)
+                            || (!dest.semester.is_empty() && dest.semester != topic.semester) {
+                            return Err(format!("В группе «{group}» уже занята ячейка «{code}» для {name} или указан другой семестр."));
+                        }
+                        let student_id = j.author(&group, &name).id;
+                        j.entries[i].group = group.clone();
+                        if let Some(origin) = &mut j.entries[i].origin { origin.student_id = student_id; }
+                        if dest.is_empty() { j.set_topic(&group, &code, topic); }
+                        else if dest.semester.is_empty() && !topic.semester.is_empty() {
+                            j.set_topic(&group, &code, super::journal::Topic { semester: topic.semester, ..dest });
+                        }
+                        changed = true;
                     }
                 }
-            }
-            // оценки этих работ, уже записанные в журнал, переезжают вместе с ними
-            if !moved.is_empty() {
-                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
-                // У студента в разных семестрах часто совпадают даже имена файлов.
-                let mut targets = Vec::new();
-                for (i, e) in j.entries.iter().enumerate() {
-                    if moved.iter().any(|(g, f, term)| &e.group == g && &e.file == f && j.topic(g, &e.code).semester == *term) {
-                        targets.push((i, e.code.clone(), j.topic(&e.group, &e.code)));
-                    }
-                }
-                for (i, code, topic) in &targets {
-                    j.entries[*i].group = group.clone();
-                    if !topic.semester.is_empty() && j.topic(&group, code).semester.is_empty() {
-                        let mut t = j.topic(&group, code);
-                        t.semester = topic.semester.clone();
-                        j.set_topic(&group, code, t);
-                        j.touch_topic(&group, code, &topic.kind, &topic.title, &topic.subject);
-                    }
-                }
-                if !targets.is_empty() {
+                if changed {
                     j.save()?;
+                    *journal = j;
+                }
+                for w in ws.works.iter_mut().filter(|w| ids.contains(&w.id) && w.group != group) {
+                    for author in &mut w.approved_authors {
+                        *author = journal.author(&group, &journal.author_name(&w.group, author));
+                    }
+                    if let Some(primary) = w.approved_authors.first() { w.student = primary.name.clone(); }
+                    w.group = group.clone();
                 }
             }
             core.compute_plagiarism();
@@ -514,16 +563,12 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                         w.needs_pdf = false;
                         w.notes.push(format!("Не удалось прочитать PDF: {} — пересохраните файл или попросите студента прислать .docx", failed));
                     } else {
-                        let src = std::mem::take(&mut w.sources);
-                        let main = w.path.clone();
-                        w.pages.retain(|pg| pg.src == main);
-                        w.transcript.clear();
-                        w.transcribed = false;
-                        w.visible = super::text::tidy(&text);
-                        w.marked = w.visible.clone();
-                        w.needs_pdf = w.visible.trim().is_empty() && w.pages.is_empty();
-                        w.notes.push("Текст извлечён из PDF; скрытый текст в PDF не определяется".into());
-                        core.attach_sources(w, &src);
+                        // Не дописывать повторно хеши, страницы и формулы вложений.
+                        let fresh = core.reread_work(w, Some(&text))?;
+                        if fresh.revision != w.revision {
+                            return Err("PDF или вложения изменились. Повторите подготовку файлов.".into());
+                        }
+                        *w = fresh;
                     }
                 }
                 if let Some(t) = ws.tasks.iter_mut().find(|t| t.id == id) {
@@ -614,6 +659,8 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     return Err("В списке есть повторные работы.".into());
                 }
                 let mut main = ws.works.iter().find(|w| w.id == ids[0]).cloned().ok_or("Работа не найдена")?;
+                main.require_current()?;
+                let initial_id = main.submission_id.clone();
                 let key = |w: &super::core::Work| core.set_for_work(&ws, w).map(|s| s.id.clone());
                 let task = key(&main);
                 let mut db = std::iter::once(&main.path).chain(&main.sources)
@@ -622,6 +669,12 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 for id in &ids[1..] {
                     let w = ws.works.iter().find(|w| &w.id == id).ok_or("Работа уже удалена. Повторите выбор.")?;
                     tags.extend(w.review_tags.iter().cloned());
+                    if !w.approved_authors.is_empty() {
+                        if !main.approved_authors.is_empty() && core.authors(&ws, &main).0 != core.authors(&ws, w).0 {
+                            return Err("Файлы закреплены за разными авторами. Сверьте состав работы.".into());
+                        }
+                        main.approved_authors = w.approved_authors.clone();
+                    }
                     if w.student == main.student && w.confirmed_student { main.confirmed_student = true; }
                     if w.semester != main.semester {
                         return Err("Нельзя объединить в одну работу файлы разных семестров.".into());
@@ -651,10 +704,14 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 ws.works.retain(|w| !ids[1..].contains(&w.id));
                 for id in &ids[1..] { ws.outcomes.remove(id); }
                 main.review_tags = super::review::tags(&Json::from(tags));
-                *ws.works.iter_mut().find(|w| w.id == ids[0]).ok_or("работа не найдена")? = main;
                 if let Some(o) = ws.outcomes.get_mut(&ids[0]) {
-                    *o = super::core::Outcome { status: "pending".into(), ..Default::default() };
+                    if o.final_grade().is_some() || !main.past_grades.is_empty() {
+                        main.submission_id = initial_id;
+                        core.retire_journal([(&main, true)]);
+                    }
+                    main.retire(o);
                 }
+                *ws.works.iter_mut().find(|w| w.id == ids[0]).ok_or("работа не найдена")? = main;
             }
             core.compute_plagiarism();
             core.save_session();
@@ -695,7 +752,8 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             let id = p.get("id").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let w = ws.works.iter().find(|w| w.id == id).ok_or("работа не найдена")?;
-            Ok(core.work_json(&ws, w, true))
+            Ok(core.work_json(&ws, w, true)
+                .with("review_token", super::feedback::card_token(core, &ws, w)))
         }
 
         "assignment" => {
@@ -932,30 +990,49 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
 
         "set_override" => {
             let id = p.get("id").str_or("");
-            let before_comment = core.ws.lock().unwrap_or_else(|e| e.into_inner()).outcomes.get(&id).map(|o| o.override_comment.clone()).unwrap_or_default();
+            let grade = match p.get("grade") {
+                Json::Null if p.as_obj().iter().any(|(k, _)| k == "grade") => None,
+                Json::Num(n) if (2.0..=5.0).contains(n) && (n * 100.0 - (n * 100.0).round()).abs() < 1e-8 =>
+                    Some((n * 100.0).round() / 100.0),
+                _ => return Err("Введите оценку от 2 до 5 с точностью до сотых или нажмите «Сбросить».".into()),
+            };
+            // Сброс снимает прежнее подтверждение; один комментарий его не создаёт.
+            let confirm = grade.is_none() || p.get("confirm_grade").bool_or(true);
+            if !p.get("violation").is_null() && !matches!(p.get("violation").as_str(), Some("" | "ai" | "plagiarism" | "none")) {
+                return Err("неизвестное нарушение".into());
+            }
+            let before_comment;
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(token) = p.get("review_token").as_str() {
+                    super::feedback::check_card(core, &ws, &id, token)?;
+                } else if !ws.works.iter().any(|w| w.id == id) {
+                    return Err("Работа не найдена. Обновите список.".into());
+                }
+                if let Some(w) = ws.works.iter().find(|w| w.id == id) {
+                    // Преподаватель может исправить другую работу и во время прогона.
+                    w.require_current()?;
+                }
                 let o = ws.outcomes.entry(id.clone()).or_default();
-                // оценка преподавателя — как он её поставил, до сотых (2,7; 2,9…)
-                o.override_grade = p.get("grade").as_f64().map(|g| (g.clamp(2.0, 5.0) * 100.0).round() / 100.0);
+                before_comment = o.override_comment.clone();
+                o.override_grade = grade;
                 o.override_comment = p.get("comment").str_or("");
                 // преподаватель сам отмечает ИИ / списывание или снимает нарушение
                 if let Some(v) = p.get("violation").as_str() {
-                    if !["", "ai", "plagiarism", "none"].contains(&v) {
-                        return Err("неизвестное нарушение".into());
-                    }
                     o.override_violation = v.to_string();
                     o.apply_violation_override();
                     if o.status != "done" && o.override_violation != "" && o.override_violation != "none" && o.checked_at == 0 {
                         o.checked_at = super::core::now_s();
                     }
                 }
+                if confirm { o.confirm_review(); }
                 let manual = (o.override_grade, o.override_comment.clone(), o.override_violation.clone());
                 if let Some(original) = ws.run_originals.get_mut(&id) {
                     if original.is_some() || manual.0.is_some() || !manual.1.is_empty() || !manual.2.is_empty() {
                         let original = original.get_or_insert_with(Outcome::default);
                         (original.override_grade, original.override_comment, original.override_violation) = manual;
                         original.apply_violation_override();
+                        if confirm { original.confirm_review(); }
                     }
                 }
             }
@@ -1003,6 +1080,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             if let Some(id) = p.get("id").as_str() {
                 ids.push(id.to_string());
             }
+            for id in &ids { core.check_source_revision(id)?; }
             for id in &ids {
                 {
                     let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -1015,7 +1093,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             core.save_session();
             let mut added = 0;
             let mut error = String::new();
-            if core.journal_auto_allowed() {
+            if !decision.is_empty() && core.journal_auto_allowed() {
                 let decided = ids.into_iter().collect();
                 match core.journal_add_selected("", "", Some(&decided)) {
                     Ok(n) => added = n,
@@ -1099,49 +1177,26 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
         // ---------------------------------------------------------- защита и отзывы
         "oral" => {
             let id = p.get("id").str_or("");
-            if !p.get("regenerate").bool_or(false) {
+            let token = {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(o) = ws.outcomes.get(&id) {
-                    if !o.oral.get("questions").as_arr().is_empty() {
-                        return Ok(o.oral.clone());
+                let w = ws.works.iter().find(|w| w.id == id).ok_or("Работа не найдена.")?;
+                let token = super::feedback::card_token(core, &ws, w);
+                if p.get("review_token").as_str().is_some_and(|t| t != token) {
+                    return Err("Работа изменилась. Откройте карточку заново.".into());
+                }
+                if !p.get("regenerate").bool_or(false) {
+                    if let Some(o) = ws.outcomes.get(&id) {
+                        if !o.oral.get("questions").as_arr().is_empty() {
+                            return Ok(o.oral.clone());
+                        }
                     }
                 }
-            }
-            extras::oral_questions(core, &id)
+                token
+            };
+            extras::oral_questions(core, &id, &token)
         }
 
-        "feedback" => {
-            let id = p.get("id").str_or("");
-            let mode = p.get("mode").str_or("get");
-            let text = match mode.as_str() {
-                "ai" => extras::feedback_ai(core, &id)?,
-                "template" => core.feedback_template(&id).ok_or("работа не найдена")?,
-                "save" => {
-                    let t = p.get("text").str_or("");
-                    let prev = core.ws.lock().unwrap_or_else(|e| e.into_inner()).outcomes.get(&id).map(|o| o.feedback.clone()).unwrap_or_default();
-                    // «до правки» — прежний отзыв или собранный из результатов проверки
-                    let before = if prev.trim().is_empty() { core.feedback_template(&id).unwrap_or_default() } else { prev };
-                    let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(o) = ws.outcomes.get_mut(&id) {
-                        o.feedback = t.clone();
-                    }
-                    let (code, student) = ws.works.iter().find(|w| w.id == id).map(|w| (core.set_for_work(&ws, w).map(|s| s.topic()).unwrap_or_default(), format!("{} {}", w.student, core.authors(&ws, w).0.join(" ")))).unwrap_or_default();
-                    drop(ws);
-                    super::lessons::remarks_learn(&core.data_dir, &code, &t, &before, &student);
-                    core.save_session();
-                    t
-                }
-                _ => {
-                    let saved = core.ws.lock().unwrap_or_else(|e| e.into_inner()).outcomes.get(&id).map(|o| o.feedback.clone()).unwrap_or_default();
-                    if saved.trim().is_empty() {
-                        core.feedback_template(&id).ok_or("работа не найдена")?
-                    } else {
-                        saved
-                    }
-                }
-            };
-            Ok(Json::obj().with("text", text))
-        }
+        "feedback" => super::feedback::edit(core, p),
 
         "autostart" => {
             // запуск вместе с Windows: запись в HKCU\...\Run (без прав администратора)
@@ -1365,26 +1420,31 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             // тот же архив, загруженный повторно: ответы, которые уже есть, не дублируем
             // (но файлы, которых у такой работы ещё нет, — например Excel, — присоединяем к ней)
             let mut updated = 0usize;
+            let mut batch_ids = Vec::new();
             let subs: Vec<super::moodle::Submission> = {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let mut fresh = Vec::new();
                 for s in subs {
                     let h = super::vault::read(&s.main).map(|b| super::core::fnv(&b)).unwrap_or(0);
                     let name = super::core::file_name(&s.main);
-                    match ws.works.iter_mut().find(|w| w.semester == semester && w.student == s.student && w.hash == h && super::core::file_name(&w.path) == name) {
+                    match ws.works.iter_mut().find(|w| w.group == group && w.semester == semester && w.student == s.student && w.hash == h && super::core::file_name(&w.path) == name) {
                         Some(w) => {
                             let have: Vec<String> = w.sources.iter().map(|x| super::core::file_name(x)).collect();
                             let missing: Vec<String> = s.extra.iter().filter(|x| !have.contains(&super::core::file_name(x))).cloned().collect();
                             if !missing.is_empty() {
-                                core.attach_sources(w, &missing);
-                                updated += 1;
+                                let mut changed = w.clone();
                                 let id = w.id.clone();
-                                // работу с новыми файлами нужно проверить заново
-                                if let Some(o) = ws.outcomes.get_mut(&id) {
-                                    if o.status == "done" {
-                                        o.review.insert(0, "Добавлены файлы студента из Moodle — проверьте работу заново".into());
-                                    }
+                                core.attach_sources(&mut changed, &missing);
+                                if !changed.unavailable.is_empty() { return Err(changed.unavailable); }
+                                changed.submission_id = w.submission_id.clone();
+                                core.retire_journal([(&changed, true)]);
+                                *w = changed;
+                                let super::core::Workspace { works, outcomes, .. } = &mut *ws;
+                                if let Some(w) = works.iter_mut().find(|w| w.id == id) {
+                                    w.retire(outcomes.entry(id.clone()).or_default());
                                 }
+                                updated += 1;
+                                batch_ids.push(id);
                             }
                         }
                         None => fresh.push(s),
@@ -1399,6 +1459,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     return Err("Все ответы из этого архива уже загружены".into());
                 }
                 let mut st = core.state_json();
+                st.set("added_ids", batch_ids);
                 st.set("moodle", Json::obj().with("students", 0).with("updated", updated).with("group", p.get("group").str_or("").as_str()).with("extra", 0).with("skipped", Json::Arr(vec![])).with("skipped_count", 0));
                 return Ok(st);
             }
@@ -1437,6 +1498,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 for s in &subs {
                     if let Some(w) = ws.works.iter_mut().find(|w| w.path == s.main && w.semester == semester) {
                         w.student = s.student.clone();
+                        batch_ids.push(w.id.clone());
                         // срок сдачи, указанный при импорте: время сдачи берётся из архива
                         let dl = p.get("deadline").f64_or(0.0);
                         if dl > 0.0 {
@@ -1473,6 +1535,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             core.save_session();
             let mut st = core.state_json();
             st.set("errors", errors);
+            st.set("added_ids", batch_ids);
             st.set(
                 "moodle",
                 Json::obj()
@@ -1581,6 +1644,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     j.upsert(Entry {
                         group: group.clone(),
                         student: name,
+                        origin: None,
                         code: im.code.clone(),
                         // как в Moodle, до сотых: тест на 2,6 или 3,8 так и остаётся (не округляется до половинок)
                         grade: Some(((im.grade.clamp(0.0, 5.0)) * 100.0).round() / 100.0),
@@ -2245,7 +2309,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 ws.works
                     .iter()
                     .filter(|w| only.is_empty() || only.contains(&w.id))
-                    .filter(|w| ws.outcomes.get(&w.id).and_then(|o| o.final_grade()).is_some())
+                    .filter(|w| w.unavailable.is_empty() && ws.outcomes.get(&w.id).and_then(|o| o.journal_grade()).is_some())
                     .map(|w| w.id.clone())
                     .collect()
             };
@@ -2258,6 +2322,9 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                     // работу могли удалить, пока собирались отзывы
                     let Some(w) = ws.works.iter().find(|w| &w.id == id) else { continue };
+                    if let Some(token) = p.get("review_token").as_str() {
+                        super::feedback::check_card(core, &ws, id, token)?;
+                    }
                     let (student, _) = core.student_of(&ws, w);
                     let saved = ws.outcomes.get(id).map(|o| o.feedback.clone()).unwrap_or_default();
                     (format!("{} — {}{}", student, w.name, if w.group.is_empty() { String::new() } else { format!(", {}", w.group) }), saved)
@@ -2333,8 +2400,12 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
 
         "journal_add" => {
             // only_group / only_set — записать только выбранную в ведомости группу и задание
-            let n = core.journal_add_scoped(&p.get("only_group").str_or(""), &p.get("only_set").str_or(""))?;
-            Ok(journal_view(core, &p).with("added", n))
+            let choices = matches!(p.get("choices"), Json::Obj(_)).then(|| p.get("choices"));
+            let (n, skipped, conflict) = core.journal_add_resolved(&p.get("only_group").str_or(""), &p.get("only_set").str_or(""), None, choices)?;
+            if let Some(info) = conflict {
+                return Ok(Json::obj().with("conflict", info).with("added", 0));
+            }
+            Ok(journal_view(core, &p).with("added", n).with("skipped_review", skipped))
         }
 
         "journal_roster" => {
@@ -3050,19 +3121,22 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             if let Some(e) = errors.first() {
                 return Err(e.clone());
             }
-            {
+            let id = {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let w = ws.works.iter_mut().find(|w| w.path == paths[0]).ok_or("Это фото уже загружено в другую работу")?;
                 if !student.is_empty() {
                     w.student = student.clone();
+                    w.confirmed_student = true;
+                    w.approved_authors = vec![core.journal.lock().unwrap_or_else(|e| e.into_inner()).author(&w.group, &student)];
                 }
                 if paths.len() > 1 {
                     core.attach_sources(w, &paths[1..]);
                 }
-            }
+                w.id.clone()
+            };
             core.compute_plagiarism();
             core.save_session();
-            Ok(core.state_json())
+            Ok(core.state_json().with("added_ids", vec![id]))
         }
 
         "journal_student" => {
@@ -3123,9 +3197,11 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     None => j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).map(|e| e.violation.clone()).unwrap_or_default(),
                 };
                 let learning = j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).map(|e| e.learning.clone()).unwrap_or_default();
+                let origin = j.entries.iter().find(|e| e.group == group && e.student == student && e.code == code).and_then(|e| e.origin.clone());
                 match p.get("grade").as_f64() {
                     Some(g) => j.upsert(Entry {
                         learning,
+                        origin,
                         // как вписал преподаватель, до сотых (2,6 из Moodle не превращается в 2,5)
                         grade: Some(if custom { g } else { (g.clamp(0.0, 5.0) * 100.0).round() / 100.0 }),
                         group,
@@ -4673,7 +4749,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             m.set("size", bytes.len());
             m.set("editable", matches!(kind, "docx" | "xlsx" | "pptx" | "pdf" | "csv" | "code" | "html") && !ro);
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-            m.set("work", ws.works.iter().any(|w| w.path == path));
+            m.set("work", ws.works.iter().any(|w| w.contains_path(&path)));
             m.set("task", ws.tasks.iter().any(|t| t.path == path));
             Ok(m)
         }
@@ -4694,12 +4770,16 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 super::docview::save(&path, &bytes, p.get("edits"))?
             };
             if !out.is_empty() {
+                if core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.iter().any(|w| w.contains_path(&out)) {
+                    return Err("Это файл загруженной работы. Выберите новое имя копии или сохраните оригинал с подтверждением.".into());
+                }
                 std::fs::write(&out, &new).map_err(|e| format!("Не удалось сохранить «{}»: {}", super::core::file_name(&out), e))?;
                 return Ok(Json::obj().with("path", out.as_str()).with("refreshed", 0));
             }
             let dir = core.data_dir.join("backups").join("docs");
             let _ = std::fs::create_dir_all(&dir);
-            let backup = dir.join(format!("{}_{}", super::core::now_s(), super::core::file_name(&path)));
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let backup = dir.join(format!("{}_{}", time.as_nanos(), super::core::file_name(&path)));
             super::vault::write(&backup, &bytes).map_err(|e| e.to_string())?;
             write_like(&path, &new).map_err(|e| format!("Не удалось записать «{}»: {}. Файл открыт в другой программе? Закройте его или сохраните копию.", super::core::file_name(&path), e))?;
             let n = core.refresh_file(&path);
@@ -5695,7 +5775,8 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 let raw = e.and_then(|e| e.grade);
                 // тесты на 0–1,9 — это «2» (по настройке)
                 let mut val = raw.map(|x| if kind == "test" && tests_min2 && x < 2.0 { 2.0 } else { x });
-                let as_two = miss2 && val.is_none() && kind != "custom" && due.get(c).copied().unwrap_or(false) && !no_two.contains(c);
+                let stale_grade = e.is_some_and(Entry::stale_grade);
+                let as_two = !stale_grade && miss2 && val.is_none() && kind != "custom" && due.get(c).copied().unwrap_or(false) && !no_two.contains(c);
                 if as_two {
                     val = Some(2.0);
                     cells.set(c, Json::obj().with("grade", 2.0).with("missing_two", true));
@@ -5762,6 +5843,10 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                             .with("file", e.file.as_str())
                             .with("comment", e.comment.as_str())
                             .with("variant", e.variant.as_str())
+                            .with("stale_grade", stale_grade)
+                            .with("attempt", e.origin.as_ref().map(|o| o.attempt))
+                            .with("prior_grades", Json::Arr(e.origin.iter().flat_map(|o| &o.history)
+                                .map(|h| h.get("grade").clone()).filter(|g| g.as_f64().is_some()).collect()))
                             .with("viol_debt", vdebt)
                             .with("rule_debt", rdebt.is_some())
                             .with("comment_ignored", c_ign)
@@ -5809,7 +5894,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                         shown.insert(c.as_str(), v);
                     }
                     (_, None) => {
-                        if due.get(c).copied().unwrap_or(false) {
+                        if !stale_grade && due.get(c).copied().unwrap_or(false) {
                             missing += 1;
                         }
                     }
@@ -6274,7 +6359,10 @@ mod free_check_tests {
         core.settings.lock().unwrap().set("variant_missing_cap", 3);
         let client = McpClient::new(core.clone(), "тест");
         let verdict = client.call("submit_grade", Json::obj().with("work_id", id).with("grade", 5)
-            .with("completeness", 100).with("summary", "Вычисление верно.")).unwrap();
+            .with("completeness", 100).with("summary", "Вычисление верно.")
+            .with("tasks", vec![Json::obj().with("n","1").with("status","верно")])
+            .with("ai_detected",false).with("ai_confidence",0)
+            .with("errors",Json::arr()).with("ai_evidence",Json::arr())).unwrap();
         assert_eq!(verdict.get("final_grade").as_f64(), Some(5.0));
         let report = handle(&core, "report_preview", &Json::obj().with("set", "__free")).unwrap();
         assert!(report.get("rows").as_arr()[0].get("file").str_or("").contains(FREE_LABEL));
@@ -6343,7 +6431,8 @@ mod journal_tests {
             let mut ws = core.ws.lock().unwrap();
             let o = ws.outcomes.get_mut(&id).unwrap();
             o.status = "done".into();
-            o.llm = Json::obj().with("grade", 4);
+            let checked = json::parse(r#"{"grade":5,"summary":"Проверено","completeness":100,"ai_detected":false,"ai_confidence":0,"ai_evidence":[],"errors":[],"tasks":[{"n":"1","status":"верно"}]}"#).unwrap();
+            o.llm = super::super::evidence::prepare("Ответ на задание", &checked, true);
         }
         let manual = handle(&core, "ai_decide", &decision).unwrap();
         assert_eq!(manual.get("journal_added").as_f64(), Some(0.0));

@@ -182,9 +182,58 @@ fn collect(value: &Json, literal: bool, out: &mut Vec<String>) {
     }
 }
 
+/// Похожий фрагмент помогает найти место, но не подтверждает слова модели.
+/// Не принимаем, например, 12,7% внутри −12,7% или A1 внутри A10.
+/// Координаты в UTF-16 в тексте после normalize_quote (как в окне сверки).
+fn locate(text: &str, quote: &str) -> Json {
+    let mut locations = Vec::new();
+    if !quote.is_empty() {
+        for (start, _) in text.match_indices(quote) {
+            let end = start + quote.len();
+            let left = &text[..start];
+            let right = &text[end..];
+            let digit = |c: char| c.is_ascii_digit();
+            let word = |c: char| c.is_alphanumeric() || c == '$' || c == '_';
+            let decimal = |mut chars: std::str::Chars<'_>| {
+                matches!(chars.next(), Some(',' | '.')) && chars.next().is_some_and(digit)
+            };
+            if quote.starts_with(word) && left.ends_with(word)
+                || quote.ends_with(word) && right.starts_with(word)
+                || quote.starts_with(digit)
+                    && (left.trim_end().ends_with(['-', '−', '+'])
+                        || left
+                            .strip_suffix([',', '.'])
+                            .is_some_and(|s| s.ends_with(digit)))
+                || quote.ends_with(digit) && (right.starts_with('%') || decimal(right.chars()))
+            {
+                continue;
+            }
+            let at = left.encode_utf16().count();
+            locations.push(
+                Json::obj()
+                    .with("start", at)
+                    .with("end", at + quote.encode_utf16().count()),
+            );
+            if locations.len() == 2 {
+                break;
+            }
+        }
+    }
+    let status = match locations.len() {
+        1 => "exact",
+        0 if quote_matches(text, quote) => "similar",
+        0 => "missing",
+        _ => "multiple",
+    };
+    Json::obj()
+        .with("match", status)
+        .with("locations", locations)
+        .with("hallucinated", status != "exact")
+}
+
 struct Audit {
     text: String,
-    matches: HashMap<String, bool>,
+    matches: HashMap<String, Json>,
     checked: usize,
     missing: usize,
 }
@@ -212,14 +261,15 @@ impl Audit {
         let mut failed = false;
         for q in quotes {
             let norm = normalize_quote(&q);
-            let found = *self
+            let location = self
                 .matches
                 .entry(norm)
-                .or_insert_with_key(|k| quote_matches(&self.text, k));
+                .or_insert_with_key(|k| locate(&self.text, k));
+            let found = !rejected(location);
             self.checked += 1;
             self.missing += usize::from(!found);
             failed |= !found;
-            results.push(Json::obj().with("text", q).with("hallucinated", !found));
+            results.push(location.clone().with("text", q));
         }
         row.set("quotes", results);
         row.set("hallucinated", failed);
@@ -287,7 +337,15 @@ pub fn ai_details(text: &str, llm: &Json) -> Vec<Json> {
 /// Общая точка входа для MCP, обычного ответа, пробной и повторной проверки.
 pub fn prepare(text: &str, args: &Json, half: bool) -> Json {
     let mut audit = Audit::new(text);
-    let mut llm = Json::obj().with("prompt_version", PROMPT_VERSION);
+    let mut llm = Json::obj()
+        .with("prompt_version", PROMPT_VERSION)
+        .with("response_checked", true);
+    if let Some(reason) = super::grading_gate::response_issue(args) {
+        llm.set("response_issue", reason);
+    }
+    let Some(raw) = super::grading_gate::grade(args) else {
+        return llm;
+    };
     for k in ["variant", "ai_detected", "ai_confidence"] {
         llm.set(k, args.get(k).clone());
     }
@@ -321,12 +379,6 @@ pub fn prepare(text: &str, args: &Json, half: bool) -> Json {
             audit.check(r, row, false)
         })
         .collect::<Vec<_>>();
-    let raw = args
-        .get("grade")
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .unwrap_or(2.0)
-        .clamp(2.0, 5.0);
     let mut grade = raw;
     let bad_task = tasks.iter().any(rejected);
     let bad_content =
@@ -340,19 +392,28 @@ pub fn prepare(text: &str, args: &Json, half: bool) -> Json {
             .map(|x| x.get("deduction").f64_or(0.0))
             .sum();
         // Не складываем повтор одного довода в разборе, выводе и списке ошибок.
-        // У старых моделей без разбивки оставляем только обоснованные снижения.
+        // Без разбивки нет основания автоматически превращать «2» в «5».
         grade = match refund {
             Some(n) if !bad.is_empty() => (raw + n).min(5.0),
             _ => {
                 llm.set("deductions_incomplete", (5.0 - supported - raw) > 0.001);
-                (5.0 - supported).max(raw)
+                raw
             }
         };
     }
     let completeness = args.get("completeness").i64_or(100).clamp(0, 100);
-    let bad_completeness = tasks
+    // Нельзя снижать за «выполнено меньше половины», если в разборе
+    // нет ни одного подтверждённого указания на пропуск или неполный ответ.
+    let supported_gap = tasks
         .iter()
-        .any(|t| rejected(t) && t.get("status").as_str() != Some("верно"))
+        .any(|t| t.get("status").as_str() != Some("верно") && super::grading_gate::has_quote(t))
+        || errors.iter().any(|e| {
+            e.get("type").as_str() == Some("неполный ответ") && super::grading_gate::has_quote(e)
+        });
+    let bad_completeness = (completeness < 60 && !supported_gap)
+        || tasks
+            .iter()
+            .any(|t| rejected(t) && t.get("status").as_str() != Some("верно"))
         || errors
             .iter()
             .any(|e| rejected(e) && e.get("type").as_str() == Some("неполный ответ"));
@@ -549,7 +610,10 @@ mod tests {
         )
         .unwrap();
         args.set("work_id", &id);
-        assert_eq!(mcp::preview_grade(&core, &id, &args, &Json::Null).unwrap(), 4.0);
+        assert_eq!(
+            mcp::preview_grade(&core, &id, &args, &Json::Null).unwrap(),
+            4.0
+        );
         let client = McpClient::for_work(core.clone(), "тест", &id);
         let response = client.call("submit_grade", args).unwrap();
         assert_eq!(response.get("final_grade").as_f64(), Some(4.0));

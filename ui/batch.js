@@ -70,14 +70,16 @@ const Batch = (() => {
   }
 
   async function intake(params, ready) {
-    const plan = await api("intake_plan", params);
+    const plan = await api("intake_plan", {
+      ...params, review_authors: !S.run.running && !window.BlindReview?.active()
+    });
     ready();
     if (plan.single) return api("add_paths", params);
     if (window.BlindReview?.active()) throw "В разборе папки видны ФИО. Перед импортом выйдите из слепого режима.";
     if (S.run.running) throw "Для разбора папки приостановите проверку. Один файл можно добавить прямо в очередь.";
     const rows = plan.rows.map((row,i) => ({...row, i, include:true, marked:false}));
     const md = simpleModal("Разбор перед импортом", `
-      <div class="batch-info">Проверьте выделенные строки. Файлы одного комплекта получат общую оценку. Чтобы связать файлы, отметьте их слева. Щёлкните по полю, чтобы исправить привязку.</div>
+      <div class="batch-info">Проверьте группу и ФИО в каждой строке. Соавтор получит ту же оценку и отдельный отзыв, только если вы выберете его из списка. Чтобы связать файлы, отметьте их слева. Щёлкните по полю, чтобы исправить привязку.</div>
       <div class="batch-toolbar">
         <label><input type="checkbox" id="batchUncertain"> Только сомнительные (${rows.filter(r=>r.warnings.length).length})</label>
         <button class="btn sm" id="batchLink" disabled>Связать в одну работу</button>
@@ -101,6 +103,9 @@ const Batch = (() => {
     const rosters = Object.entries(plan.rosters);
     const listId = group => "batchRoster" + rosters.findIndex(([name]) => name === group);
     q("#batchRosters").innerHTML = rosters.map(([g,names]) => `<datalist id="${listId(g)}">${names.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>`).join("");
+    const partnerOptions = r => '<option value="">Без соавтора</option>' +
+      (rosters.find(([g]) => g === r.group)?.[1] || []).filter(n => n !== r.student.trim())
+        .map(n => `<option value="${esc(n)}" ${r.partner === n ? "selected" : ""}>${esc(n)}</option>`).join("");
     const marked = () => rows.filter(r=>r.marked);
     const same = r => rows.filter(x=>x.bundle===r.bundle);
     const shown = r => !q("#batchUncertain").checked || r.warnings.length;
@@ -124,7 +129,8 @@ const Batch = (() => {
         <td title="${esc(r.path)}"><b>${esc(r.name)}</b><small>${r.include ? (bundles.get(r.bundle)>1?`Комплект №${r.bundle+1} · ${bundles.get(r.bundle)} файла`:"Отдельная работа") : "Будет пропущен"}</small>
           ${r.warnings.length ? `<small class="batch-check">${esc(r.warnings.join(" · "))}</small>` : ""}</td>
         <td><input class="input sm" data-b="group" aria-label="Группа" value="${esc(r.group)}" maxlength="160"></td>
-        <td><input class="input sm" data-b="student" aria-label="Студент" value="${esc(r.student)}" list="${listId(r.group)}" maxlength="240"></td>
+        <td><input class="input sm" data-b="student" aria-label="Студент" value="${esc(r.student)}" list="${listId(r.group)}" maxlength="240">
+          <select class="select input sm" data-b="partner" aria-label="Соавтор" ${!plan.rosters[r.group]?.length ? "hidden" : ""}>${partnerOptions(r)}</select></td>
         <td><select class="select input sm" data-b="semester" aria-label="Семестр">${termOptions(r.semester)}</select></td>
         <td><select class="select input sm" data-b="code" aria-label="Задание">${options(r)}</select></td>
       </tr>`).join("");
@@ -142,12 +148,18 @@ const Batch = (() => {
       if (k==="marked") r.marked=e.target.checked;
       else for (const x of same(r)) {
         x[k]=e.target.value;
-        if (k==="student") x.confirmed=true;
+        if (k==="group" || k==="student") x.partner="";
+        if (k==="student" || k==="partner") x.confirmed=true;
         if (k==="semester" && x.code!=="__free") x.code="";
         const tr=q(`[data-bi="${x.i}"]`);
         if (!tr) continue;
         if (x!==r) $(`[data-b="${k}"]`,tr).value=x[k];
         if (k==="group") $('[data-b="student"]',tr).setAttribute("list",listId(x.group));
+        if (k==="group" || k==="student") {
+          const partner = $('[data-b="partner"]',tr);
+          partner.hidden = !plan.rosters[x.group]?.length;
+          partner.innerHTML = partnerOptions(x);
+        }
         if (k==="semester") $('[data-b="code"]',tr).innerHTML=options(x);
       }
       status();
@@ -160,11 +172,11 @@ const Batch = (() => {
       if (sel.some(r=>r.semester!==main.semester || r.group!==main.group)) {
         toast("Сначала укажите для выбранных файлов одну группу и семестр.","err");return;
       }
-      if (sel.some(r=>r.student!==main.student || r.code!==main.code) && !await askConfirm(
-        `Присвоить выбранным файлам привязку первой строки: ${main.student}, ${main.code==="__free"?"Без задания":main.code}?`,
+      if (sel.some(r=>r.student!==main.student || r.partner!==main.partner || r.code!==main.code) && !await askConfirm(
+        `Присвоить выбранным файлам привязку первой строки: ${[main.student,main.partner].filter(Boolean).join(" и ")}, ${main.code==="__free"?"Без задания":main.code}?`,
         {ok:"Связать",title:"Привязки отличаются"})) return;
       const bundle = Math.max(...rows.map(r=>r.bundle))+1;
-      for (const r of sel) Object.assign(r,{student:main.student,code:main.code,bundle,confirmed:true,marked:false});
+      for (const r of sel) Object.assign(r,{student:main.student,partner:main.partner,code:main.code,bundle,confirmed:true,marked:false});
       render();
     };
     q("#batchSplit").onclick = () => {
@@ -190,8 +202,8 @@ const Batch = (() => {
         if (busy) return;
         busy=true;
         watcher.disconnect();
-        const selected=included().map(({path,bundle,student,group,semester,code,hash,confirmed})=>
-          ({path,bundle,student:student.trim(),group:group.trim(),semester,code,hash,confirmed}));
+        const selected=included().map(({path,bundle,student,partner,group,semester,code,hash})=>
+          ({path,bundle,student:student.trim(),partner:partner || "",group:group.trim(),semester,code,hash,confirmed:true}));
         md.close();
         try { resolve(await commit("import_planned",{paths:params.paths,free_note:params.free_note,rows:selected},plan)); }
         catch (e) {reject(e);}

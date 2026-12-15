@@ -8,7 +8,7 @@ const ReviewFilters = (() => {
   const active = { works: [], check: [], report: [] };
   const blind = () => !!settings().blind_review || !!window.BlindReview?.active();
   const saved = view => blind() ? [] : (S.state.review_presets || []).filter(p => p.view === view);
-  const matches = (view, w) => active[view].every(k => w?.review_tags?.includes(k));
+  const matches = (view, w) => active[view].every(k => w?.review_tags?.includes(k) || (k === "manual" && w?.outcome?.manual_review));
   function badges(w) {
     const tags = keys.filter(k => w?.review_tags?.includes(k));
     return tags.length ? `<div class="rv-badges">${tags.map(k =>
@@ -102,6 +102,7 @@ const ReviewFilters = (() => {
       if (!await askConfirm(`Удалить фильтр «${remove.name}»? Метки работ сохранятся.`, {ok: "Удалить"})) return;
     } else {
       const draft = current(view);
+      if (draft.set.startsWith("__batch:")) return toast("Для сохранения фильтра выберите задание или семестр вместо временной партии.", "err");
       const name = (await askText("Сохранить фильтр", "", "Название, не более 64 символов"))?.trim();
       if (!name) return;
       action = saved(view).some(x => x.name === name) ? "replace" : "add";
@@ -138,5 +139,8 @@ const ReviewFilters = (() => {
     $$("[data-rv-apply]", box).forEach(b => b.onclick = () => apply(view, presets[+b.dataset.rvApply]));
     $$("[data-rv-del]", box).forEach(b => b.onclick = () => edit(view, presets[+b.dataset.rvDel]));
   }
-  return {bind, matches, badges, editor, bindEditor};
+  function clearActive() {
+    for (const view of Object.keys(active)) active[view] = [];
+  }
+  return {bind, matches, badges, editor, bindEditor, clearActive};
 })();

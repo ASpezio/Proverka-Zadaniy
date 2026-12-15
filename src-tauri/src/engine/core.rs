@@ -46,6 +46,15 @@ pub struct Page {
 #[derive(Clone, Debug, Default)]
 pub struct Work {
     pub id: String,
+    /// Не совпадает с временным id очереди; переносится вместе с сеансом.
+    pub submission_id: String,
+    /// Версия содержимого независима от идентификатора сдачи и путей на диске.
+    pub revision: String,
+    pub source_stamps: Vec<super::revision::Stamp>,
+    pub unavailable: String,
+    pub past_grades: Vec<Json>,
+    /// Только авторы, явно принятые при разборе; старые сеансы могут не иметь привязки.
+    pub approved_authors: Vec<super::submission::Author>,
     pub path: String,
     pub name: String,
     pub group: String,
@@ -72,6 +81,8 @@ pub struct Work {
     pub pages: Vec<Page>,
     /// другие файлы, присоединённые к этой работе (страницы-фото, второй файл)
     pub sources: Vec<String>,
+    /// Хэш и длина каждого вложения в момент чтения; не перечитываем файлы в цикле пар.
+    pub source_hashes: Vec<(u64, u64)>,
     /// текст с изображений уже распознан и добавлен в visible
     pub transcribed: bool,
     /// распознанный текст (хвост visible/marked)
@@ -161,6 +172,8 @@ pub struct Outcome {
     pub log: Vec<String>,
     /// поводы взглянуть преподавателю (расхождение моделей, сомнения насчёт ИИ)
     pub review: Vec<String>,
+    /// Подтверждение относится к разбору этой сдачи, не к кэшу модели.
+    pub review_confirmation: String,
     /// вопросы для устной защиты {questions:[{q,expect,why}], model, at}
     pub oral: Json,
     /// отзыв студенту (текст)
@@ -227,6 +240,8 @@ impl Outcome {
             .with("checked_at", self.checked_at)
             .with("log", self.log.clone())
             .with("review", self.review.clone())
+            .with("manual_review", self.manual_review())
+            .with("review_confirmation", &self.review_confirmation)
             .with("oral", self.oral.clone())
             .with("feedback", self.feedback.as_str())
             .with("ai_decision", self.ai_decision.as_str())
@@ -257,6 +272,7 @@ impl Outcome {
             checked_at: j.get("checked_at").i64_or(0) as u64,
             log: vec![],
             review: j.get("review").str_list(),
+            review_confirmation: j.get("review_confirmation").str_or(""),
             oral: j.get("oral").clone(),
             feedback: j.get("feedback").str_or(""),
             ai_decision: j.get("ai_decision").str_or(""),
@@ -346,6 +362,8 @@ pub struct PlagInfo {
     pub list: Vec<(String, f64)>,
     /// ставить «2» за списывание
     pub penalize: bool,
+    /// Комплект или извлечённый текст совпал целиком. Требуется решение, не штраф.
+    pub verify: bool,
     /// пояснение для ведомости (сколько одинаковых и кто зачтён)
     pub note: String,
 }
@@ -359,6 +377,8 @@ pub struct Workspace {
     pub review_presets: Vec<Json>,
     pub outcomes: HashMap<String, Outcome>,
     pub plag: Vec<(String, String, f64)>,
+    /// Есть общий файл, но комплекты различаются. Это не доказательство списывания.
+    pub shared_files: HashSet<String>,
     /// одинаковые работы напарников (одна работа пары, сданная двумя студентами)
     pub team_dups: Vec<(String, String)>,
     /// совпадения с архивом работ прошлых лет: id работы → [(чья работа, доля)]
@@ -911,6 +931,9 @@ impl Core {
         }
         // правила оценки могли поменяться (новая версия, присоединённые файлы) —
         // пересчитываем итог уже проверенных работ по сохранённому ответу модели
+        // При первом открытии сессии список совпадений ещё не восстановлен.
+        // Пересчёт без него снимал требование сверки одинаковых комплектов.
+        core.compute_plagiarism();
         core.refinalize_all();
         if !core.restoring.load(Ordering::SeqCst) {
             core.backup_daily();
@@ -984,6 +1007,7 @@ impl Core {
         self.restoring.store(true, Ordering::SeqCst);
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         self.load_session();
+        self.compute_plagiarism();
         self.refinalize_all();
         if !self.restoring.load(Ordering::SeqCst) {
             super::vault::migrate(&self.data_dir);
@@ -994,26 +1018,117 @@ impl Core {
 
     const SAVED_FILES: [&'static str; 3] = ["session.json", "journal.json", "settings.json"];
 
-    /// Раз в день — копия сессии, журнала и настроек в `backups/ГГГГ-ММ-ДД`; хранятся последние 10.
+    fn backup_day(name: &str) -> bool {
+        name.len() == 10 && name.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }
+        })
+    }
+
+    fn backup_days(root: &Path) -> Vec<PathBuf> {
+        let mut days: Vec<_> = std::fs::read_dir(root).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir())
+                && e.file_name().to_str().is_some_and(Self::backup_day))
+            .map(|e| e.path()).collect();
+        days.sort();
+        days
+    }
+
+    /// Проверка до публикации и восстановления. У старых копий журнал или настройки
+    /// могут отсутствовать, в новых все три части обязательны.
+    fn backup_counts(dir: &Path) -> Result<(usize, usize), String> {
+        let complete = dir.join("complete").try_exists().map_err(|e| e.to_string())?;
+        let (mut works, mut grades, mut found) = (0, 0, false);
+        for name in Self::SAVED_FILES {
+            let path = dir.join(name);
+            if !complete && !path.try_exists().map_err(|e| format!("{name}: {e}"))? {
+                continue;
+            }
+            let text = super::vault::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+            match name {
+                "session.json" => {
+                    let doc = json::parse(&text).map_err(|e| format!("{name}: {e}"))?;
+                    super::transfer::session_paths(&doc)?;
+                    works = doc.get("works").as_arr().len();
+                }
+                "journal.json" => {
+                    let doc = Journal::parse_document(&text).map_err(|e| format!("{name}: {e}"))?;
+                    grades = doc.get("entries").as_arr().len();
+                }
+                _ if !matches!(json::parse(&text), Ok(Json::Obj(_))) => return Err(format!("Повреждён {name}")),
+                _ => {}
+            }
+            found = true;
+        }
+        if !found { return Err("В копии нет данных".into()); }
+        Ok((works, grades))
+    }
+
+    /// Сначала собираем все части отдельно. Предыдущую копию не удаляем до успешной замены.
+    pub(super) fn backup_local(&self, force: bool) -> Result<(), String> {
+        use std::fs;
+        self.ensure_loaded()?;
+        let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
+        let root = self.data_dir.join("backups");
+        let dir = root.join(&day);
+        let err = |e| format!("Не удалось обновить копию за {day}: {e}");
+        fs::create_dir_all(&root).map_err(err)?;
+        let previous = root.join(format!(".{day}-previous"));
+        if !dir.try_exists().map_err(err)? && previous.try_exists().map_err(err)? {
+            fs::rename(&previous, &dir).map_err(err)?;
+        }
+        if !force && dir.try_exists().map_err(err)? {
+            return Ok(());
+        }
+        self.try_save_session().map_err(|e| format!("session.json: {e}"))?;
+        self.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
+        self.try_save_settings()?;
+        let staging = root.join(format!(".{day}-{}", super::crypto::to_code(&super::crypto::random(10)?)));
+        fs::create_dir(&staging).map_err(err)?;
+        let result = (|| -> Result<(), String> {
+            for name in Self::SAVED_FILES {
+                super::vault::copy_snapshot_file(self.data_dir.join(name), staging.join(name))
+                    .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
+            }
+            super::vault::write_sealed_atomic(&staging.join("complete"), b"1").map_err(err)?;
+            Self::backup_counts(&staging)?;
+            let replacing = dir.try_exists().map_err(err)?;
+            if replacing {
+                fs::rename(&dir, &previous).map_err(err)?;
+            }
+            if let Err(e) = fs::rename(&staging, &dir) {
+                if replacing {
+                    fs::rename(&previous, &dir).map_err(err)?;
+                }
+                return Err(err(e));
+            }
+            if replacing {
+                let _ = fs::remove_dir_all(&previous);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        result?;
+        // Не трогаем резервные копии редактора (docs) и снимки массовых операций.
+        let mut days = Self::backup_days(&root);
+        while days.len() > 10 {
+            let _ = fs::remove_dir_all(days.remove(0));
+        }
+        Ok(())
+    }
+
+    /// Раз в день — локальный снимок и, если настроена, независимая внешняя копия.
     pub fn backup_daily(&self) {
         if self.restoring.load(Ordering::SeqCst) || self.journal.lock().unwrap_or_else(|e| e.into_inner()).read_error.is_some() {
             return;
         }
-        let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
-        let root = self.data_dir.join("backups");
-        let dir = root.join(&day);
-        if !dir.exists() && Self::SAVED_FILES.iter().any(|f| self.data_dir.join(f).exists()) {
-            let _ = std::fs::create_dir_all(&dir);
-            for f in Self::SAVED_FILES {
-                let _ = super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f));
-            }
+        if let Err(e) = self.backup_local(false) {
+            self.log(&format!("Не удалось сделать локальную копию: {e}"));
         }
-        let mut days: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
-        days.sort();
-        while days.len() > 10 {
-            let _ = std::fs::remove_dir_all(days.remove(0));
+        if let Err(e) = self.backup_external(false) {
+            self.log(&format!("Не удалось сделать внешнюю копию: {e}"));
         }
-        let _ = self.backup_external(false);
     }
 
     /// Копия в свою папку (Яндекс.Диск, флешка): раз в день — файл экспорта
@@ -1034,7 +1149,6 @@ impl Core {
         if dest.exists() && !force {
             return Ok(None);
         }
-        self.save_session();
         let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
         super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
@@ -1052,18 +1166,13 @@ impl Core {
     /// Список резервных копий: (папка, сколько оценок в журнале, сколько работ в сессии).
     pub fn backups(&self) -> Json {
         let root = self.data_dir.join("backups");
-        let mut days: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
-        days.sort();
-        days.reverse();
-        let count = |p: &Path, key: &str| super::vault::read_to_string(p).ok().and_then(|t| json::parse(&t).ok()).map(|j| j.get(key).as_arr().len()).unwrap_or(0);
-        Json::Arr(
-            days.iter()
-                .map(|d| {
-                    let name = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-                    Json::obj().with("name", name.as_str()).with("journal", count(&d.join("journal.json"), "entries")).with("works", count(&d.join("session.json"), "works"))
-                })
-                .collect(),
-        )
+        Json::Arr(Self::backup_days(&root).into_iter().rev().map(|dir| {
+            let row = Json::obj().with("name", dir.file_name().unwrap_or_default().to_string_lossy().as_ref());
+            match Self::backup_counts(&dir) {
+                Ok((works, journal)) => row.with("journal", journal).with("works", works),
+                Err(e) => row.with("error", e),
+            }
+        }).collect())
     }
 
     /// Перечитать сессию, журнал и настройки с диска (после восстановления копии или «Отменить»).
@@ -1080,19 +1189,17 @@ impl Core {
 
     /// Восстановить резервную копию дня `name`. Текущее состояние сначала запоминается для «Отменить».
     pub fn restore_backup(&self, name: &str) -> Result<(), String> {
-        if name.contains(['/', '\\']) || name.contains("..") {
+        if !Self::backup_day(name) {
             return Err("неверное имя копии".into());
         }
         let dir = self.data_dir.join("backups").join(name);
-        if !dir.is_dir() {
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Err("копия не найдена".into());
         }
-        if dir.join("journal.json").try_exists().map_err(|e| e.to_string())? {
-            Journal::try_load(&dir)?;
-        }
+        Self::backup_counts(&dir)?;
         self.snapshot(&format!("восстановление копии от {}", name))?;
         for f in Self::SAVED_FILES {
-            if dir.join(f).exists() {
+            if dir.join(f).try_exists().map_err(|e| format!("{f}: {e}"))? {
                 super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f)).map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
             }
         }
@@ -1116,7 +1223,7 @@ impl Core {
                 j.save()?;
             }
         }
-        self.save_session();
+        self.try_save_session()?;
         let dir = self.data_dir.join("undo");
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("Не удалось обновить копию для отмены: {}", e))?;
@@ -1153,6 +1260,12 @@ impl Core {
         {
             let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             for w in &ws.works {
+                // У неоткрытого комплекта ещё нет хешей связанных страниц.
+                // Не удалять кэш и сопутствующие файлы до восстановления связи.
+                if !w.unavailable.is_empty() && std::iter::once(&w.path).chain(&w.sources)
+                    .any(|path| Path::new(path).starts_with(&self.data_dir)) {
+                    return;
+                }
                 keep.insert(PathBuf::from(&w.path));
                 hashes.insert(format!("{:016x}", w.hash));
                 for s in &w.sources {
@@ -1459,23 +1572,14 @@ impl Core {
     /// и заданий, которые на него ссылаются. Время сдачи работы не меняется. Возвращает,
     /// сколько работ и заданий обновлено.
     pub fn refresh_file(&self, path: &str) -> usize {
-        let Ok(bytes) = super::vault::read(path) else { return 0 };
-        let Ok(ex) = extract_safe(path, &bytes) else { return 0 };
-        let mut n = 0;
+        let mut n = self.refresh_revisions(true, |w| w.contains_path(path));
+        if !self.ws.lock().unwrap_or_else(|e| e.into_inner()).tasks.iter().any(|t| t.path == path) {
+            return n;
+        }
+        let Ok(bytes) = super::vault::read_document(path) else { return n };
+        let Ok(ex) = extract_safe(path, &bytes) else { return n };
         {
             let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
-            for w in ws.works.iter_mut().filter(|w| w.path == path) {
-                w.visible = work_text(path, &bytes, &ex);
-                w.hidden = ex.hidden();
-                w.marked = ex.marked.clone();
-                w.notes = ex.notes.clone();
-                w.images = ex.images;
-                w.hash = fnv(&bytes);
-                w.size = bytes.len() as u64;
-                w.urls = super::links::find_in_file(path, &bytes, "");
-                w.xlsx = super::office::xlsx_facts(&bytes).map(|f| vec![(file_name(path), f)]).unwrap_or_default();
-                n += 1;
-            }
             let mut tasks = false;
             for t in ws.tasks.iter_mut().filter(|t| t.path == path) {
                 t.marked = ex.marked.clone();
@@ -1638,8 +1742,15 @@ impl Core {
         let ex = extract_safe(p, bytes)?;
         let visible = work_text(p, bytes, &ex);
         let hidden = ex.hidden();
+        let (submission_id, revision) = super::revision::keys("", "", p, bytes);
         let mut w = Work {
             id: self.new_id("w"),
+            submission_id,
+            revision,
+            source_stamps: vec![super::revision::stamp(p)],
+            unavailable: String::new(),
+            past_grades: Vec::new(),
+            approved_authors: Vec::new(),
             name: file_name(p),
             group,
             path: p.clone(),
@@ -1659,6 +1770,7 @@ impl Core {
             confirmed_student: false,
             pages: Vec::new(),
             sources: Vec::new(),
+            source_hashes: Vec::new(),
             transcribed: false,
             transcript: String::new(),
             urls: super::links::find_in_file(p, bytes, ""),
@@ -1876,11 +1988,16 @@ impl Core {
             let bytes = match super::vault::read_document(p) {
                 Ok(b) => b,
                 Err(e) => {
-                    w.notes.push(format!("Не удалось открыть «{}»: {}", file_name(p), e));
+                    w.unavailable = format!("Не удалось открыть «{}»: {}", file_name(p), e);
+                    w.notes.push(w.unavailable.clone());
+                    // Не потерять путь при следующем сохранении сеанса.
+                    w.sources.push(p.clone());
+                    w.source_stamps.push(super::revision::stamp(p));
                     continue;
                 }
             };
             if let Err(e) = self.attach_one(w, p, &bytes) {
+                w.unavailable = e.clone();
                 w.notes.push(e);
             }
         }
@@ -1894,7 +2011,10 @@ impl Core {
 
     /// При подтверждении ошибка не проглатывается: неполный комплект в список не попадает.
     pub(super) fn attach_one(&self, w: &mut Work, p: &String, bytes: &[u8]) -> Result<(), String> {
+        (w.submission_id, w.revision) = super::revision::keys(&w.submission_id, &w.revision, p, bytes);
+        w.source_stamps.push(super::revision::stamp(p));
         w.sources.push(p.clone());
+        w.source_hashes.push((fnv(bytes), bytes.len() as u64));
         w.size += bytes.len() as u64;
         for k in embedded_kinds(bytes) {
             if !w.extra_kinds.contains(&k) {
@@ -2042,7 +2162,9 @@ impl Core {
     }
 
     pub(super) fn check_work_semesters(&self, ws: &Workspace, ids: &[String]) -> Result<(), String> {
-        for w in ws.works.iter().filter(|w| !w.free_check() && ids.contains(&w.id)) {
+        for w in ws.works.iter().filter(|w| ids.contains(&w.id)) {
+            if !w.unavailable.is_empty() { return Err(w.unavailable.clone()); }
+            if w.free_check() { continue; }
             if (!w.semester.is_empty() || ws.sets.iter().any(|s| !s.semester.is_empty())) && self.set_for_work(ws, w).is_none() {
                 return Err(format!("Для «{}» нет задания в выбранном семестре. Уточните семестр на шаге 2 или выберите «Без задания».", w.name));
             }
@@ -2136,6 +2258,9 @@ impl Core {
 
     /// Студент работы без полного разбора (scan сам зовёт это — нельзя звать student_of).
     fn quick_student(&self, w: &Work) -> String {
+        if let Some(author) = w.approved_authors.first() {
+            return self.journal.lock().unwrap_or_else(|e| e.into_inner()).author_name(&w.group, author);
+        }
         if !w.student.is_empty() {
             return w.student.clone();
         }
@@ -2359,17 +2484,32 @@ impl Core {
             }
             task_sh.insert(term.to_owned(), tasks.iter().flat_map(|t| detect::shingle_set(t)).collect::<HashSet<_>>());
         }
-        // одинаковые файлы
-        for i in 0..ws.works.len() {
-            for j in i + 1..ws.works.len() {
-                if ws.works[i].semester == ws.works[j].semester && ws.works[i].hash == ws.works[j].hash && ws.works[i].size > 0 {
-                    let (a, b) = (ws.works[i].id.clone(), ws.works[j].id.clone());
-                    if !pairs.iter().any(|p| p.0 == a && p.1 == b) {
-                        pairs.push((a, b, 1.0));
-                    }
+        // Общее вложение может занимать почти весь извлечённый текст (например,
+        // пустой отчёт Word и разные расчёты Excel). Не учитываем этот текст
+        // повторно как самостоятельную улику. Полные копии показываем отдельно.
+        let bundles: Vec<_> = ws.works.iter().map(Work::bundle).collect();
+        let mut partial = HashSet::new();
+        let mut shared = HashSet::new();
+        let mut copies = Vec::new();
+        for (i, a) in ws.works.iter().enumerate() {
+            for (j, b) in ws.works.iter().enumerate().skip(i + 1) {
+                if a.semester != b.semester { continue; }
+                let (Some(left), Some(right)) = (&bundles[i], &bundles[j]) else { continue };
+                if left == right {
+                    copies.push((a.id.clone(), b.id.clone(), 1.0));
+                } else if left.iter().any(|file| right.binary_search(file).is_ok()) {
+                    shared.extend([a.id.clone(), b.id.clone()]);
+                    partial.insert((a.id.clone(), b.id.clone()));
                 }
             }
         }
+        let replaced: HashSet<_> = copies.iter().map(|(a,b,_)| (a.clone(), b.clone())).collect();
+        pairs.retain(|(a,b,_)| {
+            let pair = (a.clone(), b.clone());
+            !partial.contains(&pair) && !replaced.contains(&pair)
+        });
+        pairs.extend(copies);
+        ws.shared_files = shared;
         // одна и та же работа пары, сданная обоими напарниками, — не списывание
         let authors: HashMap<String, Vec<String>> = ws.works.iter().map(|w| (w.id.clone(), self.authors(&ws, w).0)).collect();
         let mut team_dups: Vec<(String, String)> = Vec::new();
@@ -2393,7 +2533,7 @@ impl Core {
                 .map(|(w, t)| {
                     let code = self.set_for_work(&ws, w).map(AssignmentSet::topic).unwrap_or_else(|| if w.free_check() { assign::semester_code(FREE_LABEL, &w.semester) } else { String::new() });
                     let sh: HashSet<u64> = detect::shingle_set(t).difference(&task_sh[&w.semester]).copied().collect();
-                    (w.id.clone(), code, format!("{:x}", w.hash), sh)
+                    (w.id.clone(), code, w.bundle_key(), sh)
                 })
                 .collect();
             super::history::arc_matches(&self.data_dir, &items, threshold, arch.get("all_codes").bool_or(false))
@@ -2483,7 +2623,9 @@ impl Core {
         } else {
             (true, String::new())
         };
-        PlagInfo { list, penalize, note }
+        let verify = list.iter().any(|(_,score)| *score >= 1.)
+            || ws.works.iter().any(|w| w.id == id && !w.sources.is_empty());
+        PlagInfo { list, penalize, note, verify }
     }
 
     pub fn plag_for(&self, ws: &Workspace, id: &str) -> Vec<(String, f64)> {
@@ -2738,7 +2880,10 @@ impl Core {
             }
         }
 
-        if pen.get("enabled").bool_or(true) {
+        if pinfo.verify && !plag.is_empty() {
+            let list = plag.iter().map(|(n, s)| format!("{} ({} %)", n, (s * 100.0).round())).collect::<Vec<_>>().join(", ");
+            review.push(format!("Сверьте совпадение с другой работой: {list}. Автоматического штрафа нет."));
+        } else if pen.get("enabled").bool_or(true) {
             if pen.get("plagiarism").bool_or(true) && !plag.is_empty() {
                 let list = plag.iter().map(|(n, s)| format!("{} ({} %)", n, (s * 100.0).round())).collect::<Vec<_>>().join(", ");
                 let note = if pinfo.note.is_empty() { String::new() } else { format!("; {}", pinfo.note) };
@@ -2829,10 +2974,9 @@ impl Core {
     }
 
     pub fn fingerprint(&self, ws: &Workspace, w: &Work) -> String {
-        let mut parts: Vec<String> = vec!["cache-v1".into(), super::evidence::PROMPT_VERSION.into(), format!("{:x}", w.hash)];
-        for src in &w.sources {
-            parts.push(super::vault::read_document(src).map(|b| format!("{:x}", fnv(&b))).unwrap_or_else(|_| src.clone()));
-        }
+        // Всегда версия разобранного комплекта. Нельзя сохранить старый ответ
+        // под ключом нового вложения, заменённого во время генерации.
+        let mut parts: Vec<String> = vec!["cache-v3".into(), super::evidence::PROMPT_VERSION.into(), w.revision.clone()];
         if !w.semester.is_empty() {
             parts.push(format!("semester:{}", w.semester));
         }
@@ -2905,12 +3049,15 @@ impl Core {
     /// Запомнить результат проверки по отпечатку.
     pub fn cache_store(&self, wid: &str) {
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(w) = ws.works.iter().find(|w| w.id == wid) else { return };
         let Some(o) = ws.outcomes.get(wid) else { return };
         if o.status != "done" || o.llm.is_null() || o.fingerprint.is_empty() {
             return;
         }
-        let j = o.to_json(&w.id, &w.path);
+        // В кэш попадает только проверенный ответ. Нельзя переносить решения,
+        // комментарии, защиту и отзывы преподавателя на другую сдачу.
+        if !o.review_reasons().is_empty() { return; }
+        let j = Json::obj().with("version", 2).with("llm", o.llm.clone())
+            .with("model", &o.model).with("checked_at", o.checked_at);
         let f = self.results_dir().join(format!("{}.json", o.fingerprint));
         drop(ws);
         let _ = super::vault::write(f, j.to_string());
@@ -2933,8 +3080,13 @@ impl Core {
         {
             let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             let prev = ws.outcomes.get(wid).cloned().unwrap_or_default();
-            let mut o = Outcome::from_json(&saved);
-            if o.llm.is_null() {
+            if saved.get("version").as_f64() != Some(2.) { return false; }
+            let mut o = Outcome {
+                llm: saved.get("llm").clone(), model: saved.get("model").str_or(""),
+                checked_at: saved.get("checked_at").i64_or(0).max(0) as u64,
+                ..Outcome::default()
+            };
+            if super::grading_gate::grade(&o.llm).is_none() || o.manual_review() {
                 return false;
             }
             o.status = if ws.run_originals.contains_key(wid) { "running" } else { "done" }.into();
@@ -2958,8 +3110,7 @@ impl Core {
             o.tokens_out = 0;
             ws.outcomes.insert(wid.to_string(), o);
         }
-        let _ = self.refinalize(wid);
-        true
+        self.refinalize(wid).is_ok()
     }
 
     pub fn refinalize(&self, wid: &str) -> Result<(), String> {
@@ -2978,50 +3129,30 @@ impl Core {
             self.rubric_for(&ws, &w)
         };
         let o = ws.outcomes.get_mut(wid).ok_or("работа ещё не проверена")?;
+        if super::grading_gate::grade(&o.llm).is_none() {
+            // Старый ответ без числовой оценки не должен превращаться в «2».
+            o.grade = None;
+            return Ok(());
+        }
+        let settings = self.settings();
+        let half = settings.get("half_grades").bool_or(true);
+        let policy = settings.get("double_check").get("policy").str_or("primary");
+        let merged_reason = super::grading_gate::rescore(o, &rub, half, &policy);
         let mut llm = o.llm.clone();
-        if let Some(m) = o.llm.get("merged_grade").as_f64() {
-            llm.set("grade", m);
-        }
-        // рубрика: оценка — по сумме баллов (рубрику можно поменять и пересчитать без новой проверки)
-        let half = self.settings().get("half_grades").bool_or(true);
-        if !rub.items.is_empty() && llm.get("rubric").is_null() && !llm.get("paused_rubric").is_null(){
-            llm.set("rubric",llm.get("paused_rubric").clone());
-        }
-        if rub.apply(&mut llm, half) {
-            o.llm.remove("paused_rubric");
-            o.llm.set("rubric", llm.get("rubric").clone());
-            o.llm.set("rubric_total", llm.get("rubric_total").clone());
-            o.llm.set("rubric_max", llm.get("rubric_max").clone());
-            o.llm.set("rubric_grade", llm.get("rubric_grade").clone());
-            o.llm.set("rubric_incomplete", llm.get("rubric_incomplete").clone());
-        } else if !o.llm.get("rubric").is_null() {
-            // рубрику убрали — снова оценка модели
-            if let Some(mg) = o.llm.get("model_grade").as_f64() {
-                if o.llm.get("merged_grade").is_null() {
-                    llm.set("grade", mg);
-                }
-            }
-            o.llm.set("paused_rubric",o.llm.get("rubric").clone());
-            o.llm.set("rubric", Json::Null);
-            o.llm.set("rubric_total", Json::Null);
-            o.llm.set("rubric_max", Json::Null);
-            o.llm.set("grade", llm.get("grade").clone());
-            o.llm.set("rubric_grade", Json::Null);
-            o.llm.set("rubric_incomplete", false);
-            llm.set("rubric_incomplete", false);
-        }
-        // Обе модели уже выставили баллы по свободному шаблону. Пересчёт
-        // первичной рубрики не должен заменять согласованный итог двух моделей.
-        if !llm.get("free_rubric").is_null() {
-            if let Some(merged) = llm.get("merged_grade").as_f64() { llm.set("grade", merged); }
+        if let Some(merged) = llm.get("merged_grade").as_f64() {
+            llm.set("grade", merged);
         }
         let v = self.finalize(&w, &scan, &llm, &pinfo, &o.ai_decision);
         o.plag = pinfo.list;
+        o.scan = scan.to_json();
+        o.ai_evidence = scan.evidence.iter().filter(|e| e.weight != "weak").map(|e| e.what.clone()).collect();
+        o.ai_evidence.extend(Self::verify_model_evidence(&w, &llm).0.into_iter().map(|(x, _)| x));
         o.grade = Some(v.grade);
         o.reasons = v.reasons;
+        o.reasons.extend(merged_reason);
         o.set_auto_violation(v.violation);
         o.ai_suspect = v.suspect;
-        o.review.retain(|r| !r.starts_with("Есть признаки ИИ — нужно ваше решение") && !r.starts_with("Рубрика заполнена") && !r.starts_with("Не подтверждено цитат") && !r.starts_with("Модель не разделила"));
+        o.review.retain(|r| !r.starts_with("Сверьте совпадение с другой работой:") && !r.starts_with("Есть признаки ИИ — нужно ваше решение") && !r.starts_with("Рубрика заполнена") && !r.starts_with("Не подтверждено цитат") && !r.starts_with("Модель не разделила"));
         for r in v.review {
             if !o.review.contains(&r) {
                 o.review.insert(0, r);
@@ -3120,6 +3251,12 @@ impl Core {
             if !w.review_tags.is_empty() {
                 o.set("review_tags", w.review_tags.clone());
             }
+            o.set("submission_id", &w.submission_id);
+            o.set("source_revision", &w.revision);
+            if !w.past_grades.is_empty() { o.set("past_grades", w.past_grades.clone()); }
+            if !w.approved_authors.is_empty() {
+                o.set("approved_authors", Json::Arr(w.approved_authors.iter().map(|a| a.to_json()).collect()));
+            }
             if !w.student.is_empty() {
                 o.set("student", w.student.as_str());
                 if w.confirmed_student { o.set("confirmed_student", true); }
@@ -3143,7 +3280,7 @@ impl Core {
                 None => ws.outcomes.get(&w.id),
             };
             if let Some(oc) = outcome {
-                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some()
+                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some() || oc.manual_review()
                     || !oc.override_comment.is_empty() || !oc.override_violation.is_empty() || !oc.feedback.is_empty() || !oc.oral.is_null() {
                     o.set("outcome", oc.to_json(&w.id, &w.path));
                 }
@@ -3163,7 +3300,10 @@ impl Core {
 
     fn load_session(&self) {
         match self.restore_session() {
-            Ok(()) => self.restoring.store(false, Ordering::SeqCst),
+            Ok(update) => {
+                self.restoring.store(false, Ordering::SeqCst);
+                if update { self.save_session(); }
+            }
             Err(e) if !super::vault::is_locked_in(&self.data_dir) => self.log(&format!(
                 "Не удалось восстановить сессию: {}. Сохранение сессии и очистка файлов приостановлены.", e
             )),
@@ -3171,7 +3311,7 @@ impl Core {
         }
     }
 
-    fn restore_session(&self) -> Result<(), String> {
+    fn restore_session(&self) -> Result<bool, String> {
         if super::vault::is_locked_in(&self.data_dir) {
             return Err("хранилище закрыто".into());
         }
@@ -3187,7 +3327,7 @@ impl Core {
                 }) {
                     return Err("файл сессии отсутствует, но сохранённые работы или страницы найдены".into());
                 }
-                return Ok(());
+                return Ok(false);
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -3212,18 +3352,21 @@ impl Core {
         self.add_tasks(&tpaths, Some(&kinds), "");
         let mut meta: HashMap<String, (String, Option<String>)> = HashMap::new();
         let mut wpaths = Vec::new();
-        let mut saved_out: HashMap<String, Json> = HashMap::new();
+        let mut saved_rows = HashMap::new();
         let mut free_notes = HashMap::new();
         let mut review_tags = HashMap::new();
         let mut semesters = HashMap::new();
         let mut students: HashMap<String, String> = HashMap::new();
         let mut confirmed = HashSet::new();
+        let mut identity = HashMap::new();
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut deadlines: HashMap<String, u64> = HashMap::new();
         let mut submitted: HashMap<String, u64> = HashMap::new();
         let mut paused = Vec::new();
         for w in doc.get("works").as_arr() {
             let p = w.get("path").str_or("");
+            identity.insert(p.clone(), (w.get("submission_id").str_or(""),
+                w.get("approved_authors").as_arr().iter().filter_map(super::submission::Author::read).collect::<Vec<_>>()));
             if w.get("paused").bool_or(false) {
                 paused.push((w.get("pause_order").as_f64().map(|i| i as usize).unwrap_or(usize::MAX), p.clone()));
             }
@@ -3251,15 +3394,28 @@ impl Core {
                 if w.get("confirmed_student").bool_or(false) { confirmed.insert(p.clone()); }
             }
             meta.insert(p.clone(), (w.get("group").str_or(""), w.get("assignment").as_str().map(|s| s.to_string())));
-            if !w.get("outcome").is_null() {
-                saved_out.insert(p.clone(), w.get("outcome").clone());
-            }
+            saved_rows.insert(p.clone(), w);
             wpaths.push(p);
         }
         self.add_works(&wpaths, Some(&meta), "");
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         ws.review_presets = super::review::restore(doc.get("review_presets"));
-        let mut repaired: Vec<String> = Vec::new();
+        let managed = |path: &str| ["moodle", "imported", "pages", "tasks_text"].iter()
+            .any(|name| Path::new(path).starts_with(self.data_dir.join(name)));
+        // Недоступный исходник можно вернуть позже, в том числе в папку данных.
+        // Сохраняем ссылку, автора и последнюю версию, не выдавая пропажу за правку.
+        for path in &wpaths {
+            if ws.works.iter().any(|w| w.path == *path) { continue; }
+            let (group, assignment) = &meta[path];
+            let work = Work {
+                id: self.new_id("w"), group: group.clone(), assignment: assignment.clone(),
+                path: path.clone(), name: file_name(path),
+                unavailable: format!("Не удалось прочитать «{}». Верните исходный файл.",file_name(path)),
+                ..Default::default()
+            };
+            ws.works.push(work);
+        }
+        let mut repaired = HashSet::new();
         for w in ws.works.iter_mut() {
             w.free_note = free_notes.remove(&w.path);
             w.review_tags = review_tags.remove(&w.path).unwrap_or_default();
@@ -3274,16 +3430,26 @@ impl Core {
             if let Some(d) = submitted.get(&w.path) {
                 w.submitted = *d;
             }
+            let Some(saved) = saved_rows.get(&w.path) else { continue };
+            w.past_grades = saved.get("past_grades").as_arr().to_vec();
             if let Some(src) = sources.get(&w.path) {
-                self.attach_sources(w, src);
+                if w.unavailable.is_empty() {
+                    self.attach_sources(w, src);
+                } else {
+                    w.sources = src.clone();
+                }
             }
-            // ответы Moodle, загруженные старой версией: остальные файлы студента
-            // (Excel, PowerPoint, PDF, фото) лежат в его папке — присоединяем
-            let extra = moodle_siblings(&w.path);
-            let missing: Vec<String> = extra.into_iter().filter(|x| !w.sources.contains(x)).collect();
-            if !missing.is_empty() {
-                self.attach_sources(w, &missing);
-                repaired.push(w.path.clone());
+            // Только для старых сеансов Moodle, где состав ещё не зафиксирован.
+            if saved.get("source_revision").is_null() && w.unavailable.is_empty() {
+                let missing: Vec<_> = moodle_siblings(&w.path).into_iter().filter(|x| !w.sources.contains(x)).collect();
+                if !missing.is_empty() {
+                    self.attach_sources(w, &missing);
+                    repaired.insert(w.path.clone());
+                }
+            }
+            if let Some((id, authors)) = identity.remove(&w.path) {
+                if !id.is_empty() { w.submission_id = id; }
+                w.approved_authors = authors;
             }
         }
         paused.sort_by_key(|(order, _)| *order);
@@ -3297,23 +3463,42 @@ impl Core {
             super::recovery::discard(&mut ws);
         }
         ws.paused_fresh = doc.get("paused_fresh").bool_or(false);
-        let ids: Vec<(String, String)> = ws.works.iter().map(|w| (w.id.clone(), w.path.clone())).collect();
-        for (id, path) in ids {
-            if let Some(o) = saved_out.get(&path) {
-                let mut o = Outcome::from_json(o);
-                if repaired.contains(&path) && o.status == "done" {
-                    let r = "Присоединены другие файлы студента из Moodle (Excel, PowerPoint…) — проверьте работу заново".to_string();
-                    if !o.review.contains(&r) {
-                        o.review.insert(0, r);
-                    }
+        let mut update = false;
+        let Workspace { works, outcomes, .. } = &mut *ws;
+        for w in works.iter_mut() {
+            let Some(saved) = saved_rows.get(&w.path) else { continue };
+            let mut outcome = if saved.get("outcome").is_null() {
+                Outcome { status: "pending".into(), ..Default::default() }
+            } else {
+                Outcome::from_json(saved.get("outcome"))
+            };
+            let old = saved.get("source_revision").str_or("");
+            if !w.unavailable.is_empty() {
+                // Отсутствие диска не доказывает замену файла. Но если сами байты
+                // читаются, то и повреждённый новый документ меняет версию.
+                w.revision = w.disk_revision().unwrap_or_else(|_| old.clone());
+                if !old.is_empty() && old != w.revision {
+                    w.retire(&mut outcome);
+                    repaired.insert(w.path.clone());
+                    update = true;
                 }
-                ws.outcomes.insert(id, o);
+            } else {
+                // До появления независимого отпечатка ориентируемся только на
+                // подтверждаемое изменение. Для прочих записей создаём базу сравнения.
+                update |= old.is_empty();
+                let changed = if old.is_empty() {
+                    repaired.contains(&w.path) || outcome.llm.get("bundle_key").as_str().is_some_and(|key| key != w.bundle_key())
+                } else { old != w.revision };
+                if changed {
+                    w.retire(&mut outcome);
+                    repaired.insert(w.path.clone());
+                    update = true;
+                }
             }
+            outcomes.insert(w.id.clone(), outcome);
         }
         let same_path = |a: &str, b: &str| Path::new(a) == Path::new(b)
             || cfg!(windows) && a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
-        let managed = |path: &str| ["moodle", "imported", "pages", "tasks_text"].iter()
-            .any(|name| Path::new(path).starts_with(self.data_dir.join(name)));
         if tpaths.iter().any(|path| managed(path) && !ws.tasks.iter().any(|t| same_path(&t.path, path)))
             || wpaths.iter().any(|path| managed(path) && !ws.works.iter().any(|w| {
                 same_path(&w.path, path) || w.sources.iter().any(|src| same_path(src, path))
@@ -3323,7 +3508,8 @@ impl Core {
         {
             return Err("часть файлов из папки данных не удалось восстановить".into());
         }
-        Ok(())
+        self.retire_journal(ws.works.iter().map(|w| (w,repaired.contains(&w.path))));
+        Ok(update)
     }
 
     // -------------------------------------------------------------- снимки для интерфейса
@@ -3363,7 +3549,7 @@ impl Core {
             .with("images", w.images)
             .with("hidden_count", w.hidden.len())
             .with("notes", w.notes.clone())
-            .with("needs_pdf", w.needs_pdf && w.visible.is_empty())
+            .with("needs_pdf", w.needs_pdf && w.unavailable.is_empty())
             .with("pages", w.pages.len())
             .with("links", w.all_urls())
             .with("transcribed", w.transcribed)
@@ -3372,6 +3558,7 @@ impl Core {
             .with("prep", Json::Arr(w.pages.iter().enumerate().filter(|(_, p)| !p.ready).map(|(i, p)| Json::obj().with("i", i).with("name", file_name(&p.src).as_str())).collect()))
             .with("sources", Json::Arr(w.sources.iter().map(|x| Json::from(file_name(x))).collect()))
             .with("source_paths", w.sources.clone())
+            .with("shared_files", ws.shared_files.contains(&w.id))
             // когда сохранён каждый файл работы (для Moodle — время из архива): видно, какой из одноимённых новее
             .with(
                 "file_times",
@@ -3435,6 +3622,9 @@ impl Core {
             None => outcome,
         };
         let mut data = finished.cloned().unwrap_or_default().to_json(&w.id, &w.path);
+        if let Some(result) = finished {
+            data.set("review", result.review_reasons());
+        }
         if let Some(live) = outcome.filter(|_| ws.run_originals.contains_key(&w.id)) {
             data.set("status", live.status.as_str());
             data.set("phase", live.phase.as_str());
@@ -3443,6 +3633,9 @@ impl Core {
             data.set("tokens_in", live.tokens_in);
             data.set("tokens_out", live.tokens_out);
         }
+        o.set("stale_grade", !w.past_grades.is_empty() && data.get("final_grade").is_null());
+        o.set("source_unavailable", !w.unavailable.is_empty());
+        o.set("prior_grades", Json::Arr(w.past_grades.iter().map(|g| g.get("grade").clone()).collect()));
         o.set("outcome", data);
         o
     }
@@ -3574,18 +3767,28 @@ impl Core {
         let st = self.settings();
         let dc = st.get("double_check").clone();
         let max_diff = dc.get("max_diff").f64_or(2.0).max(0.5);
-        let policy = dc.get("policy").str_or("primary");
         let thr = st.get("penalties").get("ai_confidence").f64_or(0.7);
         let half = st.get("half_grades").bool_or(true);
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = ws.works.iter().find(|w| w.id == wid).cloned() else { return };
-        let mut checked = super::evidence::prepare(&w.visible, j, half);
+        if super::grading_gate::grade(j).is_none() {
+            if let Some(o) = ws.outcomes.get_mut(wid) {
+                o.review_confirmation.clear();
+                o.review.push(format!("Модель {model}: вместо оценки нужно число от 2 до 5. Повторите проверку."));
+            }
+            return;
+        }
+        let rub = self.rubric_for(&ws, &w);
+        let mut input = j.clone();
+        if rub.items.is_empty() { input.remove("rubric"); }
+        let mut checked = super::evidence::prepare(&w.visible, &input, half);
         if w.free_check() { checked.set("free_rubric", self.free_rubric(&w)); }
-        self.rubric_for(&ws, &w).apply(&mut checked, half);
+        rub.apply(&mut checked, half);
         let j = &checked;
         let Some(o) = ws.outcomes.get_mut(wid) else { return };
         let g1 = o.llm.get("grade").f64_or(0.0);
-        let g2 = norm_grade(j.get("grade").f64_or(2.0), half);
+        o.review_confirmation.clear();
+        let Some(g2) = super::grading_gate::grade(j) else { return };
         let conf = {
             let c = j.get("ai_confidence").f64_or(0.0);
             if c > 1.0 { c / 100.0 } else { c }
@@ -3597,7 +3800,7 @@ impl Core {
             .with("model", model)
             .with("grade", g2)
             .with("grade_text", fmt_grade(g2))
-            .with("ai_detected", j_ai);
+            .with("ai_verified", j_ai);
         let mut ops: Vec<Json> = o.llm.get("opinions").as_arr().to_vec();
         if ops.is_empty() && !o.llm.get("second_opinion").is_null() {
             ops.push(o.llm.get("second_opinion").clone());
@@ -3636,34 +3839,8 @@ impl Core {
                 ops.len()
             ));
         }
-        // итоговая оценка по всем моделям
-        if g1 > 0.0 && policy != "primary" {
-            let mut s = grades.clone();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let merged = match policy.as_str() {
-                "min" => s[0],
-                "max" => s[s.len() - 1],
-                "median" => {
-                    let n = s.len();
-                    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
-                }
-                _ => s.iter().sum::<f64>() / s.len() as f64,
-            };
-            let merged = norm_grade(merged, half);
-            o.llm.set("merged_grade", merged);
-            drop(ws);
-            let _ = self.refinalize(wid);
-            let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(o) = ws.outcomes.get_mut(wid) {
-                let how = match policy.as_str() {
-                    "min" => "меньшая",
-                    "max" => "большая",
-                    "median" => "медиана",
-                    _ => "среднее",
-                };
-                o.reasons.push(format!("Оценка по {} моделям ({}): {}", grades.len(), how, grades.iter().map(|g| format!("«{}»", fmt_grade(*g))).collect::<Vec<_>>().join(", ")));
-            }
-        }
+        drop(ws);
+        let _ = self.refinalize(wid);
     }
 
     /// Кто автор работы (по списку группы, имени файла или варианту).
@@ -3679,7 +3856,9 @@ impl Core {
         let code = self.set_for_work(ws, w).map(AssignmentSet::topic).unwrap_or_default();
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         // без вызова scan: ФИО — из Moodle или по фамилии в имени файла / варианту
-        let student = if !w.student.is_empty() {
+        let student = if let Some(author) = w.approved_authors.first() {
+            j.author_name(&w.group, author)
+        } else if !w.student.is_empty() {
             j.find_student(&w.group, &w.student).unwrap_or_else(|| w.student.clone())
         } else {
             let v = sc.variant_in_name.clone().or(sc.variant_in_text.clone());
@@ -3706,7 +3885,9 @@ impl Core {
     pub fn roster_variant(&self, w: &Work) -> Option<(String, String)> {
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let map = j.assigned.get(&w.group).filter(|m| !m.is_empty())?;
-        let student = if !w.student.is_empty() {
+        let student = if let Some(author) = w.approved_authors.first() {
+            j.author_name(&w.group, author)
+        } else if !w.student.is_empty() {
             j.find_student(&w.group, &w.student).unwrap_or_else(|| w.student.clone())
         } else {
             match j.student_for(&w.group, &w.name, None) {
@@ -3723,66 +3904,28 @@ impl Core {
         (list.join(" и "), ok)
     }
 
-    /// Авторы работы: тот, кто сдал (или чья фамилия в имени файла), плюс напарники —
-    /// по парам из списка группы и по фамилиям одногруппников в имени файла и в начале работы.
+    /// Слова на титульном листе и в названии не добавляют получателей оценок.
+    /// При объединении двух карточек возвращаем актуальное ФИО ровно один раз.
     pub fn authors(&self, ws: &Workspace, w: &Work) -> (Vec<String>, bool) {
-        if w.confirmed_student && !w.student.is_empty() { return (vec![w.student.clone()], true); }
-        let (main, in_roster) = self.main_student(ws, w);
+        if w.approved_authors.is_empty() {
+            let (main, known) = self.main_student(ws, w);
+            return (vec![main], known);
+        }
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        let roster = match j.rosters.get(&w.group) {
-            Some(r) if !r.is_empty() => r.clone(),
-            _ => return (vec![main], in_roster),
-        };
-        let mut found: Vec<String> = Vec::new();
-        // фамилии одногруппников в имени файла (в том числе латиницей) и на титульном листе
-        // титульные строки: первые три и строки «Выполнили: …», «Студенты: …», «ФИО: …»
-        let head: String = w
-            .visible
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(25)
-            .enumerate()
-            .filter(|(i, l)| {
-                let low = l.to_lowercase();
-                *i < 3 || ["выполн", "студент", "подготов", "автор", "фио", "ф.и.о"].iter().any(|k| low.contains(k))
-            })
-            .map(|(_, l)| l)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let hay = super::roster::tokens(&format!("{} {}", w.name, head));
-        for n in &roster {
-            if super::roster::mentioned(n, &roster, &hay) {
-                found.push(n.clone());
-            }
+        let mut names = Vec::new();
+        for author in &w.approved_authors {
+            let name = j.author_name(&w.group, author);
+            if !names.contains(&name) { names.push(name); }
         }
-        let mut out: Vec<String> = Vec::new();
-        if in_roster {
-            out.push(main.clone());
-        } else if found.is_empty() {
-            return (vec![main], in_roster);
-        }
-        for n in found {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        // напарники, назначенные в списке группы
-        if let Some(t) = out.first().and_then(|m| j.team_of(&w.group, m)) {
-            for n in &roster {
-                if !out.contains(n) && j.team_of(&w.group, n).as_deref() == Some(t.as_str()) {
-                    out.push(n.clone());
-                }
-            }
-        }
-        if out.is_empty() {
-            return (vec![main], in_roster);
-        }
-        (out, true)
+        (names, true)
     }
 
     /// Кто сдал работу (один студент).
     pub fn main_student(&self, ws: &Workspace, w: &Work) -> (String, bool) {
-        if w.confirmed_student && !w.student.is_empty() { return (w.student.clone(), true); }
+        if let Some(primary) = w.approved_authors.first() {
+            let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            return (j.author_name(&w.group, primary), true);
+        }
         if !w.student.is_empty() {
             // ФИО известно (Moodle): если студент есть в списке группы — берём запись из списка
             let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -3798,6 +3941,7 @@ impl Core {
 
     /// Записывает в журнал оценки только части работ: `group` — группа или направление
     /// («» — все), `set` — задание (id набора, «__none» — без задания, «» — любое).
+    #[cfg(test)]
     pub fn journal_add_scoped(&self, group: &str, set: &str) -> Result<usize, String> {
         self.journal_add_selected(group, set, None)
     }
@@ -3808,13 +3952,18 @@ impl Core {
     }
 
     pub(super) fn journal_add_selected(&self, group: &str, set: &str, ids: Option<&HashSet<String>>) -> Result<usize, String> {
+        self.journal_add_resolved(group, set, ids, None).map(|(n, _, _)| n)
+    }
+
+    pub(super) fn journal_add_resolved(&self, group: &str, set: &str, ids: Option<&HashSet<String>>, choices: Option<&Json>) -> Result<(usize, usize, Option<Json>), String> {
+        use super::submission::{Origin, Placement};
         if self.settings().get("blind_review").bool_or(false) {
             return Err("Сначала верните ФИО в ведомости и сверьте студентов перед записью в журнал.".into());
         }
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = Vec::new();
-        let mut topics = Vec::new();
+        let mut skipped = 0usize;
         let mut picked = Vec::new();
         let mut cal: Vec<super::history::CalRec> = Vec::new();
         let mut arc: Vec<super::history::ArcEntry> = Vec::new();
@@ -3838,9 +3987,15 @@ impl Core {
             if !super::report::set_matches(self, &ws, w, set) {
                 continue;
             }
-            picked.push(w.id.clone());
             let Some(o) = ws.outcomes.get(&w.id) else { continue };
-            let Some(g) = o.final_grade() else { continue };
+            if !w.unavailable.is_empty() { skipped += 1; continue; }
+            let Some(g) = o.journal_grade() else {
+                if o.manual_review() { skipped += 1; }
+                continue;
+            };
+            // Автозапись и завершение после сбоя не проходят через journal_add.
+            w.require_current()?;
+            picked.push(w.id.clone());
             let set = self.set_for_work(&ws, w);
             if set.is_none() && !w.free_check() && !w.semester.is_empty() {
                 return Err(format!("Для «{}» нет задания в выбранном семестре. Уточните выбор на шаге 2.", w.name));
@@ -3853,7 +4008,7 @@ impl Core {
             // сверка: оценка приложения против итоговой (только работы, проверенные нейросетью)
             if let Some(auto) = o.grade {
                 if !o.llm.is_null() {
-                    cal.push(super::history::CalRec { key: format!("{:x}", w.hash), code: code.clone(), group: wgroup.clone(), model: o.model.clone(), auto, final_: g, date: if o.checked_at > 0 { o.checked_at } else { now_s() } });
+                    cal.push(super::history::CalRec { key: w.bundle_key(), code: code.clone(), group: wgroup.clone(), model: o.model.clone(), auto, final_: g, date: if o.checked_at > 0 { o.checked_at } else { now_s() } });
                 }
             }
             // архив: отпечатки текста для сравнения с работами следующих лет
@@ -3865,21 +4020,32 @@ impl Core {
                     group: wgroup.clone(),
                     student: who.join(", "),
                     date: if o.checked_at > 0 { o.checked_at } else { now_s() },
-                    hash: format!("{:x}", w.hash),
+                    hash: w.bundle_key(),
                     shingles: detect::shingle_set(&w.visible).difference(task_sh.entry(&w.semester).or_default()).copied().collect(),
                     ..Default::default()
                 });
             }
             let subject = set.map(|s| self.settings().get("set_subjects").get(&s.id).str_or("")).unwrap_or_default();
             let learning = super::curriculum::learning(self, set, o, &title, &code);
-            topics.push((wgroup.clone(), code.clone(), title, subject, w.semester.clone()));
+            let assignment_id = set.map(|s| s.id.clone()).unwrap_or_else(|| {
+                if w.free_check() { "__free".into() } else { "__none".into() }
+            });
             let (students, _) = self.authors(&ws, w);
             let scan = self.scan(&ws, w);
             // работа в паре — оценка каждому из напарников
             for student in students {
-                entries.push(Entry {
+                entries.push((Entry {
                     group: wgroup.clone(),
                     student,
+                    origin: Some(Origin {
+                        revision: w.revision.clone(),
+                        submission_id: w.submission_id.clone(),
+                        student_id: String::new(),
+                        assignment_id: assignment_id.clone(),
+                        semester: w.semester.clone(),
+                        attempt: 1,
+                        history: Vec::new(),
+                    }),
                     code: code.clone(),
                     grade: Some(g),
                     violation: o.violation.clone(),
@@ -3890,43 +4056,48 @@ impl Core {
                     style: detect::style_features(&w.visible),
                     learning: learning.clone(),
                     flag: String::new(),
-                });
+                }, title.clone(), subject.clone(), w.semester.clone()));
             }
         }
+        if entries.is_empty() { return Ok((0, skipped, None)); }
         // сроки сдачи (Moodle, «Срок сдачи…») — в календарь журнала, если там ещё пусто
         let deadlines = if picked.is_empty() { Vec::new() } else { self.journal_deadlines(&ws, &picked) };
         drop(ws);
-        let n = entries.len();
-        let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        // Если преподаватель вручную поменял семестр столбца, нельзя
-        // незаметно перенести уже выставленные оценки в другой семестр.
-        for (g, c, _, _, sem) in &topics {
-            let prev = j.topic(g, c);
-            if !sem.is_empty() && !prev.semester.is_empty() && prev.semester != *sem {
-                return Err(format!("Тема «{c}» группы «{g}» уже относится к другому семестру. Проверьте столбцы журнала."));
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        journal.ensure_readable()?;
+        let mut j = journal.clone();
+        let mut cells = HashSet::new();
+        for (entry, title, subject, semester) in entries {
+            let group = entry.group.clone();
+            let student = entry.student.clone();
+            let code = match j.place_submission(entry, choices)? {
+                Placement::Conflict(info) => return Ok((0, skipped, Some(info))),
+                Placement::Retired => continue,
+                Placement::Current(code) => code,
+            };
+            let prev = j.topic(&group, &code);
+            if !semester.is_empty() && !prev.semester.is_empty() && prev.semester != semester {
+                return Err(format!("Тема «{code}» группы «{group}» уже относится к другому семестру. Проверьте столбцы журнала."));
             }
-        }
-        for e in entries {
-            j.upsert(e);
-        }
-        for (g, c, t, sub, sem) in topics {
-            j.ensure_group(&g);
-            j.touch_topic(&g, &c, "", &t, &sub);
-            if !sem.is_empty() {
-                let mut topic = j.topic(&g, &c);
-                topic.semester = sem;
-                j.set_topic(&g, &c, topic);
+            j.ensure_group(&group);
+            j.touch_topic(&group, &code, "", &title, &subject);
+            if !semester.is_empty() {
+                let mut topic = j.topic(&group, &code);
+                topic.semester = semester;
+                j.set_topic(&group, &code, topic);
             }
+            cells.insert((group, student, code));
         }
         Self::apply_deadlines(&mut j, deadlines, false);
-        j.save()?;
-        drop(j);
+        *journal = j;
+        journal.save()?;
+        drop(journal);
         super::history::cal_add(&self.data_dir, cal);
         let added = super::history::arc_add(&self.data_dir, arc);
         if added > 0 {
             self.log(&format!("Архив прошлых лет: добавлено работ {}", added));
         }
-        Ok(n)
+        Ok((cells.len(), skipped, None))
     }
 
     /// Сроки из Moodle или введённые вручную обновляются сразу. При переносе
@@ -4301,7 +4472,10 @@ impl Rubric {
             } else {
                 None
             };
-            let pts = g.and_then(|x| x.get("points").as_f64().or_else(|| x.get("points").str_or("").replace(',', ".").parse::<f64>().ok())).filter(|v| v.is_finite());
+            let pts = g.and_then(|x| {
+                let value = if x.get("raw_points").is_null() { x.get("points") } else { x.get("raw_points") };
+                super::grading_gate::number(value, 0., c.max)
+            });
             let pts = if llm.get("free_rubric").is_null() { pts } else {
                 pts.and_then(|n| super::free_rubric::normalize(n, c.max))
             };
@@ -4327,7 +4501,9 @@ impl Rubric {
             row.set("points", points);
             out.push(row);
         }
-        let incomplete = answered != self.items.len() || super::evidence::unallocated(llm, &out);
+        if given.len() > self.items.len() { llm.set("extra_rubric_rows", true); }
+        let incomplete = answered != self.items.len() || llm.get("extra_rubric_rows").bool_or(false)
+            || super::evidence::unallocated(llm, &out);
         llm.set("rubric_incomplete", incomplete);
         if incomplete {
             // Не подменяем оценку модели суммой части баллов, в том числе при пересчёте.
@@ -4393,7 +4569,11 @@ mod rubric_tests {
         assert_eq!(r.grade_of(2.0, true), 2.0);
         let mut llm = json::parse(r#"{"grade":5,"rubric":[{"name":"Расчёты","points":2,"comment":"ошибка в маске"},{"name":"оформление","points":1},{"name":"Выводы","points":7}]}"#).unwrap();
         assert!(r.apply(&mut llm, true));
-        assert_eq!(llm.get("rubric_total").as_f64(), Some(4.0)); // «Выводы» обрезаны до максимума 1
+        assert!(llm.get("rubric_incomplete").bool_or(false)); // 7 из 1 — не балл.
+        assert!(llm.get("rubric_total").is_null());
+        let mut llm = json::parse(r#"{"grade":5,"rubric":[{"name":"Расчёты","points":2,"comment":"ошибка в маске"},{"name":"оформление","points":1},{"name":"Выводы","points":1}]}"#).unwrap();
+        assert!(r.apply(&mut llm, true));
+        assert_eq!(llm.get("rubric_total").as_f64(), Some(4.0));
         assert_eq!(llm.get("grade").as_f64(), Some(4.5));
         assert_eq!(llm.get("model_grade").as_f64(), Some(5.0));
         assert!(!Rubric::default().apply(&mut llm, true));

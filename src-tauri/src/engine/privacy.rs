@@ -90,7 +90,7 @@ pub fn select(core: &Core, action: &str, p: &Json) -> Result<Vec<String>, String
     if ids.is_empty() { return Err("Нет работ для проверки".into()); }
     for id in &ids {
         let w = ws.works.iter().find(|w| w.id == *id).ok_or("Состав работ изменился. Обновите список.")?;
-        if action != "enqueue" && ((w.needs_pdf && w.visible.is_empty() && w.pages.is_empty())
+        if action != "enqueue" && (w.needs_pdf
             || !w.pending_pdf.is_empty() || w.pages.iter().any(|page| !page.ready)) {
             return Err("PDF или изображения ещё читаются. Дождитесь подготовки файлов и повторите проверку.".into());
         }
@@ -150,7 +150,7 @@ pub fn preview(core: &Core, action: &str, ids: &[String]) -> Result<Json, String
             item.set("masked_group", a.apply(&w.group));
         }
         files.push(item.with("names", names));
-        versions.push(Json::obj().with("hash", format!("{:x}:{:x}", w.hash, fnv(w.visible.as_bytes())))
+        versions.push(Json::obj().with("revision", &w.revision).with("hash", format!("{:x}:{:x}", w.hash, fnv(w.visible.as_bytes())))
             .with("group", w.group.as_str()).with("semester", w.semester.as_str())
             .with("assignment", set_id).with("note", w.free_note.clone()));
     }

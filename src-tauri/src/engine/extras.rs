@@ -41,7 +41,7 @@ fn work_context(core: &Arc<Core>, wid: &str) -> Result<(String, String, Json), S
 }
 
 /// Вопросы для устной защиты по конкретной работе.
-pub fn oral_questions(core: &Arc<Core>, wid: &str) -> Result<Json, String> {
+pub fn oral_questions(core: &Arc<Core>, wid: &str, token: &str) -> Result<Json, String> {
     let (student, file, verdict) = work_context(core, wid)?;
     let client = McpClient::new(core.clone(), "защита");
     client.initialize()?;
@@ -85,9 +85,8 @@ pub fn oral_questions(core: &Arc<Core>, wid: &str) -> Result<Json, String> {
     let res = Json::obj().with("questions", qs).with("model", model).with("at", now_s());
     {
         let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(o) = ws.outcomes.get_mut(wid) {
-            o.oral = res.clone();
-        }
+        super::feedback::check_card(core, &ws, wid, token)?;
+        ws.outcomes.get_mut(wid).ok_or("Работа не найдена.")?.oral = res.clone();
     }
     core.save_session();
     Ok(res)
@@ -117,12 +116,7 @@ pub fn feedback_ai(core: &Arc<Core>, wid: &str) -> Result<String, String> {
     if t.chars().count() < 40 {
         return Err("Модель вернула слишком короткий ответ".into());
     }
-    {
-        let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(o) = ws.outcomes.get_mut(wid) {
-            o.feedback = t.clone();
-        }
-    }
-    core.save_session();
+    // Черновик видит только вызвавшая карточка. В PDF и сессию попадает
+    // лишь текст после явной команды «Сохранить».
     Ok(t)
 }

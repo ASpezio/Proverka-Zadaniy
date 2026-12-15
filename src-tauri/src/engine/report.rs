@@ -122,6 +122,9 @@ pub fn set_matches(core: &Core, ws: &super::core::Workspace, w: &super::core::Wo
     if let Some(term) = set.strip_prefix("__semester:") {
         return w.semester == term;
     }
+    if let Some(ids) = set.strip_prefix("__batch:") {
+        return ids.split(',').any(|id| id == w.id);
+    }
     if w.free_check() {
         return set == "__free";
     }
@@ -167,7 +170,9 @@ pub fn rows(core: &Core, only: &str, set: &str) -> (Vec<Row>, Json) {
         if !w.semester.is_empty() {
             tag.push_str(&format!(" · {}", w.semester));
         }
-        let review = if o.review.is_empty() { String::new() } else { format!(" Требует внимания преподавателя: {}.", o.review.join("; ").trim_end_matches('.')) };
+        let review = if o.manual_review() {
+            format!(" На ручную проверку. Оценка предварительная: {}.", o.review_reasons().join("; ").trim_end_matches('.'))
+        } else { String::new() };
         let (checked, bad) = super::evidence::counts(&o.llm);
         quotes += checked;
         missing += bad;

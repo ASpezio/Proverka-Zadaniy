@@ -295,7 +295,10 @@ mod integration_tests {
                 && compact.contains("Оформление")
                 && compact.contains("результату")
         );
-        let answer = parse(r#"{"grade":2,"rubric":[{"name":"Содержание","points":30,"comment":"Неверный вывод","quote":"вывод не соответствует результату"},{"name":"Обоснование","points":22.5},{"name":"Полнота","points":20},{"name":"Оформление","points":10}]}"#).unwrap().with("work_id", &id);
+        let complete = |j:Json| j.with("summary","Проверено").with("completeness",100)
+            .with("ai_detected",false).with("ai_confidence",0).with("ai_evidence",Json::arr())
+            .with("tasks",Json::arr()).with("errors",Json::arr());
+        let answer = complete(parse(r#"{"grade":2,"rubric":[{"name":"Содержание","points":30,"comment":"Неверный вывод","quote":"вывод не соответствует результату"},{"name":"Обоснование","points":22.5},{"name":"Полнота","points":20},{"name":"Оформление","points":10}]}"#).unwrap()).with("work_id", &id);
         client.call("submit_grade", answer.clone()).unwrap();
         let work = || request("work", pick.clone()).unwrap();
         let state = work();
@@ -311,7 +314,7 @@ mod integration_tests {
         assert!(core.journal.lock().unwrap().entries.is_empty());
         configure(parse(r#"{"double_check":{"policy":"min"}}"#).unwrap()).unwrap();
         let other = parse(r#"{"grade":5,"rubric":[{"name":"Содержание","points":10},{"name":"Обоснование","points":15},{"name":"Полнота","points":20},{"name":"Оформление","points":10}]}"#).unwrap();
-        core.attach_second_opinion(&id, &other, "другая модель");
+        core.attach_second_opinion(&id, &complete(other), "другая модель");
         assert_eq!(work().get("outcome").get("final_grade").as_f64(), Some(3.0));
         // Смена весов не меняет уже проверенную работу при пересчёте других правил.
         let prior = fp();
@@ -330,6 +333,10 @@ mod integration_tests {
         );
         configure(Json::obj().with("blind_review", false)).unwrap();
         assert!(core.journal_auto_allowed());
+        assert!(work().get("outcome").get("manual_review").bool_or(false));
+        request("journal_add", Json::obj()).unwrap();
+        assert!(core.journal.lock().unwrap().entries.is_empty());
+        request("set_override", pick.clone().with("grade",3)).unwrap();
         request("journal_add", Json::obj()).unwrap();
         let entry = core.journal.lock().unwrap().entries[0].clone();
         assert_eq!(entry.student, name);

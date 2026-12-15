@@ -208,3 +208,72 @@ fn mixed_route_preview_is_read_only_masks_metadata_and_rejects_stale_consent() {
     assert_eq!(model.calls.load(Ordering::SeqCst),0);
     std::fs::remove_dir_all(&core.data_dir).unwrap();
 }
+
+#[test]
+fn revision_replaced_while_model_runs_cannot_publish_or_cache_result() {
+    let _vault = super::super::vault::TEST_VAULT_ROTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (entered, wait) = mpsc::channel();
+    let (release, blocker) = mpsc::channel();
+    let model = Arc::new(BlockingModel {
+        entered,
+        release: Mutex::new(blocker),
+        calls: AtomicUsize::new(0),
+    });
+    let (core, ids, rx) = fixture("revision-flight", model, |_, _| {});
+    prepare_safety_fixture(&core, false);
+    let params = Json::obj().with("id", &ids[0]).with("grade", 5);
+    safety_api(&core, "set_override", &params).unwrap();
+    safety_api(&core, "journal_add", &Json::obj()).unwrap();
+    let paths = core
+        .ws
+        .lock()
+        .unwrap()
+        .works
+        .iter()
+        .map(|w| w.path.clone())
+        .collect::<Vec<_>>();
+    safety_api(
+        &core,
+        "start_check",
+        &Json::obj()
+            .with("ids", vec![ids[0].clone()])
+            .with("fresh", true),
+    )
+    .unwrap();
+    wait.recv_timeout(Duration::from_secs(8)).unwrap();
+    std::fs::write(&paths[0], "Вместо первой работы совершенно другой ответ").unwrap();
+    std::fs::write(&paths[1], "Изменилась другая работа").unwrap();
+    assert!(safety_api(&core, "set_override", &params).is_err());
+    assert!(safety_api(
+        &core,
+        "set_override",
+        &Json::obj().with("id", &ids[1]).with("grade", 5)
+    )
+    .is_err());
+    for name in [
+        "journal_add",
+        "journal_export",
+        "export_feedback",
+        "report_preview",
+        "moodle_ws_push",
+    ] {
+        assert_eq!(
+            safety_api(&core, name, &Json::obj()).unwrap_err(),
+            super::super::api::LOCK_MESSAGE
+        );
+    }
+    release.send(()).unwrap();
+    finished(&rx);
+    {
+        let ws = core.ws.lock().unwrap();
+        let o = &ws.outcomes[&ids[0]];
+        assert_eq!(o.final_grade(), None);
+        assert!(o.fingerprint.is_empty());
+        assert_eq!(ws.works[0].past_grades.len(), 1);
+        assert!(ws.works[0].visible.contains("другой ответ"));
+    }
+    assert!(core.journal.lock().unwrap().entries[0].stale_grade());
+    std::fs::remove_dir_all(&core.data_dir).unwrap();
+}
