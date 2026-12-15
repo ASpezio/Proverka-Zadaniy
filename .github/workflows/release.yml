@@ -189,9 +189,10 @@ jobs:
           path: glass-proof/
           if-no-files-found: ignore
 
-      - name: Первый экран журнала и проверки в собранных EXE (WebView2)
+      - name: Первый экран журнала и проверки в собранных EXE (UI Automation)
+        shell: powershell
         timeout-minutes: 4
-        run: node tools/windows_edition_smoke.js
+        run: ./tools/windows_edition_smoke.ps1
 
       - name: Подпись приложений
         if: env.SIGN_PFX_BASE64 != ''

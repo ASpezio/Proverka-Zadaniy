@@ -10,7 +10,6 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const firstScreen = require("./windows_edition_smoke");
 
 (async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pv-specialized-"));
@@ -68,7 +67,12 @@ const firstScreen = require("./windows_edition_smoke");
     await page.locator("#view .page-head").waitFor();
     if (first) {
       await page.locator(name === "journal" ? "#jNewGroup" : "#photoTaskBtn").waitFor();
-      const screen = await page.evaluate(firstScreen);
+      const screen = await page.evaluate(() => ({
+        mode: document.body.dataset.appMode,
+        steps: Array.from(document.querySelectorAll("#steps .step[data-view]"), el => el.dataset.view),
+        journal: !!document.querySelector("#view #jNewGroup") && !!document.querySelector("#view #jImp"),
+        checking: !!document.querySelector("#view #photoTaskBtn") && !!document.querySelector("#view #addTaskSemester")
+      }));
       assert.equal(screen.mode, name);
       assert.equal(screen.journal, name === "journal");
       assert.equal(screen.checking, name === "checking");
