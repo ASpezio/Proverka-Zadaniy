@@ -46,6 +46,10 @@ async function smoke() {
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     await page.goto(base);
+    const exportProgress = page.locator(".pg-veil").filter({
+      has: page.getByRole("heading",{name:"Выгрузка данных",exact:true,includeHidden:true}),
+    });
+    const activeExportProgress = exportProgress.and(page.locator(".on"));
     const save = async (filename,originals) => {
       await page.locator("#setBtn").click();
       await page.locator("#sExp").click();
@@ -64,7 +68,11 @@ async function smoke() {
       assert.ok(r.ok && !r.body.error,r.body.error);
       assert.equal(r.body.counts.files,want?1:0);
       assert.equal(zipNames(fs.readFileSync(filename)).some(name=>name.endsWith(path.basename(file))),want);
-      await page.locator("#pgOk").click();
+      await activeExportProgress.getByText(/^Готово за \d+ с$/u).waitFor();
+      await activeExportProgress.getByText(filename,{exact:true}).waitFor();
+      await activeExportProgress.getByRole("button",{name:"Закрыть",exact:true}).click();
+      // Во время исчезновения старый диалог ещё в DOM.
+      await exportProgress.waitFor({state:"detached"});
     }
     const clean = await server(path.join(temp,"second"));
     const imported = await clean.api("import_all",{path:complete,parts:{files:true}});
@@ -100,7 +108,7 @@ async function smoke() {
     const r=await save(absent,true);
     assert.match(r.body.error,/Вымышленная работа\.txt/u);
     assert.equal(fs.existsSync(absent),false);
-    await page.locator("#pgBody").getByText("Не получилось",{exact:true}).waitFor();
+    await activeExportProgress.getByText("Не получилось",{exact:true}).waitFor();
     assert.deepEqual(errors,[]);
     console.log("OK: опция исключает исходники; полная копия восстановила работу и оценку; ошибка указала недоступный файл.");
   } finally {
