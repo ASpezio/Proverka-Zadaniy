@@ -223,13 +223,13 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
 }
 
 /// Части журнала, разложенные по группам (группа → …): переносятся и объединяются по группам.
-const JOURNAL_BY_GROUP: [&str; 12] = ["attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
+const JOURNAL_BY_GROUP: [&str; 13] = ["assigned_subjects", "attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
 fn journal_merge(cur: &Json, inc: &Json) -> Json {
     let inc_groups: Vec<String> = {
         let mut g: Vec<String> = inc.get("groups").as_arr().iter().map(|x| x.get("name").str_or("")).collect();
-        for k in ["rosters", "topics", "lessons", "attendance"] {
+        for k in ["rosters", "topics", "lessons", "attendance", "assigned_subjects"] {
             g.extend(inc.get(k).as_obj().iter().map(|(k, _)| k.clone()));
         }
         g.extend(inc.get("entries").as_arr().iter().map(|e| e.get("group").str_or("")));

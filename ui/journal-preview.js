@@ -46,6 +46,7 @@ function journalPreview(form, readOptions, closeForm) {
       const width = b.width || b.heads.length;
       const merged = (content, cls, height) => line(`<td class="${cls}" colspan="${width}" style="height:${height}pt">${esc(content)}</td>`);
       const blank = index ? merged("", "jp-gap", 8) : "";
+      const period = !doc && b.period ? merged(b.period, "jp-semester", 18) : "";
       const title = !doc && b.title ? merged(b.title, "jp-title", 20) : "";
       const heads = line(b.heads.map((h,j)=>`<th scope="col"${pin(b,j,!doc?`height:${b.header_height??24}pt`:"")}>${esc(h)}</th>`).join(""), true);
       const rows = b.rows.map((r,i)=>line(r.map((v,j)=>{
@@ -58,8 +59,7 @@ function journalPreview(form, readOptions, closeForm) {
       }).join(""))).join("");
       const notes = !doc && b.notes?.length ? merged("", "jp-gap", 5) +
         b.notes.map(n => merged(n.text, "jp-note", n.height)).join("") : "";
-      const footer = !doc && b.footer ? merged(b.footer, "jp-semester", 18) : "";
-      return blank+title+heads+rows+notes+footer;
+      return blank+period+title+heads+rows+notes;
     };
     const total = p.widths.reduce((sum,n)=>sum+n,0);
     const cols = p.widths.map(w=>`<col style="width:${doc?w*100/total+"%":w*7+6+"px"}">`).join("");

@@ -3,16 +3,67 @@
 const Attestation = (() => {
   const kinds = {credit:"Зачёт", graded_credit:"Зачёт с оценкой", exam:"Экзамен"};
   const mark = value => value === "+" ? "+" : fmtNum(value);
-  const fields = (student, filter) => (student.attestations || []).flatMap(course => {
-    const terms = course.semesters.filter(t => !filter.semester || t.semester === filter.semester);
-    return terms.map(t => ({course, item:t, title:t.number + " сем."})).concat(
-      terms.length && course.semesters.length > 1 ? [{course,item:course,title:"Предмет"}] : []);
-  });
-  const head = (group,filter) => fields(group.students[0], filter).map(({course,title}) =>
-    `<th class="sum at-head" title="${esc(course.subject)} · ${kinds[course.kind]} · ${esc(course.academic_year)}"><small>${esc(course.subject)}</small>${title}</th>`).join("");
-  const cells = (student,filter) => fields(student, filter).map(({course,item}) =>
-    `<td class="avg"><button type="button" class="ji-detail at-mark" data-at-sub="${esc(course.subject)}" data-at-name="${esc(student.name)}"
-      title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${mark(item.result)}${item.automatic ? "<small>автомат</small>" : ""}</button></td>`).join("");
+  function periodLabel(name, hideYear) {
+    const m = name.trim().match(/^([12](?:-й)? семестр)\s+(\d{4})\/(\d{2}|\d{4})$/iu);
+    if (!m) return name;
+    const end = Number(m[2]) + 1;
+    if (Number(m[3]) !== end && Number(m[3]) !== end % 100) return name;
+    return hideYear ? m[1] : m[1] + " " + m[2] + "/" + end;
+  }
+
+  // Группируем только соседние столбцы с одним и тем же исходным семестром.
+  // Вариант, группа встроенных итогов и скрытые столбцы влияют на ширину строки.
+  function periodHeaders(thead, cols, hideYear) {
+    if (!thead || !cols.some(c => c.period)) return;
+    const lead = thead.querySelector(".jvar") ? 3 : 2;
+    const tail = thead.rows[0].cells.length - lead - cols.length;
+    const groups = [];
+    for (const {period = ""} of cols) {
+      const prev = groups[groups.length - 1];
+      if (prev?.period === period) prev.span++;
+      else groups.push({period, span:1});
+    }
+    const pad = span => span > 0 ? `<th aria-hidden="true" colspan="${span}"></th>` : "";
+    const bands = groups.map(({period, span}) => period
+      ? `<th scope="colgroup" data-period="${esc(period)}" colspan="${span}" title="${esc(periodLabel(period, false))}"><span>${esc(periodLabel(period, hideYear))}</span></th>`
+      : pad(span)).join("");
+    thead.classList.add("with-semesters");
+    thead.insertAdjacentHTML("afterbegin", `<tr class="jt-semesters">${pad(2)}${pad(lead - 2)}${bands}${pad(tail)}</tr>`);
+    // Фамилии бывают длиннее минимальной ширины закреплённых столбцов.
+    thead.style.setProperty("--jt-pin", thead.rows[0].cells[0].offsetWidth + 10 + "px");
+  }
+
+  // Границы берём из тех же периодов, что и при расчёте. Даты и названия
+  // вроде «Осень» не обязаны сортироваться в порядке прохождения предмета.
+  function columns(group, filter, topics, periods = []) {
+    const order = new Map(), cols = topics.map(topic => ({topic, period:topic.semester}));
+    (group.students[0]?.attestations || []).forEach((course, index) => {
+      const terms = course.semesters.filter(t => !filter.semester || t.semester === filter.semester);
+      for (const term of terms) {
+        const period = term.semester, rank = course.academic_year + ":" + term.number;
+        if (!order.has(period) || order.get(period) < rank) order.set(period, rank);
+        if (term.show_column !== false) cols.push({course, index, period, title:term.number + " сем."});
+      }
+      if (terms.length && course.semesters.length > 1) cols.push({course, index, title:"Предмет"});
+    });
+    if (!order.size) periods.forEach((s,i) => order.set(s, String(i).padStart(6,"0")));
+    if (order.size > 1) cols.sort((a,b) => {
+      const left = order.get(a.period) || "~", right = order.get(b.period) || "~";
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return {
+      periods: (thead,hideYear) => periodHeaders(thead, cols, hideYear),
+      head: render => cols.map(({topic,course,title}) => topic ? render(topic) :
+        `<th class="sum at-head" title="${esc(course.subject)} · ${kinds[course.kind]} · ${esc(course.academic_year)}"><small>${esc(course.subject)}</small>${title}</th>`).join(""),
+      cells: (student, render) => cols.map(({topic,index,period}) => {
+        if (topic) return render(student, topic);
+        const course = student.attestations[index];
+        const item = period ? course.semesters.find(t => t.semester === period) : course;
+        return `<td class="avg"><button type="button" class="ji-detail at-mark" data-at-sub="${esc(course.subject)}" data-at-name="${esc(student.name)}"
+          title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${item.status==="test_rejected" ? "Не зачтён" : item.test_debt && item.status==="test" ? "Долг за тест" : mark(item.result)}${item.automatic ? "<small>автомат</small>" : ""}</button></td>`;
+      }).join("")
+    };
+  }
   const opts = (entries,value) => entries.map(([id,text]) =>
     `<option value="${esc(String(id))}" ${String(id)===String(value)?"selected":""}>${esc(String(text))}</option>`).join("");
   const select = (id,title,choices,value) =>
@@ -48,12 +99,13 @@ const Attestation = (() => {
       <section><h3>Семестры и итоговые тесты</h3>
         <p class="small muted">Выберите точные названия семестров из журнала. По умолчанию берётся единственный столбец «Итоговая аттестация» в этой группе и семестре. Можно указать обычный тест вместо него.</p>
         <div id="atTerms"></div>
-        <div class="at-grid">
+        <p class="small muted">Столбец итога в журнале и выгрузке можно скрыть без изменения расчёта. В режиме «Авто» первый виден всегда, второй появляется с началом семестра по календарю или с первыми данными.</p>
+        <div class="at-grid at-tests">
           ${select("atRequirement","Итоговый тест",{always:"Обязателен для всех",except_auto:"Кроме получивших автомат",optional:"Необязателен"},r.test_requirement || "always")}
           ${number("atTestMin","Минимум за тест",r.test_min ?? 2.5)}
-          ${select("atCheating","Списывание на тесте",{all:"Пересдать и закрыть все долги",retake:"Только пересдать",ignore:"Не применять отдельное правило"},r.cheating || "all")}
+          ${select("atCheating","Списывание на тесте",{all:"Пересдать и закрыть все долги",retake:"Только пересдать",no_retake:"Не засчитывать тест, без пересдачи",ignore:"Не применять отдельное правило"},r.cheating || "all")}
         </div>
-        <p class="small muted">Списывание подтверждается вручную в ячейке теста. Для пересдачи введите новый балл и снимите пометку о нарушении. Текст отзыва сам по себе не считается подтверждением.</p>
+        <p class="small muted" id="atCheatingHelp"></p>
       </section>
       <section><h3>Автомат</h3>
         <div class="at-grid">
@@ -62,15 +114,17 @@ const Attestation = (() => {
           ${number("atAllowed","Долгов не больше",r.auto_debts ?? 0,10000,1)}
           ${select("atAttendance","Занятия",{subject:"Только по предмету",group:"Все занятия группы"},r.attendance_mode || "subject")}
         </div>
-        <p class="small muted">Средний не включает итоговый тест. Укажите предмет в карточке занятия или привяжите его через выдачу тем. Если у группы один предмет, он определяется автоматически. При пороге выше нуля без отметок автомат не выдаётся.</p>
+        <p class="small muted">Средний не включает итоговый тест. Укажите предмет в карточке занятия или привяжите его через выдачу тем. Если у группы один предмет, он определяется автоматически. При пороге выше нуля заполните все проведённые занятия. Пустая отметка снижает процент и не даёт получить автомат, даже если занятие не отмечено у всей группы.</p>
       </section>
       <section><h3>Задолженность</h3>
         <div class="at-grid">
           ${number("atLimit","Должник от, шт. (0: без порога)",r.debt_limit ?? 5,10000,1)}
           ${number("atAccepted","Работа принята от",r.accepted_min ?? 2.5)}
           ${check("atAll","После достижения порога сдать все обязательные работы",r.require_all!==false)}
+          ${select("atViolationDebt","Нарушения по обычным работам и тестам",{journal:"Как в настройках журнала",count:"Считать долгом",ignore:"Не считать долгом"},r.ordinary_violation_debt || "journal")}
         </div>
-        <p class="small muted">Должник фиксируется при попытке сдачи итогового теста или вручную на вкладке «Результаты». Обязательные работы с оценкой ниже порога, непринятые и несданные в срок считаются долгами.</p>
+        <p class="small muted">Сами пометки о нарушениях остаются. Долги за возвраты, несдачу, низкий балл и отдельные правила по комментариям сохраняются. Условия итогового теста и учёт оценок в среднем не меняются.</p>
+        <p class="small muted">Должник фиксируется при попытке сдачи итогового теста, если достигнут порог. При включённом требовании сдать все работы преподаватель может зафиксировать одного студента на вкладке «Результаты», даже если сейчас долгов меньше порога. Долг только за итоговый тест не учитывается.</p>
       </section>
       <section id="atScoring"><h3>Как выставлять оценку</h3>
         <div class="at-grid">
@@ -86,27 +140,43 @@ const Attestation = (() => {
   function results(group,subject,name,rule) {
     if (!rule) return '<p>Сначала сохраните правила предмета.</p>';
     const columns = rule.semesters.map(t => `<th>${esc(t.semester)}</th>`).join("");
-    const rows = (group?.students || []).filter(s=>!name || s.name===name).map(s=>{
-      const a = s.attestations?.find(c=>c.subject===subject);
-      if (!a) return "";
+    if (!group) return "<p>Выберите группу в журнале.</p>";
+    // Список группы не зависит от того, успели ли поставить первую оценку.
+    const students = new Map((group.students || []).map(s=>[s.name,s]));
+    const names = unique([...(group.roster || []), ...students.keys()]);
+    const hasTopics = group.topics?.some(t=>t.subject===subject);
+    const rows = names.filter(n=>!name || n===name).map(n=>{
+      const s = students.get(n);
+      const a = s?.attestations?.find(c=>c.subject===subject);
+      if (!a || !hasTopics) {
+        return `<tr><th scope="row">${esc(n)}</th><td colspan="${rule.semesters.length+1}">Нет результатов по предмету</td></tr>`;
+      }
       return `<tr><th scope="row">${esc(s.name)}</th>${a.semesters.map(t=>{
-        const canFix = rule.require_all!==false && t.at_limit && !t.locked;
+        const canFix = rule.require_all!==false && t.debts>0 && !t.locked;
         const canReset = (t.locked || t.cheated) && !t.confirmed && !t.at_limit;
-        const values = [`средний ${fmtNum(t.average)}`, `посещаемость ${t.attendance==null?"—":fmtNum(t.attendance)+" %"} (${t.visited}/${t.held})`, `долгов: ${t.debts}`];
+        const values = [`средний ${fmtNum(t.average)}`, `посещаемость ${t.attendance==null?"—":fmtNum(t.attendance)+" %"} (${t.visited}/${t.held})`, `долгов по работам: ${t.debts}`];
+        const testScore = t.test_raw != null && t.test_raw !== t.test_grade
+          ? `исходный балл ${fmtNum(t.test_raw)}, оценка ${fmtNum(t.test_grade)}` : fmtNum(t.test_grade);
         if (t.attendance_unknown) values.push(`не отмечено: ${t.attendance_unknown}`);
+        const autoDetail = t.auto_reason ? `Нет автомата: ${t.auto_reason}.`
+          : t.eligible && !t.automatic && !t.test_exempt ? "Условия автомата выполнены, но итоговый тест обязателен." : "";
         return `<td><b>${mark(t.result)}${t.automatic?" · автомат":""}</b> ${esc(t.reason)}
           <div class="small muted">${values.join(" · ")}</div>
-          <div class="small">Тест: ${esc(t.test_code || "не выбран")} · ${fmtNum(t.test_grade)}${t.test_exempt?" (необязателен)":""}</div>
+          ${autoDetail ? `<div class="small">${esc(autoDetail)}</div>` : ""}
+          <div class="small">Тест: ${esc(t.test_code || "не выбран")} · ${testScore}${t.test_exempt?" (необязателен)":""}</div>
+          ${t.test_debt && t.status !== "test" ? `<div class="small">Долг за итоговый тест. Нужен исходный балл от ${fmtNum(rule.test_min ?? 2.5)}</div>` : ""}
           ${t.debts ? `<div class="small">Долги: ${esc(t.debt_codes.join(", "))}</div>` : ""}
           ${t.strict && t.pending_codes.length ? `<div class="small">Осталось принять: ${esc(t.pending_codes.join(", "))}</div>` : ""}
-          ${t.cheated && !t.retake ? '<div class="small">Пересдача принята</div>' : ""}
-          ${canFix || canReset ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="${canReset}">${canReset?"Снять фиксацию":"Зафиксировать должника"}</button>` : ""}
+          ${t.cheated && !t.confirmed && !t.retake ? '<div class="small">Пересдача принята</div>' : ""}
+          ${t.locked && (t.debts || t.pending_codes.length) ? '<div class="small">Должник зафиксирован</div>' : ""}
+          ${canFix ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="false">Зафиксировать должника</button>` : ""}
+          ${canReset ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="true">Снять фиксацию</button>` : ""}
         </td>`;
       }).join("")}<td><b>${mark(a.result)}</b></td></tr>`;
     }).join("");
     return `<p>${esc(group?.name || "Группа не выбрана")} · ${kinds[rule.kind]} · ${esc(rule.academic_year)} · ${rule.cumulative?"Накопительно":"По семестрам"}</p>
       ${name?'<button type="button" class="btn sm ghost" id="atShowAll">Показать всю группу</button>':""}
-      ${rows?`<div class="at-scroll"><table><thead><tr><th>Студент</th>${columns}<th>За предмет</th></tr></thead><tbody>${rows}</tbody></table></div>`:"<p>В группе пока нет студентов.</p>"}`;
+      ${rows?`<div class="at-scroll"><table><thead><tr><th>Студент</th>${columns}<th>За предмет</th></tr></thead><tbody>${rows}</tbody></table></div>`:names.length?"<p>Студент не найден в выбранной группе.</p>":"<p>В группе пока нет студентов.</p>"}`;
   }
 
   async function open(preferred = "", name = "") {
@@ -115,7 +185,9 @@ const Attestation = (() => {
     catch (e) { toast(String(e),"err"); return; }
     if (S.view !== "journal") return;
     const activeGroup = () => journal.groups.find(g=>g.name===S.jGroup);
-    const all = unique([...(activeGroup()?.topics || []).map(t=>t.subject), ...journal.subjects, ...Object.keys(journal.attestation_rules || {})]);
+    const group = activeGroup();
+    const all = unique([...(group?.assigned_subjects || []), ...(group?.topics || []).map(t=>t.subject),
+      ...journal.subjects, ...Object.keys(journal.attestation_rules || {})]);
     if (!all.length) {
       toast("Сначала укажите предмет в карточке темы или добавьте его в настройках.","err");
       return;
@@ -149,7 +221,7 @@ const Attestation = (() => {
 
     let draft, dirty=false;
     const readTerms = () => Array.from(q("#atTerms").children, (_,i) =>
-      ({semester:value("atSem"+i),test_code:value("atTest"+i),auto:yes("atAuto"+i)}));
+      ({semester:value("atSem"+i),test_code:value("atTest"+i),auto:yes("atAuto"+i),result_column:value("atColumn"+i)}));
     function paintTerms() {
       const count=num("atCount");
       const year=value("atYear");
@@ -170,13 +242,14 @@ const Attestation = (() => {
         return `<div class="at-period">
           <label class="field"><span>Период ${i+1}</span><select id="atSem${i}" class="input select">${opts(semesters.map(s=>[s,s]),t.semester)}</select></label>
           <label class="field"><span>Итоговый тест</span><select id="atTest${i}" class="input select">${opts(values,t.test_code)}</select></label>
+          ${select("atColumn"+i,"Столбец итога",{auto:"Авто",show:"Показывать",hide:"Скрыть"},t.result_column || "auto")}
           ${check("atAuto"+i,"Автомат",t.auto!==false)}
           ${group?`<button type="button" class="btn sm" id="atMake${i}">+ Столбец теста</button>`:""}</div>`;
       }).join("");
       const capture=()=>readTerms().forEach((t,i)=>draft[i]=t);
       draft.slice(0,count).forEach((_,i)=>{
         q("#atSem"+i).onchange=()=>{capture();draft[i].test_code="";paintTerms();};
-        q("#atTest"+i).onchange=q("#atAuto"+i).onchange=capture;
+        q("#atTest"+i).onchange=q("#atAuto"+i).onchange=q("#atColumn"+i).onchange=capture;
         if(group)q("#atMake"+i).onclick=async()=>{
           capture();
           const semester=draft[i].semester;
@@ -193,8 +266,9 @@ const Attestation = (() => {
       });
     }
     const discard=async()=>!dirty || await askConfirm("Изменения правил не сохранены. Продолжить без сохранения?",{title:"Правила аттестации",ok:"Продолжить"});
-    let current=selected;
-    function paint(showResults) {
+    let current=selected, revision=0;
+    async function paint(showResults) {
+      const request=++revision;
       dirty=false;current=subject();
       const pane=q("#atPane");
       q("#atResults").classList.toggle("on",showResults);
@@ -202,15 +276,34 @@ const Attestation = (() => {
       q("#atSave").hidden=showResults;
       q("#atDisable").hidden=showResults || !saved();
       if(showResults) {
-        pane.innerHTML=results(activeGroup(),subject(),name,saved());
+        // Без фильтра ядро не считает предметы, по которым у группы ещё нет тем.
+        // Не подменяем общий снимок редактора выборкой одного предмета.
+        const chosen=subject(), groupName=S.jGroup, rule=saved();
+        let group=activeGroup();
+        if(rule) {
+          pane.innerHTML='<p role="status">Загружаю результаты…</p>';
+          try {
+            const scoped=await api("journal",{f_subject:chosen});
+            if(request!==revision || !md.el.isConnected || chosen!==subject() || groupName!==S.jGroup)return;
+            group=scoped.groups.find(g=>g.name===groupName);
+          } catch(e) {
+            if(request===revision && md.el.isConnected) pane.textContent=String(e);
+            return;
+          }
+        }
+        pane.innerHTML=results(group,chosen,name,rule);
         if(q("#atShowAll"))q("#atShowAll").onclick=()=>{name="";paint(true);};
         $$("[data-at-fix]",pane).forEach(b=>b.onclick=async()=>{
           const reset=b.dataset.reset==="true";
           const student=b.dataset.atFix, semester=b.dataset.term;
-          if (!await askConfirm(`${student}, ${semester}. ${reset?"Убрать сохранённое обязательство по долгам и пересдаче? Текущие оценки и нарушения останутся.":"Зафиксировать обязанность закрыть все обязательные работы?"}`,
+          const resetText = saved()?.cheating === "no_retake"
+            ? "Снять фиксацию по долгам? Текущие оценки и нарушения останутся."
+            : "Убрать сохранённое обязательство по долгам и пересдаче? Текущие оценки и нарушения останутся.";
+          if (!await askConfirm(`${student}, ${chosen}, ${semester}. ${reset?resetText:"До сдачи всех обязательных работ семестр не будет зачтён. Оценки и ранее выгруженные файлы не изменятся. Зафиксировать?"}`,
             {title:"Решение преподавателя",ok:reset?"Снять":"Зафиксировать"}))return;
+          if(request!==revision || !md.el.isConnected || chosen!==subject() || groupName!==S.jGroup)return;
           try{
-            await api("journal_attestation_fix",{group:S.jGroup,student,semester,subject:subject(),reset});
+            await api("journal_attestation_fix",{group:groupName,student,semester,subject:chosen,academic_year:rule.academic_year,reset});
             await refresh();paint(true);
           }catch(e){message(e);}
         });
@@ -223,6 +316,15 @@ const Attestation = (() => {
       const updateKind=()=>q("#atScoring").hidden=value("atKind")==="credit";
       updateKind();
       q("#atKind").onchange=updateKind;
+      const updateCheating = () => {
+        const mode = value("atCheating");
+        q("#atCheatingHelp").textContent = mode === "no_retake"
+          ? "Если вы вручную отметили списывание в ячейке итогового теста, семестр не засчитывается даже при проходном балле или автомате. Пересдача не назначается. Если пометка ошибочна, снимите её в ячейке."
+          : mode === "ignore" ? "Применяются обычные условия предмета без отдельного правила за списывание."
+          : "Списывание подтверждается вручную в ячейке теста. Для пересдачи введите новый балл и снимите пометку о нарушении. Текст отзыва сам по себе не считается подтверждением.";
+      };
+      q("#atCheating").onchange=updateCheating;
+      updateCheating();
       q("#atCount").onchange=paintTerms;
       q("#atYear").onchange=()=>{if(/^\d{4}\/\d{4}$/.test(value("atYear")))paintTerms();};
       q("#atForm").oninput=()=>{dirty=true;};
@@ -230,7 +332,7 @@ const Attestation = (() => {
     }
     q("#atSubject").onchange=async()=>{
       if(!await discard()){q("#atSubject").value=current;return;}
-      name="";paint(false);
+      name="";paint(q("#atResults").classList.contains("on") && !!saved());
     };
     q("#atRules").onclick=()=>{if(!q("#atForm"))paint(false);};
     q("#atResults").onclick=async()=>{if(await discard())paint(true);};
@@ -250,6 +352,7 @@ const Attestation = (() => {
           auto_average:num("atAvg"), auto_attendance:num("atPct"), auto_debts:num("atAllowed"), attendance_mode:value("atAttendance"),
           test_requirement:value("atRequirement"), test_min:num("atTestMin"), cheating:value("atCheating"),
           accepted_min:num("atAccepted"), debt_limit:num("atLimit"), require_all:yes("atAll"),
+          ordinary_violation_debt:value("atViolationDebt"),
           score_mode:value("atScore"), round_grade:yes("atRound"), course_mode:value("atCourse")
         }});
       }
@@ -264,5 +367,5 @@ const Attestation = (() => {
     q("#atDisable").onclick=()=>commit(true);
     paint(!!name);
   }
-  return {head,cells,open};
+  return {columns,open};
 })();

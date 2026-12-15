@@ -762,7 +762,7 @@ pub type Formulas = std::collections::BTreeMap<(usize, usize), String>;
 pub struct XBlock {
     pub formulas: Formulas,
     pub title: String,
-    pub footer: String,
+    pub period: String,
     pub notes: Vec<String>,
     /// Первые столбцы — ФИО и группа; остальные отметки центрируются.
     pub lead: usize,
@@ -778,11 +778,12 @@ impl XBlock {
 
     /// Номер первой строки данных используется и предпросмотром, и формулами.
     pub fn data_start(&self, preceding: usize, gap: bool) -> usize {
-        preceding + usize::from(gap) + usize::from(!self.title.is_empty()) + usize::from(!self.heads.is_empty()) + 1
+        preceding + usize::from(gap) + usize::from(!self.period.is_empty())
+            + usize::from(!self.title.is_empty()) + usize::from(!self.heads.is_empty()) + 1
     }
 
     pub fn tail_rows(&self) -> usize {
-        usize::from(!self.notes.is_empty()) + self.notes.len() + usize::from(!self.footer.is_empty())
+        usize::from(!self.notes.is_empty()) + self.notes.len()
     }
 
     pub fn header_height(&self, widths: &[u32]) -> u32 {
@@ -840,6 +841,10 @@ fn page_xml(pg: &XPage) -> String {
             rn += 1;
             x.push_str(&format!("<row r=\"{rn}\" ht=\"8\" customHeight=\"1\"/>"));
         }
+        if !b.period.is_empty() {
+            rn += 1;
+            merged(&mut x, &mut merges, rn, b.width(), &b.period, 10, 18);
+        }
         if !b.title.is_empty() {
             rn += 1;
             merged(&mut x, &mut merges, rn, b.width(), &b.title, 8, 20);
@@ -863,6 +868,7 @@ fn page_xml(pg: &XPage) -> String {
                     "DDEBF7" => 5,
                     "FFEB9C" => 6,
                     "F8CBAD" => 7,
+                    "808080" => 12,
                     "HEAD" => 2,
                     _ if c >= b.lead => 11,
                     _ => 3,
@@ -872,6 +878,11 @@ fn page_xml(pg: &XPage) -> String {
                     Ok(n) if is_number && !t.is_empty() && t.len() < 15 && n.is_finite() => {
                         let f = b.formulas.get(&(k,c)).map(|f| format!("<f>{}</f>", xml_esc(&f.replace('@',&rn.to_string())))).unwrap_or_default();
                         x.push_str(&format!("<c r=\"{}{}\" s=\"{}\">{}<v>{}</v></c>", col(c), rn, st, f, n));
+                    }
+                    _ if b.formulas.contains_key(&(k,c)) => {
+                        let f = b.formulas[&(k,c)].replace('@', &rn.to_string());
+                        x.push_str(&format!("<c r=\"{}{}\" s=\"{}\" t=\"str\"><f>{}</f><v>{}</v></c>",
+                            col(c), rn, st, xml_esc(&f), xml_esc(t)));
                     }
                     _ => x.push_str(&s(rn, c, t, st)),
                 }
@@ -885,10 +896,6 @@ fn page_xml(pg: &XPage) -> String {
         for note in &b.notes {
             rn += 1;
             merged(&mut x, &mut merges, rn, b.width(), note, 9, b.note_height(note, &pg.widths));
-        }
-        if !b.footer.is_empty() {
-            rn += 1;
-            merged(&mut x, &mut merges, rn, b.width(), &b.footer, 10, 18);
         }
     }
     x.push_str("</sheetData>");
@@ -942,8 +949,8 @@ fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool) -> Vec<u8> {
 }
 
 fn xlsx_styles(journal: bool) -> String {
-    let fills = ["C6EFCE", "DDEBF7", "FFEB9C", "F8CBAD"];
-    let mut fill_xml = String::from("<fills count=\"7\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>");
+    let fills = ["C6EFCE", "DDEBF7", "FFEB9C", "F8CBAD", "808080", "D8DCE6"];
+    let mut fill_xml = String::from("<fills count=\"9\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>");
     for f in fills {
         fill_xml.push_str(&format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{}\"/></patternFill></fill>", f));
     }
@@ -951,7 +958,7 @@ fn xlsx_styles(journal: bool) -> String {
     let g = |fill: u32| format!("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"{}\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"top\"/></xf>", fill);
     let style = |font, fill, border, align| format!("<xf numFmtId=\"0\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"{align}\" vertical=\"center\" wrapText=\"1\"/></xf>");
     let out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"12\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"13\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}{}{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
         fill_xml,
         g(3),
         g(4),
@@ -959,8 +966,9 @@ fn xlsx_styles(journal: bool) -> String {
         g(6),
         style(2, 2, 1, "left"), // заголовок раздела
         style(0, 0, 0, "left"), // примечание внизу
-        style(2, 2, 1, "center"), // период
+        style(2, 8, 1, "center"), // период
         style(0, 0, 1, "center"), // обычная отметка
+        style(0, 7, 1, "center"), // занятие ещё не состоялось
     );
     if journal { out.replace("Calibri", "Verdana") } else { out }
 }

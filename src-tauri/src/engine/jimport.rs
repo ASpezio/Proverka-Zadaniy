@@ -5,6 +5,7 @@
 
 use super::journal::{att_norm, auto_kind, Entry, Journal};
 use super::json::Json;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Clone)]
 pub struct Block {
@@ -16,6 +17,7 @@ pub struct Block {
     pub name_col: usize,
     pub group_col: Option<usize>,
     pub rows: Vec<Vec<String>>,
+    first_row: usize,
 }
 
 fn norm(s: &str) -> String {
@@ -52,9 +54,41 @@ pub fn is_computed_head(h: &str) -> bool {
         || h.starts_with("зачет с оценкой за семестр (балл)")
         || h.starts_with("экзамен за семестр (балл)")
         || h == "округленный средний"
-        || h.ends_with(": округленный средний")
         || h.starts_with("медиана")
         || h.starts_with("сдано")
+}
+
+/// В общей таблице заголовки идут с префиксом семестра, в том числе
+/// пользовательским. Не отбрасываем произвольное «Тема: Средний» или
+/// «1 сем.: Средний балл выборки» только из-за двоеточия или начала названия.
+fn computed_columns(heads: &[String]) -> Vec<bool> {
+    let labels: Vec<_> = heads.iter().map(|h| norm(h)).collect();
+    let mut metrics = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for h in &labels {
+        if let Some((term, metric)) = h.rsplit_once(": ") {
+            if matches!(metric, "средний" | "средний по работам и тестам" | "оценок" | "долги" | "нарушения" | "сдано, %") {
+                metrics.entry(term).or_default().insert(metric);
+            }
+        }
+    }
+    labels.iter().map(|h| {
+        if is_computed_head(h) { return true; }
+        let Some((term, metric)) = h.rsplit_once(": ") else { return false };
+        let mut parts = term.split_whitespace();
+        let numbered = parts.next().is_some_and(|s| s.parse::<u8>().is_ok())
+            && matches!(parts.next(), Some("сем." | "семестр"))
+            && parts.next().is_none_or(|s| s.split_once('/').is_some_and(|(a, b)| a.len() == 4 && matches!(b.len(), 2 | 4)
+                && a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok()))
+            && parts.next().is_none();
+        let stats = metrics.get(term);
+        if !numbered && !stats.is_some_and(|set| set.len() >= 2) { return false; }
+        // Тема «Итоговая аттестация» в обычном журнале — настоящая оценка.
+        // В сводке semester_summary она идёт вместе с количеством оценок.
+        matches!(metric, "средний" | "средний по работам и тестам" | "средний по работам"
+            | "средний по тестам" | "оценок" | "долги" | "нарушения" | "сдано, %" | "ии" | "списано"
+            | "итог по среднему" | "итог" | "округленный средний" | "посещаемость")
+            || (metric == "итоговая аттестация" && stats.is_some_and(|set| set.contains("оценок")))
+    }).collect()
 }
 
 /// Дата занятия из шапки: «23.10», «27.11 (Д)», «23.10.2026» → (дата, пометка).
@@ -117,7 +151,7 @@ fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64) -> Vec<Block> 
                 body.push(x.clone());
                 k += 1;
             }
-            out.push(Block { kind: if dates > 0 { "attendance".into() } else { "grades".into() }, sheet: sheet.clone(), title: last_text.clone(), heads, name_col: nc, group_col, rows: body });
+            out.push(Block { kind: if dates > 0 { "attendance".into() } else { "grades".into() }, sheet: sheet.clone(), title: last_text.clone(), heads, name_col: nc, group_col, rows: body, first_row: i + 1 });
             last_text.clear();
             i = k;
         }
@@ -131,6 +165,45 @@ pub fn cell_grade(s: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
 }
 
+// Источник восстановим из формулы самой ячейки, без служебного листа и скрытых
+// столбцов. При замене значения в Excel формула удаляется вместе со старым баллом.
+const RETURN_FORMULA: &str = r#"IF(N("pv.work")=0,"—",0)"#;
+
+fn test_formula(kind: &str, raw: f64, suffix: &str) -> String {
+    let mut formula = format!(r#"MAX(2,{raw})+N("pv.{kind}")"#);
+    if !suffix.is_empty() {
+        formula.push_str(&format!(r#"&"{suffix}""#));
+    }
+    formula
+}
+
+pub(super) fn grade_formula(cell: &Json, kind: &str, value: &str) -> Option<String> {
+    if cell.get("returned").bool_or(false) { return Some(RETURN_FORMULA.into()); }
+    if cell.get("grade").as_f64() != Some(2.0) { return None; }
+    let raw = cell.get("raw").as_f64()?;
+    let suffix = value.strip_prefix('2')?;
+    ((0.0..2.0).contains(&raw) && matches!(suffix, "" | "*" | "•" | "*•"))
+        .then(|| test_formula(kind, raw, suffix))
+}
+
+fn source_grade(formula: &str, shown: &str) -> Option<(&'static str, f64, &'static str)> {
+    if formula == RETURN_FORMULA {
+        return matches!(shown, "" | "—").then_some(("work", 0.0, "—"));
+    }
+    let raw: f64 = formula.strip_prefix("MAX(2,")?.split_once(')')?.0.parse().ok()?;
+    if !(0.0..2.0).contains(&raw) { return None; }
+    // Не доверять одной только подписи или одной только формуле.
+    for expected in ["2", "2*", "2•", "2*•"] {
+        if !shown.is_empty() && shown != expected { continue; }
+        for kind in ["test", "exam"] {
+            if test_formula(kind, raw, &expected[1..]) == formula {
+                return Some((kind, raw, expected));
+            }
+        }
+    }
+    None
+}
+
 fn looks_like_student(name: &str) -> bool {
     let n = name.trim();
     let low = norm(n);
@@ -138,20 +211,76 @@ fn looks_like_student(name: &str) -> bool {
     !n.is_empty() && n.chars().count() <= 80 && n.split_whitespace().count() <= 5 && !n.chars().any(|c| c.is_ascii_digit() || "+«»;:=•*()".contains(c)) && n.chars().any(|c| c.is_alphabetic()) && !low.starts_with("было") && !low.starts_with("итого") && !low.starts_with("всего") && !low.starts_with("средн")
 }
 
-/// Найти студента в списке группы: совпадение без учёта регистра и «ё», или по фамилии и имени.
-fn match_student(roster: &[String], name: &str) -> Option<String> {
-    let n = norm(name);
-    if let Some(x) = roster.iter().find(|r| norm(r) == n) {
-        return Some(x.clone());
-    }
-    let two: Vec<&str> = n.split(' ').take(2).collect();
-    if two.len() == 2 {
-        let hits: Vec<&String> = roster.iter().filter(|r| { let rr = norm(r); let p: Vec<&str> = rr.split(' ').take(2).collect(); p == two }).collect();
-        if hits.len() == 1 {
-            return Some(hits[0].clone());
+/// Источник может содержать инициалы или запись без отчества. Не теряем
+/// однобуквенные части и не считаем два разных полных отчества совпадением.
+fn abbreviated(a: &str, b: &str) -> bool {
+    let parts = |s: &str| s.split([' ', '.']).filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (a, b) = (parts(a), parts(b));
+    let same = |x: &str, y: &str| x == y || x.chars().count() == 1 && y.starts_with(x) || y.chars().count() == 1 && x.starts_with(y);
+    (2..=3).contains(&a.len()) && (2..=3).contains(&b.len())
+        && (a.len() != 3 || b.len() != 3 || same(&a[2], &b[2]))
+        && (a[0] == b[0] && same(&a[1], &b[1]) || a[0] == b[1] && same(&a[1], &b[0])
+            || b[0] == a[1] && same(&b[1], &a[0]))
+}
+
+enum Match {
+    Exact(String),
+    Short(String),
+    Ambiguous,
+    New,
+}
+
+fn match_student(j: &Journal, group: &str, name: &str) -> Match {
+    let mut exact = None;
+    let mut short = Vec::new();
+    for student in j.rosters.get(group).into_iter().flatten() {
+        let aliases = j.aliases_of(group, student);
+        let names = std::iter::once(student).chain(&aliases).map(|s| norm(s));
+        if names.clone().any(|s| s == name) {
+            if exact.is_some() { return Match::Ambiguous; }
+            exact = Some(student);
+        } else if names.into_iter().any(|s| abbreviated(name, &s)) {
+            short.push(student);
         }
     }
-    None
+    if let Some(student) = exact { return Match::Exact(student.clone()); }
+    match short.as_slice() {
+        [] => Match::New,
+        [only] => Match::Short((*only).clone()),
+        _ => Match::Ambiguous,
+    }
+}
+
+fn row_group<'a>(b: &Block, r: &'a [String], o: &'a Opts) -> &'a str {
+    b.group_col.and_then(|c| r.get(c)).map(|x| x.trim()).filter(|x| !x.is_empty()).unwrap_or(&o.group)
+}
+
+/// Все решения принимаются по исходному списку и псевдонимам, до первой
+/// записи. Если одному сокращённому ФИО в группе подходят несколько ФИО из
+/// файла, не перезаписываем одну и ту же оценку в порядке строк.
+fn plan_students(j: &Journal, blocks: &[&Block], o: &Opts) -> BTreeMap<(String, String), Match> {
+    let mut plan = BTreeMap::new();
+    let mut hits = BTreeMap::new();
+    for b in blocks {
+        for r in &b.rows {
+            let Some(name) = r.get(b.name_col).filter(|n| looks_like_student(n)) else { continue };
+            let g = row_group(b, r, o);
+            let name = norm(name);
+            plan.entry((g.to_owned(), name.clone())).or_insert_with(|| {
+                let found = match_student(j, g, &name);
+                if let Match::Exact(s) | Match::Short(s) = &found {
+                    *hits.entry((g.to_owned(), s.clone())).or_insert(0) += 1;
+                }
+                found
+            });
+        }
+    }
+    for ((g, _), found) in &mut plan {
+        if let Match::Short(s) = found {
+            if hits[&(g.clone(), s.clone())] > 1 { *found = Match::Ambiguous; }
+        }
+    }
+    plan
 }
 
 #[derive(Default, Debug)]
@@ -250,7 +379,13 @@ fn mark_of(s: &str) -> &'static str {
 
 /// Разобрать (и при `apply` — записать) книгу. Возвращает сводку по группам.
 pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64, now: u64) -> Result<Json, String> {
-    let sheets = super::docview::xlsx_table_rows(bytes)?;
+    let mut sources = std::collections::BTreeMap::new();
+    let sheets = super::docview::xlsx_table_rows_with_formulas(bytes, |sheet, row, col, formula, value| {
+        let (kind, raw, shown) = source_grade(formula, value)?;
+        sources.entry(sheet.to_owned()).or_insert_with(std::collections::BTreeMap::new)
+            .insert((row, col), (kind, raw));
+        Some(shown)
+    })?;
     let bl = blocks(&sheets, start_year);
     if bl.is_empty() {
         return Err("В файле не нашлось таблицы со столбцом «Студент» или «ФИО».".into());
@@ -285,6 +420,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
         let v = e.get(k).i64_or(0) + n;
         e.set(k, v);
     };
+    let mut selected = Vec::new();
     for b in &bl {
         let tl = norm(&b.title);
         if b.kind == "grades" {
@@ -298,6 +434,15 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
         } else if !o.attendance {
             continue;
         }
+        selected.push(b);
+    }
+    let people = plan_students(j, &selected, o);
+    let rosters = j.rosters.clone();
+    for b in selected {
+        let computed = computed_columns(&b.heads);
+        if b.kind == "grades" && computed.iter().enumerate().all(|(c, skip)| *skip || c == b.name_col || Some(c) == b.group_col) {
+            continue;
+        }
         let mut new_topics: Vec<(String, String)> = Vec::new();
         // столбцы не с оценками: числа больше 5 (проценты, суммы) или расчётные столбцы журнала
         let calc_names: Vec<String> = j.calcs.values().flatten().map(|c| norm(&c.name)).collect();
@@ -305,31 +450,49 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             .filter(|&c| calc_names.contains(&norm(&b.heads[c])) || b.rows.iter().any(|r| r.get(c).and_then(|x| cell_grade(x)).map(|v| v > 5.0).unwrap_or(false)))
             .collect();
         for c in &bad_cols {
-            if b.kind == "grades" && !is_computed_head(&b.heads[*c]) {
+            if b.kind == "grades" && !computed[*c] {
                 let note = format!("столбец «{}» — не оценки 2–5 (расчётный или проценты)", b.heads[*c]);
                 if !skipped.contains(&note) {
                     skipped.push(note);
                 }
             }
         }
-        for r in &b.rows {
+        // Даже при произвольном заголовке («Модуль 1») вид новой темы
+        // можно определить по нашей формуле. Существующую тему не переназначаем.
+        let mut hints = std::collections::BTreeMap::new();
+        let sheet = sources.get(&b.sheet);
+        if b.kind == "grades" {
+            if let Some(sheet) = sheet {
+                for ((_, c), (kind, _)) in sheet.range((b.first_row, 0)..(b.first_row + b.rows.len(), 0)) {
+                    hints.insert(*c, *kind);
+                }
+            }
+        }
+        for (row, r) in b.rows.iter().enumerate() {
             let name = r.get(b.name_col).cloned().unwrap_or_default();
             if !looks_like_student(&name) {
                 continue;
             }
-            let g = b.group_col.and_then(|c| r.get(c)).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| o.group.clone());
+            let g = row_group(b, r, o).to_owned();
             if g.is_empty() {
                 return Err("Выберите группу журнала".into());
             }
-            let roster = j.rosters.get(&g).cloned().unwrap_or_default();
+            let roster = rosters.get(&g).map(Vec::as_slice).unwrap_or_default();
             let choice = o.who.get(&name).cloned().unwrap_or_default();
-            let found = j.find_student(&g, &name).or_else(|| match_student(&roster, &name));
+            let (found, ambiguous) = match &people[&(g.clone(), norm(&name))] {
+                Match::Exact(s) | Match::Short(s) => (Some(s.clone()), false),
+                Match::Ambiguous => (None, true),
+                Match::New => (None, false),
+            };
+            let add_it = choice == "add" || (choice.is_empty() && !ambiguous && (o.add_students || roster.is_empty()));
+            if found.is_none() && !unknown_seen.contains(&name) {
+                unknown_seen.push(name.clone());
+                unknown_info.push(Json::obj().with("name", name.as_str()).with("group", g.as_str())
+                    .with("suggest", if ambiguous { String::new() } else { suggest(roster, &name) })
+                    .with("ambiguous", ambiguous).with("choice", if add_it { "add" } else { &choice }));
+            }
             // не нашёлся — как решил преподаватель: это студент из списка, добавить или пропустить
             let mapped = if found.is_none() && !choice.is_empty() && choice != "add" && choice != "skip" && roster.contains(&choice) {
-                if !unknown_seen.contains(&name) {
-                    unknown_seen.push(name.clone());
-                    unknown_info.push(Json::obj().with("name", name.as_str()).with("group", g.as_str()).with("suggest", suggest(&roster, &name)).with("choice", choice.as_str()));
-                }
                 if apply {
                     let mut al = j.aliases_of(&g, &choice);
                     if !al.iter().any(|a| norm(a) == norm(&name)) {
@@ -341,16 +504,11 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             } else {
                 found
             };
-            if mapped.is_none() && !unknown_seen.contains(&name) {
-                unknown_seen.push(name.clone());
-                unknown_info.push(Json::obj().with("name", name.as_str()).with("group", g.as_str()).with("suggest", suggest(&roster, &name)).with("choice", choice.as_str()));
-            }
-            let add_it = choice == "add" || (choice.is_empty() && (o.add_students || roster.is_empty()));
             // строку не загрузим — но непонятные слова в ней всё равно покажем (выбрать, что они значат)
             if mapped.is_none() && (choice == "skip" || !add_it) {
                 if b.kind == "grades" {
-                    for (c, h) in b.heads.iter().enumerate() {
-                        if c == b.name_col || Some(c) == b.group_col || is_computed_head(h) || c >= r.len() || bad_cols.contains(&c) || cell_grade(&r[c]).is_some() {
+                    for c in 0..b.heads.len() {
+                        if c == b.name_col || Some(c) == b.group_col || computed[c] || c >= r.len() || bad_cols.contains(&c) || cell_grade(&r[c]).is_some() {
                             continue;
                         }
                         let k = word_key(r[c].trim().trim_end_matches(['*', '•']));
@@ -399,7 +557,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             }
             if b.kind == "grades" {
                 for (c, h) in b.heads.iter().enumerate() {
-                    if c == b.name_col || Some(c) == b.group_col || is_computed_head(h) || c >= r.len() || bad_cols.contains(&c) {
+                    if c == b.name_col || Some(c) == b.group_col || computed[c] || c >= r.len() || bad_cols.contains(&c) {
                         continue;
                     }
                     let code = h.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -407,7 +565,10 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     if j.calcs.get(&g).map(|l| l.iter().any(|x| norm(&x.name) == norm(&code))).unwrap_or(false) {
                         continue;
                     }
-                    let v = match cell_grade(&r[c]) {
+                    let kind = hints.get(&c).copied().unwrap_or_else(|| auto_kind(&code, ""));
+                    let source = sheet.and_then(|m| m.get(&(b.first_row + row, c)));
+                    let original = source.filter(|(k, _)| !j.codes_of(&g).contains(&code) || j.kind_of(&g, &code) == *k);
+                    let v = match original.map(|(_, raw)| *raw).or_else(|| cell_grade(&r[c])) {
                         Some(v) => v,
                         None => {
                             let raw = r[c].trim();
@@ -425,7 +586,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     };
                     match all_codes.iter_mut().find(|x| x.0 == code) {
                         Some(x) => x.1 += 1,
-                        None => all_codes.push((code.clone(), 1, !j.codes_of(&g).contains(&code), auto_kind(&code, "").to_string())),
+                        None => all_codes.push((code.clone(), 1, !j.codes_of(&g).contains(&code), kind.to_string())),
                     }
                     if o.only_codes.as_ref().map(|l| !l.contains(&code)).unwrap_or(false) {
                         continue;
@@ -438,7 +599,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     let viol = meaning(sym);
                     let exists = j.codes_of(&g).contains(&code);
                     if !exists && !new_topics.iter().any(|(x, _)| x == &code) {
-                        new_topics.push((code.clone(), auto_kind(&code, "").to_string()));
+                        new_topics.push((code.clone(), kind.to_string()));
                         stat(&mut per, &g, "topics_new", 1);
                     }
                     let old = j.entries.iter().find(|e| e.group == g && e.student == student && e.code == code).cloned();
@@ -460,7 +621,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     if apply {
                         j.ensure_group(&g);
                         if !exists {
-                            j.touch_topic(&g, &code, auto_kind(&code, ""), "", "");
+                            j.touch_topic(&g, &code, kind, "", "");
                         }
                         let mut e = old.unwrap_or(Entry { group: g.clone(), student: student.clone(), code: code.clone(), date: now, ..Default::default() });
                         e.grade = Some(v);
@@ -548,6 +709,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_is_restored_only_from_the_unchanged_generated_cell() {
+        assert_eq!(source_grade("", "—"), None);
+        assert_eq!(source_grade(RETURN_FORMULA,"4"), None);
+        assert_eq!(source_grade("MAX(2,1.2)", "2"), None);
+        let f = test_formula("test", 1.2, "*");
+        assert_eq!(source_grade(&f,"2*"),Some(("test",1.2,"2*")));
+        assert_eq!(source_grade(&f,""),Some(("test",1.2,"2*")));
+        assert_eq!(source_grade(&f,"2"), None);
+        assert_eq!(source_grade(&f,"3*"), None);
+        assert_eq!(source_grade("", "2*"), None);
+    }
+
+    #[test]
     fn heads() {
         assert!(is_computed_head("Средний по работам и тестам"));
         assert!(is_computed_head("Итог (тесты+задания+итоговый тест)"));
@@ -570,6 +744,74 @@ mod tests {
     }
 
     #[test]
+    fn joined_and_summary_skip_metrics_not_work_titles() {
+        let cols = |items: &[&str]| computed_columns(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for term in ["1 сем. 2026/27", "2 семестр 2026/2027", "1 сем.", "2 семестр", "I", "Осень"] {
+            let heads = ["Средний по работам и тестам", "Средний по тестам", "Сдано, %", "Долги",
+                "Нарушения", "Округлённый средний", "Итоговый тест", "Итоговая аттестация",
+                "Тест: Долги", "Средний балл выборки"].map(|h| format!("{term}: {h}"));
+            assert_eq!(computed_columns(&heads), [true,true,true,true,true,true,false,false,false,false]);
+        }
+        assert_eq!(cols(&["Осень: средний", "Осень: оценок", "Осень: итоговая аттестация"]), [true;3]);
+        assert_eq!(cols(&["Тест: Средний", "Проект: Долги", "ПР: Округлённый средний"]), [false;3]);
+        assert_eq!(cols(&["1 сем.: Средний", "2 сем. 2026/27: Долги"]), [true;2]);
+    }
+
+    #[test]
+    fn import_keeps_names_distinct_in_preview_and_on_write() {
+        use super::super::report::{xlsx_pages, XBlock, XPage};
+        let book = |names: &[&str]| xlsx_pages(&[XPage {
+            name: "Журнал".into(), widths: vec![30, 12, 12], frozen: 1,
+            blocks: vec![XBlock {
+                period: String::new(), notes: vec![], lead: 1, formulas: Default::default(),
+                title: String::new(), heads: vec!["Студент".into(), "1 сем.: ПР1".into(), "1 сем.: Долги".into()],
+                rows: names.iter().enumerate().map(|(i, n)| vec![n.to_string(), (i+3).to_string(), "0".into()]).collect(),
+                fills: vec![],
+            }],
+        }]);
+        let mut o = Opts { group: "Г".into(), grades: true, overwrite: true, ..Default::default() };
+        for names in [["Пример А", "Пример Б", "Пример В"],
+            ["Тестов Лев Иванович", "Тестов Лев Петрович", "Тестов Иван Сергеевич"]] {
+            for add in [false, true] {
+                o.add_students = add;
+                let mut j = Journal::default();
+                let bytes = book(&names);
+                let dry = run(&mut j, &bytes, &o, false, 2026, 0).unwrap();
+                assert!(j.entries.is_empty() && j.rosters.is_empty());
+                let applied = run(&mut j, &bytes, &o, true, 2026, 0).unwrap();
+                assert_eq!(dry.get("groups"), applied.get("groups"));
+                assert_eq!(j.rosters["Г"], names);
+                assert_eq!(j.entries.len(), 3);
+                for (i, n) in names.into_iter().enumerate() {
+                    assert_eq!(j.entries[i].student, n);
+                    assert_eq!(j.entries[i].grade, Some((i+3) as f64));
+                }
+                run(&mut j, &bytes, &o, true, 2026, 1).unwrap();
+                assert_eq!((j.rosters["Г"].len(), j.entries.len()), (3, 3));
+            }
+        }
+        let mut j = Journal::default();
+        j.rosters.insert("Г".into(), vec!["Тестов Лев Иванович".into(),"Тестов Лев Петрович".into()]);
+        let bytes = book(&["Тестов Лев", "Тестов Л. П."]);
+        let applied = run(&mut j, &bytes, &o, true, 2026, 0).unwrap();
+        assert_eq!(applied.get("unknown").str_list(), ["Тестов Лев"]);
+        assert_eq!(j.rosters["Г"].len(), 2);
+        assert_eq!(j.entries.len(), 1);
+        assert_eq!(j.entries[0].student, "Тестов Лев Петрович");
+        let mut j = Journal::default();
+        j.rosters.insert("Г".into(), vec!["Тестов Лев".into()]);
+        let bytes = book(&["Тестов Лев Иванович", "Тестов Лев Петрович"]);
+        let dry = run(&mut j, &bytes, &o, false, 2026, 0).unwrap();
+        assert_eq!(dry.get("unknown").as_arr().len(), 2);
+        run(&mut j, &bytes, &o, true, 2026, 0).unwrap();
+        assert!(j.entries.is_empty());
+        o.who.insert("Тестов Лев Петрович".into(), "Тестов Лев".into());
+        run(&mut j, &bytes, &o, true, 2026, 0).unwrap();
+        assert_eq!(j.entries.len(), 1);
+        assert_eq!(j.entries[0].grade, Some(4.));
+    }
+
+    #[test]
     fn imports_rows_after_preview_limit_and_preserves_cell_text() {
         use super::super::report::{xlsx_pages, XBlock, XPage};
         let mut rows = vec![vec!["Грушин Олег".into(), "3".into()]; 510];
@@ -577,7 +819,7 @@ mod tests {
         let book = xlsx_pages(&[XPage {
             name: "Журнал «сети»".into(), widths: vec![30, 30], frozen: 1,
             blocks: vec![XBlock {
-                footer: String::new(),
+                period: String::new(),
                 notes: Vec::new(),
                 lead: 1,
                 formulas: Default::default(),
@@ -610,10 +852,10 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp_{}", std::process::id()));
@@ -660,8 +902,8 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
-                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
+                XBlock { period: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp2_{}", std::process::id()));

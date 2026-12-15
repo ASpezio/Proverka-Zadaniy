@@ -1661,6 +1661,13 @@ fn x_string(element: &El) -> String {
 /// Фактические строки листов для импорта. Формулы читаются по сохранённому
 /// значению, числа сохраняют точность, даты учитывают систему дат книги.
 pub(super) fn xlsx_table_rows(bytes: &[u8]) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
+    xlsx_table_rows_with_formulas(bytes, |_, _, _, _, _| None)
+}
+
+/// Формулы без вычисления, с координатами в возвращаемых строках (не на листе).
+pub(super) fn xlsx_table_rows_with_formulas(
+    bytes: &[u8], mut formula: impl FnMut(&str, usize, usize, &str, &str) -> Option<&'static str>,
+) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
     const MAX_CELLS: usize = 1_000_000;
     const MAX_TEXT_BYTES: usize = 64 << 20;
     let zip = ZipArchive::open(bytes)?;
@@ -1708,6 +1715,10 @@ pub(super) fn xlsx_table_rows(bytes: &[u8]) -> Result<Vec<(String, Vec<Vec<Strin
                         x_display(cell, &book).0
                     };
                     let value = value.trim();
+                    // Некоторые редакторы очищают кэш всех формул при сохранении.
+                    // Импортёр может восстановить только свой точный шаблон.
+                    let cached = cell.kid("f").and_then(|f| formula(name, rows.len(), col, &f.text(), value));
+                    let value = cached.unwrap_or(value);
                     if value.is_empty() {
                         continue;
                     }

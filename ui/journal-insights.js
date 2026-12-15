@@ -74,7 +74,9 @@ window.JournalInsights = (() => {
       const x = student.cells[t.code] || {};
       if (t.kind === "custom") return "Свой столбец, в средний не входит";
       if (t.kind === "exam") return "Аттестация учитывается отдельно";
+      if (x.returned) return x.returned_debt ? "Возвращена на доработку, долг без оценки" : "Возвращена на доработку, без оценки";
       if (x.viol_debt || x.rule_debt) return included.has(t.code) ? "Есть долг, оценка учитывается" : "Долг вместо оценки";
+      if (x.violation && x.grade != null && !included.has(t.code)) return "Оценка исключена из среднего по настройкам журнала. Нарушение не добавляет долг";
       if (x.missing_two) return "Автоматическая двойка за несданную работу";
       if (x.grade == null) return t.due ? "Нет оценки, есть долг" : "Нет оценки";
       if (x.raw != null && x.raw !== x.grade) return `Тест: ${fmtNum(x.raw)} заменено на ${fmtNum(x.grade)}`;

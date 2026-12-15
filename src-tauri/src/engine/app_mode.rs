@@ -117,6 +117,7 @@ impl Mode {
                     | "journal_topics_clear"
                     | "journal_student"
                     | "journal_topic"
+                    | "journal_group_subjects"
                     | "journal_topics_move"
                     | "journal_semesters"
                     | "journal_attestation_fix"

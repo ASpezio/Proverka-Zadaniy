@@ -53,7 +53,7 @@ module.exports = async function journalInsights(browser, base) {
     await page.click('[data-view="journal"]');
     // Скрытие итога выборки не должно менять итог семестра, другие ячейки или расчёты.
     const allTotal = '.jt [data-j-total="selection_result"]';
-    const widths = () => page.locator(".jt tr").evaluateAll(rows=>rows.map(row=>row.cells.length));
+    const widths = () => page.locator(".jt tr").evaluateAll(rows=>rows.map(row=>Array.from(row.cells).reduce((n,c)=>n+c.colSpan,0)));
     const showSelection = async show => {
       await page.click("#jCols");
       const checkbox=page.locator('[data-jh="selection_result"]');

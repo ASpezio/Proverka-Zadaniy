@@ -22,7 +22,27 @@ pub(super) fn block_footer<'a>(core: &Arc<Core>, p: &Json, mut records: impl Ite
     semester_footer(core, &p.clone().with("f_semester", name))
 }
 
-/// Полная подпись периода на нижней строке выгрузки. У произвольных
+// Не сокращаем произвольные названия, коды тем и даты занятий.
+fn without_year(label: &str) -> &str {
+    let Some((prefix, year)) = label.trim().rsplit_once(' ') else { return label };
+    let Some((a, b)) = year.split_once('/') else { return label };
+    let (Ok(y), Ok(next)) = (a.parse::<u32>(), b.parse::<u32>()) else { return label };
+    if (1900..9999).contains(&y) && (next == y+1 || next == (y+1)%100)
+        && matches!(prefix.trim().to_lowercase().as_str(), "1 семестр" | "2 семестр" | "1-й семестр" | "2-й семестр") {
+        prefix.trim()
+    } else { label }
+}
+
+pub(super) fn distinct_short_periods(terms: &[String]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    terms.iter().all(|s| seen.insert(without_year(s)))
+}
+
+pub(super) fn semester_label<'a>(label: &'a str, p: &Json) -> &'a str {
+    if p.get("hide_semester_year").bool_or(false) { without_year(label) } else { label }
+}
+
+/// Полная подпись периода для выгрузки. У произвольных
 /// названий берём год из календаря только при однозначном совпадении.
 pub(super) fn semester_footer(core: &Arc<Core>, p: &Json) -> String {
     let label = p.get("f_semester").str_or("");
@@ -43,7 +63,10 @@ pub(super) fn semester_footer(core: &Arc<Core>, p: &Json) -> String {
             None
         }
     };
-    let format_label = |n, y| format!("{n} семестр {y}/{}", y + 1);
+    let format_label = |n, y| {
+        if p.get("hide_semester_year").bool_or(false) { format!("{n} семестр") }
+        else { format!("{n} семестр {y}/{}", y + 1) }
+    };
     if let (Some(n), Some(y)) = (semester(&label), year(&label)) {
         return format_label(n, y);
     }
@@ -65,6 +88,52 @@ pub(super) fn semester_footer(core: &Arc<Core>, p: &Json) -> String {
 pub(super) struct Attestations {
     // предмет → (группа, студент) → результат расчёта по этому предмету
     subjects: std::collections::BTreeMap<String, std::collections::BTreeMap<(String, String), Json>>,
+}
+
+// Один и тот же порядок в предпросмотре и файле. Переставляем не только
+// значения, но и стили, служебные формулы возврата и ссылки вида AA@.
+// Формулы ядра ссылаются только на столбцы текущей строки (@).
+fn order_periods(sh: &mut JSheet, periods: &std::collections::BTreeMap<String, (String, i64)>) {
+    if periods.len() < 2 { return; }
+    let mut order: Vec<_> = (0..sh.heads.len()).collect();
+    order[sh.frozen..].sort_by_key(|i| {
+        let period = sh.column_periods.get(i).and_then(|s| periods.get(s));
+        (period.is_none(), period)
+    });
+    if order.iter().copied().eq(0..order.len()) { return; }
+    let mut to = vec![0; order.len()];
+    let mut labels = std::collections::HashMap::new();
+    for (new, &old) in order.iter().enumerate() {
+        to[old] = new;
+        labels.insert(report::col(old), report::col(new));
+    }
+    for ((row, old), mut formula) in std::mem::take(&mut sh.formulas) {
+        if formula.contains('@') {
+            let mut mapped = String::new();
+            for chunk in formula.split_inclusive('@') {
+                if let Some(text) = chunk.strip_suffix('@') {
+                    let prefix = text.trim_end_matches(|c: char| c.is_ascii_uppercase());
+                    let label = &text[prefix.len()..];
+                    mapped.push_str(prefix);
+                    mapped.push_str(labels.get(label).map(String::as_str).unwrap_or(label));
+                    mapped.push('@');
+                } else {
+                    mapped.push_str(chunk);
+                }
+            }
+            formula = mapped;
+        }
+        sh.formulas.insert((row, to[old]), formula);
+    }
+    fn reorder<T: Default>(row: &mut Vec<T>, order: &[usize]) {
+        *row = order.iter().map(|&i| std::mem::take(&mut row[i])).collect();
+    }
+    reorder(&mut sh.heads, &order);
+    reorder(&mut sh.wx, &order);
+    reorder(&mut sh.wd, &order);
+    for row in sh.rows.iter_mut().chain(&mut sh.fills) { reorder(row, &order); }
+    sh.column_periods = std::mem::take(&mut sh.column_periods).into_iter()
+        .map(|(old, period)| (to[old], period)).collect();
 }
 
 impl Attestations {
@@ -107,6 +176,7 @@ impl Attestations {
             (g.to_string(), r.get(name_col).cloned().unwrap_or_default())
         }).collect();
         let mut footer_labels = std::collections::BTreeSet::new();
+        let mut periods = std::collections::BTreeMap::new();
         let mut used = false;
         for (subject, data) in &self.subjects {
             let Some(policy) = keys.iter().find_map(|k| data.get(k)) else { continue };
@@ -128,6 +198,9 @@ impl Attestations {
             let mut add = |title: String, term: Option<&str>| {
                 sh.wx.push((title.chars().count() as u32 + 3).clamp(18, 35));
                 sh.wd.push(1750);
+                if let Some(name) = term {
+                    sh.column_periods.insert(sh.heads.len(), name.to_owned());
+                }
                 sh.heads.push(title);
                 for ((row, fills), key) in sh.rows.iter_mut().zip(&mut sh.fills).zip(&keys) {
                     let result = data.get(key).and_then(|a| match term {
@@ -152,11 +225,24 @@ impl Attestations {
                 let Some(name) = term.get("semester").as_str() else { continue };
                 let n = term.get("number").i64_or(0);
                 let label = if shown.len() > 1 || selected.len() != 1 {
-                    format!(" · {}", super::semester_short(name))
+                    format!(" · {}", super::semester_short(name, p))
                 } else { String::new() };
-                add(format!("{heading}{label}{suffix}"), Some(name));
+                let rank = (policy.get("academic_year").str_or(""), n);
+                periods.entry(name.to_owned()).and_modify(|old| {
+                    if *old < rank { *old = rank.clone(); }
+                }).or_insert(rank);
+                // В общем журнале разных групп период может начаться не у всех.
+                if keys.iter().filter_map(|k| data.get(k)).any(|a| {
+                    a.get("semesters").as_arr().iter().any(|t| t.get("semester").as_str() == Some(name)
+                        && t.get("show_column").bool_or(true))
+                }) {
+                    add(format!("{heading}{label}{suffix}"), Some(name));
+                }
                 if let Some(y) = policy.get("academic_year").as_str().filter(|s| !s.is_empty()) {
-                    if n > 0 { footer_labels.insert(format!("{n} семестр {y}")); }
+                    if n > 0 {
+                        let label = format!("{n} семестр {y}");
+                        footer_labels.insert(semester_label(&label, p).to_owned());
+                    }
                 }
             }
             if shown.len() > 1 && shown.len() == terms.len() && !attendance {
@@ -165,7 +251,9 @@ impl Attestations {
             used = true;
         }
         if !used { return; }
-        if selected.len() == 1 && footer_labels.len() == 1 && !sh.footer.contains('/') {
+        order_periods(sh, &periods);
+        if selected.len() == 1 && footer_labels.len() == 1 && !sh.footer.contains('/')
+            && !sh.footer.ends_with(" семестр") {
             sh.footer = footer_labels.into_iter().next().unwrap_or_default();
         }
         if !attendance {
@@ -286,7 +374,7 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
                         .with("header_height", b.header_height(&pg.widths))
                         .with("notes", b.notes.iter().map(|n| Json::obj().with("text", n)
                             .with("height", b.note_height(n, &pg.widths))).collect::<Vec<_>>())
-                        .with("footer", &b.footer)
+                        .with("period", &b.period)
                 })
                 .collect::<Vec<_>>();
             Json::obj()
@@ -299,23 +387,28 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
     Json::from(pages)
 }
 
-/// Макет как в ведомости: в A1 сразу шапка. Служебные сведения
-/// не занимают отдельную шапку перед каждой таблицей.
+/// В A1 — семестр, если он известен; у таблиц одного периода общая подпись.
 pub(super) fn page(name: String, sheets: &[&JSheet], period_heads: &[(usize, &str)]) -> XPage {
     let count = sheets.iter().map(|s| s.wx.len()).max().unwrap_or(0);
     let widths = (0..count)
         .map(|i| sheets.iter().filter_map(|s| s.wx.get(i)).copied().max().unwrap_or(10))
         .collect();
     let blocks = sheets.iter().enumerate().map(|(i, sh)| {
-        // Подпись периода однажды после всех его соседних таблиц,
-        // перед новым периодом или годовой сводкой, а не после каждой таблицы.
-        let same_period_next = sheets.get(i + 1).is_some_and(|next| next.footer == sh.footer);
+        // Начало следующего блока настоящих оценок распознаётся и при импорте.
+        // Не повторяем семестр в отдельном заголовке или под таблицей.
+        let grade_head = period_heads.iter().find(|(pos, _)| *pos == i);
+        let period = if let Some((_, name)) = grade_head {
+            let label = if sh.footer.is_empty() { *name } else { &sh.footer };
+            format!("Оценки · {label}")
+        } else if i == 0 || sheets[i - 1].footer != sh.footer {
+            sh.footer.clone()
+        } else {
+            String::new()
+        };
         let title = if sh.title.starts_with("С учётом") {
             // Начало этой надписи ещё и не даёт импорту принять условные двойки за реальные.
             "С учётом того, что несданные работы — это «2»".into()
-        } else if let Some((_, period)) = period_heads.iter().find(|(pos, _)| *pos == i) {
-            format!("Оценки · {period}")
-        } else if i > 0 {
+        } else if i > 0 && grade_head.is_none() {
             sh.title.clone()
         } else {
             String::new()
@@ -340,24 +433,14 @@ pub(super) fn page(name: String, sheets: &[&JSheet], period_heads: &[(usize, &st
             }).collect::<Vec<_>>();
             if !explanations.is_empty() { notes.push(format!("Пояснение: {}", explanations.join("; "))); }
         }
-        let mut fills = sh.fills.clone();
-        if attendance {
-            // В журнале посещаемости обычные «+» и «Уваж» — текстовые отметки.
-            // Цвет оставляем нарушениям, отработкам и итогам, а не всему листу.
-            for f in &mut fills {
-                for fill in f.iter_mut().take(sh.heads.iter().position(|h| h == "Посещено").unwrap_or(0)).skip(2) {
-                    if matches!(fill.as_str(), "C6EFCE" | "DDEBF7") { fill.clear(); }
-                }
-            }
-        }
         XBlock {
             title,
-            footer: if same_period_next { String::new() } else { sh.footer.clone() },
+            period,
             notes,
             lead: sh.frozen,
             heads: sh.heads.clone(),
             rows: sh.rows.clone(),
-            fills,
+            fills: sh.fills.clone(),
             formulas: sh.formulas.clone(),
         }
     }).collect();
@@ -512,6 +595,89 @@ mod tests {
     }
 
     #[test]
+    fn result_columns_follow_their_own_period_without_changing_results_or_formula_links() {
+        let (dir, core) = fixture("result-columns");
+        let p = Json::obj().with("group", "Группа").with("f_subject", "Предмет")
+            .with("parts", vec!["grades".to_owned()]).with("format","xlsx");
+        let configure = |mode: &str, count: usize| {
+            let terms = vec![
+                Json::obj().with("semester", "Осень"),
+                Json::obj().with("semester", "Весна").with("result_column", mode),
+            ];
+            let rule = Json::obj().with("academic_year","2026/2027")
+                .with("kind","credit").with("test_requirement","optional")
+                .with("semesters",Json::Arr(terms[..count].to_vec()));
+            handle(&core,"set_settings",&Json::obj().with("settings",
+                Json::obj().with("attestation_rules",Json::obj().with("Предмет",rule))))
+        };
+        let topic = |code: &str, period: &str| {
+            handle(&core,"journal_topic",&p.clone().with("code",code)
+                .with("topic",Json::obj().with("kind","work").with("subject","Предмет")
+                    .with("semester",period))).unwrap();
+        };
+        let set = |student: &str, code: &str, grade: i64| {
+            handle(&core,"journal_set",&p.clone().with("student",student).with("code",code)
+                .with("grade", grade)).unwrap();
+        };
+        let table = |mode: &str| {
+            let mut opts = p.clone().with("sem_mode",mode);
+            if mode != "filter" {
+                opts.set("semesters",vec!["Осень".to_owned(),"Весна".to_owned()]);
+            }
+            let view = handle(&core,"journal_preview",&opts).unwrap();
+            assert_eq!(view.get("pages").as_arr().len(),1);
+            view.get("pages").idx(0).get("blocks").idx(0).clone()
+        };
+        let credits = |block: &Json| block.get("heads").str_list().into_iter()
+            .filter(|s| s.starts_with("Зачёт за семестр")).count();
+        topic("ПР2","Осень");
+        set("Пример А","ПР2",4);
+        set("Пример Б","ПР2",5);
+        configure("auto",1).unwrap();
+        assert_eq!(credits(&table("filter")),1);
+        assert!(configure("unknown",2).is_err());
+        configure("auto",2).unwrap();
+        topic("ПР1","Весна");
+        for mode in ["filter","joined","summary"] {
+            assert_eq!(credits(&table(mode)),1,"{mode}");
+        }
+        configure("show",2).unwrap();
+        assert_eq!(credits(&table("filter")),2);
+        configure("auto",2).unwrap();
+        set("Пример Б","ПР1",3);
+        for mode in ["filter","joined","summary"] {
+            let b = table(mode);
+            let heads = b.get("heads").str_list();
+            let pos = |text:&str| heads.iter().position(|v| v.contains(text)).unwrap();
+            let first = pos("Зачёт за семестр (+/-) · Осень");
+            let second = pos("Зачёт за семестр (+/-) · Весна");
+            let autumn = pos(if mode=="summary" {"Осень: средний"} else {"ПР2"});
+            let spring = pos(if mode=="summary" {"Весна: средний"} else {"ПР1"});
+            assert!(autumn < first && first < spring && spring < second && second < pos("Итог по предмету"),
+                    "{mode}: {heads:?}");
+            let row = b.get("rows").idx(1);
+            assert_eq!(row.idx(first).as_str(),Some("+"));
+            assert_eq!(row.idx(second).as_str(),Some("+"));
+            assert_eq!(b.get("rows").idx(0).idx(second).as_str(),Some(""));
+            assert_eq!(b.get("fills").idx(1).idx(second).as_str(),Some("C6EFCE"));
+            if mode == "filter" {
+                let f = b.get("formulas").get(&format!("1:{}",pos("Средний"))).str_or("");
+                assert!(f.contains("AVERAGE(E3,C3)"),"{f}");
+            }
+        }
+        configure("hide",2).unwrap();
+        let hidden = table("filter");
+        assert_eq!(credits(&hidden),1);
+        assert!(hidden.get("heads").str_list().iter().any(|h|h=="ПР1"));
+        let view = journal_view(&core,&p);
+        let b = view.get("groups").idx(0).get("students").idx(1).get("attestation");
+        assert_eq!(b.get("semesters").idx(1).get("result").as_str(),Some("+"));
+        assert_eq!(b.get("result").as_str(),Some("+"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn attestation_results_follow_period_subject_and_group_in_both_layouts() {
         let term = |name: &str, n: i64, result: Json| Json::obj()
             .with("semester", name).with("number", n).with("result", result);
@@ -578,12 +744,15 @@ mod tests {
     }
 
     #[test]
-    fn semester_footer_is_below_attendance_and_keeps_following_formula_references() {
+    fn semester_is_first_in_excel_and_last_in_word_and_formulas_match_the_preview() {
         let (dir, core) = fixture("period-caption");
         let term = "1 семестр 2026/27";
         let p = Json::obj().with("group","Тест").with("f_semester",term)
             .with("parts",vec!["grades".to_string(),"twos".into(),"attendance".into()])
             .with("layout","one");
+        assert_eq!(semester_footer(&core, &p.clone().with("hide_semester_year",true)), "1 семестр");
+        assert!(!distinct_short_periods(&[term.to_owned(), "1 семестр 2027/28".into()]));
+        assert_eq!(without_year("Поток 2026/27"), "Поток 2026/27");
         assert_eq!(semester_footer(&core, &p), "1 семестр 2026/2027");
         let records = [Json::obj().with("semester", term), Json::obj().with("semester","2 семестр 2026/27")];
         let no_filter = Json::obj();
@@ -610,8 +779,9 @@ mod tests {
             assert!(tables.as_arr().len() >= 3);
             if fmt == "xlsx" {
                 assert_eq!(tables.idx(0).get("title").as_str(), Some(""));
-                assert!(tables.as_arr().iter().take(2).all(|t| t.get("footer").as_str() == Some("")));
-                assert_eq!(tables.idx(2).get("footer").as_str(), Some("1 семестр 2026/2027"));
+                assert_eq!(tables.idx(0).get("period").as_str(), Some("1 семестр 2026/2027"));
+                assert!(tables.as_arr().iter().skip(1).all(|t| t.get("period").as_str() == Some("")));
+                assert_eq!(tables.idx(2).get("fills").idx(0).idx(2).as_str(), Some("DDEBF7"));
             } else {
                 assert!(tables.as_arr().iter().all(|table| table.get("footer").as_str() == Some("1 семестр 2026/2027")));
             }
@@ -620,17 +790,18 @@ mod tests {
             let xml = ZipArchive::open(&bytes).unwrap().read_string(if fmt == "xlsx" {
                 "xl/worksheets/sheet1.xml"
             } else { "word/document.xml" }).unwrap();
-            assert!(xml.rfind("1 семестр 2026/2027").unwrap() > xml.rfind("Было на занятии").unwrap());
             if fmt == "xlsx" {
-                assert!(xml.contains("<c r=\"A1\" t=\"inlineStr\" s=\"2\"><is><t xml:space=\"preserve\">№</t>"));
+                assert!(xml.contains("<c r=\"A1\" t=\"inlineStr\" s=\"10\"><is><t xml:space=\"preserve\">1 семестр 2026/2027</t>"));
+                assert!(xml.contains("<c r=\"A2\" t=\"inlineStr\" s=\"2\"><is><t xml:space=\"preserve\">№</t>"));
                 assert!(!xml.contains("ht=\"105\""));
                 assert!(!xml.contains("Дисциплина:") && !xml.contains("результат аттестации"));
                 assert!(!xml.contains("отметка о нарушении") && !xml.contains("пустая клетка"));
-                assert!(tables.idx(1).get("formulas").to_string().contains("AVERAGE(C6)"));
-                assert!(xml.contains("<f>ROUND(AVERAGE(C6),2)</f><v>4</v>"));
+                for (i, cell) in ["C3", "C7"].iter().enumerate() {
+                    let formula = format!("ROUND(AVERAGE({cell}),2)");
+                    assert!(tables.idx(i).get("formulas").to_string().contains(&formula));
+                    assert!(xml.contains(&format!("<f>{formula}</f><v>4</v>")));
+                }
                 assert_eq!(xml.matches("1 семестр 2026/2027").count(), 1);
-                let final_row = xml.rsplit("<row ").next().unwrap();
-                assert!(final_row.contains("1 семестр 2026/2027"));
                 let mut imported = crate::engine::journal::Journal::default();
                 let import_opts = crate::engine::jimport::Opts {
                     group: "Выгрузка".into(), grades: true, attendance: true, add_students: true,
@@ -641,8 +812,22 @@ mod tests {
                 assert_eq!(imported.entries.len(), 1);
                 assert_eq!(imported.entries[0].grade, Some(4.));
                 assert_eq!(imported.mark("Выгрузка", "Тестов Лев", "2026-09-10"), "у");
+            } else {
+                assert!(xml.rfind("1 семестр 2026/2027").unwrap() > xml.rfind("Было на занятии").unwrap());
             }
         }
+        core.settings.lock().unwrap().set("journal_opts",Json::obj().with("hide_semester_year",true));
+        let short = handle(&core,"journal_preview",&p).unwrap();
+        let short_table = short.get("pages").idx(0).get("blocks").idx(0);
+        assert_eq!(short_table.get("period").as_str(),Some("1 семестр"));
+        assert_eq!(short_table.get("rows").idx(0).idx(2).as_str(),Some("4"));
+        assert_eq!(journal_view(&core,&p).get("filter").get("semester").as_str(),Some(term));
+        let path = dir.join("short.xlsx");
+        handle(&core,"journal_export",&p.with("snapshot",short.get("snapshot").clone())
+            .with("path",path.to_string_lossy().to_string())).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let xml = ZipArchive::open(&bytes).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains(">1 семестр</t>") && !xml.contains("2026/27") && !xml.contains("2026/2027"));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -688,9 +873,11 @@ mod tests {
         assert!(tables[1].get("title").str_or("").contains("несданные"));
         assert!(tables[2].get("title").str_or("").contains("Посещаемость"));
         assert!(tables[3].get("title").str_or("").contains("Компетенции"));
-        assert_eq!(tables[3].get("footer").as_str(), Some("1 семестр 2025/2026"));
-        assert_eq!(tables[4].get("title").as_str(), Some("Оценки · 2 семестр 2025/26"));
-        assert_eq!(tables[6].get("footer").as_str(), Some("2 семестр 2025/2026"));
+        assert_eq!(tables[0].get("period").as_str(), Some("1 семестр 2025/2026"));
+        assert_eq!(tables[4].get("period").as_str(), Some("Оценки · 2 семестр 2025/2026"));
+        assert_eq!(tables[4].get("title").as_str(), Some(""));
+        assert_eq!(tables.iter().filter(|t| !t.get("period").str_or("").is_empty()).count(), 2);
+        assert_eq!(tables[6].get("fills").idx(0).idx(2).as_str(), Some("C6EFCE"));
         assert!(tables[7].get("title").str_or("").contains("итоги по семестрам"));
         let year = preview.to_string();
         assert!(!year.contains("Дисциплина:") && !year.contains("Занятий:"));
@@ -895,6 +1082,51 @@ mod tests {
     }
 
     #[test]
+    fn attendance_excel_matches_template_even_with_custom_labels() {
+        let (dir, core) = fixture("att-fills");
+        let p = Json::obj().with("group", "Тест").with("parts", vec!["attendance".to_owned()])
+            .with("att_labels", Json::obj().with("у", "Уваж").with("+-", "Опоздал"));
+        let name = "Тестов Марк";
+        {
+            let mut j = core.journal.lock().unwrap();
+            j.rosters.insert("Тест".into(), vec![name.into()]);
+            for (day, mark) in [("2025-11-01", "+"), ("2025-11-02", "у"), ("2025-11-03", "+-"),
+                                ("2025-11-04", "н"), ("2025-11-05", ""), ("2999-11-06", "")] {
+                j.set_lesson("Тест", "", crate::engine::journal::Lesson { date: day.into(), ..Default::default() });
+                if !mark.is_empty() { j.set_mark("Тест", name, day, mark); }
+            }
+        }
+        let path = dir.join("attendance.xlsx").to_string_lossy().to_string();
+        let req = p.clone().with("path", &path).with("format", "xlsx");
+        let preview = handle(&core, "journal_preview", &req).unwrap();
+        let table = preview.get("pages").idx(0).get("blocks").idx(0);
+        assert_eq!(table.get("period").as_str(), Some("")); // занятия разных лет
+        assert_eq!(table.get("rows").idx(0).idx(4).as_str(), Some("Опоздал"));
+        handle(&core, "journal_export", &req.with("snapshot", preview.get("snapshot").clone())).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let zip = ZipArchive::open(&bytes).unwrap();
+        let xml = zip.read_string("xl/worksheets/sheet1.xml").unwrap();
+        let styles = zip.read_string("xl/styles.xml").unwrap();
+        for (i, (col, style, color)) in [
+            ("C", 4, "C6EFCE"), ("D", 5, "DDEBF7"), ("E", 6, "FFEB9C"),
+            ("F", 7, "F8CBAD"), ("G", 11, ""), ("H", 12, "808080"),
+        ].iter().enumerate() {
+            assert_eq!(table.get("fills").idx(0).idx(i + 2).as_str(), Some(*color));
+            assert!(xml.contains(&format!("<c r=\"{col}2\" t=\"inlineStr\" s=\"{style}\">")));
+            if !color.is_empty() { assert!(styles.contains(&format!("rgb=\"FF{color}\""))); }
+        }
+        let term = p.with("f_semester", "1 семестр 2025/26").with("path", &path);
+        handle(&core, "journal_export", &term).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let xml = ZipArchive::open(&bytes).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("ySplit=\"2\" topLeftCell=\"C3\""));
+        assert!(xml.contains("<c r=\"A1\" t=\"inlineStr\" s=\"10\"><is><t xml:space=\"preserve\">1 семестр 2025/2026</t>"));
+        assert!(xml.contains("<c r=\"C3\" t=\"inlineStr\" s=\"4\">"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn attendance_notes_only_describe_labels_that_are_used() {
         let (dir, core) = fixture("att-notes");
         let p = Json::obj().with("group", "Тест")
@@ -926,6 +1158,101 @@ mod tests {
             let doc = handle(&core,"journal_preview",&p.clone().with("format","docx")).unwrap();
             assert!(doc.to_string().contains(desc));
         }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn returned_work_is_not_a_grade_and_low_tests_keep_their_source() {
+        use crate::engine::{jimport, journal::Journal};
+        let (dir, core) = fixture("raw-grades");
+        let p = Json::obj().with("group","Тест").with("student","Тестов Лев");
+        let set = |code: &str, grade: f64| {
+            handle(&core,"journal_set",&p.clone().with("code",code).with("grade",grade)).unwrap();
+        };
+        let topic = |code: &str, kind: &str, optional: bool| {
+            handle(&core,"journal_topic",&p.clone().with("code",code).with("topic",
+                Json::obj().with("kind",kind).with("no_debt",optional))).unwrap();
+        };
+        for (code,kind,grade) in [("ПР1","work",0.),("ПР2","work",4.),("Срез","test",1.2),
+            ("Тест А","test",0.1),("Тест Б","test",1.9),("Итоговый тест","exam",1.2)] {
+            topic(code,kind,false);
+            set(code,grade);
+        }
+        let loaded = Journal::load(&dir);
+        for (code, value) in [("ПР1",0.),("Срез",1.2),("Итоговый тест",1.2)] {
+            let entry = loaded.entries.iter().find(|e| e.code == code).unwrap();
+            assert_eq!(entry.grade, Some(value));
+            assert_eq!(loaded.moodle_grade(entry), (code != "ПР1").then_some(value));
+        }
+        let student = |twos| handle(&core,"journal",&p.clone().with("missing_two",twos)).unwrap()
+            .get("groups").idx(0).get("students").idx(0).clone();
+        for twos in [false,true] {
+            let row = student(twos);
+            let work = row.get("cells").get("ПР1");
+            assert!(work.get("returned").bool_or(false) && work.get("grade").is_null());
+            assert!(!work.get("missing_two").bool_or(true));
+            for code in ["Срез","Тест А","Тест Б","Итоговый тест"] {
+                assert_eq!(row.get("cells").get(code).get("grade").as_f64(),Some(2.));
+            }
+            assert_eq!(row.get("missing").i64_or(-1),1);
+            assert_eq!(row.get("avg_works").as_f64(),Some(4.));
+            assert_eq!(row.get("avg_tests").as_f64(),Some(2.));
+            assert_eq!(row.get("avg_exam").as_f64(),Some(2.));
+            assert_eq!(row.get("avg").as_f64(),Some(2.5));
+            assert_eq!(row.get("semester_result").get("count").i64_or(-1),4);
+        }
+        for format in ["xlsx","docx"] {
+            let path = dir.join(format!("grades.{format}"));
+            let options = p.clone().with("format",format).with("path",path.to_string_lossy().to_string())
+                .with("parts",vec!["grades".to_string(),"twos".into()]);
+            let preview = handle(&core,"journal_preview",&options).unwrap();
+            let pages = preview.get("pages");
+            let tables = if format == "xlsx" { pages.idx(0).get("blocks") } else { pages };
+            let table = tables.idx(0);
+            let column = |head| table.get("heads").as_arr().iter().position(|v| v.as_str() == Some(head)).unwrap();
+            let row = table.get("rows").idx(0);
+            assert_eq!(row.idx(column("ПР1")).as_str(),Some("—"));
+            assert_eq!(row.idx(column("Срез")).as_str(),Some("2"));
+            if format == "xlsx" { assert_eq!(row.idx(column("Сдано, %")).as_str(),Some("80")); }
+            handle(&core,"journal_export",&options.with("snapshot",preview.get("snapshot").clone())).unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let zip = ZipArchive::open(&bytes).unwrap();
+            if format == "docx" {
+                assert!(zip.read_string("word/document.xml").unwrap().contains(">—</w:t>"));
+                continue;
+            }
+            assert!(zip.read_string("xl/worksheets/sheet2.xml").is_none());
+            let mut j = Journal::default();
+            jimport::run(&mut j,&bytes,&jimport::Opts {
+                group: "Приём".into(), add_students: true, grades: true, ..Default::default()
+            },true,2026,1).unwrap();
+            assert_eq!(j.kind_of("Приём","Срез"),"test");
+            for original in &loaded.entries {
+                assert_eq!(j.entries.iter().find(|e| e.code == original.code).unwrap().grade, original.grade);
+            }
+        }
+        for (code,kind,term) in [("ПР1","work","I"),("Срез","test","II")] {
+            handle(&core,"journal_topic",&p.clone().with("code",code)
+                .with("topic",Json::obj().with("kind",kind).with("semester",term))).unwrap();
+        }
+        let joined = handle(&core,"journal_preview",&p.clone().with("sem_mode","joined")
+            .with("semesters",vec!["I".to_string(),"II".to_string()])).unwrap();
+        let table = joined.get("pages").idx(0).get("blocks").idx(0);
+        for (head,mark) in [("I: ПР1","pv.work"),("II: Срез","pv.test")] {
+            let col = table.get("heads").as_arr().iter().position(|v| v.as_str()==Some(head)).unwrap();
+            assert!(table.get("formulas").get(&format!("0:{col}")).str_or("").contains(mark));
+        }
+        topic("ПР1","work",true);
+        assert_eq!(student(false).get("missing").i64_or(-1),0);
+        topic("Счётчик","custom",false);
+        set("Счётчик",0.);
+        set("Тест А",0.);
+        for code in ["Счётчик","Тест А"] {
+            assert_eq!(student(false).get("cells").get(code).get("grade").as_f64(),Some(0.));
+        }
+        set("ПР1",3.);
+        assert_eq!(student(true).get("avg_works").as_f64(),Some(3.5));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

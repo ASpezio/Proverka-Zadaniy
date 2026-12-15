@@ -5,6 +5,16 @@ use super::json::{self, Json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Исходный балл нужен для порога теста. Ноль не округляем: у него отдельная настройка.
+pub fn test_grade(value: f64) -> f64 {
+    if value > 0.0 && value < 2.0 { 2.0 } else { value }
+}
+
+/// У работы ноль означает возврат на доработку, а не выставленную оценку.
+pub fn returned_work(kind: &str, raw: Option<f64>) -> bool {
+    kind == "work" && raw == Some(0.0)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub group: String,
@@ -420,6 +430,8 @@ pub struct Journal {
     pub groups: Vec<GroupInfo>,
     /// группа → список студентов (порядок = номер варианта, если так принято)
     pub rosters: BTreeMap<String, Vec<String>>,
+    /// Явные назначения, независимо от фильтра и уже имеющихся тем.
+    pub assigned_subjects: BTreeMap<String, Vec<String>>,
     pub entries: Vec<Entry>,
     /// Старые идентификаторы → актуальное ФИО при переименовании или объединении профилей.
     pub profile_names: BTreeMap<String, BTreeMap<String, String>>,
@@ -531,6 +543,9 @@ impl Journal {
                 "attestation_history" => matches!(value, Json::Obj(groups) if groups.iter().all(|(_, records)|
                     matches!(records, Json::Arr(rows) if rows.iter().all(|r|
                         ["student", "subject", "semester"].iter().all(|k| r.get(k).as_str().is_some_and(|s| !s.is_empty())))))),
+                "assigned_subjects" => matches!(value, Json::Obj(groups) if groups.iter().all(|(g, list)|
+                    !g.trim().is_empty() && matches!(list, Json::Arr(items) if items.iter().all(|item|
+                        item.as_str().is_some_and(|s| !s.trim().is_empty()))))),
                 "groups" | "semester_periods" => matches!(value, Json::Arr(_)),
                 "rosters" | "topics" | "lessons" | "attendance" | "averages" | "calcs" |
                 "assigned" | "teams" | "emails" | "aliases" | "profile_names" => matches!(value, Json::Obj(_)),
@@ -554,6 +569,9 @@ impl Journal {
         let doc = Self::parse_document(&text).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
         for (g, list) in doc.get("rosters").as_obj() {
             j.rosters.insert(g.clone(), list.str_list());
+        }
+        for (g, list) in doc.get("assigned_subjects").as_obj() {
+            j.assigned_subjects.insert(g.clone(), list.str_list());
         }
         for (g, rows) in doc.get("attestation_history").as_obj() {
             j.attestation_history.insert(g.clone(), rows.as_arr().to_vec());
@@ -695,6 +713,10 @@ impl Journal {
                 Json::Arr(self.groups.iter().map(|g| Json::obj().with("name", g.name.as_str()).with("program", g.program.as_str()).with("note", g.note.as_str())).collect()),
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
+        if !self.assigned_subjects.is_empty() {
+            let subjects = self.assigned_subjects.iter().map(|(g, names)| (g.clone(), Json::from(names.clone()))).collect();
+            doc.set("assigned_subjects", Json::Obj(subjects));
+        }
         let history: Vec<_> = self.attestation_history.iter().filter(|(_, v)| !v.is_empty())
             .map(|(g, rows)| (g.clone(), Json::Arr(rows.clone()))).collect();
         if !history.is_empty() { doc.set("attestation_history", Json::Obj(history)); }
@@ -722,7 +744,17 @@ impl Journal {
         self.topics.get(group).and_then(|m| m.get(code)).cloned().unwrap_or_default()
     }
 
-    /// Вид темы: work | test | custom.
+    /// В Moodle отдаём исходные баллы тестов, но не отправляем возврат как оценку.
+    pub fn moodle_grade(&self, e: &Entry) -> Option<f64> {
+        e.grade.filter(|&v| v != 0.0 || !returned_work(&self.kind_of(&e.group, &e.code), e.grade))
+    }
+
+    pub fn graded_count(&self, group: &str, code: &str, kind: &str) -> usize {
+        self.entries.iter().filter(|e| e.group == group && e.code == code
+            && e.grade.is_some() && !returned_work(kind, e.grade)).count()
+    }
+
+    /// Вид темы: work | test | exam | custom.
     pub fn kind_of(&self, group: &str, code: &str) -> String {
         let t = self.topic(group, code);
         if !t.kind.is_empty() {
@@ -929,7 +961,8 @@ impl Journal {
 
     /// Группа уже где-то есть: в реестре, со списком студентов или с оценками.
     pub fn has_group(&self, name: &str) -> bool {
-        self.groups.iter().any(|g| g.name == name) || self.rosters.contains_key(name) || self.entries.iter().any(|e| e.group == name)
+        self.groups.iter().any(|g| g.name == name) || self.rosters.contains_key(name)
+            || self.assigned_subjects.contains_key(name) || self.entries.iter().any(|e| e.group == name)
     }
 
     /// Группа есть в реестре (её видно в «Группы и направления» на всех шагах).
@@ -947,6 +980,7 @@ impl Journal {
         self.assigned.remove(name);
         self.teams.remove(name);
         if with_entries {
+            self.assigned_subjects.remove(name);
             self.attestation_history.remove(name);
             self.profile_names.remove(name);
             self.aliases.remove(name);
@@ -1090,6 +1124,9 @@ impl Journal {
     pub fn rename_group(&mut self, old: &str, new: &str) {
         if old == new || old.is_empty() {
             return;
+        }
+        if let Some(subjects) = self.assigned_subjects.remove(old) {
+            self.assigned_subjects.insert(new.to_string(), subjects);
         }
         if let Some(rows) = self.attestation_history.remove(old) {
             self.attestation_history.entry(new.to_string()).or_default().extend(rows);

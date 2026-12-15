@@ -1,7 +1,11 @@
 //! Условия аттестации применяются к фактам журнала, не меняя ни оценок, ни состав группы.
 //! Чтение и выгрузка не фиксируют долги; контрольная точка пишется только при изменениях.
-use super::{core::Core, journal::Journal, json::Json};
-use std::sync::Arc;
+use super::{
+    core::Core,
+    journal::{returned_work, test_grade, Journal},
+    json::Json,
+};
+use std::{collections::HashSet, sync::Arc};
 
 pub(super) fn validate(rule: &Json) -> Result<(), String> {
     let bad = "Проверьте параметры аттестации предмета";
@@ -28,6 +32,8 @@ pub(super) fn validate(rule: &Json) -> Result<(), String> {
                 .is_none_or(|s| s.trim().is_empty())
                 || !matches!(t.get("test_code"), Json::Null | Json::Str(_))
                 || !matches!(t.get("auto"), Json::Null | Json::Bool(_))
+                || (!t.get("result_column").is_null()
+                    && !matches!(t.get("result_column").as_str(), Some("auto" | "show" | "hide")))
         })
     {
         return Err("Выберите один или два семестра".into());
@@ -39,8 +45,9 @@ pub(super) fn validate(rule: &Json) -> Result<(), String> {
         ("score_mode", &["parts", "all", "final"][..]),
         ("course_mode", &["average", "last"]),
         ("test_requirement", &["always", "except_auto", "optional"]),
-        ("cheating", &["all", "retake", "ignore"]),
+        ("cheating", &["all", "retake", "no_retake", "ignore"]),
         ("attendance_mode", &["subject", "group"]),
+        ("ordinary_violation_debt", &["journal", "count", "ignore"]),
     ] {
         let x = rule.get(field);
         if !x.is_null() && x.as_str().is_none_or(|v| !allowed.contains(&v)) {
@@ -104,7 +111,7 @@ fn match_history(row: &Json, student: &str, subject: &str, semester: &str, year:
         && key(row, "academic_year") == year
 }
 
-/// Учитываем только отмеченные, проведённые занятия. Для старых журналов без привязки
+/// Учитываем проведённые занятия, как в журнале. Для старых журналов без привязки
 /// допускается однозначное совпадение по выданным темам или единственный предмет группы.
 fn attendance(
     group: &Json,
@@ -136,12 +143,12 @@ fn attendance(
             && lessons
                 .iter()
                 .any(|x| key(x, "date") == makeup && relevant(x));
-        // Пара без единой отметки ещё не проведена. Неполные данные по
-        // конкретному студенту не считаются прогулом, но не дают автомат.
-        if !closed && mark.is_empty() && l.get("recorded").bool_or(false) {
+        // Если проведённую пару пока не отметили даже у всей группы, она
+        // остаётся в знаменателе, но пустую ячейку не заменяем отметкой «н».
+        if !closed && mark.is_empty() {
             unknown += 1;
         }
-        if !closed && (mark.is_empty() || (mark == "у" && mode == "skip")) {
+        if !closed && mark == "у" && mode == "skip" {
             continue;
         }
         total += 1;
@@ -156,9 +163,9 @@ fn attendance(
         unknown,
     )
 }
-fn final_code<'a>(group: &'a Json, subject: &str, term: &Json) -> Option<&'a str> {
+fn final_code<'a>(topics: &'a [Json], subject: &str, term: &Json) -> Option<&'a str> {
     let requested = key(term, "test_code");
-    let mut codes = group.get("topics").as_arr().iter().filter(|t| {
+    let mut codes = topics.iter().filter(|t| {
         key(t, "subject") == subject
             && t.get("semester") == term.get("semester")
             && if requested.is_empty() {
@@ -169,6 +176,42 @@ fn final_code<'a>(group: &'a Json, subject: &str, term: &Json) -> Option<&'a str
     });
     let code = key(codes.next()?, "code");
     codes.next().is_none().then_some(code)
+}
+
+/// Те же темы, которые реально выбраны итоговыми в расчёте аттестации.
+pub(super) fn final_codes(topics: &[Json], rules: &Json) -> HashSet<String> {
+    rules
+        .as_obj()
+        .iter()
+        .flat_map(|(subject, rule)| {
+            rule.get("semesters")
+                .as_arr()
+                .iter()
+                .filter_map(move |term| final_code(topics, subject, term).map(String::from))
+        })
+        .collect()
+}
+
+/// Настройка предмета переопределяет только долг за обычное нарушение,
+/// без изменения самих пометок или правил исключения оценки из среднего.
+pub(super) fn violation_is_debt(policy: &Json, journal_debt: bool, marked: bool) -> bool {
+    match policy.as_str() {
+        Some("count") => marked,
+        Some("ignore") => false,
+        _ => journal_debt,
+    }
+}
+
+/// Старые снимки содержали только grade. Явный null или условная двойка
+/// не являются попыткой сдачи и не должны превращаться в проходной балл.
+fn raw_mark(cell: &Json) -> Option<f64> {
+    if cell.get("missing_two").bool_or(false) {
+        return None;
+    }
+    match cell.as_obj().iter().find(|(k, _)| k == "raw") {
+        Some((_, raw)) => raw.as_f64(),
+        None => cell.get("grade").as_f64(),
+    }
 }
 
 struct Course<'a> {
@@ -195,16 +238,20 @@ impl Course<'_> {
         } else {
             &terms[i..=i]
         };
+        let topics = group.get("topics").as_arr();
         let codes: Vec<_> = relevant
             .iter()
-            .filter_map(|t| final_code(group, subject, t))
+            .filter_map(|t| final_code(topics, subject, t))
             .collect();
-        let selected = final_code(group, subject, term);
+        let selected = final_code(topics, subject, term);
         let code = selected.unwrap_or_else(|| key(term, "test_code"));
         let cells = student.get("cells");
         let final_cell = selected.map(|c| cells.get(c)).unwrap_or(&Json::Null);
-        let test = final_cell.get("raw").as_f64();
-        let mut stale = final_cell.get("stale_grade").bool_or(false);
+        // Порог и пересдача зависят от набранных баллов, итог и средние — от оценки.
+        let test_raw = raw_mark(final_cell);
+        let test = test_raw.map(test_grade);
+        let stale_test = final_cell.get("stale_grade").bool_or(false);
+        let mut stale = stale_test;
         let mut works = Marks::default();
         let mut tests = Marks::default();
         let mut ordinary = Marks::default();
@@ -212,7 +259,8 @@ impl Course<'_> {
         let mut pending = Vec::new();
         let mut current_data = test.is_some();
         let accepted = rule.get("accepted_min").f64_or(2.5);
-        for t in group.get("topics").as_arr().iter().filter(|t| {
+        let violation_policy = rule.get("ordinary_violation_debt");
+        for t in topics.iter().filter(|t| {
             key(t, "subject") == subject
                 && relevant
                     .iter()
@@ -224,16 +272,31 @@ impl Course<'_> {
                 continue;
             }
             let entry = cells.get(c);
-            let grade = entry.get("grade").as_f64();
-            let flagged =
-                entry.get("rule_debt").bool_or(false) || entry.get("viol_debt").bool_or(false);
+            let raw = raw_mark(entry);
+            let kind = key(t, "kind");
+            let returned = returned_work(kind, raw) || entry.get("returned").bool_or(false);
+            let grade = raw.filter(|_| !returned).map(|value| {
+                let shown = entry.get("grade").as_f64().unwrap_or(value);
+                if kind == "test" {
+                    test_grade(shown)
+                } else {
+                    shown
+                }
+            });
+            let flagged = entry.get("rule_debt").bool_or(false)
+                || violation_is_debt(
+                    violation_policy,
+                    entry.get("viol_debt").bool_or(false),
+                    raw.is_some() && !key(entry, "violation").is_empty(),
+                );
             stale |= entry.get("stale_grade").bool_or(false);
             if key(t, "semester") == semester && grade.is_some() {
                 current_data = true
             }
             if flagged
                 || (!t.get("no_debt").bool_or(false)
-                    && grade.map_or(t.get("due").bool_or(false), |x| x + 1e-9 < accepted))
+                    && (returned
+                        || raw.map_or(t.get("due").bool_or(false), |x| x + 1e-9 < accepted)))
             {
                 debts.push(c.to_string());
             } else if grade.is_none() && !t.get("no_debt").bool_or(false) {
@@ -277,31 +340,50 @@ impl Course<'_> {
         let confirmed = cheating != "ignore"
             && key(final_cell, "file") == "вручную"
             && key(final_cell, "violation_own") == "plagiarism";
-        let cheated = cheating != "ignore" && (confirmed || marker("cheated"));
-        let retake = cheated
-            && (confirmed
-                || test.is_none()
-                || test.is_some_and(|x| x + 1e-9 < rule.get("test_min").f64_or(2.5)));
+        // История хранит обязанность пересдать, а не бессрочный запрет.
+        // В режиме без пересдачи важна только текущая ручная пометка на выбранном тесте.
+        let rejected = confirmed && cheating == "no_retake";
+        let cheated = confirmed || (matches!(cheating, "all" | "retake") && marker("cheated"));
+        let minimum = rule.get("test_min").f64_or(2.5);
+        let failed = test_raw.is_some_and(|x| x + 1e-9 < minimum);
+        let retake = cheated && !rejected && (confirmed || test_raw.is_none() || failed);
         let locked = marker("locked");
         let strict = (rule.get("require_all").bool_or(true) && (locked || at_limit))
             || (cheated && cheating == "all");
         let required_att = rule.get("auto_attendance").f64_or(100.);
-        let eligible = term.get("auto").bool_or(true)
-            && !cheated
-            && !stale
-            && current_data
-            && !at_limit
-            && (!strict || (n == 0 && pending.is_empty()))
-            && n <= rule.get("auto_debts").i64_or(0) as usize
-            && avg.is_some_and(|v| v + 1e-9 >= rule.get("auto_average").f64_or(4.3))
-            && (required_att <= 0.0
-                || (unknown == 0 && pct.is_some_and(|v| v + 1e-9 >= required_att)));
+        let required_avg = rule.get("auto_average").f64_or(4.3);
+        let allowed_debts = rule.get("auto_debts").i64_or(0) as usize;
+        let fmt = super::core::fmt_grade;
+        // Средний в деталях и порог автомата сравниваем в одном масштабе — до сотых.
+        let auto_reason = if !term.get("auto").bool_or(true) {
+            Some("отключён на этот семестр".to_string())
+        } else if cheated {
+            Some("подтверждено списывание на итоговом тесте".to_string())
+        } else if stale {
+            Some("есть оценка, которую нужно перепроверить".to_string())
+        } else if !current_data {
+            Some("нет оценок за этот семестр".to_string())
+        } else if strict && (n > 0 || !pending.is_empty()) {
+            Some("нужно закрыть все обязательные работы".to_string())
+        } else if at_limit {
+            Some(format!("долгов {n}, порог должника {limit}"))
+        } else if n > allowed_debts {
+            Some(format!("долгов {n}, допускается {allowed_debts}"))
+        } else if !avg.is_some_and(|v| round(v) + 1e-9 >= required_avg) {
+            Some(format!("нужен средний балл от {}", fmt(required_avg)))
+        } else if required_att > 0.0 && unknown > 0 {
+            Some(format!("есть неотмеченные занятия: {unknown}"))
+        } else if required_att > 0.0 && !pct.is_some_and(|v| v + 1e-9 >= required_att) {
+            Some(format!("нужна посещаемость от {} %", fmt(required_att)))
+        } else {
+            None
+        };
+        let eligible = auto_reason.is_none();
         let exempt = match key(rule, "test_requirement") {
             "optional" => true,
             "except_auto" => eligible,
             _ => false,
         } && !cheated;
-        let failed = test.is_some_and(|x| x + 1e-9 < rule.get("test_min").f64_or(2.5));
         let mut components = Marks::default();
         if let Some(a) = works.mean() {
             components.add(a)
@@ -319,7 +401,15 @@ impl Course<'_> {
             _ => components.mean(),
         };
         let credit = key(rule, "kind") == "credit";
-        let (status, reason) = if stale {
+        // Долг за тест отделён от долгов за работы: не меняет порог должника.
+        // Отсутствие результата не является неудачной попыткой.
+        let test_debt = credit && failed && !exempt && !stale_test && !retake && !rejected;
+        let (status, reason) = if rejected {
+            (
+                "test_rejected",
+                "Списывание подтверждено. Тест не засчитан, пересдача не предусмотрена. Семестр не зачтён.".into(),
+            )
+        } else if stale {
             ("review", "Оценка устарела, проверьте новую попытку".into())
         } else if retake {
             (
@@ -343,14 +433,16 @@ impl Course<'_> {
                 "no_test",
                 "Укажите итоговый тест этого семестра в правилах предмета".into(),
             )
-        } else if !exempt && (test.is_none() || failed) {
-            (
-                "test",
-                format!(
-                    "Нужна оценка за итоговый тест от {}",
-                    rule.get("test_min").f64_or(2.5)
-                ),
-            )
+        } else if !exempt && (test_raw.is_none() || failed) {
+            let threshold = super::core::fmt_grade(minimum);
+            let message = if test_debt {
+                format!("Долг за итоговый тест. Нужен исходный балл от {threshold}")
+            } else if test_raw != test {
+                format!("Нужен исходный балл за итоговый тест от {threshold}")
+            } else {
+                format!("Нужна оценка за итоговый тест от {threshold}")
+            };
+            ("test", message)
         } else if !current_data || (!credit && numeric.is_none()) {
             ("pending", "Нет результатов за этот семестр".into())
         } else if eligible {
@@ -374,8 +466,11 @@ impl Course<'_> {
             .with("reason", reason)
             .with("automatic", status == "auto")
             .with("eligible", eligible)
+            .with("auto_reason", auto_reason)
             .with("test_code", code)
+            .with("test_raw", test_raw)
             .with("test_grade", test)
+            .with("test_debt", test_debt)
             .with("test_exempt", exempt)
             .with("average", avg.map(round))
             .with("attendance", pct.map(round))
@@ -424,6 +519,53 @@ impl Course<'_> {
     }
 }
 
+/// Видимость итога — одна на всю группу, независимо от фильтра и оценок
+/// первого студента. Заранее созданная пустая тема сама по себе не начало
+/// семестра, а накопительный средний может относиться к прошлому периоду.
+fn show_result_column(
+    group: &Json,
+    subject: &str,
+    rule: &Json,
+    index: usize,
+    term: &Json,
+    journal: &Journal,
+    today: &str,
+) -> bool {
+    match key(term, "result_column") {
+        "hide" => return false,
+        "show" => return true,
+        _ if index == 0 => return true,
+        _ => {}
+    }
+    let period = key(term, "semester");
+    let name = key(group, "name");
+    let dates = journal.sem_periods.iter()
+        .filter(|p| p.name == period && p.start.len() == 10)
+        .filter(|p| p.groups.is_empty() || p.groups.iter().any(|g| g == name))
+        .min_by_key(|p| p.groups.is_empty());
+    if dates.is_some_and(|p| p.start.as_str() <= today) {
+        return true;
+    }
+    if group.get("lessons").as_arr().iter().any(|l| {
+        key(l, "semester") == period && l.get("held").bool_or(false)
+            && (key(rule, "attendance_mode") == "group"
+                || l.get("subjects").as_arr().iter().any(|s| s.as_str() == Some(subject)))
+    }) {
+        return true;
+    }
+    group.get("topics").as_arr().iter().any(|t| {
+        let issued = key(t, "issued");
+        key(t, "semester") == period && key(t, "subject") == subject && key(t, "kind") != "custom"
+            && (t.get("graded").i64_or(0) > 0
+                || t.get("overdue").bool_or(false)
+                || (issued.len() == 10 && issued <= today)
+                || group.get("students").as_arr().iter().any(|s| {
+                    let cell = s.get("cells").get(key(t, "code"));
+                    raw_mark(cell).is_some() || cell.get("returned").bool_or(false)
+                }))
+    })
+}
+
 pub(super) fn attach(
     view: &mut Json,
     source: Option<&Json>,
@@ -432,6 +574,8 @@ pub(super) fn attach(
     filter: &Json,
 ) {
     let chosen = key(filter, "subject");
+    let offset = super::report::TZ_MIN.load(std::sync::atomic::Ordering::Relaxed) * 60;
+    let today = super::core::ymd(super::core::now_s() as i64 + offset);
     let Some(Json::Arr(groups)) = view.get_mut("groups") else {
         return;
     };
@@ -455,28 +599,45 @@ pub(super) fn attach(
             .as_arr()
             .iter()
             .map(|t| key(t, "subject"))
+            .chain(
+                original
+                    .get("assigned_subjects")
+                    .as_arr()
+                    .iter()
+                    .filter_map(Json::as_str),
+            )
+            .collect();
+        let courses: Vec<_> = rules.as_obj().iter()
+            .filter(|(subject, _)| if chosen.is_empty() {
+                subjects.contains(subject.as_str())
+            } else {
+                subject == chosen
+            })
+            .map(|(subject, rule)| {
+                let visible: Vec<_> = rule.get("semesters").as_arr().iter().enumerate()
+                    .map(|(i, term)| show_result_column(original, subject, rule, i, term, j, &today))
+                    .collect();
+                (subject, rule, visible)
+            })
             .collect();
         let mut results = std::collections::BTreeMap::new();
         for student in original.get("students").as_arr() {
-            let list = rules
-                .as_obj()
-                .iter()
-                .filter(|(subject, _)| {
-                    if chosen.is_empty() {
-                        subjects.contains(subject.as_str())
-                    } else {
-                        subject == chosen
-                    }
-                })
-                .map(|(subject, rule)| {
-                    Course {
+            let list = courses.iter()
+                .map(|(subject, rule, visible)| {
+                    let mut course = Course {
                         group: original,
                         student,
                         history,
                         subject,
                         rule,
                     }
-                    .result()
+                    .result();
+                    if let Some(Json::Arr(terms)) = course.get_mut("semesters") {
+                        for (term, &show) in terms.iter_mut().zip(visible) {
+                            term.set("show_column", show);
+                        }
+                    }
+                    course
                 })
                 .collect::<Vec<_>>();
             results.insert(student.get("name").str_or(""), list);
@@ -493,6 +654,36 @@ pub(super) fn attach(
     }
 }
 
+fn manual_decision(view: &Json, p: &Json) -> Result<(), String> {
+    let course = view.get("groups").as_arr().iter()
+        .find(|g| key(g, "name") == key(p, "group"))
+        .and_then(|g| g.get("students").as_arr().iter().find(|s| key(s, "name") == key(p, "student")))
+        .and_then(|s| s.get("attestations").as_arr().iter().find(|a| key(a, "subject") == key(p, "subject")
+            && p.get("academic_year").as_str().is_none_or(|y| key(a, "academic_year") == y)));
+    let term = course.and_then(|a| a.get("semesters").as_arr().iter().find(|t| key(t, "semester") == key(p, "semester")))
+        .ok_or("Студент, предмет или семестр не найден. Обновите результаты аттестации.")?;
+    if p.get("reset").bool_or(false) {
+        if term.get("confirmed").bool_or(false) {
+            return Err("Сначала исправьте пометку списывания у итогового теста".into());
+        }
+        if !term.get("locked").bool_or(false) && !term.get("cheated").bool_or(false) {
+            return Err("Нет сохранённого обязательства, которое можно снять.".into());
+        }
+    } else {
+        let rule = view.get("attestation_rules").get(key(p, "subject"));
+        if !rule.get("require_all").bool_or(true) {
+            return Err("В правилах предмета отключено требование сдать все обязательные работы.".into());
+        }
+        if term.get("debts").i64_or(0) == 0 {
+            return Err("Нет долгов по работам. Долг за итоговый тест ведётся отдельно.".into());
+        }
+        if term.get("locked").bool_or(false) {
+            return Err("Фиксация уже сохранена для выбранного семестра.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Фиксируем обязательство закрыть все долги при попытке сдачи итогового теста
 /// или по команде преподавателя. Создание пустых столбцов само по себе — не аттестация.
 pub(super) fn remember(
@@ -500,6 +691,11 @@ pub(super) fn remember(
     view: &Json,
     manual: Option<&Json>,
 ) -> Result<bool, String> {
+    if let Some(p) = manual {
+        manual_decision(view, p)?;
+        // Не перезаписываем «Отменить» при повторной/устаревшей команде.
+        core.snapshot("изменение статуса должника")?;
+    }
     let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
     let mut changed = false;
     for g in view.get("groups").as_arr() {
@@ -530,14 +726,15 @@ pub(super) fn remember(
                     }
                     let reset = manual.is_some_and(|p| p.get("reset").bool_or(false));
                     let confirm = t.get("confirmed").bool_or(false);
-                    let block = t.get("at_limit").bool_or(false)
-                        && require_all
-                        && (!t.get("test_grade").is_null() || manual.is_some());
-                    if !(reset || confirm || block) {
+                    // Снятие ошибочной пометки не должно оставлять скрытую пересдачу.
+                    // Достижение порога долгов фиксируем независимо от режима списывания.
+                    let save_retake = manual.is_none() && confirm && t.get("retake").bool_or(false);
+                    let block = require_all && match manual {
+                        Some(_) => !reset && t.get("debts").i64_or(0) > 0,
+                        None => t.get("at_limit").bool_or(false) && !t.get("test_grade").is_null(),
+                    };
+                    if !(reset || save_retake || block) {
                         continue;
-                    }
-                    if reset && confirm {
-                        return Err("Сначала исправьте пометку списывания у итогового теста".into());
                     }
                     let data = j.attestation_history.entry(group.to_owned()).or_default();
                     let found = |r: &Json| match_history(r, name, subject, sem, year);
@@ -558,7 +755,7 @@ pub(super) fn remember(
                         changed = true;
                     }
                     if let Some(row) = data.iter_mut().find(|r| found(r)) {
-                        for (k, v) in [("locked", block), ("cheated", confirm)] {
+                        for (k, v) in [("locked", block), ("cheated", save_retake)] {
                             if v && !row.get(k).bool_or(false) {
                                 row.set(k, true);
                                 changed = true
@@ -575,4 +772,371 @@ pub(super) fn remember(
         return Err("Нет изменений. Обновите журнал и проверьте условия.".into());
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::json::parse;
+
+    fn rule() -> Json {
+        parse(
+            r#"{
+            "kind":"credit","academic_year":"2025/2026","cheating":"no_retake",
+            "semesters":[{"semester":"I","test_code":"И1"},{"semester":"II","test_code":"И2"}],
+            "test_requirement":"except_auto","auto_attendance":0,"auto_debts":1
+        }"#,
+        )
+        .unwrap()
+    }
+
+    fn evaluate(rule: &Json, test: Json, history: &[Json]) -> Json {
+        validate(rule).unwrap();
+        let group = parse(
+            r#"{"topics":[
+            {"subject":"А","semester":"I","code":"П1","kind":"work"},
+            {"subject":"А","semester":"I","code":"П2","kind":"work","due":true},
+            {"subject":"А","semester":"I","code":"И1","kind":"test"},
+            {"subject":"А","semester":"II","code":"И2","kind":"exam"}
+        ]}"#,
+        )
+        .unwrap();
+        let student = Json::obj()
+            .with("name", "Студент")
+            .with(
+                "semester_result",
+                Json::obj().with("included", vec!["П1".to_string()]),
+            )
+            .with(
+                "cells",
+                Json::obj()
+                    .with("П1", Json::obj().with("grade", 5))
+                    .with("И1", test.with("raw", 5))
+                    .with("И2", Json::obj().with("raw", 4)),
+            );
+        Course {
+            group: &group,
+            student: &student,
+            rule,
+            subject: "А",
+            history,
+        }
+        .result()
+    }
+
+    #[test]
+    fn final_test_set_uses_scope_and_a_unique_inferred_exam() {
+        let topics = parse(
+            r#"[
+            {"subject":"А","semester":"I","code":"И1","kind":"test"},
+            {"subject":"А","semester":"I","code":"Э1","kind":"exam"},
+            {"subject":"А","semester":"I","code":"Э2","kind":"exam"},
+            {"subject":"А","semester":"II","code":"Э3","kind":"exam"},
+            {"subject":"Б","semester":"II","code":"Э4","kind":"exam"},
+            {"subject":"А","semester":"II","code":"Т1","kind":"test"}
+        ]"#,
+        )
+        .unwrap();
+        let rule = rule().with(
+            "semesters",
+            vec![
+                Json::obj().with("semester", "I").with("test_code", "И1"),
+                Json::obj().with("semester", "II"),
+            ],
+        );
+        let explicit = final_codes(topics.as_arr(), &Json::obj().with("А", rule));
+        assert_eq!(explicit, HashSet::from(["И1".into(), "Э3".into()]));
+        let inferred = Json::obj().with("semesters", vec![Json::obj().with("semester", "I")]);
+        assert!(final_codes(topics.as_arr(), &Json::obj().with("А", inferred)).is_empty());
+    }
+
+    #[test]
+    fn held_but_unmarked_lesson_is_not_invisible_to_the_automatic_pass() {
+        let group = parse(r#"{"att_excused_mode":"skip","lessons":[
+            {"semester":"I","subjects":["А"],"date":"1","held":true},
+            {"semester":"I","subjects":["А"],"date":"2","held":true},
+            {"semester":"I","subjects":["А"],"date":"3","held":true},
+            {"semester":"I","subjects":["А"],"date":"4","held":true},
+            {"semester":"I","subjects":["А"],"date":"5","held":true,"recorded":false},
+            {"semester":"I","subjects":["А"],"date":"6","held":false},
+            {"semester":"I","subjects":["Б"],"date":"7","held":true},
+            {"semester":"II","subjects":["А"],"date":"8","held":true},
+            {"semester":"I","subjects":["А"],"date":"9","held":true,"makeup":true},
+            {"semester":"I","subjects":["А"],"date":"10","held":true}
+        ]}"#).unwrap();
+        let student = parse(r#"{"att":{"1":"+","2":"+","3":"+-","4":"+","10":"у"}}"#).unwrap();
+        let rule = rule().with("auto_attendance", 100.);
+        let first = &rule.get("semesters").as_arr()[..1];
+        assert_eq!(
+            attendance(&group, &student, &rule, "А", first),
+            (Some(80.), 4, 5, 1)
+        );
+        let closed = student.with("att_closed", Json::obj().with("5", "9"));
+        assert_eq!(
+            attendance(&group, &closed, &rule, "А", first),
+            (Some(100.), 5, 5, 0)
+        );
+    }
+
+    #[test]
+    fn subject_override_does_not_remove_other_debts_or_the_existing_strict_lock() {
+        let group = parse(
+            r#"{"topics":[
+            {"subject":"А","semester":"I","code":"П1","kind":"work","due":true},
+            {"subject":"А","semester":"I","code":"П2","kind":"work","due":true},
+            {"subject":"А","semester":"I","code":"И1","kind":"exam"}
+        ]}"#,
+        )
+        .unwrap();
+        let student = parse(
+            r#"{"name":"Студент","semester_result":{"included":["П1","П2"]},
+            "cells":{"П1":{"raw":4.3,"grade":4.3,"violation":"ai","viol_debt":true},
+            "П2":{"raw":4.3,"grade":4.3,"rule_debt":true},"И1":{"raw":4.3,"grade":4.3}}}"#,
+        )
+        .unwrap();
+        let history = parse(
+            r#"[{"student":"Студент","subject":"А","semester":"I","academic_year":"2025/2026","locked":true}]"#,
+        )
+        .unwrap();
+        let policy = rule().with("ordinary_violation_debt", "ignore");
+        let course = Course {
+            group: &group,
+            student: &student,
+            history: history.as_arr(),
+            subject: "А",
+            rule: &policy,
+        };
+        let term = course.evaluate(0);
+        assert!(term.get("locked").bool_or(false));
+        assert!(term.get("strict").bool_or(false));
+        assert_eq!(term.get("debt_codes").str_list(), ["П2"]);
+        assert_eq!(key(&term, "status"), "debtor");
+        assert_eq!(term.get("average").as_f64(), Some(4.3));
+        assert!(term.get("result").is_null());
+        for v in [Json::Null, Json::from("journal")] {
+            assert!(violation_is_debt(&v, true, true));
+            assert!(!violation_is_debt(&v, false, true));
+        }
+        let count = Json::from("count");
+        assert!(violation_is_debt(&count, false, true));
+        assert!(!violation_is_debt(&count, false, false));
+    }
+
+    #[test]
+    fn no_retake_blocks_only_the_confirmed_semester_even_if_an_auto_pass_is_possible() {
+        let test = Json::obj()
+            .with("file", "вручную")
+            .with("violation_own", "plagiarism");
+        for (kind, requirement) in [
+            ("credit", "except_auto"),
+            ("graded_credit", "always"),
+            ("exam", "optional"),
+        ] {
+            let rule = rule()
+                .with("kind", kind)
+                .with("test_requirement", requirement);
+            let course = evaluate(&rule, test.clone(), &[]);
+            assert!(course.get("result").is_null());
+            let first = course.get("semesters").idx(0);
+            assert_eq!(key(first, "status"), "test_rejected");
+            assert!(first.get("result").is_null());
+            assert_eq!(first.get("test_grade").as_f64(), Some(5.));
+            assert_eq!(first.get("debts").as_f64(), Some(1.));
+            for field in [
+                "retake",
+                "strict",
+                "locked",
+                "eligible",
+                "automatic",
+                "passed",
+            ] {
+                assert_eq!(first.get(field).as_bool(), Some(false), "{field}");
+            }
+            assert!(course.get("semesters").idx(1).get("passed").bool_or(false));
+        }
+        let ignore = evaluate(&rule().with("cheating", "ignore"), test.clone(), &[]);
+        assert_eq!(key(&ignore, "result"), "+");
+        for mode in ["all", "retake"] {
+            let old = evaluate(&rule().with("cheating", mode), test.clone(), &[]);
+            assert_eq!(key(old.get("semesters").idx(0), "status"), "retake");
+        }
+        assert!(validate(&rule().with("cheating", "unknown")).is_err());
+    }
+
+    #[test]
+    fn no_retake_ignores_old_retake_flags_and_hints_but_preserves_a_real_debt_lock() {
+        let old = Json::obj()
+            .with("student", "Студент")
+            .with("subject", "А")
+            .with("semester", "I")
+            .with("academic_year", "2025/2026")
+            .with("cheated", true);
+        let cleared = Json::obj()
+            .with("file", "вручную")
+            .with("violation", "plagiarism");
+        for cell in [
+            cleared.clone(),
+            Json::obj()
+                .with("file", "Работа")
+                .with("violation_own", "plagiarism"),
+        ] {
+            let r = evaluate(&rule(), cell, std::slice::from_ref(&old));
+            assert_eq!(key(r.get("semesters").idx(0), "status"), "auto");
+            assert_eq!(key(&r, "result"), "+");
+        }
+        let r = evaluate(&rule(), cleared, &[old.with("locked", true)]);
+        assert_eq!(key(r.get("semesters").idx(0), "status"), "debtor");
+    }
+
+    // В старом снимке П1 ещё имеет числовой 0; в новом П3 и П4 уже помечены
+    // возвратами. П4 — необязательная работа и не должна стать ещё одним долгом.
+    fn assess(rule: &Json, final_cell: Json) -> Json {
+        let group = parse(
+            r#"{"topics":[
+            {"subject":"А","semester":"I","code":"П1","kind":"work"},
+            {"subject":"А","semester":"I","code":"П2","kind":"work"},
+            {"subject":"А","semester":"I","code":"П3","kind":"work"},
+            {"subject":"А","semester":"I","code":"П4","kind":"work","no_debt":true},
+            {"subject":"А","semester":"I","code":"Т1","kind":"test"},
+            {"subject":"А","semester":"I","code":"И1","kind":"exam"}
+        ]}"#,
+        )
+        .unwrap();
+        let mut student = parse(
+            r#"{
+            "name":"Студент","semester_result":{"included":["П1","П2","П3","П4","Т1"]},
+            "cells":{"П1":{"grade":0},"П2":{"grade":4},"П3":{"raw":0,"grade":null,"returned":true},
+                "П4":{"raw":0,"returned":true},"Т1":{"raw":0.1,"grade":0.1}}
+        }"#,
+        )
+        .unwrap();
+        student.get_mut("cells").unwrap().set("И1", final_cell);
+        Course {
+            group: &group,
+            student: &student,
+            history: &[],
+            subject: "А",
+            rule,
+        }
+        .evaluate(0)
+    }
+
+    #[test]
+    fn only_a_failed_mandatory_credit_test_creates_a_separate_test_debt() {
+        let policy = rule()
+            .with("test_requirement", "always")
+            .with("accepted_min", 0)
+            .with("debt_limit", 3)
+            .with("auto_debts", 2)
+            .with("auto_average", 3);
+        let below = Json::obj().with("raw", 2.4);
+        let failed = assess(&policy, below.clone());
+        assert_eq!(key(&failed, "status"), "test");
+        assert!(failed.get("test_debt").bool_or(false));
+        assert!(failed.get("result").is_null());
+        assert_eq!(failed.get("debt_codes").str_list(), ["П1", "П3"]);
+        assert!(!failed.get("at_limit").bool_or(true));
+        assert!(!failed.get("strict").bool_or(true));
+        let cleared = assess(&policy, Json::obj().with("raw", 2.5));
+        assert!(!cleared.get("test_debt").bool_or(true));
+        assert_eq!(key(&cleared, "result"), "+");
+        for requirement in ["optional", "except_auto"] {
+            let r = assess(
+                &policy.clone().with("test_requirement", requirement),
+                below.clone(),
+            );
+            assert!(!r.get("test_debt").bool_or(true));
+            assert_eq!(key(&r, "result"), "+");
+        }
+        for kind in ["graded_credit", "exam"] {
+            let r = assess(&policy.clone().with("kind", kind), below.clone());
+            assert!(!r.get("test_debt").bool_or(true));
+            assert!(r.get("result").is_null());
+        }
+        for empty in [
+            Json::Null,
+            Json::obj().with("grade", 5).with("raw", Json::Null),
+            Json::obj().with("grade", 2).with("missing_two", true),
+        ] {
+            let r = assess(&policy, empty);
+            assert!(!r.get("test_debt").bool_or(true));
+            assert!(r.get("test_raw").is_null());
+            assert!(r.get("result").is_null());
+        }
+        let rejected = assess(
+            &policy,
+            below
+                .with("file", "вручную")
+                .with("violation_own", "plagiarism"),
+        );
+        assert_eq!(key(&rejected, "status"), "test_rejected");
+        assert!(!rejected.get("test_debt").bool_or(true));
+    }
+
+    #[test]
+    fn final_test_threshold_uses_raw_points_but_scores_use_the_grade_and_omit_returns() {
+        let policy = rule()
+            .with("test_requirement", "always")
+            .with("accepted_min", 0)
+            .with("test_min", 2)
+            .with("score_mode", "final");
+        let low = Json::obj().with("raw", 1.9).with("grade", 2);
+        let failed = assess(&policy, low.clone());
+        assert_eq!(failed.get("test_grade").as_f64(), Some(2.));
+        assert_eq!(failed.get("test_raw").as_f64(), Some(1.9));
+        assert!(failed.get("test_debt").bool_or(false));
+        let old = assess(&policy, Json::obj().with("grade", 1.9));
+        assert_eq!(failed, old);
+        let policy = policy.with("kind", "exam").with("test_min", 1.9);
+        let passed = assess(&policy, low.clone());
+        assert_eq!(passed.get("result").as_f64(), Some(2.));
+        assert_eq!(passed.get("works_average").as_f64(), Some(4.));
+        assert_eq!(passed.get("tests_average").as_f64(), Some(2.));
+        assert_eq!(passed.get("average").as_f64(), Some(3.));
+        for mode in ["parts", "all"] {
+            let r = assess(&policy.clone().with("score_mode", mode), low.clone());
+            assert_eq!(r.get("result").as_f64(), Some(2.67));
+        }
+        let zero = assess(&policy, Json::obj().with("raw", 0));
+        assert_eq!(zero.get("test_grade").as_f64(), Some(0.));
+    }
+
+    #[test]
+    fn assigned_subjects_and_existing_topics_are_included_but_other_rules_need_a_filter() {
+        let policy = Json::obj()
+            .with("А", rule())
+            .with("Б", rule())
+            .with("В", rule())
+            .with("Г", rule());
+        let group = parse(
+            r#"{"name":"Тест","assigned_subjects":["А","Б"],
+            "topics":[{"code":"Работа","subject":"В","semester":"I","kind":"work"}],
+            "students":[{"name":"Студент 01"}]}"#,
+        )
+        .unwrap();
+        let seen = |subject: &str| {
+            let mut view = Json::obj().with("groups", vec![group.clone()]);
+            attach(
+                &mut view,
+                None,
+                &Journal::default(),
+                &policy,
+                &Json::obj().with("subject", subject),
+            );
+            let items = view
+                .get("groups")
+                .idx(0)
+                .get("students")
+                .idx(0)
+                .get("attestations")
+                .as_arr();
+            assert!(items.iter().all(|course| course.get("result").is_null()));
+            items
+                .iter()
+                .map(|course| course.get("subject").str_or(""))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seen(""), ["А", "Б", "В"]);
+        assert_eq!(seen("Г"), ["Г"]);
+    }
 }

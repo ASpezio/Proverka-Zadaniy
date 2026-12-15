@@ -4,6 +4,7 @@
 // Только данные выбранной группы с действующими фильтрами журнала.
 // Каждая работа студента попадает ровно в один сегмент, без изменения оценки.
 function practiceStatus(cell) {
+  if (cell?.returned) return ["missing", "возвращена на доработку"];
   if (cell?.missing_two || cell?.file === "не сдано") return ["missing", "«2» за несдачу"];
   const reasons = [];
   if (cell?.violation) reasons.push(violName(cell.violation));
