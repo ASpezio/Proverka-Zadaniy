@@ -13,10 +13,63 @@ foreach ($path in @("HKCU:\$key", "HKLM:\$key", "$env:APPDATA\proverka", "$env:A
 }
 $root = Join-Path $env:RUNNER_TEMP ("proverka-editions-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $root | Out-Null
-$shell = New-Object -ComObject WScript.Shell
 $links = @('DesktopDirectory','Programs') | ForEach-Object {
     Join-Path ([Environment]::GetFolderPath($_)) 'Проверка заданий.lnk'
 }
+
+foreach ($link in $links) {
+    if (Test-Path -LiteralPath $link) { throw "Нужен чистый профиль: найден старый ярлык $link" }
+}
+
+# WScript.Shell.CreateShortcut может вернуть новый пустой объект вместо чтения
+# существующего .lnk. Открываем именно файл в Unicode, только для чтения.
+# Не вызываем Resolve (поиск перемещённого EXE) или Save (изменение ярлыка).
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+public static class EditionShortcut {
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink {}
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        [PreserveSig] int GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+            int capacity, IntPtr findData, uint flags);
+        // Порядок методов в таблице IShellLinkW из shobjidl_core.h.
+        void GetIDList(out IntPtr list); void SetIDList(IntPtr list);
+        void GetDescription(IntPtr text, int capacity); void SetDescription(IntPtr text);
+        void GetWorkingDirectory(IntPtr text, int capacity); void SetWorkingDirectory(IntPtr text);
+        void GetArguments(IntPtr text, int capacity); void SetArguments(IntPtr text);
+        void GetHotkey(out ushort key); void SetHotkey(ushort key);
+        void GetShowCmd(out int show); void SetShowCmd(int show);
+        [PreserveSig] int GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+            int capacity, out int index);
+    }
+
+    public static void Check(string file, string expectedTarget, string expectedIcon) {
+        var link = new ShellLink();
+        try {
+            ((IPersistFile)link).Load(file, 0); // STGM_READ
+            var reader = (IShellLinkW)link;
+            var target = new StringBuilder(1024);
+            var icon = new StringBuilder(1024);
+            int index;
+            int pathResult = reader.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+            int iconResult = reader.GetIconLocation(icon, icon.Capacity, out index);
+            if (pathResult != 0 || iconResult != 0 || index != 0 ||
+                !string.Equals(target.ToString(), expectedTarget, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(icon.ToString().Trim('"'), expectedIcon, StringComparison.OrdinalIgnoreCase)) {
+                throw new InvalidOperationException(string.Format(
+                    "{0}: путь '{1}' (0x{2:X8}), значок '{3},{4}' (0x{5:X8}); ожидались '{6}', '{7},0'",
+                    file, target, pathResult, icon, index, iconResult, expectedTarget, expectedIcon));
+            }
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+}
+'@
 
 # Значки файлов программы и установщиков должны различаться в Проводнике.
 Add-Type -AssemblyName System.Drawing
@@ -65,11 +118,8 @@ function Install-Edition([string]$Id, [string]$Dir, [string]$Seed, [string[]]$Pa
     $reg = Get-ItemProperty "HKCU:\$key"
     if ($reg.InstallLocation -ne $Dir -or $reg.Edition -ne $Id -or $reg.DisplayIcon -ne "$icon,0") { throw "Неверная запись об установке $Id" }
     foreach ($link in $links) {
-        if (-not (Test-Path -LiteralPath $link)) { throw "Нет ярлыка $link" }
-        $lnk = $shell.CreateShortcut($link)
-        if ($lnk.TargetPath -ne $app -or ($lnk.IconLocation -replace ',\s*0$','').Trim('"') -ne $icon) {
-            throw "$link открывает $($lnk.TargetPath), значок $($lnk.IconLocation); ожидались $app и $icon"
-        }
+        if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw "Нет ярлыка $link" }
+        [EditionShortcut]::Check($link, $app, $icon)
     }
     Write-Host "$Id в $Dir, маркер $Seed, данные установки и ярлыки: OK"
 }
