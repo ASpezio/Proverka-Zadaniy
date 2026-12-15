@@ -165,8 +165,7 @@ pub fn cell_grade(s: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
 }
 
-// Источник восстановим из формулы самой ячейки, без служебного листа и скрытых
-// столбцов. При замене значения в Excel формула удаляется вместе со старым баллом.
+// Читаем служебные формулы только для совместимости со старыми выгрузками.
 const RETURN_FORMULA: &str = r#"IF(N("pv.work")=0,"—",0)"#;
 
 fn test_formula(kind: &str, raw: f64, suffix: &str) -> String {
@@ -175,15 +174,6 @@ fn test_formula(kind: &str, raw: f64, suffix: &str) -> String {
         formula.push_str(&format!(r#"&"{suffix}""#));
     }
     formula
-}
-
-pub(super) fn grade_formula(cell: &Json, kind: &str, value: &str) -> Option<String> {
-    if cell.get("returned").bool_or(false) { return Some(RETURN_FORMULA.into()); }
-    if cell.get("grade").as_f64() != Some(2.0) { return None; }
-    let raw = cell.get("raw").as_f64()?;
-    let suffix = value.strip_prefix('2')?;
-    ((0.0..2.0).contains(&raw) && matches!(suffix, "" | "*" | "•" | "*•"))
-        .then(|| test_formula(kind, raw, suffix))
 }
 
 fn source_grade(formula: &str, shown: &str) -> Option<(&'static str, f64, &'static str)> {

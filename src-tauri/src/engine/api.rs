@@ -5762,12 +5762,8 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
                         let dot = fl.split(',').any(|f| dot_flags.contains(&f));
                         format!("{}{}{}", super::core::fmt_grade(x), if !star || cell.get("violation").str_or("").is_empty() { "" } else { "*" }, if dot { "•" } else { "" })
                     }
-                    None if cell.get("returned").bool_or(false) => "—".into(),
                     None => String::new(),
                 };
-                if let Some(f) = super::jimport::grade_formula(cell, "test", &value) {
-                    formulas.insert((n-1,r.len()), f);
-                }
                 r.push(value);
             }
             avgs.extend(st.get("avg").as_f64());
@@ -5809,11 +5805,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
                     "final" => final_grade(st.get("avg").as_f64(), thr, st.get("missing").i64_or(0), final_na),
                     "exam" => {
                         let cell = st.get("cells").get(name);
-                        let value = cell.get("grade").as_f64().map(|x| format!("{}{}", super::core::fmt_grade(x), if !star || cell.get("violation").str_or("").is_empty() { "" } else { "*" })).unwrap_or_default();
-                        if let Some(f) = super::jimport::grade_formula(cell, "exam", &value) {
-                            formulas.insert((n-1,r.len()), f);
-                        }
-                        value
+                        cell.get("grade").as_f64().map(|x| format!("{}{}", super::core::fmt_grade(x), if !star || cell.get("violation").str_or("").is_empty() { "" } else { "*" })).unwrap_or_default()
                     }
                     "calc" => st.get("calc").get(name).as_f64().map(|x| {
                         let d = calc_digits.get(name).copied().unwrap_or(2).max(0) as usize;

@@ -302,6 +302,13 @@ const path = require("node:path");
     assert.equal((await inspect(alice)).result,"+");
     await change({cheating:"all"});
     assert.equal((await inspect(alice)).semesters[0].cheated,false);
+    await grade(cat,"П1",0);
+    await openJournal();
+    const returnedCell=page.locator(`td.cell[data-s="${cat}"][data-c="П1"]`);
+    await returnedCell.waitFor();
+    assert.equal(await returnedCell.textContent(),"");
+    assert.match(await returnedCell.getAttribute("title"),/Возвращена на доработку/);
+    await grade(cat,"П1",4);
     // Балл ниже проходного не превращается в сданный тест из-за оценки «2».
     await change({test_min:2});
     await grade(alice,"И2",1.9);

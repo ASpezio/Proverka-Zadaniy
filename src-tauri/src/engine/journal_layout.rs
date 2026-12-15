@@ -91,7 +91,7 @@ pub(super) struct Attestations {
 }
 
 // Один и тот же порядок в предпросмотре и файле. Переставляем не только
-// значения, но и стили, служебные формулы возврата и ссылки вида AA@.
+// значения, но и стили и ссылки в формулах вида AA@.
 // Формулы ядра ссылаются только на столбцы текущей строки (@).
 fn order_periods(sh: &mut JSheet, periods: &std::collections::BTreeMap<String, (String, i64)>) {
     if periods.len() < 2 { return; }
@@ -1112,7 +1112,12 @@ mod tests {
             ("F", 7, "F8CBAD"), ("G", 11, ""), ("H", 12, "808080"),
         ].iter().enumerate() {
             assert_eq!(table.get("fills").idx(0).idx(i + 2).as_str(), Some(*color));
-            assert!(xml.contains(&format!("<c r=\"{col}2\" t=\"inlineStr\" s=\"{style}\">")));
+            let cell = if table.get("rows").idx(0).idx(i + 2).str_or("").is_empty() {
+                format!("<c r=\"{col}2\" s=\"{style}\"/>")
+            } else {
+                format!("<c r=\"{col}2\" t=\"inlineStr\" s=\"{style}\">")
+            };
+            assert!(xml.contains(&cell));
             if !color.is_empty() { assert!(styles.contains(&format!("rgb=\"FF{color}\""))); }
         }
         let term = p.with("f_semester", "1 семестр 2025/26").with("path", &path);
@@ -1163,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn returned_work_is_not_a_grade_and_low_tests_keep_their_source() {
+    fn reports_export_blank_returns_and_numeric_test_grades_without_formulas() {
         use crate::engine::{jimport, journal::Journal};
         let (dir, core) = fixture("raw-grades");
         let p = Json::obj().with("group","Тест").with("student","Тестов Лев");
@@ -1212,24 +1217,37 @@ mod tests {
             let table = tables.idx(0);
             let column = |head| table.get("heads").as_arr().iter().position(|v| v.as_str() == Some(head)).unwrap();
             let row = table.get("rows").idx(0);
-            assert_eq!(row.idx(column("ПР1")).as_str(),Some("—"));
+            assert_eq!(row.idx(column("ПР1")).as_str(),Some(""));
             assert_eq!(row.idx(column("Срез")).as_str(),Some("2"));
             if format == "xlsx" { assert_eq!(row.idx(column("Сдано, %")).as_str(),Some("80")); }
             handle(&core,"journal_export",&options.with("snapshot",preview.get("snapshot").clone())).unwrap();
             let bytes = std::fs::read(path).unwrap();
             let zip = ZipArchive::open(&bytes).unwrap();
             if format == "docx" {
-                assert!(zip.read_string("word/document.xml").unwrap().contains(">—</w:t>"));
+                assert!(!zip.read_string("word/document.xml").unwrap().contains(">—</w:t>"));
                 continue;
             }
             assert!(zip.read_string("xl/worksheets/sheet2.xml").is_none());
+            let xml = zip.read_string("xl/worksheets/sheet1.xml").unwrap();
+            assert!(!xml.contains("pv."));
+            let row_num = 2 + usize::from(!table.get("period").str_or("").is_empty());
+            let cell = |head| {
+                let address = format!("<c r=\"{}{row_num}\" ", report::col(column(head)));
+                xml.split_once(&address).expect("missing cell").1
+            };
+            let blank = cell("ПР1");
+            assert!(blank[..blank.find('>').unwrap()].ends_with('/'));
+            for head in ["Срез", "Тест А", "Тест Б", "Итоговый тест"] {
+                let value = cell(head).split_once("</c>").unwrap().0;
+                assert!(value.ends_with("<v>2</v>") && !value.contains("<f>") && !value.contains(" t="));
+            }
             let mut j = Journal::default();
             jimport::run(&mut j,&bytes,&jimport::Opts {
                 group: "Приём".into(), add_students: true, grades: true, ..Default::default()
             },true,2026,1).unwrap();
-            assert_eq!(j.kind_of("Приём","Срез"),"test");
-            for original in &loaded.entries {
-                assert_eq!(j.entries.iter().find(|e| e.code == original.code).unwrap().grade, original.grade);
+            assert!(!j.entries.iter().any(|e| e.code == "ПР1"));
+            for code in ["Срез", "Тест А", "Тест Б", "Итоговый тест"] {
+                assert_eq!(j.entries.iter().find(|e| e.code == code).unwrap().grade, Some(2.));
             }
         }
         for (code,kind,term) in [("ПР1","work","I"),("Срез","test","II")] {
@@ -1239,9 +1257,10 @@ mod tests {
         let joined = handle(&core,"journal_preview",&p.clone().with("sem_mode","joined")
             .with("semesters",vec!["I".to_string(),"II".to_string()])).unwrap();
         let table = joined.get("pages").idx(0).get("blocks").idx(0);
-        for (head,mark) in [("I: ПР1","pv.work"),("II: Срез","pv.test")] {
+        for (head,value) in [("I: ПР1",""),("II: Срез","2")] {
             let col = table.get("heads").as_arr().iter().position(|v| v.as_str()==Some(head)).unwrap();
-            assert!(table.get("formulas").get(&format!("0:{col}")).str_or("").contains(mark));
+            assert!(table.get("formulas").get(&format!("0:{col}")).is_null());
+            assert_eq!(table.get("rows").idx(0).idx(col).as_str(), Some(value));
         }
         topic("ПР1","work",true);
         assert_eq!(student(false).get("missing").i64_or(-1),0);

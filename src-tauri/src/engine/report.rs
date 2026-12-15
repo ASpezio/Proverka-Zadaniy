@@ -884,6 +884,7 @@ fn page_xml(pg: &XPage) -> String {
                         x.push_str(&format!("<c r=\"{}{}\" s=\"{}\" t=\"str\"><f>{}</f><v>{}</v></c>",
                             col(c), rn, st, xml_esc(&f), xml_esc(t)));
                     }
+                    _ if t.is_empty() => x.push_str(&format!("<c r=\"{}{}\" s=\"{}\"/>", col(c), rn, st)),
                     _ => x.push_str(&s(rn, c, t, st)),
                 }
             }
