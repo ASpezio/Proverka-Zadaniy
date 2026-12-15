@@ -156,7 +156,10 @@ impl Provider {
     /// llama.cpp, LM Studio) по адресу этого компьютера или локальной сети. Всё
     /// остальное — облако или сервер в интернете: туда только обезличенные данные.
     pub fn is_private(&self) -> bool {
-        self.is_local() && local_http_address(&self.base_url) && !self.model.to_ascii_lowercase().contains("cloud")
+        self.private_endpoint() && !self.model.to_ascii_lowercase().contains("cloud")
+    }
+    pub fn private_endpoint(&self) -> bool {
+        self.is_local() && local_http_address(&self.base_url)
     }
     pub fn is_local(&self) -> bool {
         matches!(self.kind.as_str(), "ollama" | "llamacpp" | "lmstudio")
@@ -222,7 +225,7 @@ pub enum LlmError {
     Unavailable(String),
     ToolsUnsupported(String),
     /// Запрос не помещается в контекст модели (n_ctx, prompt_tokens — если сервер их сообщил)
-    Context { n_ctx: Option<i64>, prompt_tokens: Option<i64> },
+    Context { n_ctx: Option<i64>, prompt_tokens: Option<i64>, reply_fit: Option<(i64, i64)> },
     Other(String),
 }
 
@@ -269,6 +272,9 @@ pub fn list_models(http: &dyn HttpClient, p: &Provider) -> Result<Vec<String>, S
         return Err(format!("HTTP {}: {}", r.status, short(&credential_error(&r.body, &p.api_key))));
     }
     let j = json::parse(&r.body).map_err(|e| format!("ответ не JSON: {}", e))?;
+    if !matches!(j.get("models"), Json::Arr(_)) && !matches!(j.get("data"), Json::Arr(_)) {
+        return Err("Сервер не вернул список моделей. Проверьте адрес API и тип сервера.".into());
+    }
     let mut out: Vec<String> = Vec::new();
     for m in j.get("models").as_arr() {
         let n = m.get("name").str_or(&m.get("model").str_or(""));
@@ -463,6 +469,25 @@ fn num_after(s: &str, pat: &str) -> Option<i64> {
     rest.parse().ok()
 }
 
+/// Только явная подсказка Basalt. Не угадываем свободный бюджет по числам
+/// из общих ошибок: туда нередко входит и запрошенная длина ответа.
+fn explicit_reply_fit(message: &str) -> Option<(i64, i64)> {
+    let (_, rest) = message.split_once("prompt (")?;
+    let (prompt, rest) = rest.split_once(" tokens) + max tokens (")?;
+    let (requested, rest) = rest.split_once(") exceeds the context (")?;
+    let (context, rest) = rest.split_once(')')?;
+    let (_, rest) = rest.split_once("send a smaller max_tokens (at most ")?;
+    let (limit, _) = rest.split_once(" here)")?;
+    let prompt = prompt.parse::<i64>().ok()?;
+    let requested = requested.parse::<i64>().ok()?;
+    let context = context.parse::<i64>().ok()?;
+    let limit = limit.parse::<i64>().ok()?;
+    // Сохраняем место для полноценного ответа, а если его нет, сжатие
+    // входного текста и решения о повторе остаются за штатным обработчиком.
+    (prompt > 0 && context > prompt && requested > context - prompt
+        && (4096..=context - prompt).contains(&limit)).then_some((requested, limit))
+}
+
 /// Распознаёт ошибку «запрос длиннее контекста» у LM Studio, llama.cpp, Ollama, OpenAI и др.
 pub fn context_error(body: &str) -> Option<LlmError> {
     let l = body.to_lowercase();
@@ -481,6 +506,7 @@ pub fn context_error(body: &str) -> Option<LlmError> {
     let n_ctx = num_after(&l, "\"n_ctx\\\":")
         .or_else(|| num_after(&l, "\"n_ctx\":"))
         .or_else(|| num_after(&l, "n_ctx"))
+        .or_else(|| num_after(&l, "exceeds the context ("))
         .or_else(|| num_after(&l, "available context size ("))
         .or_else(|| num_after(&l, "context size ("))
         .or_else(|| num_after(&l, "maximum context length is "))
@@ -490,12 +516,13 @@ pub fn context_error(body: &str) -> Option<LlmError> {
         .or_else(|| num_after(&l, "context length is "))
         .or_else(|| num_after(&l, "the context length "));
     let prompt_tokens = num_after(&l, "n_prompt_tokens")
+        .or_else(|| num_after(&l, "prompt ("))
         .or_else(|| num_after(&l, "request ("))
         .or_else(|| num_after(&l, "resulted in "))
         .or_else(|| num_after(&l, "prompt is too long: "))
         .or_else(|| num_after(&l, "prompt has "))
         .or_else(|| num_after(&l, "the first "));
-    Some(LlmError::Context { n_ctx, prompt_tokens })
+    Some(LlmError::Context { n_ctx, prompt_tokens, reply_fit: explicit_reply_fit(&l) })
 }
 
 // ------------------------------------------------------------------ OpenAI-совместимые
@@ -595,20 +622,34 @@ fn chat_openai(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools:
         );
     }
     let url = format!("{}/chat/completions", p.base_url);
-    let r = match send(transport, p, &url, &body, !tools.is_empty()) {
-        // некоторые серверы не знают response_format — повторяем без него
-        Err(LlmError::Other(e)) if body.get("response_format").as_obj().len() > 0 && (e.contains("response_format") || e.contains("json_schema")) => {
-            if let Json::Obj(items) = &mut body {
-                items.retain(|(k, _)| k != "response_format");
+    let mut fitted = false;
+    let r = loop {
+        match send(transport, p, &url, &body, !tools.is_empty()) {
+            // Некоторые серверы не знают response_format — повторяем без него.
+            Err(LlmError::Other(e)) if !body.get("response_format").is_null()
+                && (e.contains("response_format") || e.contains("json_schema")) => {
+                body.remove("response_format");
             }
-            send(transport, p, &url, &body, false)?
+            // Только один повтор на локальном сервере. Меняем лишь резерв ответа,
+            // не настройки и не саму работу; не используем подсказку для чужого запроса.
+            Err(LlmError::Context { reply_fit: Some((requested, limit)), .. })
+                if !fitted && requested == p.max_tokens && limit < requested && local_http_address(&p.base_url)
+                    && !p.model.to_ascii_lowercase().contains("cloud") => {
+                body.set("max_tokens", limit);
+                fitted = true;
+            }
+            other => break other?,
         }
-        other => other?,
     };
-    let msg = r.get("choices").idx(0).get("message");
+    let choice = r.get("choices").idx(0);
+    let finish = choice.get("finish_reason").as_str().unwrap_or("");
+    if fitted && !matches!(finish, "stop" | "tool_calls") {
+        return Err(LlmError::Other("После уменьшения лимита модель не подтвердила завершение ответа. Увеличьте контекст или сократите запрос.".into()));
+    }
+    let msg = choice.get("message");
     let mut res = ChatResult {
         content: msg.get("content").str_or(""),
-        truncated: r.get("choices").idx(0).get("finish_reason").str_or("") == "length",
+        truncated: matches!(finish, "length" | "max_tokens"),
         tokens_in: r.get("usage").get("prompt_tokens").i64_or(0),
         tokens_out: r.get("usage").get("completion_tokens").i64_or(0),
         ..Default::default()
@@ -819,6 +860,48 @@ fn chat_anthropic(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], too
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fits_local_reply_once_without_changing_request_or_settings() {
+        use super::super::http::HttpResponse;
+        const ERROR: &str = "request exceeds the context window: prompt (11095 tokens) + max tokens (95984) exceeds the context (32768); requests are never truncated. Send a smaller max_tokens (at most 21665 here).";
+        struct Basalt(std::sync::Mutex<Vec<Json>>, &'static str);
+        impl HttpClient for Basalt {
+            fn request(&self, _: &str, _: &str, _: &[(String, String)], body: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+                let mut sent = self.0.lock().unwrap();
+                sent.push(json::parse(body.unwrap()).unwrap());
+                assert!(sent.len() <= 2);
+                Ok(if sent.len() == 1 || self.1 == "failed" {
+                    HttpResponse { status: 400, body: ERROR.into() }
+                } else {
+                    let choice = Json::obj().with("message", Json::obj().with("content", "готов")).with("finish_reason", self.1);
+                    HttpResponse { status: 200, body: Json::obj().with("choices", Json::Arr(vec![choice])).to_string() }
+                })
+            }
+        }
+        let mut p = Provider::from_json(&Json::obj().with("kind", "lmstudio").with("model", "mock").with("max_tokens", 95984));
+        for finish in ["stop", "failed", "length", "max_tokens", ""] {
+            let client = Basalt(Default::default(), finish);
+            let result = chat(&client, &p, &[Msg::User("Задача".into())], &[], None);
+            match finish {
+                "failed" => assert!(matches!(result, Err(LlmError::Context { n_ctx: Some(32768), prompt_tokens: Some(11095), .. }))),
+                "stop" => assert_eq!(result.unwrap().content, "готов"),
+                _ => assert!(matches!(result, Err(LlmError::Other(_)))),
+            }
+            let sent = client.0.into_inner().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].get("max_tokens").i64_or(0), 95984);
+            assert_eq!(sent[1], sent[0].clone().with("max_tokens", 21665));
+            assert_eq!(p.max_tokens, 95984);
+        }
+        for limit in ["", "256", "22000", "неизвестно"] {
+            assert!(matches!(context_error(&ERROR.replace("21665", limit)), Some(LlmError::Context { reply_fit: None, .. })));
+        }
+        p.max_tokens = 4096;
+        let client = Basalt(Default::default(), "stop");
+        assert!(chat(&client, &p, &[Msg::User("Задача".into())], &[], None).is_err());
+        assert_eq!(client.0.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn ctx_errors() {
         let lm = r#"{"error":"Engine protocol predict request returned 400: {\"error\":{\"code\":400,\"message\":\"request (9143 tokens) exceeds the available context size (8192 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9143,\"n_ctx\":8192}}"}"#;

@@ -46,24 +46,46 @@ pub fn check(core: &Core) -> Result<Json, String> {
         };
         return Ok(Json::obj().with("available", false).with("current", env!("CARGO_PKG_VERSION")).with("message", msg).with("closed", repo == 404));
     }
-    if r.status >= 400 {
+    if !(200..300).contains(&r.status) {
         return Err(format!("GitHub ответил ошибкой {}", r.status));
     }
     let j = json::parse(&r.body).map_err(|_| "Непонятный ответ GitHub".to_string())?;
+    let result = release_info(&j, env!("CARGO_PKG_VERSION"))?;
+    // Публикация метаданных и загрузка EXE не атомарны. В этот момент
+    // не сообщаем «уже последняя» и не откладываем следующую проверку на неделю.
+    if result.get("pending").bool_or(false) {
+        return Ok(result);
+    }
+    let checked = now_s();
     {
         let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
         let mut u = st.get("updates").clone();
         if u.is_null() {
             u = Json::obj();
         }
-        u.set("last_check", now_s());
+        u.set("last_check", checked);
         st.set("updates", u);
     }
     core.save_settings();
+    Ok(result.with("last_check", checked))
+}
+
+fn release_info(j: &Json, cur: &str) -> Result<Json, String> {
     let tag = j.get("tag_name").str_or("");
-    let cur = env!("CARGO_PKG_VERSION");
+    let version = tag.trim().trim_start_matches(['v', 'V']);
+    if !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err("GitHub не вернул номер версии. Повторите проверку позже.".into());
+    }
     let assets = j.get("assets").as_arr();
-    let exe = assets.iter().find(|a| a.get("name").str_or("") == EXE_ASSET);
+    let exe = assets.iter().find(|a| {
+        a.get("name").str_or("") == EXE_ASSET && a.get("state").str_or("uploaded") == "uploaded"
+            && a.get("size").i64_or(0) >= 500_000 && !a.get("browser_download_url").str_or("").is_empty()
+    });
+    if newer(&tag, cur) && exe.is_none() {
+        return Ok(Json::obj().with("available", false).with("pending", true)
+            .with("current", cur).with("version", version).with("page", j.get("html_url").str_or(""))
+            .with("message", format!("Вышла версия {version}, но файл обновления пока недоступен. Повторите проверку позже.")));
+    }
     let setup = assets.iter().find(|a| {
         let n = a.get("name").str_or("").to_lowercase();
         n.ends_with(".exe") && n != EXE_ASSET.to_lowercase()
@@ -71,13 +93,14 @@ pub fn check(core: &Core) -> Result<Json, String> {
     Ok(Json::obj()
         .with("available", newer(&tag, cur) && exe.is_some())
         .with("current", cur)
-        .with("version", tag.trim_start_matches(['v', 'V']))
+        .with("version", version)
         .with("name", j.get("name").str_or(&tag))
         .with("notes", j.get("body").str_or(""))
         .with("published", j.get("published_at").str_or(""))
         .with("page", j.get("html_url").str_or(""))
         .with("url", exe.map(|a| a.get("browser_download_url").str_or("")).unwrap_or_default())
         .with("size", exe.map(|a| a.get("size").f64_or(0.0)).unwrap_or(0.0))
+        .with("digest", exe.map(|a| a.get("digest").str_or("")).unwrap_or_default())
         .with("setup_url", setup.map(|a| a.get("browser_download_url").str_or("")).unwrap_or_default()))
 }
 
@@ -87,7 +110,7 @@ fn ps_quote(s: &str) -> String {
 
 /// Скачать новую версию и подготовить замену. Возвращает путь скрипта, который
 /// нужно запустить сразу перед выходом из приложения.
-pub fn download(core: &Core, url: &str, version: &str) -> Result<String, String> {
+pub fn download(core: &Core, url: &str, version: &str, expected_size: u64, digest: &str) -> Result<String, String> {
     if !url.starts_with("https://github.com/") && !url.starts_with("https://objects.githubusercontent.com/") {
         return Err("Обновление скачивается только с GitHub".into());
     }
@@ -104,8 +127,15 @@ pub fn download(core: &Core, url: &str, version: &str) -> Result<String, String>
         }
     })?;
     let size = std::fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
-    if size < 500_000 {
-        return Err("Скачанный файл повреждён — попробуйте ещё раз".into());
+    if size < 500_000 || size != expected_size {
+        return Err("Размер файла не совпадает с данными релиза. Повторите проверку обновлений.".into());
+    }
+    if !digest.is_empty() {
+        let bytes = std::fs::read(&new_exe).map_err(|e| format!("Не удалось прочитать файл обновления: {e}"))?;
+        let actual = format!("sha256:{}", super::vault::hex(&super::crypto::sha256(&bytes)));
+        if !actual.eq_ignore_ascii_case(digest) {
+            return Err("Контрольная сумма файла не совпадает с данными релиза. Обновление не установлено.".into());
+        }
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let pid = std::process::id();
@@ -191,6 +221,49 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_update_is_not_reported_as_current_or_ready() {
+        let j = Json::obj().with("tag_name", "v2.2.2");
+        assert!(release_info(&Json::obj(), "2.2.1").is_err());
+        assert!(release_info(&j, "2.2.1").unwrap().get("pending").bool_or(false));
+        let asset = Json::obj().with("name", EXE_ASSET).with("state", "starter")
+            .with("browser_download_url", "https://github.com/test.exe").with("size", 600_000);
+        let info = |a| release_info(&j.clone().with("assets", Json::Arr(vec![a])), "2.2.1").unwrap();
+        assert!(info(asset.clone()).get("pending").bool_or(false));
+        assert!(info(asset.with("state", "uploaded")).get("available").bool_or(false));
+        assert!(!release_info(&j, "2.2.2").unwrap().get("pending").bool_or(false));
+    }
+
+    #[test]
+    fn checks_download_before_preparing_replacement() {
+        use super::super::{api, crypto, http::{HttpClient, HttpResponse}, vault};
+        use std::{fs, sync::Arc};
+        struct Download;
+        impl HttpClient for Download {
+            fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+                unreachable!()
+            }
+            fn download(&self, _: &str, dest: &std::path::Path, _: &dyn Fn(u64, u64)) -> Result<u64, String> {
+                fs::write(dest, vec![0; 600_000]).unwrap();
+                Ok(600_000)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pv-update-{}-{}", std::process::id(), now_s()));
+        let core = Core::new(dir.clone(), Arc::new(Download), Arc::new(|_, _| {}));
+        let script = dir.join("updates/apply.ps1");
+        let probe = |size: i64, hash: &str| api::dispatch(&core, "update_download", &Json::obj()
+            .with("url", "https://github.com/test.exe").with("version", "2.2.2").with("size", size).with("digest", hash).to_string());
+        assert!(probe(610_000, "").is_err());
+        assert!(!script.exists());
+        assert!(probe(600_000, "sha256:bad").is_err());
+        assert!(!script.exists());
+        let hash = format!("sha256:{}", vault::hex(&crypto::sha256(&vec![0; 600_000])));
+        probe(600_000, &hash).unwrap();
+        assert!(script.exists());
+        drop(core);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn versions() {
         assert!(newer("v1.1.0", "1.0.0"));

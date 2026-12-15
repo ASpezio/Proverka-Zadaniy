@@ -67,6 +67,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "undo",
     "backup_restore",
     "local_stop",
+    "local_use",
     // Во время прогона ws содержит промежуточные разборы, а исходники
     // могут смениться до заключительной сверки. Их нельзя публиковать.
     "journal_add",
@@ -149,7 +150,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             "resume_check" | "finish_checkpoint" | "journal" | "journal_add" | "journal_preview"
             | "journal_export" | "report_preview" | "export" | "moodle_ws_push" | "moodle_export_gradebook"
             | "journal_student_report" | "export_research" | "export_oral" | "stats_export"
-            | "moodle_import" | "moodle_grades" | "operation_restore" | "operation_apply" | "learning_export" => {
+            | "moodle_import" | "moodle_grades" | "operation_restore" | "operation_apply" | "learning" | "learning_export" => {
                 core.refresh_revisions(true, |_| true);
             }
             _ => {}
@@ -178,6 +179,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "journal_student" => Some(if p.get("action").str_or("") == "delete" { "удаление студента" } else { "переименование студента" }),
         "journal_roster" if p.get("names").as_arr().is_empty() => Some("удаление списка группы"),
         "journal_topic" if p.get("action").str_or("") == "delete" => Some("удаление темы"),
+        "journal_topic" if p.get("action").as_str() == Some("rename") && p.get("merge_existing").bool_or(false) => Some("объединение тем"),
         "journal_topics_clear" => Some("удаление тем группы"),
         "journal_semesters" => Some("семестры тем"),
         "journal_semester_periods" => Some("календарь семестров"),
@@ -289,7 +291,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 match p.get("kind").str_or("").as_str() {
                     "tasks" => {
                         ws.tasks.clear();
-                        ws.sets.clear();
+                        core.rebuild_sets(&mut ws);
                     }
                     "results" => {
                         for o in ws.outcomes.values_mut() {
@@ -328,88 +330,108 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             Ok(core.state_json())
         }
 
-        "set_work_assignment" => {
+        "set_work_assignment" | "set_work_group" => {
             let id = p.get("id").str_or("");
-            {
+            let assign = method == "set_work_assignment";
+            let group = p.get(if assign { "new_group" } else { "group" }).str_or("").trim().to_owned();
+            if !assign && group.is_empty() { return Err("Укажите группу".into()); }
+            let count = {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let ids = p.get("ids").str_list();
-                let selected = |w: &super::core::Work| w.id == id || id == "*" || ids.contains(&w.id);
-                let mut reset = Vec::new();
+                let selected = |w: &super::core::Work| (assign && (w.id == id || id == "*")) || ids.contains(&w.id);
+                let mut reset = std::collections::HashSet::new();
+                let mut transferable = std::collections::HashMap::new();
+                let mut count = 0usize;
+                // Сначала проверяем всю выборку. Смена группы тоже способна
+                // поменять автоматически выбранную ПР или её эталон.
                 for w in ws.works.iter().filter(|w| selected(w)) {
-                    Core::check_work_selection(&ws, p, &w.semester)?;
-                    if p.get("semester").as_str().is_some_and(|s| s.trim() != w.semester) {
-                        if ws.outcomes.get(&w.id).is_some_and(|o| o.final_grade().is_some()) && !p.get("reset_results").bool_or(false) {
-                            return Err("При смене семестра оценённую работу нужно проверить заново.".into());
-                        }
-                        reset.push(w.id.clone());
+                    if assign { Core::check_work_selection(&ws, p, &w.semester)?; }
+                    let moving = !group.is_empty() && w.group != group;
+                    let old = ws.outcomes.get(&w.id);
+                    let reviewed = old.is_some_and(Outcome::has_review_data);
+                    if !moving && !reviewed && !old.is_some_and(|o| o.status == "error") { continue; }
+                    // Авторежим и явный выбор той же ПР равнозначны. Номер ПР
+                    // сам по себе недостаточен: у групп могут быть разные наборы.
+                    let mut next = w.clone();
+                    if assign { next.select_assignment(p); }
+                    if moving { next.group = group.clone(); }
+                    let prior = core.set_for_work(&ws, w).map(|s| &s.id);
+                    // None (авто) и Some("") (свободная без пожелания) различаются,
+                    // даже когда ни у одного режима нет подходящего набора.
+                    if w.semester != next.semester || w.free_note != next.free_note
+                        || prior != core.set_for_work(&ws, &next).map(|s| &s.id) {
+                        reset.insert(w.id.clone());
+                        if reviewed { count += 1; }
+                    } else if moving {
+                        let key = prior.cloned().unwrap_or_else(|| if w.free_check() { "__free".into() } else { "__none".into() });
+                        transferable.insert(w.id.clone(), key);
                     }
                 }
-                for w in ws.works.iter_mut().filter(|w| selected(w)) {
-                    w.select_assignment(p);
+                if count > 0 && !p.get("reset_results").bool_or(false) {
+                    if p.get("confirm_if_needed").bool_or(false) {
+                        return Ok(Json::obj().with("needs_reset", count));
+                    }
+                    return Err("После смены задания, семестра или пожелания работу нужно проверить заново. Подтвердите сброс результата.".into());
                 }
-                for id in reset {
-                    ws.outcomes.insert(id, Outcome { status: "pending".into(), ..Default::default() });
+                // Только после разрешения заданий: set_for_work сам читает журнал.
+                let journal = if group.is_empty() { None } else {
+                    let mut journal = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                    journal.ensure_readable()?;
+                    let mut j = journal.clone();
+                    let mut changed = false;
+                    for w in ws.works.iter().filter(|w| transferable.contains_key(&w.id)) {
+                        // Совпадения имени файла недостаточно: нет связи со сдачей —
+                        // оставляем историческую оценку на прежнем месте.
+                        let source = if w.group.is_empty() { "Без группы" } else { &w.group };
+                        let targets: Vec<_> = j.entries.iter().enumerate()
+                            .filter(|(_,e)| e.group == source && e.origin.as_ref().is_some_and(|o|
+                                o.submission_id == w.submission_id && o.semester == w.semester
+                                && o.assignment_id == transferable[&w.id]))
+                            .map(|(i,e)| (i, e.code.clone(), e.student.clone())).collect();
+                        for (i, code, name) in targets {
+                            let topic = j.topic(source, &code);
+                            let dest = j.topic(&group, &code);
+                            if j.entries.iter().any(|e| e.group == group && e.code == code && e.student == name)
+                                || (!dest.semester.is_empty() && dest.semester != topic.semester) {
+                                return Err(format!("В группе «{group}» уже занята ячейка «{code}» для {name} или указан другой семестр."));
+                            }
+                            let student_id = j.author(&group, &name).id;
+                            j.entries[i].group = group.clone();
+                            if let Some(origin) = &mut j.entries[i].origin { origin.student_id = student_id; }
+                            if dest.is_empty() { j.set_topic(&group, &code, topic); }
+                            else if dest.semester.is_empty() && !topic.semester.is_empty() {
+                                j.set_topic(&group, &code, super::journal::Topic { semester: topic.semester, ..dest });
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        j.save()?;
+                        *journal = j;
+                    }
+                    Some(journal)
+                };
+                let super::core::Workspace { works, outcomes, .. } = &mut *ws;
+                for w in works.iter_mut().filter(|w| selected(w)) {
+                    if assign { w.select_assignment(p); }
+                    if let Some(j) = journal.as_ref().filter(|_| w.group != group) {
+                        for author in &mut w.approved_authors {
+                            *author = j.author(&group, &j.author_name(&w.group, author));
+                        }
+                        if let Some(primary) = w.approved_authors.first() { w.student = primary.name.clone(); }
+                        w.group = group.clone();
+                    }
+                    if reset.contains(&w.id) {
+                        if let Some(o) = outcomes.get_mut(&w.id) { w.retire(o); }
+                    }
                 }
-            }
-            if p.get("semester").as_str().is_some() {
+                count
+            };
+            if !group.is_empty() || p.get("semester").as_str().is_some() {
                 core.compute_plagiarism();
             }
             core.save_session();
-            Ok(core.state_json())
-        }
-
-        "set_work_group" => {
-            let ids = p.get("ids").str_list();
-            let group = p.get("group").str_or("").trim().to_string();
-            if group.is_empty() {
-                return Err("Укажите группу".into());
-            }
-            {
-                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let mut journal = core.journal.lock().unwrap_or_else(|e| e.into_inner());
-                journal.ensure_readable()?;
-                let mut j = journal.clone();
-                let mut changed = false;
-                for w in ws.works.iter().filter(|w| ids.contains(&w.id) && w.group != group) {
-                    // Совпадения имени файла недостаточно: нет связи со сдачей —
-                    // оставляем историческую оценку на прежнем месте.
-                    let source = if w.group.is_empty() { "Без группы" } else { &w.group };
-                    let targets: Vec<_> = j.entries.iter().enumerate()
-                        .filter(|(_,e)| e.group == source && e.origin.as_ref().is_some_and(|o|
-                            o.submission_id == w.submission_id && o.semester == w.semester))
-                        .map(|(i,e)| (i, e.code.clone(), e.student.clone())).collect();
-                    for (i, code, name) in targets {
-                        let topic = j.topic(source, &code);
-                        let dest = j.topic(&group, &code);
-                        if j.entries.iter().any(|e| e.group == group && e.code == code && e.student == name)
-                            || (!dest.semester.is_empty() && dest.semester != topic.semester) {
-                            return Err(format!("В группе «{group}» уже занята ячейка «{code}» для {name} или указан другой семестр."));
-                        }
-                        let student_id = j.author(&group, &name).id;
-                        j.entries[i].group = group.clone();
-                        if let Some(origin) = &mut j.entries[i].origin { origin.student_id = student_id; }
-                        if dest.is_empty() { j.set_topic(&group, &code, topic); }
-                        else if dest.semester.is_empty() && !topic.semester.is_empty() {
-                            j.set_topic(&group, &code, super::journal::Topic { semester: topic.semester, ..dest });
-                        }
-                        changed = true;
-                    }
-                }
-                if changed {
-                    j.save()?;
-                    *journal = j;
-                }
-                for w in ws.works.iter_mut().filter(|w| ids.contains(&w.id) && w.group != group) {
-                    for author in &mut w.approved_authors {
-                        *author = journal.author(&group, &journal.author_name(&w.group, author));
-                    }
-                    if let Some(primary) = w.approved_authors.first() { w.student = primary.name.clone(); }
-                    w.group = group.clone();
-                }
-            }
-            core.compute_plagiarism();
-            core.save_session();
-            Ok(core.state_json())
+            Ok(core.state_json().with("reset_count", count))
         }
 
         "set_task_semester" => {
@@ -507,9 +529,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                         t.scope = name.clone();
                     }
                 }
-                let mut w2 = std::mem::take(&mut *ws);
-                core.rebuild_sets(&mut w2);
-                *ws = w2;
+                core.rebuild_sets_preserving_results(&mut ws);
             }
             core.save_session();
             Ok(core.state_json())
@@ -805,12 +825,10 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             }
             // оболочка обновляет меню трея (звук, вид прогресса)
             (core.emit)("settings_saved", "{}".to_string());
-            // маркеры влияют на наборы заданий
+            // Маркеры влияют на наборы заданий, но не меняют их привязку.
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let mut w2 = std::mem::take(&mut *ws);
-                core.rebuild_sets(&mut w2);
-                *ws = w2;
+                core.rebuild_sets_preserving_results(&mut ws);
             }
             // порог совпадения и «сколько одинаковых можно зачесть» — пересчитываем итоги
             if !new.get("penalties").is_null() || !new.get("archive").is_null() {
@@ -1350,7 +1368,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
         "local_start" => {
             let kind = p.get("kind").str_or("");
             let msg = super::localsrv::start(core, &kind)?;
-            super::localsrv::ensure_provider(core, &kind, None, false);
+            super::localsrv::ensure_provider(core, &kind, None, false)?;
             Ok(super::localsrv::status(core).with("message", msg))
         }
         "local_stop" => {
@@ -1369,7 +1387,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             // выбрать модель сервера основной нейросетью
             let kind = p.get("kind").str_or("");
             let model = p.get("model").str_or("");
-            let id = super::localsrv::ensure_provider(core, &kind, if model.is_empty() { None } else { Some(model.as_str()) }, p.get("activate").bool_or(true));
+            let id = super::localsrv::ensure_provider(core, &kind, if model.is_empty() { None } else { Some(model.as_str()) }, p.get("activate").bool_or(true))?;
             Ok(Json::obj().with("id", id).with("settings", core.public_settings()))
         }
 
@@ -3233,8 +3251,22 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             let mut n = 0;
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                // Проверяем все группы до первой записи: код может быть занят
+                // и темой, скрытой текущим фильтром семестра или предмета.
+                let action = p.get("action").str_or("set");
+                let to = p.get("to").str_or("").trim().to_owned();
+                if action == "rename" && to.is_empty() {
+                    return Err("Не указано новое название темы".into());
+                }
+                if (action == "rename" && to != code && !p.get("merge_existing").bool_or(false))
+                    || (action == "set" && p.get("create_only").bool_or(false)) {
+                    let target = if action == "rename" { &to } else { &code };
+                    if let Some(g) = groups.iter().find(|g| j.codes_of(g).contains(target)) {
+                        return Err(format!("В группе «{g}» уже есть тема «{target}». Выберите другой шифр или откройте существующую тему."));
+                    }
+                }
                 for g in &groups {
-                    match p.get("action").str_or("set").as_str() {
+                    match action.as_str() {
                         "set" => {
                             j.ensure_group(g);
                             // заголовок и шкала Moodle в форме не редактируются — сохраняем прежние
@@ -3264,7 +3296,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                         }
                         "delete" => n += j.delete_topic(g, &code),
                         "forget" => j.set_topic(g, &code, Default::default()),
-                        "rename" => j.rename_topic(g, &code, p.get("to").str_or("").trim()),
+                        "rename" => j.rename_topic(g, &code, &to),
                         _ => return Err("Неизвестное действие".into()),
                     }
                 }
@@ -3920,11 +3952,18 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                         return Err("Укажите дату занятия".into());
                     }
                     let old = p.get("old").str_or("");
+                    if old != date && j.lessons.get(&g).is_some_and(|ls| ls.iter().any(|l| l.date == date)) {
+                        return Err("На эту дату уже есть занятие. Выберите другую дату или откройте имеющееся занятие.".into());
+                    }
                     j.set_lesson(&g, &old, super::journal::Lesson { date: date.clone(), note: p.get("note").str_or("").trim().to_string(), makeup: p.get("makeup").bool_or(false), for_date: if p.get("makeup").bool_or(false) { p.get("for").str_or("") } else { String::new() }, no_credit: p.get("makeup").bool_or(false) && p.get("no_credit").bool_or(false) });
                     // «выдать в этот день»: отмеченным темам — дата выдачи этого занятия
                     if !p.get("issue").is_null() {
                         let want = p.get("issue").str_list();
+                        let scope = p.get("issue_scope").str_list();
                         for c in j.codes_of(&g) {
+                            if !p.get("issue_scope").is_null() && !scope.contains(&c) {
+                                continue;
+                            }
                             let mut t = j.topic(&g, &c);
                             let on = want.contains(&c);
                             let was = t.issued == date || (!old.is_empty() && t.issued == old);
@@ -4237,46 +4276,48 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 p0.set("f_semester", "");
                 sems = journal_view(core, &p0).get("semesters").str_list();
             }
-            let mut sheets: Vec<(String, JSheet)> = Vec::new();
-            let mut summary: Option<JSheet> = None;
-            match mode.as_str() {
-                "each" => {
-                    for sem in &sems {
-                        let mut p2 = p.clone();
-                        p2.set("f_semester", sem.as_str());
-                        sheets.push((sem.clone(), journal_sheet(core, &p2)));
-                    }
-                    if sems.len() > 1 && p.get("summary").bool_or(true) {
-                        summary = Some(semester_summary(core, &p, &sems).0);
-                    }
-                }
-                "joined" => sheets.push((String::new(), joined_sheet(core, &p, &sems))),
-                "summary" => sheets.push((String::new(), semester_summary(core, &p, &sems).0)),
-                _ => sheets.push((String::new(), journal_sheet(core, &p))),
-            }
-            let only_totals = mode == "summary";
-            // дополнительные блоки: оценки с «2» за несданные и посещаемость (как в журнале на бумаге)
+            // Оба варианта оценок используют один и тот же выбор семестров и макет.
+            // Нельзя строить блок с «2» без фильтра или отдавать оценки при выборе
+            // одной посещаемости (в том числе в дополнительной годовой сводке).
             let parts = p.get("parts").str_list();
             let want = |k: &str| parts.iter().any(|x| x == k);
+            let grades = parts.is_empty() || want("grades");
+            let twos = want("twos");
             let one_sheet = p.get("layout").str_or("sheets") == "one";
-            let mut more: Vec<(String, Vec<JSheet>)> = Vec::new();
-            for (sem, _) in &sheets {
-                let mut p2 = p.clone();
+            let make_grades = |filter: &Json| match mode.as_str() {
+                "joined" => joined_sheet(core, filter, &sems),
+                "summary" => semester_summary(core, filter, &sems).0,
+                _ => journal_sheet(core, filter),
+            };
+            let label_twos = |mut sh: JSheet| {
+                sh.title = format!("С учётом того, что несданные работы — это «2» · {}", sh.title);
+                sh.legend = format!("С учётом «2» за несданные работы; средние пересчитаны. {}", sh.legend);
+                sh
+            };
+            let summary = if mode == "each" && sems.len() > 1 && p.get("summary").bool_or(true) && (grades || twos) {
+                Some(if grades {
+                    semester_summary(core, &p, &sems).0
+                } else {
+                    label_twos(semester_summary(core, &p.clone().with("missing_two", true), &sems).0)
+                })
+            } else { None };
+            let units = if mode == "each" { sems.clone() } else { vec![String::new()] };
+            let mut sheets = Vec::new();
+            for sem in units {
+                let mut filter = p.clone();
                 if !sem.is_empty() {
-                    p2.set("f_semester", sem.as_str());
+                    filter.set("f_semester", sem.as_str());
                 }
                 let mut list = Vec::new();
-                if want("twos") {
-                    p2.set("missing_two", true);
-                    let mut sh = journal_sheet(core, &p2);
-                    sh.title = "С учётом того, что несданные работы — это «2»".into();
-                    sh.legend = "у выданных тем, срок которых прошёл, вместо пустой клетки — «2»; средние пересчитаны".into();
-                    list.push(sh);
-                    p2.set("missing_two", false);
-                }
+                if grades { list.push(make_grades(&filter)); }
+                if twos { list.push(label_twos(make_grades(&filter.clone().with("missing_two", true)))); }
+                let mut has_attendance = false;
                 let mut add = |filter: &Json| {
                     let before = list.len();
-                    if want("attendance") { list.extend(attendance_sheets(core, filter)); }
+                    if want("attendance") {
+                        list.extend(attendance_sheets(core, filter));
+                        has_attendance |= list.len() != before;
+                    }
                     if p.get("competencies").bool_or(false) { list.extend(layout::competencies(core, filter)); }
                     if let Some(s) = filter.get("f_semester").as_str().filter(|s| !s.is_empty()) {
                         for sh in &mut list[before..] { sh.title.push_str(&format!(" · {s}")); }
@@ -4284,29 +4325,23 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 };
                 if matches!(mode.as_str(), "joined" | "summary") {
                     for s in &sems {
-                        add(&p2.clone().with("f_semester", s));
+                        add(&filter.clone().with("f_semester", s));
                     }
-                } else { add(&p2); }
-                more.push((sem.clone(), list));
-            }
-            if !want("grades") && !parts.is_empty() && !only_totals {
-                // только дополнительные блоки — без основного журнала
-                for (i, (_, sh)) in sheets.iter_mut().enumerate() {
-                    if let Some((_, list)) = more.get_mut(i) {
-                        if list.is_empty() || (!want("twos") && !list[0].title.starts_with("Посещаемость")) {
-                            return Err("Для выгрузки посещаемости добавьте занятия или выберите оценки.".into());
-                        }
-                        *sh = list.remove(0);
-                    }
+                } else { add(&filter); }
+                if grades || twos || has_attendance {
+                    sheets.push((sem, list.remove(0), list));
                 }
+            }
+            if sheets.is_empty() {
+                return Err(if grades || twos { "Выберите хотя бы один семестр." } else {
+                    "Для выгрузки посещаемости добавьте занятия или выберите оценки."
+                }.into());
             }
             let bytes = if fmt == "docx" {
                 let mut all: Vec<&JSheet> = Vec::new();
-                for (i, (_, sh)) in sheets.iter().enumerate() {
+                for (_, sh, extra) in &sheets {
                     all.push(sh);
-                    if let Some((_, list)) = more.get(i) {
-                        all.extend(list.iter());
-                    }
+                    all.extend(extra.iter());
                 }
                 all.extend(summary.iter());
                 let doc_title = all.first().map(|s| s.title.clone()).unwrap_or_default();
@@ -4323,12 +4358,11 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     (0..n).map(|i| list.iter().filter_map(|s| s.wx.get(i)).copied().max().unwrap_or(10)).collect()
                 };
                 let mut pages: Vec<XPage> = Vec::new();
-                for (i, (sem, sh)) in sheets.iter().enumerate() {
+                for (sem, sh, extra) in &sheets {
                     let base = if sem.is_empty() { "Журнал".to_string() } else { sem.clone() };
-                    let extra: Vec<&JSheet> = more.get(i).map(|(_, l)| l.iter().collect()).unwrap_or_default();
                     if one_sheet {
                         let mut all: Vec<&JSheet> = vec![sh];
-                        all.extend(extra.iter().copied());
+                        all.extend(extra.iter());
                         pages.push(XPage { name: base, widths: widest(&all), frozen: sh.frozen, blocks: all.iter().map(|x| blk(x)).collect() });
                     } else {
                         pages.push(XPage { name: base.clone(), widths: sh.wx.clone(), frozen: sh.frozen, blocks: vec![blk(sh)] });
@@ -4404,7 +4438,8 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             Ok(r)
         }
         "update_download" => {
-            let script = super::updater::download(core, &p.get("url").str_or(""), &p.get("version").str_or(""))?;
+            let script = super::updater::download(core, &p.get("url").str_or(""), &p.get("version").str_or(""),
+                p.get("size").i64_or(0).max(0) as u64, &p.get("digest").str_or(""))?;
             Ok(Json::obj().with("script", script))
         }
         "update_apply" => {
@@ -4872,9 +4907,14 @@ fn final_thr(p: &Json) -> f64 {
     }
 }
 
+fn journal_average(sum: f64, n: usize) -> Option<f64> {
+    (n > 0).then(|| (sum / n as f64 * 100.0).round() / 100.0)
+}
+
 /// Итоги студента за семестр.
 #[derive(Clone, Default)]
 struct SemStat {
+    sum: f64,
     avg: Option<f64>,
     n: usize,
     debts: i64,
@@ -4892,7 +4932,7 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
     let only = p.get("group").as_str().map(|s| s.to_string());
     let thr = final_thr(p);
     let na = p.get("final_na").bool_or(false);
-    let year_by_finals = p.get("year_mode").str_or("grades") == "finals";
+    let year_by_finals = thr > 0.0 && p.get("year_mode").str_or("grades") == "finals";
     let mut order: Vec<(String, String)> = Vec::new();
     let mut per: std::collections::HashMap<(String, String), Vec<SemStat>> = std::collections::HashMap::new();
     let mut has_att = false;
@@ -4903,7 +4943,6 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
         let v = journal_view(core, &p2);
         for g in v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)) {
             let gname = g.get("name").str_or("");
-            let graded: Vec<String> = g.get("topics").as_arr().iter().filter(|t| !matches!(t.get("kind").str_or("").as_str(), "custom" | "exam")).map(|t| t.get("code").str_or("")).collect();
             let held = g.get("lessons_held").i64_or(0);
             has_att |= held > 0 && (p.get("parts").is_null() || p.get("parts").str_list().iter().any(|k| k=="attendance"));
             has_exam |= g.get("has_exam").bool_or(false);
@@ -4912,9 +4951,21 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
                 if !order.contains(&key) {
                     order.push(key.clone());
                 }
-                let n = graded.iter().filter(|c| st.get("cells").get(c.as_str()).get("grade").as_f64().is_some()).count();
+                // В ячейках видны и оценки, исключённые из среднего правилами долгов.
+                // Вес семестра и сумма берутся из того же расчёта, что и в журнале.
+                let result = st.get("semester_result");
                 let e = per.entry(key).or_insert_with(|| vec![SemStat::default(); sems.len()]);
-                e[k] = SemStat { avg: st.get("avg").as_f64(), n, debts: st.get("missing").i64_or(0), viol: st.get("violations").i64_or(0), present: st.get("att_present").i64_or(0), held: st.get("att_held").as_f64().map(|x| x as i64).unwrap_or(held), exam: st.get("avg_exam").as_f64(), seen: true };
+                e[k] = SemStat {
+                    sum: result.get("sum").f64_or(0.0),
+                    n: result.get("count").i64_or(0) as usize,
+                    avg: st.get("avg").as_f64(),
+                    debts: st.get("missing").i64_or(0),
+                    viol: st.get("violations").i64_or(0),
+                    present: st.get("att_present").i64_or(0),
+                    held: st.get("att_held").i64_or(held),
+                    exam: st.get("avg_exam").as_f64(),
+                    seen: true,
+                };
             }
         }
     }
@@ -4976,22 +5027,24 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
             if has_att {
                 r.push(if s.held > 0 { format!("{}%", (s.present as f64 * 100.0 / s.held as f64).round()) } else { String::new() });
             }
-            let fin = if s.n > 0 { final_grade(s.avg, thr, s.debts, na) } else { String::new() };
+            let fin = final_grade(s.avg, thr, s.debts, na);
             if let Ok(x) = fin.parse::<f64>() {
                 finals.push(x);
             }
             if thr > 0.0 {
                 r.push(fin);
             }
-            if let Some(a) = s.avg {
-                sum += a * s.n as f64;
-            }
+            sum += s.sum;
             cnt += s.n;
             debts += s.debts;
             pres += s.present;
             held += s.held;
         }
-        let all_avg = if year_by_finals && !finals.is_empty() { Some(finals.iter().sum::<f64>() / finals.len() as f64) } else if cnt > 0 { Some(sum / cnt as f64) } else { None };
+        let all_avg = if year_by_finals {
+            journal_average(finals.iter().sum(), finals.len())
+        } else {
+            journal_average(sum, cnt)
+        };
         avgs.extend(all_avg);
         r.push(all_avg.map(f2).unwrap_or_default());
         r.push(debts.to_string());
@@ -5016,9 +5069,14 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
         wd.push(if long { 1300 } else { 1000 });
     }
     let gtitle = only.as_ref().map(|g| format!(" {}", g)).unwrap_or_default();
-    let mut legend = vec![if year_by_finals { "средний за все семестры — среднее семестровых итогов".to_string() } else { "средний за все семестры — по всем оценкам".to_string() }];
+    let mut legend = vec![if year_by_finals {
+        "средний за год — по числовым итогам выбранных семестров".to_string()
+    } else {
+        "средний за год — по оценкам выбранных семестров, учтённым по правилам журнала".to_string()
+    }];
     if thr > 0.0 {
-        legend.push(format!("итог — средний, округлённый с {} вверх{}", format!("{:.1}", thr).replace('.', ","), if na { "; при долгах — «н/а»" } else { "" }));
+        legend.push(format!("итог: дробная часть от {} включительно округляется вверх{}",
+            thr.to_string().replace('.', ","), if na { "; при долгах — «н/а»" } else { "" }));
     }
     (
         JSheet { title: format!("Журнал группы{} — итоги по семестрам: {}", gtitle, sems.join(", ")), legend: legend.join("; "), heads, rows, fills, wd, wx, frozen: base, stats: layout::summary(&avgs, order.len(), p.get("round_average").bool_or(false)), ..Default::default() },
@@ -5297,7 +5355,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
                     let formula = match *k {
                         "completion" => Some(format!("ROUND(COUNT({args})*100/{},0)",required.len())),
                         "avg" if submitted>0 => Some(if rounded {format!("ROUND({mean},0)")} else {mean.clone()}),
-                        "final" if submitted>0 && !(final_na && st.get("missing").i64_or(0)>0) =>
+                        "final" if st.get("avg").f64_or(0.0)>0.0 && !(final_na && st.get("missing").i64_or(0)>0) =>
                             Some(format!("MAX(2,MIN(5,INT({mean}+{}+0.000000001)))",1.0-thr)),
                         _ => None,
                     };
@@ -5338,7 +5396,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     );
     let mut legend_parts: Vec<String> = Vec::new();
     if star {
-        legend_parts.push("* — «2» за нарушение (ИИ или списывание)".into());
+        legend_parts.push("* — отметка о нарушении (ИИ или списывание)".into());
     }
     if !dot_flags.is_empty() {
         let what: Vec<&str> = dot_flags.iter().map(|f| match *f { "ai_text" => "упоминается ИИ", "copy_text" => "говорится о списывании", _ => "не указан вариант" }).collect();
@@ -5757,7 +5815,15 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         let mut calc_err: Vec<String> = parsed.iter().map(|r| r.as_ref().err().cloned().unwrap_or_default()).collect();
         // занятия группы (посещаемость) — по фильтру семестра; проведённые — по сегодня включительно
         let today = super::core::ymd(now + tz);
-        let lessons: Vec<super::journal::Lesson> = j.lessons_of(g).into_iter().filter(|l| f_sem.is_empty() || j.semester_for(g, &l.date) == f_sem).collect();
+        let all_lessons = j.lessons_of(g);
+        let lessons: Vec<_> = all_lessons.iter().filter(|l| {
+            let term = j.semester_for(g, &l.date);
+            if !term.is_empty() && !semesters.contains(&term) {
+                semesters.push(term.clone());
+            }
+            f_sem.is_empty() || term == f_sem
+        }).collect();
+        let visible_dates: std::collections::BTreeSet<_> = lessons.iter().map(|l| l.date.as_str()).collect();
         // отработки — не занятия по расписанию: в «проведено» и в пропуски не входят
         let held = lessons.iter().filter(|l| l.date <= today && !l.makeup).count();
         let mut rows = Json::arr();
@@ -5908,7 +5974,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 let vals: Vec<f64> = list.iter().filter_map(|c| shown.get(c.as_str()).copied()).collect();
                 own.set(name, if vals.is_empty() { Json::Null } else { Json::Num(r2(vals.iter().sum::<f64>() / vals.len() as f64)) });
             }
-            let avg = |s: f64, n: i32| if n > 0 { Json::Num(r2(s / n as f64)) } else { Json::Null };
+            let avg = |s: f64, n: i32| Json::from(journal_average(s, n as usize));
             // расчётные столбцы: формулы над оценками, средними и прошлыми столбцами
             // посещаемость: «+» и «+-» — был; «н» и пусто на проведённом занятии — не был;
             // «у» — по настройке `journal_opts.att_excused` (пропуск, не считается или «был»)
@@ -5917,7 +5983,10 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
             let mut att = Json::obj();
             let (mut present, mut late, mut excused) = (0usize, 0usize, 0usize);
             // отработки: пришёл — закрывает пропуск (выбранный или самый ранний незакрытый)
-            let open: Vec<String> = lessons
+            // Отработка в следующем семестре закрывает исходный пропуск,
+            // а не первый пропуск, попавший в фильтр. Сначала связываем даты
+            // по всему журналу, затем считаем только выбранные занятия.
+            let open: Vec<String> = all_lessons
                 .iter()
                 .filter(|l| !l.makeup && l.date <= today)
                 .filter(|l| {
@@ -5927,7 +5996,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .map(|l| l.date.clone())
                 .collect();
             let mut closed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-            for l in lessons.iter().filter(|l| l.makeup && l.date <= today) {
+            for l in all_lessons.iter().filter(|l| l.makeup && l.date <= today) {
                 let m = marks.get(&l.date).map(|s| s.as_str()).unwrap_or("");
                 if m != "+" && m != "+-" {
                     continue;
@@ -6063,9 +6132,11 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     .with("att_late", late)
                     .with("att_excused", excused)
                     .with("att_missed", s_held.saturating_sub(present))
-                    .with("att_closed", Json::Obj(closed.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect()))
-                    .with("att_nocredit", Json::Arr(raw.iter().filter(|(_, v)| super::journal::split_mark(v).1 == "none").map(|(k, _)| Json::Str(k.clone())).collect()))
-                    .with("att_open", Json::Arr(open.iter().filter(|d| !closed.contains_key(d.as_str())).map(|d| Json::Str(d.clone())).collect()))
+                    .with("att_closed", Json::Obj(closed.iter()
+                        .filter(|(k, v)| visible_dates.contains(k.as_str()) || visible_dates.contains(v.as_str()))
+                        .map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect()))
+                    .with("att_nocredit", Json::Arr(raw.iter().filter(|(k, v)| visible_dates.contains(k.as_str()) && super::journal::split_mark(v).1 == "none").map(|(k, _)| Json::Str(k.clone())).collect()))
+                    .with("att_open", Json::Arr(open.iter().filter(|d| visible_dates.contains(d.as_str()) && !closed.contains_key(d.as_str())).map(|d| Json::Str(d.clone())).collect()))
                     .with("att_held", s_held)
                     .with("att_pct", if s_held > 0 { Json::Num(r2(present as f64 * 100.0 / s_held as f64)) } else { Json::Null })
                     .with("avg_own", own)
@@ -6131,7 +6202,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                 .with("students", rows),
         );
     }
-    // семестры: из тем и из календаря, по порядку начала
+    // семестры: из тем, занятий и календаря, по порядку начала
     for p in &j.sem_periods {
         if !semesters.contains(&p.name) {
             semesters.push(p.name.clone());

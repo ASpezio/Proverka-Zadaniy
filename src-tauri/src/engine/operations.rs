@@ -44,6 +44,8 @@ fn name(method: &str, p: &Json) -> Result<&'static str, String> {
         "journal_calcs" => "Расчётные столбцы журнала",
         "journal_fill" => "Оценки за несданные работы",
         "set_deadline" => "Срок сдачи и пересчёт",
+        "set_work_assignment" if p.get("reset_results").bool_or(false) => "Изменение задания",
+        "set_work_group" if p.get("reset_results").bool_or(false) => "Перенос работ в другую группу",
         "rubric_set" => "Пересчёт по рубрике",
         "set_settings"
             if !p.get("settings").as_obj().is_empty()
@@ -240,7 +242,14 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         // Список строго ограничен name(): только локальные расчёты, нет чтения
         // внешних адресов, запуска исполнителей или экспорта.
         let sim = c.preview_copy();
-        api::handle_inner(&sim, method, p)?;
+        let result = api::handle_inner(&sim, method, p)?;
+        if matches!(method, "set_work_assignment" | "set_work_group") {
+            let count = result.get("reset_count").i64_or(0);
+            lines.push(format!("Потребуется проверить заново: {count}. Для этих работ прежние оценки останутся в истории и на прежнем месте в журнале, а разбор и комментарии будут сброшены."));
+            if method == "set_work_group" || !p.get("new_group").str_or("").is_empty() {
+                lines.push("У работ с прежним заданием связанные записи журнала перейдут в новую группу.".into());
+            }
+        }
         let after = snapshot(&sim)?;
         let a = work_grades(&before);
         let b = work_grades(&after);

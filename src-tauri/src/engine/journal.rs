@@ -876,7 +876,9 @@ impl Journal {
                         *x = to.to_string();
                     }
                 }
-                c.dedup();
+                // После объединения одинаковые коды не обязательно соседние.
+                let mut seen = std::collections::BTreeSet::new();
+                c.retain(|code| seen.insert(code.clone()));
             }
         }
     }

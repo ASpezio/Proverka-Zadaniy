@@ -2445,11 +2445,19 @@ pub fn test_provider(core: &Core, p: &Provider) -> Json {
     let ctx = detect_context(core, p);
     let (msgs, _) = prepare_chat(core, &p2, &msgs, false);
     match llm::chat(core.http.as_ref(), &p2, &msgs, &[], None) {
-        Ok(r) => Json::obj()
-            .with("ok", true)
-            .with("reply", json::strip_think(&r.content).trim().chars().take(120).collect::<String>())
-            .with("ms", t0.elapsed().as_millis() as u64)
-            .with("n_ctx", ctx),
+        Ok(r) => {
+            let reply = json::strip_think(&r.content).trim().chars().take(120).collect::<String>();
+            let result = Json::obj().with("ms", t0.elapsed().as_millis() as u64);
+            if reply.is_empty() {
+                result.with("ok", false).with("error", if r.truncated {
+                    "Модель не успела ответить в пределах короткого теста. Проверьте режим рассуждений."
+                } else {
+                    "Сервер ответил, но модель не вернула текст. Проверьте адрес API, тип сервера и выбранную модель."
+                })
+            } else {
+                result.with("ok", true).with("reply", reply).with("n_ctx", ctx)
+            }
+        }
         Err(e) => Json::obj().with("ok", false).with("error", e.to_string()).with("ms", t0.elapsed().as_millis() as u64),
     }
 }

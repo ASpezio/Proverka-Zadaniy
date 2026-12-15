@@ -201,6 +201,12 @@ impl Outcome {
         self.override_grade.or(teacher_two).or(self.grade)
     }
 
+    /// Данные, которые сохраняются в сеансе и не должны исчезать без предупреждения.
+    pub(super) fn has_review_data(&self) -> bool {
+        self.grade.is_some() || self.status == "done" || self.override_grade.is_some() || self.manual_review()
+            || !self.override_comment.is_empty() || !self.override_violation.is_empty() || !self.feedback.is_empty() || !self.oral.is_null()
+    }
+
     /// Нарушение по итогам проверки; итоговое учитывает решение преподавателя.
     pub fn set_auto_violation(&mut self, v: String) {
         self.auto_violation = v;
@@ -1615,11 +1621,6 @@ impl Core {
         *settings = next;
         drop(settings);
         ws.tasks.retain(|t| t.set_id() != id);
-        for work in &mut ws.works {
-            if work.assignment.as_deref() == Some(id) {
-                work.assignment = None;
-            }
-        }
         self.rebuild_sets(ws);
         Ok(())
     }
@@ -1662,13 +1663,39 @@ impl Core {
             w.semester = semester.to_owned();
             w.assignment = Some(dest.clone());
         }
-        self.rebuild_sets(ws);
+        self.rebuild_sets_preserving_results(ws);
         Ok(())
     }
 
-    pub fn rebuild_sets(&self, ws: &mut Workspace) {
+    /// При переносе целого набора в семестр или переименовании группы
+    /// условия проверки не меняются вместе с техническим ключом набора.
+    pub(super) fn rebuild_sets_preserving_results(&self, ws: &mut Workspace) {
         let markers = self.settings().get("custom_markers").str_list();
         ws.sets = assign::build_sets(&ws.tasks, &markers);
+    }
+
+    pub fn rebuild_sets(&self, ws: &mut Workspace) {
+        // Автоподбор меняется и без явного выбора на шаге 2: например, если
+        // удалить ПР1, для её работ может остаться единственный набор ПР2.
+        let prior: Vec<_> = ws.works.iter().enumerate()
+            .filter(|(_, w)| !w.free_check() && ws.outcomes.get(&w.id).is_some_and(Outcome::has_review_data))
+            .map(|(i, w)| (i, self.set_for_work(ws, w).map(|s| s.id.clone())))
+            .collect();
+        self.rebuild_sets_preserving_results(ws);
+        for w in &mut ws.works {
+            if let Some(id) = &w.assignment {
+                if !ws.sets.iter().any(|s| s.id == *id || w.semester.is_empty() && s.code == *id) {
+                    w.assignment = None;
+                }
+            }
+        }
+        for (i, old) in prior {
+            let w = &ws.works[i];
+            if self.set_for_work(ws, w).map(|s| &s.id) != old.as_ref() {
+                let w = &mut ws.works[i];
+                if let Some(o) = ws.outcomes.get_mut(&w.id) { w.retire(o); }
+            }
+        }
     }
 
     pub fn add_works(&self, paths: &[String], meta: Option<&HashMap<String, (String, Option<String>)>>, group: &str) -> Vec<String> {
@@ -3164,7 +3191,16 @@ impl Core {
     // -------------------------------------------------------------- сессия
 
     pub fn public_settings(&self) -> Json {
-        settings::public(&self.settings())
+        let mut st = settings::public(&self.settings());
+        // В интерфейсе, предпросмотре и при отправке запроса должен быть один
+        // признак локального адреса, в том числе для IPv6 и имён в локальной сети.
+        if let Some(Json::Arr(rows)) = st.get_mut("providers") {
+            for row in rows {
+                let private = super::llm::Provider::from_json(row).private_endpoint();
+                row.set("private_endpoint", private);
+            }
+        }
+        st
     }
 
     pub(super) fn write_settings_file(&self, st: &Json) -> Result<(), String> {
@@ -3280,8 +3316,7 @@ impl Core {
                 None => ws.outcomes.get(&w.id),
             };
             if let Some(oc) = outcome {
-                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some() || oc.manual_review()
-                    || !oc.override_comment.is_empty() || !oc.override_violation.is_empty() || !oc.feedback.is_empty() || !oc.oral.is_null() {
+                if oc.has_review_data() {
                     o.set("outcome", oc.to_json(&w.id, &w.path));
                 }
             }

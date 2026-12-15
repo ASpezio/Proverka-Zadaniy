@@ -178,6 +178,7 @@ pub fn same_provider(a: &Json, b: &Json) -> bool {
 pub fn provider_with_saved_key(provider: &Json, saved: &[Json]) -> Json {
     let mut provider = provider.clone();
     provider.remove("has_api_key");
+    provider.remove("private_endpoint");
     if provider.get("api_key").is_null() {
         if let Some(previous) = saved.iter().find(|row| same_provider(row, &provider)) {
             provider.set("api_key", previous.get("api_key").str_or(""));

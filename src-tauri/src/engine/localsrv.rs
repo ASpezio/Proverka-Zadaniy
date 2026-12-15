@@ -76,13 +76,23 @@ fn winget() -> Option<PathBuf> {
     first_file(vec![env_path("LOCALAPPDATA").map(|d| d.join("Microsoft").join("WindowsApps").join("winget.exe")), which("winget")])
 }
 
-fn online(core: &Core, kind: &str) -> bool {
-    let url = match kind {
-        "lmstudio" => "http://localhost:1234/v1/models",
-        "ollama" => "http://localhost:11434/api/tags",
-        _ => return false,
+fn local_models(core: &Core, kind: &str) -> Option<Json> {
+    let (url, field) = match kind {
+        "lmstudio" => ("http://localhost:1234/v1/models", "data"),
+        "ollama" => ("http://localhost:11434/api/tags", "models"),
+        _ => return None,
     };
-    core.http.request("GET", url, &[], None, 2).map(|r| r.status < 500).unwrap_or(false)
+    let r = core.http.request("GET", url, &[], None, 2).ok()?;
+    if !(200..300).contains(&r.status) { return None; }
+    let j = super::json::parse(&r.body).ok()?;
+    match j.get(field) {
+        models @ Json::Arr(_) => Some(models.clone()),
+        _ => None,
+    }
+}
+
+fn online(core: &Core, kind: &str) -> bool {
+    local_models(core, kind).is_some()
 }
 
 /// Что установлено и что запущено.
@@ -90,18 +100,15 @@ pub fn status(core: &Core) -> Json {
     let lms = lms_cli();
     let app = lms_app();
     let oll = ollama_bin();
+    // Статус и список моделей берём из одного успешного ответа, а не
+    // из трёх раздельных запросов (в том числе ошибку 404 не считаем успехом).
+    let ollama = local_models(core, "ollama");
     let mut ollama_models = Json::arr();
-    if online(core, "ollama") {
-        if let Ok(r) = core.http.request("GET", "http://localhost:11434/api/tags", &[], None, 3) {
-            if let Ok(j) = super::json::parse(&r.body) {
-                for m in j.get("models").as_arr() {
-                    ollama_models.push(
-                        Json::obj()
-                            .with("name", m.get("name").str_or(""))
-                            .with("size_gb", (m.get("size").f64_or(0.0) / 1e9 * 10.0).round() / 10.0),
-                    );
-                }
-            }
+    if let Some(Json::Arr(models)) = &ollama {
+        for m in models {
+            ollama_models.push(Json::obj()
+                .with("name", m.get("name").str_or(""))
+                .with("size_gb", (m.get("size").f64_or(0.0) / 1e9 * 10.0).round() / 10.0));
         }
     }
     let lm_on = online(core, "lmstudio");
@@ -121,7 +128,7 @@ pub fn status(core: &Core) -> Json {
             Json::obj()
                 .with("installed", oll.is_some())
                 .with("bin", oll.map(|p| p.to_string_lossy().to_string()))
-                .with("online", online(core, "ollama"))
+                .with("online", ollama.is_some())
                 .with("ours", ollama_child().lock().map(|g| g.is_some()).unwrap_or(false))
                 .with("models", ollama_models),
         )
@@ -425,8 +432,12 @@ pub fn pull(core: &Core, kind: &str, model: &str) -> Result<String, String> {
 }
 
 /// Убедиться, что сервер есть среди нейросетей приложения, и (по желанию) выбрать его.
-pub fn ensure_provider(core: &Core, kind: &str, model: Option<&str>, activate: bool) -> String {
-    let url = if kind == "ollama" { "http://localhost:11434" } else { "http://localhost:1234/v1" };
+pub fn ensure_provider(core: &Core, kind: &str, model: Option<&str>, activate: bool) -> Result<String, String> {
+    let url = match kind {
+        "ollama" => "http://localhost:11434",
+        "lmstudio" => "http://localhost:1234/v1",
+        _ => return Err("Неизвестный тип локального сервера".into()),
+    };
     let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
     let mut provs: Vec<Json> = st.get("providers").as_arr().to_vec();
     let idx = provs.iter().position(|p| p.get("kind").str_or("") == kind && p.get("base_url").str_or("").trim_end_matches('/') == url);
@@ -438,8 +449,12 @@ pub fn ensure_provider(core: &Core, kind: &str, model: Option<&str>, activate: b
             provs[i].get("id").str_or("")
         }
         None => {
-            let id = kind.to_string();
-            let id = if provs.iter().any(|p| p.get("id").str_or("") == id) { format!("{}-{}", kind, provs.len() + 1) } else { id };
+            let mut id = kind.to_string();
+            let mut suffix = provs.len() + 1;
+            while provs.iter().any(|p| p.get("id").as_str() == Some(id.as_str())) {
+                id = format!("{kind}-{suffix}");
+                suffix += 1;
+            }
             provs.push(
                 Json::obj()
                     .with("id", id.as_str())
@@ -457,18 +472,61 @@ pub fn ensure_provider(core: &Core, kind: &str, model: Option<&str>, activate: b
             id
         }
     };
-    st.set("providers", Json::Arr(provs));
+    let mut next = st.clone();
+    next.set("providers", Json::Arr(provs));
     if activate {
-        st.set("active_provider", id.as_str());
+        next.set("active_provider", id.as_str());
     }
-    drop(st);
-    core.save_settings();
-    id
+    if *st != next {
+        core.write_settings_file(&next)?;
+        *st = next;
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_profiles_and_status_stay_distinct() {
+        use super::super::{api, http::{HttpClient, HttpResponse}};
+        use std::{fs, sync::Arc};
+        struct Server;
+        impl HttpClient for Server {
+            fn request(&self, _: &str, url: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+                Ok(if url.ends_with("/api/tags") {
+                    HttpResponse { status: 200, body: r#"{"models":[{"name":"mock"}]}"#.into() }
+                } else {
+                    HttpResponse { status: 404, body: r#"{"message":"not found"}"#.into() }
+                })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pv-local-{}-{}", std::process::id(), super::super::core::now_s()));
+        let core = Core::new(dir.clone(), Arc::new(Server), Arc::new(|_, _| {}));
+        let state = status(&core);
+        assert!(state.get("ollama").get("online").bool_or(false));
+        assert_eq!(state.get("ollama").get("models").idx(0).get("name").as_str(), Some("mock"));
+        assert!(!state.get("lmstudio").get("online").bool_or(true));
+
+        let prov = |id: &str| Json::obj().with("kind", "lmstudio").with("id", id).with("base_url", "http://localhost:8008/v1").with("model", "old");
+        let profiles = Json::Arr(vec![prov("lmstudio"), prov("lmstudio-3")]);
+        core.settings.lock().unwrap().set("providers", profiles);
+        let request = r#"{"kind":"lmstudio","model":"new","activate":true}"#;
+        api::dispatch(&core, "local_use", request).unwrap();
+        api::dispatch(&core, "local_use", request).unwrap();
+        let st = core.settings();
+        let rows = st.get("providers").as_arr();
+        assert_eq!(rows.len(), 3);
+        let active = rows.iter().filter(|p| p.get("id") == st.get("active_provider")).collect::<Vec<_>>();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].get("model").as_str(), Some("new"));
+        core.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(api::dispatch(&core, "local_use", request).is_err());
+        core.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(core);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn progress_lines() {
         assert_eq!(clean_line("\u{1b}[?25l\u{280b} pulling manifest \u{1b}[K"), "pulling manifest");

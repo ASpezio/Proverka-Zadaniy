@@ -911,3 +911,108 @@ fn revision_missing_file_preserves_links_and_portable_copy_does_not_invalidate()
     let restored = target.open();
     assert!(restored.journal.lock().unwrap().entries[0].stale_grade());
 }
+
+#[test]
+fn same_term_assignment_change_is_scoped_confirmed_and_reversible() {
+    let d = Fixture::new("change-assignment");
+    let c = d.open();
+    let task = d.write("ПР1.txt", "Рассчитайте периметр.");
+    let other = d.write("ПР2.txt", "Решите уравнение.");
+    let file = d.write("works/ПР1 Лесовиков.txt", "Ответ: пять.");
+    let alt = d.write("works/ПР2 Кедров.txt", "Ответ: шесть.");
+    let add = Json::obj().with("kind", "tasks").with("paths", vec![task, other]);
+    call(&c, "add_paths", &add).unwrap();
+    let added = call(&c, "add_paths", &Json::obj().with("paths", vec![file, alt])).unwrap();
+    let id = |code: &str| added.get("works").as_arr().iter()
+        .find(|w| w.get("assignment").as_str() == Some(code)).unwrap().get("id").str_or("");
+    let a = id("ПР1");
+    let b = id("ПР2");
+    let save = |id: &str, grade: i32| {
+        call(&c, "set_override", &Json::obj().with("id", id).with("grade", grade)).unwrap();
+    };
+    save(&a, 5);
+    save(&b, 4);
+    let same = Json::obj().with("id", &a).with("code", "ПР1");
+    call(&c, "set_work_assignment", &same).unwrap();
+    assert_eq!(c.journal_add_scoped("", "ПР1").unwrap(), 1);
+    let params = Json::obj().with("ids", vec![a.clone(), b.clone()]).with("code", "ПР2");
+    assert!(call(&c, "set_work_assignment", &params).is_err());
+    let ask = params.clone().with("confirm_if_needed", true);
+    assert_eq!(call(&c, "set_work_assignment", &ask).unwrap().get("needs_reset").as_f64(), Some(1.));
+    let before = snapshot(&c).unwrap();
+    let request = prepared(&c, "set_work_assignment", &params.with("reset_results", true));
+    assert_eq!(before, snapshot(&c).unwrap());
+    let result = call(&c, "operation_apply", &request).unwrap();
+    let rows = result.get("works").as_arr();
+    let row = |id: &str| rows.iter().find(|w| w.get("id").as_str() == Some(id)).unwrap();
+    assert_eq!(row(&a).get("prior_grades").idx(0).as_f64(), Some(5.));
+    assert!(row(&a).get("outcome").get("final_grade").is_null());
+    assert_eq!(row(&b).get("outcome").get("final_grade").as_f64(), Some(4.));
+    assert_eq!(c.journal.lock().unwrap().entries[0].grade, Some(5.));
+    drop(c);
+    let c = d.open();
+    let restored = restore(&c, &result).unwrap();
+    assert!(restored.get("works").as_arr().iter().any(|w|
+        w.get("assignment").as_str() == Some("ПР1") && w.get("outcome").get("final_grade").as_f64() == Some(5.)));
+    call(&c, "remove", &Json::obj().with("kind", "set").with("id", "ПР1")).unwrap();
+    assert_eq!(c.journal_add_scoped("", "ПР2").unwrap(), 1);
+    assert_eq!(c.journal.lock().unwrap().entries.len(), 2);
+    let undone = call(&c, "undo", &Json::obj()).unwrap();
+    assert!(undone.get("works").as_arr().iter().any(|w|
+        w.get("assignment").as_str() == Some("ПР1") && w.get("outcome").get("final_grade").as_f64() == Some(5.)));
+}
+
+#[test]
+fn auto_without_sets_is_not_free_check_even_with_empty_note() {
+    let d = Fixture::new("empty-note");
+    let c = d.open();
+    let path = d.write("works/Лесовиков.txt", "Ответ: пять.");
+    let state = call(&c, "add_paths", &Json::obj().with("paths", vec![path])).unwrap();
+    let work = Json::obj().with("id", state.get("added_ids").idx(0).clone());
+    call(&c, "set_override", &work.clone().with("grade", 5)).unwrap();
+    let free = work.clone().with("free_check", true);
+    assert!(call(&c, "set_work_assignment", &free).is_err());
+    let changed = call(&c, "set_work_assignment", &free.clone().with("reset_results", true)).unwrap();
+    let row = changed.get("works").idx(0);
+    assert_eq!(row.get("free_note").as_str(), Some(""));
+    assert_eq!(row.get("prior_grades").idx(0).as_f64(), Some(5.));
+    assert!(row.get("outcome").get("final_grade").is_null());
+    let token = call(&c, "work", &work).unwrap().get("review_token").clone();
+    call(&c, "set_work_assignment", &free.clone().with("free_note", "Формат")).unwrap();
+    assert!(call(&c, "set_override", &work.clone().with("review_token", token).with("grade", 4)).is_err());
+    call(&c, "set_override", &work.clone().with("grade", 3)).unwrap();
+    call(&c, "set_work_assignment", &free.with("free_note", " Формат ")).unwrap();
+    assert!(call(&c, "set_work_assignment", &work.with("code", "")).is_err());
+}
+
+#[test]
+fn moving_between_groups_with_different_auto_tasks_never_duplicates_a_mark() {
+    let d = Fixture::new("move-auto");
+    let c = d.open();
+    for (group, code) in [("Т-1", "ПР1"), ("Т-2", "ПР2")] {
+        let task = d.write(&format!("{code}.txt"), format!("Условия задания {code}"));
+        let add = Json::obj().with("kind", "tasks").with("paths", vec![task]).with("scope", group);
+        call(&c, "add_paths", &add).unwrap();
+    }
+    let file = d.write("works/ПР1 Лесовиков.txt", "Решение задания 1.");
+    let input = Json::obj().with("group", "Т-1").with("paths", vec![file]);
+    let state = call(&c, "add_paths", &input).unwrap();
+    let ids = state.get("added_ids").str_list();
+    call(&c, "set_override", &Json::obj().with("id", &ids[0]).with("grade", 5)).unwrap();
+    assert_eq!(c.journal_add_scoped("", "").unwrap(), 1);
+    let params = Json::obj().with("ids", ids).with("group", "Т-2");
+    assert!(call(&c, "set_work_group", &params).is_err());
+    let request = prepared(&c, "set_work_group", &params.with("reset_results", true));
+    let moved = call(&c, "operation_apply", &request).unwrap();
+    assert_eq!(moved.get("works").idx(0).get("assignment").as_str(), Some("ПР2"));
+    assert_eq!(moved.get("works").idx(0).get("group").as_str(), Some("Т-2"));
+    assert_eq!(c.journal_add_scoped("Т-2", "").unwrap(), 0);
+    {
+        let journal = c.journal.lock().unwrap();
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].group, "Т-1");
+        assert_eq!(journal.entries[0].code, "ПР1");
+    }
+    let restored = restore(&c, &moved).unwrap();
+    assert_eq!(restored.get("works").idx(0).get("outcome").get("final_grade").as_f64(), Some(5.));
+}

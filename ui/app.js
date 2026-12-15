@@ -161,6 +161,72 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
   return p ? p.split(";").map((s) => trimText(s)).filter(Boolean) : [];
 }
 
+// Общие модальные окна: фокус не уходит на закрытый фон, Escape закрывает только верхнее.
+let keyboardDialogId = 0;
+function mountKeyboardDialog(m, {initial, onEscape, shieldEnter = false} = {}) {
+  const panel = m.querySelector('[aria-modal="true"]');
+  const opener = document.activeElement;
+  const title = panel.querySelector("h2");
+  if (title && !panel.hasAttribute("aria-label") && !panel.hasAttribute("aria-labelledby")) {
+    title.id ||= `app-dialog-title-${++keyboardDialogId}`;
+    panel.setAttribute("aria-labelledby", title.id);
+  }
+  panel.tabIndex = -1;
+  const layer = el => Number(getComputedStyle(el).zIndex) || 0;
+  const top = () => $$(".modal-veil.on, .modal-veil[data-opening]").reduce((best, el) =>
+    !el.inert && (!best || layer(el) >= layer(best)) ? el : best, null);
+  const below = top();
+  m.dataset.opening = "";
+  document.body.appendChild(m);
+  if (below && layer(below) >= layer(m)) m.style.zIndex = String(layer(below) + 1);
+  let closed = false;
+  requestAnimationFrame(() => { delete m.dataset.opening; if (!closed) m.classList.add("on"); });
+  const targets = () => [...panel.querySelectorAll('button,input,select,textarea,a[href],summary,[tabindex],[contenteditable="true"]')]
+    .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[inert],[hidden]") &&
+      el.getClientRects().length && getComputedStyle(el).visibility === "visible")
+    .sort((a,b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity));
+  const key = e => {
+    if (e.defaultPrevented || top() !== m) return;
+    if (e.key === "Escape" && onEscape && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      // Удержание Escape не должно закрыть ещё и окно под только что закрытым.
+      if (!e.repeat) onEscape();
+    } else if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const items = targets(), current = document.activeElement;
+      const at = items.indexOf(current);
+      if (!items.length || at < 0 || (e.shiftKey ? at === 0 : at === items.length - 1)) {
+        e.preventDefault();
+        (items[e.shiftKey ? items.length - 1 : 0] || panel).focus();
+      }
+    } else if (shieldEnter && e.key === "Enter") {
+      e.stopPropagation();
+      if (e.repeat || e.isComposing || !m.contains(e.target)) e.preventDefault();
+    }
+  };
+  document.addEventListener("keydown", key, true);
+  (m.querySelector(initial || "[data-close]") || targets()[0] || panel).focus({preventScroll:true});
+  return () => {
+    if (closed) return false;
+    const wasTop = top() === m;
+    closed = true;
+    document.removeEventListener("keydown", key, true);
+    delete m.dataset.opening;
+    m.classList.remove("on");
+    m.inert = true;
+    m.style.pointerEvents = "none";
+    const next = top();
+    if (wasTop && opener?.isConnected && !opener.closest("[inert]") && (!next || next.contains(opener))) {
+      opener.focus({preventScroll:true});
+    } else if (wasTop && next && !next.contains(document.activeElement)) {
+      const front = next.querySelector('[aria-modal="true"]');
+      if (front) { front.tabIndex = -1; front.focus({preventScroll:true}); }
+    }
+    setTimeout(() => m.remove(), 250);
+    return true;
+  };
+}
+
 /** Вопрос «да/нет» — окном внутри приложения (не системным окном Windows). */
 function askConfirm(text, { ok = "Да", cancel = "Отмена", title = "Подтвердите" } = {}) {
   return new Promise((resolve) => {
@@ -170,22 +236,11 @@ function askConfirm(text, { ok = "Да", cancel = "Отмена", title = "По�
       <div class="modal-head"><h2>${esc(title)}</h2></div>
       <div class="modal-body"><p style="margin:0;white-space:pre-line">${esc(text)}</p></div>
       <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" data-a="0">${esc(cancel)}</button><button class="btn primary" data-a="1">${esc(ok)}</button></div></div>`;
-    document.body.appendChild(m);
-    requestAnimationFrame(() => m.classList.add("on"));
+    const close = mountKeyboardDialog(m,{initial:'[data-a="1"]',onEscape:()=>done(false),shieldEnter:true});
     SND.play("pop");
-    const done = (v) => { m.classList.remove("on"); document.removeEventListener("keydown", key, true); setTimeout(() => m.remove(), 250); resolve(v); };
-    const key = (e) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
-      // Enter принадлежит кнопке в фокусе, в том числе «Отмена».
-      if (e.key === "Enter") {
-        e.stopPropagation();
-        if (e.repeat || e.isComposing || !m.contains(e.target)) e.preventDefault();
-      }
-    };
-    document.addEventListener("keydown", key, true);
-    m.querySelectorAll("[data-a]").forEach((b) => (b.onclick = () => done(b.dataset.a === "1")));
-    m.onclick = (e) => { if (e.target === m) done(false); };
-    m.querySelector('[data-a="1"]').focus();
+    const done = v => { if (close()) resolve(v); };
+    m.querySelectorAll("[data-a]").forEach(b => (b.onclick = () => done(b.dataset.a === "1")));
+    m.onclick = e => { if (e.target === m) done(false); };
   });
 }
 
@@ -256,11 +311,7 @@ function simpleModal(title, body, { width = 640, foot = "" } = {}) {
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(${width}px,100%)">
     <div class="modal-head"><h2>${esc(title)}</h2><button class="btn ghost sm" data-close aria-label="Закрыть">${ICON.x}</button></div>
     <div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ""}</div>`;
-  document.body.appendChild(m);
-  requestAnimationFrame(() => m.classList.add("on"));
-  const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
-  const close = () => { m.classList.remove("on"); document.removeEventListener("keydown", key, true); setTimeout(() => m.remove(), 250); };
-  document.addEventListener("keydown", key, true);
+  const close = mountKeyboardDialog(m,{onEscape:()=>close()});
   m.querySelector("[data-close]").onclick = close;
   m.onclick = (e) => { if (e.target === m) close(); };
   return { el: m, close };
@@ -340,14 +391,15 @@ function askText(title, value = "", placeholder = "") {
       <div class="modal-head"><h2>${esc(title)}</h2></div>
       <div class="modal-body"><input class="input" id="atIn" value="${esc(value)}" placeholder="${esc(placeholder)}"></div>
       <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" id="atNo">Отмена</button><button class="btn primary" id="atOk">Готово</button></div></div>`;
-    document.body.appendChild(m);
-    requestAnimationFrame(() => m.classList.add("on"));
     const inp = m.querySelector("#atIn");
-    inp.focus(); inp.select();
-    const done = (v) => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); resolve(v); };
+    const close = mountKeyboardDialog(m,{initial:"#atIn",onEscape:()=>done(null)});
+    inp.select();
+    const done = v => { if (close()) resolve(v); };
     m.querySelector("#atOk").onclick = () => done(inp.value);
     m.querySelector("#atNo").onclick = () => done(null);
-    inp.onkeydown = (e) => { if (e.key === "Enter") done(inp.value); if (e.key === "Escape") done(null); };
+    inp.onkeydown = e => {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && !e.repeat) { e.preventDefault(); done(inp.value); }
+    };
   });
 }
 
@@ -363,9 +415,8 @@ function askDeadline(cur) {
       <div class="modal-head"><h2>Срок сдачи</h2></div>
       <div class="modal-body"><input class="input" type="datetime-local" id="dlIn" value="${val}"><p class="small muted">Время сдачи берётся из архива Moodle; у обычных файлов — время последнего изменения файла.</p></div>
       <div class="modal-foot">${cur ? `<button class="btn ghost danger" id="dlClear">Убрать срок</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="dlNo">Отмена</button><button class="btn primary" id="dlOk">Готово</button></div></div>`;
-    document.body.appendChild(m);
-    requestAnimationFrame(() => m.classList.add("on"));
-    const done = (v) => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); resolve(v); };
+    const close = mountKeyboardDialog(m,{initial:"#dlIn",onEscape:()=>done(null)});
+    const done = v => { if (close()) resolve(v); };
     m.querySelector("#dlOk").onclick = () => { const v = m.querySelector("#dlIn").value; done(v ? Math.floor(new Date(v).getTime() / 1000) : 0); };
     m.querySelector("#dlNo").onclick = () => done(null);
     m.querySelector("#dlClear")?.addEventListener("click", () => done(0));
@@ -461,6 +512,7 @@ function syncRunSnapshot(st) {
     for (const [id, event] of records) if (event.run_seq <= seq) records.delete(id);
   }
   run.snapshot = st;
+  refreshBatch(st.works);
   return st;
 }
 
@@ -480,6 +532,7 @@ async function saveSettings(patch, quiet = true) {
   try {
     const st = await api("set_settings", { settings: patch });
     S.state.settings = st;
+    if (S.view === "model" && ["providers", "active_provider", "double_check"].some(k => k in patch)) renderCtxPrivacy();
     if (S.view === "check" && !S.run.running && ["links","media","privacy","providers","active_provider","double_check","mode","subject_checks"].some(k => k in patch)) renderRunBtn();
     updateRail();
     if (!quiet) toast("Настройки сохранены");
@@ -951,24 +1004,38 @@ function assignmentOptions(semester = S.workSemester, selected = newWorkAssignme
   return (sets().length ? `<option value="">${options.length ? "Задание: автоматически" : "Выберите семестр с заданиями"}</option>` : "") +
     freeOption(selected === "__free") + options.map(s => `<option value="${esc(s.id)}" ${selected === s.id ? "selected" : ""}>${esc(s.code)}${s.scope ? " • " + esc(s.scope) : ""}</option>`).join("");
 }
+function makeBatch(rows, paths) {
+  const ids = new Set(rows.map(w => w.id));
+  const terms = new Map();
+  for (const w of rows) terms.set(w.semester || "", (terms.get(w.semester || "") || 0) + 1);
+  const label = rows.length ? "Последняя партия: " + [...terms].map(([term,n]) => `${term || "без семестра"} (${n})`).join(", ") : "Последняя партия пуста";
+  return { ids, paths, key: "__batch:" + [...ids].join(","), label };
+}
+
+// При откате импорта временные id выдаются заново. Учитываем также
+// объединение, когда файл партии стал вложением в другой работе.
+function refreshBatch(all) {
+  const prev = S.batch;
+  if (!prev) return;
+  const rows = all.filter(w => prev.paths.has(w.path) || w.source_paths?.some(p => prev.paths.has(p)));
+  // Старые работы не должны автоматически попадать в проверку вместо
+  // удалённой партии. Если работ совсем нет, больше нечего фильтровать.
+  S.batch = all.length ? makeBatch(rows, prev.paths) : null;
+  if (S.checkSet === prev.key) S.checkSet = S.batch?.key || "";
+  if (S.filters.rSet === prev.key) S.filters.rSet = S.batch?.key || "";
+}
+
 // Выборка сеанса по фактически добавленным работам, а не по значению
 // выпадающего списка до разбора. Семестр сам по себе захватил бы и старые работы.
 function batchScope(semester, addedIds) {
   if (S.run.running) return;
   const ids = new Set(addedIds || []);
-  const rows = works().filter(w => ids.has(w.id));
+  const rows = S.state.works.filter(w => ids.has(w.id));
   if (addedIds && !rows.length) return;
-  const terms = new Map(), groups = new Set();
-  for (const w of rows) {
-    const term = w.semester || "";
-    terms.set(term, (terms.get(term) || 0) + 1);
-    groups.add(w.group || "Без группы");
-  }
-  if (terms.size) semester = terms.size === 1 ? [...terms.keys()][0] : "";
-  S.batch = rows.length ? {
-    ids, key: "__batch:" + rows.map(w => w.id).join(","),
-    label: "Последняя партия: " + [...terms].map(([term,n]) => `${term || "без семестра"} (${n})`).join(", ")
-  } : null;
+  const terms = new Set(rows.map(w => w.semester || ""));
+  const groups = new Set(rows.map(w => w.group || "Без группы"));
+  if (terms.size) semester = terms.size === 1 ? [...terms][0] : "";
+  S.batch = rows.length ? makeBatch(rows, new Set(rows.map(w => w.path))) : null;
   S.workSemester = semester;
   S.checkGroup = "";
   S.qf = { st: "all", q: "" };
@@ -1511,7 +1578,7 @@ VIEWS.tasks = (v, opts = {}) => {
     VIEWS.tasks(v); applyLock();
   });
   $("#clearTasks")?.addEventListener("click", async () => {
-    if (!(await askConfirm("Убрать из приложения все задания и ответы? Файлы на диске не удаляются."))) return;
+    if (!(await askConfirm("Убрать из приложения все задания и ответы? Связанные работы потребуется проверить заново. Оценки останутся в истории и журнале. Файлы на диске не удаляются."))) return;
     S.state = await api("clear", { kind: "tasks" }); updateRail(); SND.play("delete"); go("tasks");
   });
   const act = async (fn) => { try { await fn(); updateRail(); VIEWS.tasks(v); applyLock(); } catch (e) { toast(String(e), "err"); } };
@@ -1544,7 +1611,7 @@ VIEWS.tasks = (v, opts = {}) => {
   $$("[data-gen]", v).forEach((b) => (b.onclick = () => openGenerator(b.dataset.gen)));
   $$("[data-remove-set]",v).forEach(b=>b.onclick=async()=>{
     const set=sets().find(s=>s.id===b.dataset.removeSet);
-    if(!set || !await askConfirm(`Удалить набор «${termCaption(set)}» (${set.scope||"для всех"})? Из приложения будут удалены варианты, эталоны, образцы, ловушки и настройки проверки. Работы студентов, журнал и исходные файлы сохранятся.`,{title:"Удаление набора",ok:"Удалить"}))return;
+    if(!set || !await askConfirm(`Удалить набор «${termCaption(set)}» (${set.scope||"для всех"})? Из приложения будут удалены варианты, эталоны, образцы, ловушки и настройки проверки. Связанные работы потребуется проверить заново, оценки останутся в истории. Работы студентов, журнал и исходные файлы сохранятся.`,{title:"Удаление набора",ok:"Удалить"}))return;
     await act(async()=>{
       S.state=await api("remove",{kind:"set",id:set.id});
       if(!sets().some(s=>fit(s.scope))) S.filters.tasks="all";
@@ -2005,7 +2072,7 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   if(!subject)return toast("Введите или выберите предмет");
   const provider=activeProvider();
   const model=trimText(provider?.model);
-  const external=provider && (!isPrivate(provider) || /cloud/i.test(model));
+  const external=provider && !isPrivate(provider);
   const link=settings().learning_links?.[id];
   const checked=new Set(link?.subject===subject && Array.isArray(link.codes) ? link.codes.map(trimText) : []);
   function learningRow(data) {
@@ -2207,6 +2274,16 @@ async function openSet(code) {
 }
 
 // ---------------------------------------------------------------- 2. Работы
+async function changeWorkAssignment(params, method = "set_work_assignment") {
+  const result = await api(method, { ...params, confirm_if_needed: true });
+  // Только если меняется основание уже проведённой проверки: сверка,
+  // подтверждение и возможность откатить операцию вместе с прежним разбором.
+  S.state = result.needs_reset
+    ? await Batch.run(method, { ...params, reset_results: true })
+    : result;
+  updateRail();
+}
+
 VIEWS.works = (v, opts = {}) => {
   const st = {...S.state, works: works()};
   const F = S.filters;
@@ -2247,10 +2324,10 @@ VIEWS.works = (v, opts = {}) => {
     <div data-rv-filters></div>
     <div id="bulkBox"></div>
     <h3 class="sec">Показано <span class="count">${shown.length} из ${st.works.length}</span></h3>
-    <table class="table">
+    <div class="table-scroll" role="region" aria-label="Работы студентов" tabindex="0"><table class="table">
       <thead><tr><th class="check"><input type="checkbox" class="cbx lock-ok" id="selAll" title="Выбрать все показанные"></th><th style="width:34px"></th><th>Студент / файл</th><th>Группа</th><th>Вариант</th><th>Задание</th><th class="num">Слов</th><th>Признаки</th><th style="width:60px">Оценка</th><th></th></tr></thead>
       <tbody>${shown.map((w, i) => workRow(w, i, opts.fresh && i >= shown.length - opts.fresh)).join("")}</tbody>
-    </table>`}`;
+    </table></div>`}`;
   bindPick(v);
   $("#grpBtn").onclick = openGroups;
   $("#moodleBtn").onclick = openMoodleImport;
@@ -2281,12 +2358,16 @@ VIEWS.works = (v, opts = {}) => {
   $("#wg")?.addEventListener("change", (e) => { F.wGroup = e.target.value; re(); });
   $$("[data-ws]", v).forEach((c) => (c.onclick = () => { F.wStatus = c.dataset.ws; re(); }));
   $$("tr.row", v).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest("select,button,input")) openWork(tr.dataset.id, shown.map((w) => w.id)); }));
-  $$("[data-code-w]", v).forEach((s) => (s.onchange = async () => { try { S.state = await api("set_work_assignment", { id: s.dataset.codeW, ...workAssignment(s.value) }); re(); } catch (e) { toast(String(e), "err"); } }));
-  $$("[data-free-note]", v).forEach(input => input.onchange = async () => {
-    try {
-      S.state = await api("set_work_assignment", { id: input.dataset.freeNote, free_check: true, free_note: input.value });
-    } catch (e) { toast(String(e), "err"); }
-  });
+  const change = async (control, params) => {
+    try { await changeWorkAssignment(params); }
+    catch (e) { if (e !== Batch.CANCEL) toast(String(e), "err"); }
+    // После отказа или ошибки список должен отражать прежнее задание, а
+    // после подтверждения — убрать прежнюю оценку и показать историю.
+    if (control.isConnected && S.view === "works") re();
+  };
+  $$("[data-code-w]", v).forEach(s => s.onchange = () => change(s, { id: s.dataset.codeW, ...workAssignment(s.value) }));
+  $$("[data-free-note]", v).forEach(input => input.onchange = () =>
+    change(input, { id: input.dataset.freeNote, free_check: true, free_note: input.value }));
   $$("[data-del-w]", v).forEach((b) => (b.onclick = async () => { try { S.state = await api("remove", { kind: "works", id: b.dataset.delW }); SND.play("delete"); updateRail(); re(); } catch (e) { toast(String(e), "err"); } }));
   $$(".row .cbx", v).forEach((c) => (c.onchange = () => { c.checked ? S.sel.add(c.dataset.id) : S.sel.delete(c.dataset.id); renderBulk(); }));
   const all = $("#selAll");
@@ -2409,15 +2490,13 @@ function renderBulk() {
   $("#bulkApply").onclick = async () => {
     const g = $("#bulkGroup").value, st = $("#bulkSet").value, ids = [...S.sel];
     const term = $("#bulkSemester").value;
-    const reset = term !== "-" && selected.some(w => w.semester !== term && w.outcome.final_grade != null);
-    if (reset && !await askConfirm("При смене семестра результаты перенесённых работ будут сброшены для новой проверки. Записанные ранее оценки в журнале сохранятся.", {ok:"Перенести"})) return;
     try {
-      if (st !== "-") S.state = await api("set_work_assignment", { ids, ...workAssignment(st), ...(term !== "-" ? {semester: term, reset_results: reset} : {}) });
-      if (g) S.state = await api("set_work_group", { ids, group: g });
+      if (st !== "-") await changeWorkAssignment({ ids, ...workAssignment(st), new_group: g, ...(term !== "-" ? {semester: term} : {}) });
+      else if (g) await changeWorkAssignment({ ids, group: g }, "set_work_group");
       if (term !== "-") batchScope(term, ids);
       toast(`Изменено работ: ${ids.length}`);
       S.sel.clear(); updateRail(); VIEWS.works($("#view")); applyLock();
-    } catch (e) { toast(String(e), "err"); }
+    } catch (e) { if (e !== Batch.CANCEL) toast(String(e), "err"); }
   };
 }
 
@@ -3186,7 +3265,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     ${ReviewFilters.editor(w)}
     ${w.source_unavailable ? '<p class="review">Не удалось прочитать весь комплект. Верните исходные файлы и обновите список. Новая проверка и выгрузка отзыва пока недоступны.</p>' : ""}
     ${w.prior_grades?.length ? `<div class="review revision-notice">
-      ${w.stale_grade ? "<b>Оценка устарела.</b> Файлы изменились. Проверьте эту работу заново." : ""}
+      ${w.stale_grade ? "<b>Оценка устарела.</b> Изменились файлы или условия проверки. Проверьте эту работу заново." : ""}
       <div class="small">Прежние оценки: ${w.prior_grades.map(g => esc(fmtG(g))).join("; ")}</div>
       ${w.stale_grade && !w.source_unavailable && !S.run.running ? '<button class="btn sm" id="wdFresh">Проверить заново</button>' : ""}
     </div>` : ""}
@@ -3894,16 +3973,10 @@ VIEWS.model = async (v) => {
 };
 
 const isLocal = (p) => ["lmstudio", "ollama", "llamacpp"].includes(p?.kind);
-/** Данные не уходят с компьютера и из локальной сети: локальный сервер по локальному адресу
- *  (как `Provider::is_private` в ядре). Иначе — облако или сервер в интернете. */
-function isPrivate(p) {
-  if (!isLocal(p)) return false;
-  let h = String(p.base_url || "").toLowerCase().split("://").pop().split(/[/?]/)[0];
-  h = h.startsWith("[") ? h.slice(1).split("]")[0] : h.replace(/:\d+$/, "");
-  if (!h || h === "localhost" || h === "::1" || /\.(local|lan|localhost)$/.test(h)) return true;
-  const o = h.split(".").map(Number);
-  if (o.length === 4 && o.every((x) => !isNaN(x))) return o[0] === 127 || o[0] === 10 || (o[0] === 192 && o[1] === 168) || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 169 && o[1] === 254);
-  return !h.includes(".");
+// Адрес определяет ядро. Проверяющая модель может быть облачной даже
+// при локальном адресе (например, Ollama с именем модели «…-cloud»).
+function isPrivate(p, model = p?.model) {
+  return p?.private_endpoint === true && !/cloud/i.test(model || "");
 }
 
 // ---- сворачиваемые разделы (что открыто — запоминается)
@@ -4066,18 +4139,20 @@ function bindQuickLocal(kind) {
   }));
   $$("[data-hint]", box).forEach((b) => (b.onclick = () => { $("#lqModel").value = b.dataset.hint; $("#lqModel").focus(); }));
   $$("[data-use]", box).forEach((b) => (b.onclick = async () => {
-    const r = await api("local_use", { kind, model: b.dataset.use, activate: true });
+    const r = await api("local_use", { kind, model: b.dataset.use, activate: true }).catch(e => { toast(String(e), "err"); });
+    if (!r) return;
     S.state.settings = r.settings;
     toast(`Основная модель: ${b.dataset.use}`);
-    renderProviders(); editProvider(r.id); renderQuick(false);
+    renderProviders(); editProvider(r.id); renderDoubleCheck(); renderCtxPrivacy(); renderQuick(false);
   }));
   $$("[data-check]", box).forEach((b) => (b.onclick = async () => {
-    const r = await api("local_use", { kind, model: "", activate: false });
+    const r = await api("local_use", { kind, model: "", activate: false }).catch(e => { toast(String(e), "err"); });
+    if (!r) return;
     S.state.settings = r.settings;
     const dc = settings().double_check || {};
     if ((dc.checkers || []).some((c) => c.provider === r.id && c.model === b.dataset.check)) { toast("Эта модель уже перепроверяет работы"); return; }
     const list = [...(dc.checkers || []), { provider: r.id, model: b.dataset.check, num_ctx: 0 }];
-    await saveSettings({ double_check: { ...dc, enabled: true, checkers: list, provider: list[0].provider, model: list[0].model } });
+    if (!await saveSettings({ double_check: { ...dc, enabled: true, checkers: list, provider: list[0].provider, model: list[0].model } })) return;
     toast(`${b.dataset.check} будет перепроверять работы`);
     renderDoubleCheck();
   }));
@@ -4138,7 +4213,8 @@ function renderCtxPrivacy() {
   const st = settings();
   const mode = st.compress || "dense";
   const imgs = !!st.privacy?.cloud_images;
-  const cloud = (st.providers || []).some((p) => !isPrivate(p) && (p.id === st.active_provider || (st.double_check?.checkers || []).some((c) => c.provider === p.id)));
+  const cloud = (st.providers || []).some((p) => (p.id === st.active_provider && !isPrivate(p))
+    || (st.double_check?.enabled && checkersList().some(c => c.provider === p.id && !isPrivate(p, c.model || p.model))));
   box.innerHTML = `
     <div class="small" style="margin:0 0 10px;max-width:85ch">Если работа не помещается в контекст модели, её нужно сократить. Выберите как:</div>
     <div class="cmp-list" role="radiogroup">${COMPRESS.map(([k, t, d]) => `<label class="cmp ${mode === k ? "on" : ""}"><input type="radio" name="cmp" value="${k}" ${mode === k ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}</div>
@@ -4186,7 +4262,7 @@ function provCard(p, act) {
     <span class="p-state ${state}" title="${det ? (det.online ? "Сервер запущен" : "Сервер не отвечает") : ""}"></span>
     <b>${esc(p.name)}</b>
     <span class="p-sub">${esc(p.model || "модель не выбрана")}</span>
-    <span class="p-local">${isLocal(p) ? "локально" : "облако"} • ${esc(KIND_LABEL[p.kind] || p.kind)}</span>
+    <span class="p-local">${isPrivate(p) ? "локально" : "с маскировкой"} • ${esc(KIND_LABEL[p.kind] || p.kind)}</span>
     ${ctxLine(p, det)}
     <button class="p-del" data-del="${esc(p.id)}" title="Удалить «${esc(p.name)}»" aria-label="Удалить">${ICON.trash}</button>
   </div>`;
@@ -4217,8 +4293,9 @@ async function deleteProvider(id) {
   const patch = { providers: rest };
   if (st.active_provider === id) patch.active_provider = rest[0]?.id || "";
   if (st.double_check?.provider === id) patch.double_check = { ...st.double_check, provider: "", enabled: false };
-  await saveSettings(patch);
+  if (!await saveSettings(patch)) return;
   delete S.models[id];
+  if (S.ctxInfo) delete S.ctxInfo[id];
   SND.play("delete");
   renderProviders();
   renderDoubleCheck();
@@ -4232,7 +4309,7 @@ function modelChoices() {
   const provs = (settings().providers || []).filter((p) => p.base_url || p.kind === "anthropic");
   const out = [];
   for (const p of provs) {
-    const list = [...new Set([p.model, ...(S.models[p.id] || []), ...(S.models[p.kind] || [])].filter(Boolean))].filter((m) => !/embed/i.test(m));
+    const list = [...new Set([p.model, ...(S.models[p.id] || [])].filter(Boolean))].filter((m) => !/embed/i.test(m));
     for (const m of list) out.push({ v: `${p.id}|${m}`, l: `${p.name}: ${m}`, p, m });
   }
   return out;
@@ -4392,8 +4469,11 @@ function renderDoubleCheck() {
     S.ctxInfo = S.ctxInfo || {};
     const provs = (settings().providers || []).filter((p) => p.base_url || p.kind === "anthropic");
     Promise.all(provs.filter((p) => p.kind !== "anthropic" || p.has_api_key).map(async (p) => {
-      try { const r = await api("list_models", { provider: p }); S.models[p.id] = r.models; } catch (e) { /* сервер выключен */ }
-      if (p.kind === "lmstudio") { try { const i = await api("provider_info", { provider: p }); S.ctxInfo[p.id] = i.models || []; } catch (e) { /* нет */ } }
+      const sameServer = () => settings().providers?.some(x => x.id === p.id && x.kind === p.kind && x.base_url === p.base_url);
+      try { const r = await api("list_models", { provider: p }); if (sameServer()) S.models[p.id] = r.models; } catch (e) { /* сервер выключен */ }
+      if (p.kind === "lmstudio" && sameServer()) {
+        try { const i = await api("provider_info", { provider: p }); if (sameServer()) S.ctxInfo[p.id] = i.models || []; } catch (e) { /* нет */ }
+      }
     })).then(() => {
       renderDoubleCheck();
       if ($("#dcHint") && !modelChoices().length) $("#dcHint").textContent = "Модели не найдены: запустите сервер LM Studio, Ollama или llama.cpp, либо добавьте нейросеть.";
@@ -4408,18 +4488,22 @@ async function detectLocal(loud) {
       const on = S.detect.filter((d) => d.online);
       toast(on.length ? `Запущено: ${on.map((d) => KIND_LABEL[d.kind]).join(", ")}` : "Локальные серверы не найдены. Запустите LM Studio (вкладка Developer → Start Server) или Ollama.", on.length ? "ok" : "err");
     }
-    for (const d of S.detect) if (d.online) S.models[d.kind] = d.models;
+    for (const p of settings().providers || []) {
+      const match = S.detect.find(d => d.online && d.kind === p.kind && d.url === (p.base_url || "").replace(/\/$/, ""));
+      if (match) S.models[p.id] = match.models;
+    }
     updateRail();
     if (S.view === "model") {
       renderProviders();
       const act = activeProvider();
-      if (act) editProvider(act.id);
+      // Фоновый поиск не должен сбрасывать ввод или запущенный тест.
+      if (act && !$("#provEdit :focus, #testProv:disabled, #loadModels:disabled") && (loud || !$("#testRes")?.textContent)) editProvider(act.id);
     }
   } catch (e) { if (loud) toast(String(e), "err"); }
 }
 
 async function selectProvider(id) {
-  await saveSettings({ active_provider: id });
+  if (!await saveSettings({ active_provider: id }) || S.view !== "model") return;
   $$(".prov[data-id]").forEach((b) => b.classList.toggle("active", b.dataset.id === id));
   editProvider(id);
   renderDoubleCheck();
@@ -4429,22 +4513,22 @@ function editProvider(id) {
   const p = (settings().providers || []).find((x) => x.id === id);
   if (!p) return;
   const local = isLocal(p);
-  const models = S.models[p.id] || S.models[p.kind] || [];
+  const models = S.models[p.id] || [];
   ($("#provEdit") || {}).innerHTML = `<div class="card pad" style="margin-top:14px;animation:fadeIn .4s both">
     <div class="grid2">
       <label class="field"><span>Название</span><input class="input" data-f="name" value="${esc(p.name)}"></label>
       <label class="field"><span>Адрес сервера</span><input class="input" data-f="base_url" value="${esc(p.base_url)}"></label>
     </div>
     ${local ? "" : `<label class="field" style="margin-top:12px"><span>Ключ API</span><input class="input" type="password" data-f="api_key" autocomplete="new-password" placeholder="${p.has_api_key ? "Ключ сохранён" : "Введите ключ"}"></label>${p.has_api_key ? `<button class="btn ghost sm" id="removeApiKey">Удалить ключ</button>` : ""}`}
-    <div class="grid2" style="margin-top:12px;grid-template-columns:1fr auto">
+    <div class="prov-model">
       <label class="field"><span>Модель</span>
         <input class="input" data-f="model" list="modelList" value="${esc(p.model || "")}" placeholder="${local ? "нажмите «Найти модели»" : "например gpt-4o-mini"}">
         <datalist id="modelList">${models.map((m) => `<option value="${esc(m)}">`).join("")}</datalist></label>
-      <div style="display:flex;gap:8px;align-items:flex-end"><button class="btn" id="loadModels">${ICON.refresh}Найти модели</button><button class="btn primary" id="testProv">Проверить связь</button></div>
+      <div class="section-actions"><button class="btn" id="loadModels">${ICON.refresh}Найти модели</button><button class="btn primary" id="testProv">Проверить связь</button></div>
     </div>
     ${models.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">${models.slice(0, 14).map((m) => `<button class="chip" data-pickm="${esc(m)}" style="border:0;cursor:pointer">${esc(m)}</button>`).join("")}</div>` : ""}
     <div class="ctx-box" id="ctxBox"></div>
-    <div class="grid2" style="margin-top:14px;grid-template-columns:repeat(4,1fr)">
+    <div class="prov-limits">
       <label class="field"><span>Контекст модели, токенов</span><input class="input" type="number" step="1024" min="1024" data-f="num_ctx" value="${p.num_ctx ?? (local ? 8192 : 100000)}" title="Сколько токенов модель принимает за раз. Приложение подгоняет запрос под это число"></label>
       <label class="field"><span>Макс. токенов ответа</span><input class="input" type="number" step="256" data-f="max_tokens" value="${p.max_tokens ?? 3000}"></label>
       <label class="field"><span>Температура</span><input class="input" type="number" step="0.05" min="0" max="1.5" data-f="temperature" value="${p.temperature ?? 0.1}"></label>
@@ -4458,63 +4542,105 @@ function editProvider(id) {
     <div id="testRes" style="margin-top:10px"></div>
     <button class="btn ghost danger sm" id="delProv" style="margin-top:10px">${ICON.trash}Удалить эту нейросеть</button>
   </div>`;
+  const form = $("#provEdit .card");
+  if (!form) return;
+  const currentForm = () => form.isConnected && activeProvider()?.id === id;
+  let revision = 0;
+  const invalidate = () => {
+    revision++;
+    $("#testRes", form).textContent = "";
+  };
+  form.addEventListener("input", invalidate);
   const upd = async () => {
+    if (!currentForm()) return false;
+    const prev = activeProvider(), at = revision;
     const all = (settings().providers || []).map((x) => {
       if (x.id !== id) return x;
       const n = { ...x };
-      $$("#provEdit [data-f]").forEach((el) => {
+      $$("[data-f]", form).forEach((el) => {
         if (el.dataset.f !== "api_key" || trimText(el.value)) n[el.dataset.f] = fieldVal(el);
       });
       return n;
     });
-    if (await saveSettings({ providers: all })) {
-      const field = $('#provEdit [data-f="api_key"]');
-      const current = (settings().providers || []).find((x) => x.id === id);
-      if (field) {
-        field.value = "";
-        field.placeholder = current?.has_api_key ? "Ключ сохранён" : "Введите ключ";
-      }
-      if (!!current?.has_api_key !== !!$("#removeApiKey")) editProvider(id);
+    if (!await saveSettings({ providers: all })) return false;
+    const current = (settings().providers || []).find(x => x.id === id);
+    const changed = current?.base_url !== prev.base_url;
+    if (changed) {
+      delete S.models[id];
+      if (S.ctxInfo) delete S.ctxInfo[id];
     }
+    if (!currentForm() || at !== revision) return false;
+    const field = $('[data-f="api_key"]', form);
+    if (field) {
+      field.value = "";
+      field.placeholder = current.has_api_key ? "Ключ сохранён" : "Введите ключ";
+    }
+    if (changed) {
+      $("#modelList", form).replaceChildren();
+      $$("[data-pickm]", form).forEach(el => el.remove());
+    }
+    if (!!current.has_api_key !== !!$("#removeApiKey", form)) editProvider(id);
+    else if (changed || current.model !== prev.model) renderCtxBox(id);
     renderProviders();
     renderDoubleCheck();
+    return true;
   };
   $("#removeApiKey")?.addEventListener("click", async () => {
     const providers = (settings().providers || []).map((x) => x.id === id ? { ...x, api_key: "" } : x);
-    if (await saveSettings({ providers })) editProvider(id);
+    if (await saveSettings({ providers }) && currentForm()) editProvider(id);
   });
-  $$("#provEdit [data-f]").forEach((el) => (el.onchange = upd));
-  $$("[data-pickm]").forEach((b) => (b.onclick = async () => { $('[data-f="model"]').value = b.dataset.pickm; await upd(); toast("Модель выбрана: " + b.dataset.pickm); }));
-  $("#loadModels").onclick = async () => {
-    const btn = $("#loadModels");
+  $$("[data-f]", form).forEach(el => (el.onchange = upd));
+  $$("[data-pickm]", form).forEach(b => (b.onclick = async () => {
+    invalidate();
+    $('[data-f="model"]', form).value = b.dataset.pickm;
+    if (await upd()) toast("Модель выбрана: " + b.dataset.pickm);
+  }));
+  // Запрос может закончиться после смены сервера, модели или вкладки.
+  // Поздний результат не должен менять чужой контекст или открывать старую карточку.
+  $("#loadModels").onclick = async (e) => {
+    const btn = e.currentTarget, at = revision;
     btn.disabled = true;
     btn.innerHTML = `<span class="spinner" style="width:16px;height:16px;border-width:2px"></span>Ищу…`;
-    await upd();
     try {
-      const r = await api("list_models", { provider: (settings().providers || []).find((x) => x.id === id) });
+      if (!await upd() || !currentForm() || at !== revision) return;
+      const r = await api("list_models", { provider: activeProvider() });
+      if (!currentForm() || at !== revision) return;
       S.models[id] = r.models;
       toast(`Найдено моделей: ${r.models.length}`);
       editProvider(id);
+      renderDoubleCheck();
     } catch (e) {
-      toast("Сервер не ответил: " + e, "err");
+      if (currentForm() && at === revision) toast("Не удалось получить модели: " + e, "err");
+    } finally {
       btn.disabled = false;
       btn.innerHTML = `${ICON.refresh}Найти модели`;
     }
   };
-  $("#testProv").onclick = async () => {
-    await upd();
-    ($("#testRes") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Отправляю короткий вопрос модели…</span></div>`;
-    const r = await api("test_provider", { provider: (settings().providers || []).find((x) => x.id === id) });
-    if (!r.ok) SND.play("error");
-    if (r.ok && r.n_ctx) {
-      const all = (settings().providers || []).map((x) => (x.id === id ? { ...x, num_ctx: r.n_ctx } : x));
-      await saveSettings({ providers: all });
-      const f = $('#provEdit [data-f="num_ctx"]');
-      if (f) f.value = r.n_ctx;
+  $("#testProv").onclick = async (e) => {
+    const btn = e.currentTarget, out = $("#testRes", form), at = revision;
+    btn.disabled = true;
+    try {
+      if (!await upd() || !currentForm() || at !== revision) return;
+      out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Отправляю короткий вопрос модели…</span></div>`;
+      const r = await api("test_provider", { provider: activeProvider() });
+      if (!currentForm() || at !== revision) return;
+      if (!r.ok) SND.play("error");
+      if (r.ok && r.n_ctx) {
+        const all = (settings().providers || []).map((x) => (x.id === id ? { ...x, num_ctx: r.n_ctx } : x));
+        if (await saveSettings({ providers: all }) && currentForm() && at === revision) {
+          $('[data-f="num_ctx"]', form).value = r.n_ctx;
+          renderProviders(); renderDoubleCheck(); renderCtxBox(id);
+        }
+      }
+      if (!currentForm() || at !== revision) return;
+      out.innerHTML = r.ok
+        ? `<div class="chip ok" style="padding:8px 12px">${ICON.check} Модель ответила за ${(r.ms / 1000).toFixed(1)} с: «${esc(r.reply)}»${r.n_ctx ? ` • контекст ${r.n_ctx} токенов` : ""}</div>`
+        : `<div class="chip bad" style="padding:8px 12px;white-space:normal">${esc(r.error)}</div>`;
+    } catch (e) {
+      if (currentForm() && at === revision) out.textContent = String(e);
+    } finally {
+      btn.disabled = false;
     }
-    ($("#testRes") || {}).innerHTML = r.ok
-      ? `<div class="chip ok" style="padding:8px 12px">${ICON.check} Модель ответила за ${(r.ms / 1000).toFixed(1)} с: «${esc(r.reply)}»${r.n_ctx ? ` • контекст ${r.n_ctx} токенов` : ""}</div>`
-      : `<div class="chip bad" style="padding:8px 12px;white-space:normal">${esc(r.error)}</div>`;
   };
   $("#delProv").onclick = () => deleteProvider(id);
   renderCtxBox(id);
@@ -4529,7 +4655,7 @@ async function renderCtxBox(id) {
   box.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Узнаю контекст модели…</span></div>`;
   let info = { models: [], current_ctx: null };
   try { info = await api("provider_info", { provider: p }); } catch (e) { /* сервер выключен */ }
-  if (!$("#ctxBox")) return;
+  if (!box.isConnected || activeProvider()?.id !== id || activeProvider().model !== p.model || activeProvider().base_url !== p.base_url) return;
   S.ctxInfo = S.ctxInfo || {};
   S.ctxInfo[p.id] = info.models || [];
   const m = (info.models || []).find((x) => x.id === p.model);
@@ -4555,8 +4681,9 @@ async function renderCtxBox(id) {
     if (c.classList.contains("off")) return;
     const n = +c.dataset.ctx;
     const all = (settings().providers || []).map((x) => (x.id === id ? { ...x, num_ctx: n } : x));
-    await saveSettings({ providers: all });
-    const f = $('#provEdit [data-f="num_ctx"]'); if (f) f.value = n;
+    if (!await saveSettings({ providers: all }) || !box.isConnected || activeProvider()?.id !== id) return;
+    const f = $('#provEdit [data-f="num_ctx"]');
+    if (f) { f.value = n; f.dispatchEvent(new Event("input", { bubbles: true })); }
     $$("#ctxBox [data-ctx]").forEach((y) => y.classList.toggle("on", +y.dataset.ctx === n));
     SND.play("toggle");
     renderProviders();
@@ -4571,7 +4698,7 @@ async function renderCtxBox(id) {
       toast(r.current_ctx ? `Модель загружена с контекстом ${fmtN(r.current_ctx)}` : "Команда выполнена");
       await detectLocal(false);
     } catch (e) { toast("Не получилось: " + e, "err"); }
-    renderCtxBox(id);
+    if (box.isConnected && activeProvider()?.id === id) renderCtxBox(id);
   };
 }
 
@@ -4733,7 +4860,7 @@ VIEWS.check = (v) => {
           <textarea class="input" id="crit" rows="9">${esc(st.criteria || "")}</textarea>
           <label class="field" style="margin-top:12px"><span>Дополнительные указания (необязательно)</span><textarea class="input" id="extra" rows="3" style="min-height:70px" placeholder="Например: в задании 4 принимать любые отечественные аналоги">${esc(st.extra_instructions || "")}</textarea></label>
           <label class="field" style="margin-top:12px"><span>Свои слова-маркеры ИИ (через запятую)</span><input class="input" id="markers" value="${esc((st.custom_markers || []).join(", "))}"></label>
-          <div style="display:flex;gap:8px;margin-top:12px"><button class="btn" id="saveCrit">Сохранить критерии</button><button class="btn ghost" id="resetCrit">Вернуть стандартные</button></div>
+          <div class="section-actions" style="margin-top:12px"><button class="btn" id="saveCrit">Сохранить критерии</button><button class="btn ghost" id="resetCrit">Вернуть стандартные</button></div>
         </div>
       </div>
 
@@ -4940,7 +5067,7 @@ function renderRunBtn() {
       ${settings().cache_results !== false && ws.some((x) => x.outcome.status === "done") ? `<button class="btn ghost sm" id="runFresh" title="Работы без изменений обычно не проверяются заново — берётся прошлый результат. Эта кнопка заставит нейросеть проверить всё ещё раз">Проверить заново без кэша</button>` : ""}</div>`;
     if (ws.length) CheckSafety.show(w, "start_check", { ids: left && left < ws.length ? leftIds : ws.map(x=>x.id) });
     renderReadiness(w, left ? ws.filter((x) => x.outcome.status !== "done") : ws);
-    $("#runGroup")?.addEventListener("change", (e) => { S.checkGroup = e.target.value; syncCheckScope(); });
+    $("#runGroup")?.addEventListener("change", changeCheckGroup);
     $("#runSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
     $("#runBtn").onclick = () => (left && left < ws.length ? startCheck(leftIds, false) : scoped ? startCheck(ws.map((x) => x.id), false) : startCheck(null, false));
     $("#runAll")?.addEventListener("click", () => startCheck(scoped ? ws.map((x) => x.id) : null, false));
@@ -5263,12 +5390,7 @@ function renderQueueFilters() {
   $("#clearIssue", box)?.addEventListener("click", () => { delete S.qf.issue; renderQueueFilters(); renderQueue(); });
   $$("[data-qst]", box).forEach((b) => (b.onclick = () => { delete S.qf.issue; S.qf.st = b.dataset.qst; renderQueueFilters(); renderQueue(); }));
   $("#qfSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
-  $("#qfGroup")?.addEventListener("change", (e) => {
-    S.checkGroup = e.target.value;
-    // Явный выбор группы заменяет автоматическую область последнего импорта.
-    if (S.checkSet?.startsWith("__batch:")) S.checkSet = "";
-    syncCheckScope();
-  });
+  $("#qfGroup")?.addEventListener("change", changeCheckGroup);
   $("#qfQ").oninput = (e) => { S.qf.q = e.target.value; renderQueue(); };
 }
 /** Задание работы для фильтров: id набора или «__none». */
@@ -5277,7 +5399,8 @@ const setKey = (w) => w.free_check ? "__free" : w.assignment_id || "__none";
 function checkScopes(rows) {
   const keys = [...new Set(rows.map(setKey))];
   if (rows.some(w => w.semester)) keys.unshift(...new Set(rows.map(w => "__semester:" + w.semester)));
-  if (S.batch && (rows.some(w => S.batch.ids.has(w.id)) || S.checkSet === S.batch.key || S.filters.rSet === S.batch.key)) {
+  if (S.batch && (rows.some(w => S.batch.ids.has(w.id)) ||
+      (!S.batch.ids.size && (S.checkSet === S.batch.key || S.filters.rSet === S.batch.key)))) {
     keys.unshift(S.batch.key);
   }
   return keys;
@@ -5294,6 +5417,12 @@ function setShort(k) {
   if (k === "__none") return "без задания";
   const st = sets().find((x) => x.id === k);
   return st ? `${termCaption(st)}${st.scope ? ` (${st.scope})` : ""}` : "задание";
+}
+// Оба списка групп должны заменять область последнего импорта одинаково.
+function changeCheckGroup(e) {
+  S.checkGroup = e.target.value;
+  if (S.checkSet?.startsWith("__batch:")) S.checkSet = "";
+  syncCheckScope();
 }
 /** Выбор группы/задания на шаге «Проверка»: кнопки запуска и очередь — согласно. */
 function syncCheckScope() {
@@ -5362,7 +5491,7 @@ function renderQueue() {
     : !list.length ? emptyArt("Ничего не найдено", "Поменяйте фильтр")
     : [...sections.entries()].map(([key, items]) => {
       const [code, grp] = key.split("|");
-      const all = ws.filter((w) => setKey(w) === code && (!multiGroup || w.group === grp));
+      const all = sc.filter((w) => setKey(w) === code && (!multiGroup || w.group === grp));
       const done = all.filter((w) => w.outcome.status === "done").length;
       const active = all.filter((w) => ["running", "queued"].includes(w.outcome.status)).length;
       const closed = S.qOpen[key] === false;
@@ -5738,6 +5867,7 @@ VIEWS.report = async (v) => {
   $$("[data-exp]", v).forEach((b) => (b.onclick = () => exportReport(b.dataset.exp)));
   $("#rGroup")?.addEventListener("change", async (e) => {
     S.filters.rGroup = e.target.value;
+    if (S.filters.rSet?.startsWith("__batch:")) S.filters.rSet = "";
     // выбранная группа сразу идёт и в шапку ведомости
     if (e.target.value !== "all" && groupsInWorks().includes(e.target.value)) await saveSettings({ group_name: e.target.value });
     VIEWS.report(v);
@@ -5811,7 +5941,7 @@ VIEWS.report = async (v) => {
       ${["json", "csv"].map((fmt) => `<button class="btn sm" data-research="${fmt}" ${rows.length ? "" : "disabled"}>${ICON.down}${fmt.toUpperCase()}</button>`).join("")}
       <span class="muted small">Только завершённые проверки из видимых строк. Без ФИО, имён файлов и текста работ.</span>
     </div>
-    <table class="table report-table">
+    <div class="table-scroll" role="region" aria-label="Итоговая ведомость" tabindex="0"><table class="table report-table">
       <thead><tr><th><input type="checkbox" class="cbx" id="repAll" aria-label="Выделить видимые работы"></th><th style="width:36px">№</th><th>Работа</th>${groups.length > 1 ? "<th>Группа</th>" : ""}<th>Вар.</th><th>ИИ / списывание</th><th style="width:60px">Оценка</th><th>Обоснование и замечания</th></tr></thead>
       <tbody>${rows.map((r, i) => {
         const w = byId(r.id);
@@ -5824,7 +5954,7 @@ VIEWS.report = async (v) => {
           <td><span class="viol ${r.violation.startsWith("Да") ? "yes" : ""}">${esc(r.violation)}</span>${aiPending(w) ? `<div><span class="chip solid-bad" title="Нужно решить: по содержанию или «2»">ИИ? решить</span></div>` : ""}${w?.outcome.review?.length ? `<div><span class="chip look" title="${esc(w.outcome.review.join("\n"))}">${w.outcome.manual_review ? "На ручную проверку" : "Проверено вручную"}</span></div>` : ""}</td>
           <td>${gradeSvg(r.grade, w ? "r" + w.id : null, "sm")}</td>
           <td class="comment">${r.hallucinations ? `<div>${quoteBadge}</div>` : ""}${esc(r.comment)}</td></tr>`;
-      }).join("")}</tbody></table>`;
+      }).join("")}</tbody></table></div>`;
   requestAnimationFrame(() => {
     $$(".dist i").forEach((i) => (i.style.height = Math.max(4, +i.dataset.h) + "%"));
     $$("[data-count]").forEach((el) => countUp(el, +el.dataset.count, 900, +(el.dataset.dec || 0)));
@@ -6129,7 +6259,7 @@ function mwsSettingsHtml() {
       <label class="field"><span>Адрес сайта Moodle</span><input class="input" id="mwsUrl" value="${esc(c.url || "")}" placeholder="https://moodle.college.ru"></label>
       <div class="grid2"><label class="field"><span>Логин</span><input class="input" id="mwsUser" autocomplete="username"></label>
         <label class="field"><span>Пароль</span><input class="input" id="mwsPass" type="password" autocomplete="current-password"></label></div>
-      <details class="adv"><summary>У меня есть ключ доступа (токен)</summary><div class="adv-body"><label class="field"><span>Ключ</span><input class="input" id="mwsTok" placeholder="32 символа из «Настройки → Ключи безопасности» в профиле Moodle"></label></div></details>
+      <details class="adv"><summary>У меня есть ключ доступа (токен)</summary><div class="adv-body"><label class="field"><span>Ключ</span><input class="input" id="mwsTok" type="password" autocomplete="off" placeholder="32 символа из «Настройки → Ключи безопасности» в профиле Moodle"></label></div></details>
       <div class="section-actions"><button class="btn sm primary" id="mwsGo">Подключить</button></div>
       <p class="small muted" style="margin:0">Пароль не сохраняется: по нему Moodle один раз выдаёт ключ (как мобильному приложению), дальше приложение работает с ключом. Если вход по паролю на сайте выключен, создайте ключ в профиле Moodle: «Настройки → Ключи безопасности».</p>`}
     <div id="mwsOut"></div>`;
@@ -6139,14 +6269,21 @@ function bindMwsSettings() {
   const box = $("#sMws");
   if (!box) return;
   const rerender = () => { box.innerHTML = mwsSettingsHtml(); bindMwsSettings(); };
-  $("#mwsGo")?.addEventListener("click", async () => {
-    ($("#mwsOut") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Подключаюсь…</span></div>`;
+  $("#mwsGo")?.addEventListener("click", async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    $("#mwsOut", box).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Подключаюсь…</span></div>`;
     try {
       S.state = await api("moodle_ws_connect", { url: $("#mwsUrl").value, username: $("#mwsUser").value, password: $("#mwsPass").value, token: $("#mwsTok").value });
-      $("#mwsPass").value = "";
+      $("#mwsPass", box).value = "";
       S.mwsCourses = null; S.mwsC = null;
-      rerender(); toast("Moodle подключён"); SND.play("done");
-    } catch (e) { ($("#mwsOut") || {}).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; SND.play("error"); }
+      if (box.isConnected) rerender();
+      toast("Moodle подключён"); SND.play("done");
+    } catch (e) {
+      if (box.isConnected) $("#mwsOut", box).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`;
+      else toast(String(e), "err");
+      SND.play("error");
+    } finally { button.disabled = false; }
   });
   $("#mwsCheck")?.addEventListener("click", async () => {
     try { const n = (await mwsCourses(true)).length; toast(`Связь есть, курсов: ${n}`); } catch (e) { toast(String(e), "err"); }
@@ -7089,6 +7226,11 @@ function editLesson(group, idx) {
     ${idx >= 0 ? `<div class="section-actions"><span class="small muted">Отметить всех:</span><button class="btn sm" data-all="+">все были «+»</button><button class="btn sm ghost" data-all-empty="н">пустым — «н»</button><button class="btn sm ghost" data-all="">снять все отметки</button></div>` : ""}`,
     { width: 640, foot: `${idx >= 0 ? `<button class="btn ghost danger" id="leDel">${ICON.trash}Удалить занятие</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="leNo">Отмена</button><button class="btn primary" id="leOk">Сохранить</button>` });
   const el = md.el;
+  // Дата пропуска может быть вне текущего фильтра. Сохраняем её при правке отработки.
+  const target = $("#leFor", el);
+  if (l.for && !Array.from(target.options).some(opt => opt.value === l.for)) {
+    target.add(new Option(l.for + " (вне фильтра)", l.for, true, true));
+  }
   $("#leNo", el).onclick = md.close;
   const syncMk = () => {
     const on = $("#leMk", el).checked, cr = $('input[name="leCr"]:checked', el)?.value !== "no";
@@ -7101,7 +7243,7 @@ function editLesson(group, idx) {
     if (!date) { toast("Укажите дату", "err"); return false; }
     const issue = $$("[data-lt]", el).filter((c) => c.checked).map((c) => c.dataset.lt);
     const makeup = $("#leMk", el).checked;
-    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: trimText($("#leNote", el).value), issue: topics.length ? issue : null, makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
+    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: trimText($("#leNote", el).value), issue: topics.length ? issue : null, issue_scope: topics.map(t => t.code), makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
     // срок сдачи — следующее занятие
     if (issue.length && $("#leDl", el)?.checked) {
       const g2 = S.journal.groups.find((x) => x.name === group);
@@ -7221,8 +7363,16 @@ function editTopic(group, code, kindNew = "") {
     const to = trimText($("#tpCode").value);
     if (!to) { toast("Укажите название", "err"); return; }
     try {
-      if (!isNew && to !== code) await api("journal_topic", { group, code, action: "rename", to });
-      await loadJournal("journal_topic", { group, code: to, action: "set", topic: topic() });
+      if (!isNew && to !== code) {
+        if (g.codes_all.includes(to)) {
+          if (!await askConfirm(`Тема «${to}» уже существует. Объединить с ней «${code}»? Сохранятся семестр и настройки «${to}». Если у студента есть обе оценки, останется только оценка из «${to}».`, {ok:"Объединить"})) return;
+          await loadJournal("journal_topic", { group, code, action: "rename", to, merge_existing: true });
+          closeDrawer(); renderJournal(); toast("Темы объединены", "ok", { label: "Отменить", run: undoLast });
+          return;
+        }
+        await api("journal_topic", { group, code, action: "rename", to });
+      }
+      await loadJournal("journal_topic", { group, code: to, action: "set", create_only: isNew, topic: topic() });
       closeDrawer(); renderJournal(); toast(isNew ? "Добавлено" : "Сохранено");
     } catch (e) { toast(String(e), "err"); }
   };
@@ -7269,16 +7419,16 @@ async function editTopics(group) {
     <div class="section-actions tp-bulk"><label class="idea"><input type="checkbox" class="cbx" id="tpAll"><span>все</span></label>
       <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
       <button class="btn sm" id="tpBulkGo">Назначить семестр</button>${S.journal.groups.length > 1 ? `<button class="btn sm" id="tpBulkMove" title="Скопировать отмеченные темы в другие группы или перенести с оценками">В другую группу…</button>` : ""}<button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
-    <table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th title="Не считать долгом: задание по желанию — за несдачу ни долга, ни «2»">Не долг</th><th></th></tr></thead><tbody>
+    <div class="table-scroll" role="region" aria-label="Темы группы" tabindex="0"><table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th title="Не считать долгом: задание по желанию — за несдачу ни долга, ни «2»">Не долг</th><th></th></tr></thead><tbody>
     ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="exam" ${t.kind_set === "exam" ? "selected" : ""}>итоговая</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
       <td><input class="input sm" data-ts="${esc(t.code)}" list="tpSubjs2" value="${esc(t.subject)}" placeholder="—"></td>
-      <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}" style="min-width:150px"></td>
+      <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}"></td>
       <td class="small">${esc(fmtDay(t.issued) || "—")}</td>
       <td style="text-align:center">${t.kind !== "custom" ? `<input type="checkbox" class="cbx" data-tn2="${esc(t.code)}" ${t.no_two ? "checked" : ""} title="Не ставить «2» за несдачу">` : ""}</td>
       <td style="text-align:center">${t.kind !== "custom" ? `<input type="checkbox" class="cbx" data-tnd="${esc(t.code)}" ${t.no_debt ? "checked" : ""} title="Не считать долгом: за несдачу ни долга, ни «2»">` : ""}</td>
       <td><button class="icon-btn" data-tedit="${esc(t.code)}" title="Даты, название, удалить">✎</button></td></tr>`).join("") || `<tr><td colspan="9" class="muted small">Тем пока нет.</td></tr>`}
-    </tbody></table><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist><datalist id="tpSems2">${semOpts.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
+    </tbody></table></div><datalist id="tpSubjs2">${(S.journal.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist><datalist id="tpSems2">${semOpts.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
     <div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="tpsSave">Сохранить виды, предметы и семестры</button><button class="btn sm ghost" id="tpsNew">${ICON.plus}Новая тема</button>${topics.length ? `<span style="flex:1"></span><button class="btn sm ghost danger" id="tpsDelAll" title="Убрать все темы и их оценки. Группа, список студентов, варианты и пары остаются">${ICON.trash}Удалить все темы</button>` : ""}</div>
     <h3 class="sec">Свои средние</h3>
     <p class="small muted">Например «Средний за модуль 1» — по ПР1–ПР4. Появится отдельным столбцом журнала и в выгрузке.</p>
@@ -9745,7 +9895,7 @@ async function exportJournal(fmt) {
         <label class="idea" id="jeSumL"><input type="checkbox" class="cbx" id="jeSum" ${cols.__sum !== false ? "checked" : ""}><span>И ${fmt === "docx" ? "раздел" : "лист"} «Итоги по семестрам»: средний, долги, посещаемость и итог за каждый семестр и за год</span></label>
         <div class="grid2" id="jeFinal" style="margin-top:6px">
           <label class="field"><span>Итоговая оценка (из среднего)</span><select class="select input sm" id="jeRound">${[["0.5", "округлять с ,5 (4,5 → 5)"], ["0.6", "округлять с ,6 (4,6 → 5)"], ["0.7", "округлять с ,7 (4,7 → 5)"], ["none", "не ставить"]].map(([v, t]) => `<option value="${v}" ${v === (cols.__round || "0.5") ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-          <label class="field"><span>Средний за год</span><select class="select input sm" id="jeYear"><option value="grades" ${cols.__year !== "finals" ? "selected" : ""}>по всем оценкам всех семестров</option><option value="finals" ${cols.__year === "finals" ? "selected" : ""}>среднее семестровых итогов</option></select></label>
+          <label class="field"><span>Средний за год</span><select class="select input sm" id="jeYear"><option value="grades" ${cols.__year !== "finals" ? "selected" : ""}>по оценкам с учётом правил журнала</option><option value="finals" ${cols.__year === "finals" ? "selected" : ""}>среднее семестровых итогов</option></select></label>
         </div>
         <label class="idea"><input type="checkbox" class="cbx" id="jeNa" ${cols.__na ? "checked" : ""}><span>при долгах вместо итоговой оценки — «н/а» (не аттестован)</span></label>
         <small class="muted" id="jeSemNote"></small></div>
@@ -9778,7 +9928,10 @@ async function exportJournal(fmt) {
     $("#jeSumL", m).style.display = v === "each" ? "" : "none";
     const fin = v !== "one" && v !== "all" || $('[data-jc="final"]', m)?.checked;
     $("#jeFinal", m).style.display = fin ? "" : "none";
-    $("#jeNa", m).parentElement.style.display = fin ? "" : "none";
+    const round = $("#jeRound", m).value !== "none";
+    $("#jeYear", m).disabled = !round;
+    if (!round) $("#jeYear", m).value = "grades";
+    $("#jeNa", m).parentElement.style.display = fin && round ? "" : "none";
     $("#jeSemNote", m).textContent = {
       one: "Темы и занятия только выбранного семестра, средние и долги — за него.",
       all: "Все темы всех семестров подряд, средние и долги — за всё время.",
@@ -9788,6 +9941,7 @@ async function exportJournal(fmt) {
     }[v];
   };
   $("#jeSemMode", m).onchange = semUi;
+  $("#jeRound", m).onchange = semUi;
   $('[data-jc="final"]', m)?.addEventListener("change", semUi);
   $("#jeCal", m).onclick = (e) => { e.preventDefault(); openSemesterCalendar(); };
   semUi();
@@ -10692,10 +10846,24 @@ const NOTIFY_KINDS = [["done", "проверка завершена"], ["errors"
 
 /** Проверить обновления; auto — при запуске (по настройке), тихо, если новой версии нет. */
 async function checkUpdates(auto) {
+  if (S.checkingUpdate || $("#updGo")) return;
+  S.checkingUpdate = true;
+  const check = $("#sUpdNow");
+  if (check) check.disabled = true;
   let r;
-  try { r = await api("update_check", { auto }); } catch (e) { if (!auto) toast(String(e), "err"); return; }
+  try { r = await api("update_check", { auto }); }
+  catch (e) { if (!auto) toast(String(e), "err"); return; }
+  finally { S.checkingUpdate = false; if (check) check.disabled = false; }
   if (r.skipped) return;
-  if (!r.available) { if (!auto) toast(r.message || `У вас последняя версия — ${r.current}`, r.closed ? "err" : undefined); return; }
+  if (r.last_check) {
+    settings().updates = { ...settings().updates, last_check: r.last_check };
+    const status = $("#sUpdState");
+    if (status) status.textContent = `сейчас установлена ${r.current} • последняя проверка ${new Date(r.last_check * 1000).toLocaleString("ru-RU")}`;
+  }
+  if (!r.available) {
+    if (!auto) toast(r.message || `У вас последняя версия — ${r.current}`, r.closed || r.pending ? "err" : undefined);
+    return;
+  }
   if (auto && (settings().updates || {}).skip === r.version) return;
   const m = document.createElement("div");
   m.className = "modal-veil";
@@ -10712,16 +10880,25 @@ async function checkUpdates(auto) {
   SND.play("notify");
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#updLater", m).onclick = close;
-  $("#updSkip", m).onclick = async () => { await saveSettings({ updates: { ...(settings().updates || {}), skip: r.version } }); close(); toast("Эту версию приложение больше не предложит"); };
+  const busy = value => { for (const b of $$(".modal-foot button", m)) b.disabled = value; };
+  $("#updSkip", m).onclick = async () => {
+    busy(true);
+    if (!await saveSettings({ updates: { skip: r.version } })) { busy(false); return; }
+    close(); toast("Эту версию приложение больше не предложит");
+  };
   $("#updGo", m).onclick = async () => {
     if (S.run.running) { toast("Дождитесь окончания проверки — потом обновитесь", "err"); return; }
-    $("#updGo", m).disabled = true;
+    busy(true);
     $("#updOut", m).innerHTML = `<div class="lq-prog"><div class="lq-bar"><i id="updBar" style="width:0%"></i></div><span class="small" id="updLine">Скачиваю ${r.size ? `${(r.size / 1048576).toFixed(1).replace(".", ",")} МБ` : ""}…</span></div>`;
     try {
-      const d = await api("update_download", { url: r.url, version: r.version });
-      $("#updLine", m).textContent = "Скачано. Приложение закроется и откроется уже обновлённым…";
-      setTimeout(() => api("update_apply", { script: d.script }).catch((e) => toast(String(e), "err")), 900);
-    } catch (e) { $("#updOut", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}${r.page ? ` <a href="#" id="updPage">Открыть страницу версии</a>` : ""}</div></div>`; $("#updGo", m).disabled = false; $("#updPage", m)?.addEventListener("click", (ev) => { ev.preventDefault(); api("open_url", { url: r.page }); }); }
+      const d = await api("update_download", { url: r.url, version: r.version, size: r.size, digest: r.digest });
+      $("#updLine", m).textContent = "Файл проверен. Подготавливаю перезапуск…";
+      await api("update_apply", { script: d.script });
+    } catch (e) {
+      $("#updOut", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}${r.page ? ` <a href="#" id="updPage">Открыть страницу версии</a>` : ""}</div></div>`;
+      busy(false);
+      $("#updPage", m)?.addEventListener("click", (ev) => { ev.preventDefault(); api("open_url", { url: r.page }).catch(err => toast(String(err), "err")); });
+    }
   };
 }
 onEvent("update_progress", (e) => { const b = $("#updBar"); if (b && e.total) b.style.width = Math.round((e.got / e.total) * 100) + "%"; const l = $("#updLine"); if (l && e.total) l.textContent = `Скачиваю: ${(e.got / 1048576).toFixed(1).replace(".", ",")} из ${(e.total / 1048576).toFixed(1).replace(".", ",")} МБ`; });
@@ -10971,7 +11148,7 @@ async function openFirstRun() {
     if (save) {
       const pk = $('input[name="frP"]:checked', md.el)?.value;
       if (pk && pk !== perfProfile()) patch = { ...patch, ...perfPatch(PERF_PRESETS[pk]) };
-      patch.updates = { ...(settings().updates || {}), mode: $("#frUpd", md.el).value };
+      patch.updates = { mode: $("#frUpd", md.el).value };
       patch.notify = { ...(settings().notify || {}), enabled: $("#frNtf", md.el).checked };
       Object.assign(patch, { theme: look.theme, look_style: look.style, font_ui: look.font_ui, font_head: look.font_head });
     }
@@ -11644,7 +11821,7 @@ async function openSettings({ installSubject = false } = {}) {
   $$("[data-ntf]").forEach((c) => (c.onchange = saveNtf));
   $("#sRemDays").onchange = async (e) => { const d = +e.target.value; await saveSettings({ reminders: { ...(settings().reminders || {}), enabled: d > 0, days: d || 2 } }); checkReminders(); };
   $("#sNtfTest")?.addEventListener("click", () => api("notify_test").then(() => toast("Пример отправлен — если окно в фокусе и стоит «только в фоне», уведомление не покажется")).catch((e) => toast(String(e), "err")));
-  $("#sUpd").onchange = (e) => saveSettings({ updates: { ...(settings().updates || {}), mode: e.target.value } });
+  $("#sUpd").onchange = (e) => saveSettings({ updates: { mode: e.target.value } });
   $("#sUpdNow").onclick = () => checkUpdates(false);
   bindMwsSettings();
   $("#sExp").onclick = () => { closeDrawer(); openExport(); };

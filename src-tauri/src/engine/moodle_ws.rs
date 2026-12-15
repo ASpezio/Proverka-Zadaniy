@@ -37,18 +37,24 @@ pub fn urlenc(s: &str) -> String {
 
 /// «moodle.college.ru/», «https://moodle.college.ru/course/view.php?id=5» → «https://moodle.college.ru».
 pub fn normalize_base(url: &str) -> String {
-    let mut u = url.trim().trim_end_matches('/').to_string();
-    if !u.starts_with("http://") && !u.starts_with("https://") {
-        u = format!("https://{}", u);
-    }
-    for cut in ["/login/", "/course/", "/mod/", "/my/", "/user/", "/admin/", "/grade/", "/webservice/", "/index.php", "/?"] {
-        if let Some(i) = u.find(cut) {
-            if i > 8 {
-                u.truncate(i);
-            }
+    let raw = url.trim().split(['?', '#']).next().unwrap_or("");
+    if raw.is_empty() { return String::new(); }
+    let (scheme, address) = raw.split_once("://").unwrap_or(("https", raw));
+    let mut base = format!("{}://", scheme.to_ascii_lowercase());
+    let mut parts = address.split('/');
+    base.push_str(parts.next().unwrap_or(""));
+    // «/my», «/my/» и «/my/?…» — одна и та же страница. Каталог
+    // установки перед ней (например /moodle) оставляем на месте.
+    for part in parts {
+        if matches!(part, "login" | "course" | "mod" | "my" | "user" | "admin" | "grade" | "webservice" | "index.php") {
+            break;
+        }
+        if !part.is_empty() {
+            base.push('/');
+            base.push_str(part);
         }
     }
-    u.trim_end_matches('/').to_string()
+    base
 }
 
 fn moodle_error(j: &Json) -> Option<String> {
@@ -66,6 +72,21 @@ fn moodle_error(j: &Json) -> Option<String> {
     Some(format!("Moodle: {}{}{}", msg, if code.is_empty() { String::new() } else { format!(" ({})", code) }, hint))
 }
 
+/// Прокси может вернуть HTTP 503 с обычным JSON вместо ошибки Moodle.
+/// Не считаем такой ответ подтверждением входа или сохранения оценки.
+fn rest_response(r: super::http::HttpResponse) -> Result<Json, String> {
+    let result = json::parse(&r.body);
+    if let Ok(j) = &result {
+        if let Some(e) = moodle_error(j) {
+            return Err(e);
+        }
+    }
+    if !(200..300).contains(&r.status) {
+        return Err(format!("Moodle: ошибка HTTP {}. Проверьте адрес и доступность сайта.", r.status));
+    }
+    result.map_err(|_| format!("Moodle ответил не JSON (код {}). Проверьте адрес сайта и доступность веб-служб REST.", r.status))
+}
+
 /// Ключ по логину и паролю (служба мобильного приложения). Пароль никуда не сохраняется.
 pub fn get_token(http: &dyn HttpClient, base: &str, user: &str, pass: &str, service: &str) -> Result<String, String> {
     let url = format!("{}/login/token.php", normalize_base(base));
@@ -73,10 +94,7 @@ pub fn get_token(http: &dyn HttpClient, base: &str, user: &str, pass: &str, serv
     let body = format!("username={}&password={}&service={}", urlenc(user), urlenc(pass), urlenc(if service.is_empty() { "moodle_mobile_app" } else { service }));
     let h = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()), ("User-Agent".to_string(), "proverka-zadaniy".to_string())];
     let r = http.request("POST", &url, &h, Some(&body), 30).map_err(|e| format!("Не удалось связаться с Moodle: {}", e))?;
-    let j = json::parse(&r.body).map_err(|_| format!("Moodle ответил не так, как ожидалось (код {}). Проверьте адрес сайта.", r.status))?;
-    if let Some(e) = moodle_error(&j) {
-        return Err(e);
-    }
+    let j = rest_response(r)?;
     let t = j.get("token").str_or("");
     if t.is_empty() {
         return Err("Moodle не выдал ключ: возможно, служба мобильного приложения выключена — создайте ключ в профиле («Настройки → Ключи безопасности»)".into());
@@ -108,21 +126,24 @@ impl Ws {
         if r.status == 404 {
             return Err("Moodle: адрес веб-служб не найден — проверьте адрес сайта".into());
         }
-        let j = json::parse(&r.body).map_err(|_| format!("Moodle ответил не JSON (код {}): веб-службы или протокол REST выключены", r.status))?;
-        if let Some(e) = moodle_error(&j) {
-            return Err(e);
-        }
-        Ok(j)
+        rest_response(r)
     }
 
     pub fn site_info(&self, http: &dyn HttpClient) -> Result<Json, String> {
-        self.call(http, "core_webservice_get_site_info", &[])
+        let info = self.call(http, "core_webservice_get_site_info", &[])?;
+        if info.get("userid").i64_or(0) <= 0 {
+            return Err("Moodle не подтвердил пользователя. Проверьте адрес сайта и ключ доступа.".into());
+        }
+        Ok(info)
     }
 
     /// Курсы пользователя: [{id, fullname, shortname}]
     pub fn courses(&self, http: &dyn HttpClient, userid: i64) -> Result<Vec<Json>, String> {
         let j = self.call(http, "core_enrol_get_users_courses", &[("userid".into(), userid.to_string())])?;
-        Ok(j.as_arr().to_vec())
+        match j {
+            Json::Arr(courses) => Ok(courses),
+            _ => Err("Moodle не вернул список курсов. Проверьте доступ к веб-службам.".into()),
+        }
     }
 
     /// Задания курса: [{id, cmid, name, duedate, grade, intro}]
@@ -350,7 +371,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requires_a_successful_http_response_and_a_real_user() {
+        use super::super::http::HttpResponse;
+        struct Reply(u16, &'static str);
+        impl HttpClient for Reply {
+            fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+                Ok(HttpResponse { status: self.0, body: self.1.into() })
+            }
+        }
+        let ws = Ws::new("https://moodle.example.test/my/", "fixture");
+        let unavailable = Reply(503, r#"{"message":"maintenance"}"#);
+        assert!(ws.site_info(&unavailable).unwrap_err().contains("503"));
+        assert!(ws.save_grade(&unavailable, 1, 2, 4.0, None, "").is_err());
+        assert!(ws.save_grade(&Reply(200, "null"), 1, 2, 4.0, None, "").is_ok());
+        assert!(ws.site_info(&Reply(200, "{}")).is_err());
+        assert!(ws.site_info(&Reply(200, r#"{"userid":1}"#)).is_ok());
+        assert!(ws.courses(&Reply(200, "{}"), 1).is_err());
+        assert!(ws.courses(&Reply(200, "[]"), 1).unwrap().is_empty());
+        assert!(ws.site_info(&Reply(403, r#"{"errorcode":"invalidtoken"}"#)).unwrap_err().contains("invalidtoken"));
+    }
+
+    #[test]
     fn base_and_encoding() {
+        for suffix in ["/my", "/my/", "/my/?x=1", "/my/#course", "/login/index.php", "?from=desktop", "/#content"] {
+            assert_eq!(normalize_base(&format!("HTTPS://edu.example.ru/moodle{suffix}")), "https://edu.example.ru/moodle");
+        }
         assert_eq!(normalize_base("moodle.example.ru/course/view.php?id=5"), "https://moodle.example.ru");
         assert_eq!(normalize_base("http://127.0.0.1:8799/"), "http://127.0.0.1:8799");
         assert_eq!(urlenc("a b&ж"), "a+b%26%D0%B6");

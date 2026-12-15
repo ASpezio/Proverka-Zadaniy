@@ -45,6 +45,7 @@ pub(super) fn card_token(core: &Core, ws: &Workspace, w: &Work) -> String {
         .with("group", w.group.as_str())
         .with("semester", w.semester.as_str())
         .with("assignment", core.set_for_work(ws, w).map(|s| s.id.clone()))
+        .with("free_note", w.free_note.clone())
         .with("authors", authors)
         .with("known", known);
     if let Some(o) = ws.outcomes.get(&w.id) {
