@@ -1155,7 +1155,7 @@ impl Core {
         if dest.exists() && !force {
             return Ok(None);
         }
-        let parts = super::transfer::Parts { settings: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
+        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
         super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -1183,9 +1183,17 @@ impl Core {
 
     /// Перечитать сессию, журнал и настройки с диска (после восстановления копии или «Отменить»).
     pub fn reload_from_disk(&self) {
+        self.reload_from_disk_with_settings(None);
+    }
+
+    pub(super) fn reload_from_disk_with_settings(&self, current: Option<Json>) {
         self.restoring.store(true, Ordering::SeqCst);
-        let saved = std::fs::read_to_string(self.data_dir.join("settings.json")).ok().and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::merge(&settings::defaults(), &settings::open_disk_settings(saved));
+        let saved = current.unwrap_or_else(|| {
+            let disk = std::fs::read_to_string(self.data_dir.join("settings.json")).ok()
+                .and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
+            settings::open_disk_settings(disk)
+        });
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::merge(&settings::defaults(), &saved);
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
         self.load_session();

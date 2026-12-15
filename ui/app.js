@@ -10904,6 +10904,7 @@ async function checkUpdates(auto) {
 onEvent("update_progress", (e) => { const b = $("#updBar"); if (b && e.total) b.style.width = Math.round((e.got / e.total) * 100) + "%"; const l = $("#updLine"); if (l && e.total) l.textContent = `Скачиваю: ${(e.got / 1048576).toFixed(1).replace(".", ",")} из ${(e.total / 1048576).toFixed(1).replace(".", ",")} МБ`; });
 
 const EXPORT_PARTS = [
+  ["curriculum", "Предметы и компетенции", "дисциплины, результаты обучения, связи с заданиями и рубрики"],
   ["settings", "Настройки", "нейросети, правила проверки, критерии, группы"],
   ["keys", "Ключи API облачных нейросетей", "не включайте, если файл увидят другие"],
   ["session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ"],
@@ -10966,6 +10967,7 @@ async function openExport() {
       <div class="exp-items" data-for="journal">${jgroups.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllG" checked><span><b>все группы</b> (${jgroups.length})</span></label></div>
         ${jgroups.map((g) => `<label class="idea"><input type="checkbox" class="cbx" data-jg="${esc(g)}" checked><span>${esc(g)}</span></label>`).join("")}` : `<span class="small muted">Групп нет</span>`}</div>
       ${part("results", "Кэш результатов", "повторная проверка без изменений не тратит время (только при выгрузке всех работ)", true)}
+      ${part("curriculum", "Предметы и компетенции", "предметы, направления, справочники РПД, привязки и рубрики; можно перенести без общих настроек", true)}
       ${part("settings", "Настройки", "нейросети, правила проверки, критерии, группы", true)}
       ${part("keys", "Ключи API облачных нейросетей и Moodle", "не включайте, если файл увидят другие", false)}
       ${part("looks", "Оформление", "стиль, цвета, свои темы и шрифты", true)}
@@ -11019,7 +11021,8 @@ async function openExport() {
       step("Готовлю выгрузку…", null);
       const r = await api("export_all", { path, parts });
       const files = parts.session ? (parts.files ? `. Файлов работ и заданий: ${r.counts.files}` : ". Без исходных файлов") : "";
-      return { path: r.path, note: `Размер ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${files}`, packageCode: r.package_code };
+      const study = parts.curriculum && r.counts.subjects != null ? `. Предметов: ${r.counts.subjects}, компетенций и результатов: ${r.counts.competencies ?? 0}` : "";
+      return { path: r.path, note: `Размер ${(r.bytes / 1048576).toFixed(1).replace(".", ",")} МБ${files}${study}`, packageCode: r.package_code };
     }, path);
   } catch (e) { toast(String(e), "err"); }
 }
@@ -11182,11 +11185,17 @@ function importPartsModal(lead, has, noOriginals) {
         ? "Без исходников. Выберите этот раздел только если все работы, задания и вложения уже есть в текущей сессии по тем же путям. Журнал и настройки можно загрузить отдельно."
         : "оценки, отзывы, признаки ИИ; файлы работ — если они есть в пакете", true],
       ["journal", "Журнал групп", "оценки, посещаемость, списки групп, варианты, пары, календарь семестров", true],
+      ["curriculum", "Предметы и компетенции", "предметы, направления, справочники РПД, привязки и рубрики; без замены общих настроек", "append"],
       ["settings", "Настройки", "нейросети, правила проверки, критерии, группы", false],
       ["results", "Кэш результатов", "повторная проверка без изменений не тратит время", false],
       ["looks", "Оформление", "стиль, цвета, свои темы и шрифты", false],
     ].filter(([k]) => has[k]);
-    const opts = (k, merge) => (merge ? [["merge", "Добавить к моему"], ["replace", "Заменить моё (моё удалить)"], ["skip", "Не загружать — оставить моё"]] : [["replace", "Загрузить (заменить моё)"], ["skip", "Не загружать — оставить моё"]]).map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
+    const opts = (_, mode) => [
+      ...(mode === "append" ? [["merge", "Добавить, не заменяя"], ["replace", "Обновить совпадающие записи"]] : mode
+        ? [["merge", "Добавить к моему"], ["replace", "Заменить моё (моё удалить)"]]
+        : [["replace", "Загрузить (заменить моё)"]]),
+      ["skip", "Не загружать — оставить моё"],
+    ].map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
     const md = simpleModal("Импорт", `<p class="small muted" style="margin-top:0">${lead}</p>
       <div class="imp-rows">${rows.map(([k, t, d, m]) => `<div class="imp-row"><div><b>${t}</b><small class="muted">${d}</small></div><select class="select input sm" data-imp="${k}">${opts(k, m)}</select></div>`).join("") || `<p class="muted">В файле нет данных для загрузки.</p>`}</div>
       <p class="small muted" id="impHint" style="margin:8px 0 0"></p>
@@ -11200,6 +11209,8 @@ function importPartsModal(lead, has, noOriginals) {
       if (v.session === "replace") t.push("ваши работы заменятся работами из файла");
       if (v.journal === "merge") t.push("группы из файла заменят такие же группы журнала, остальные ваши группы останутся");
       if (v.journal === "replace") t.push("весь ваш журнал заменится журналом из файла");
+      if (v.curriculum === "merge") t.push("новые учебные записи добавятся, совпадающие останутся без изменений");
+      if (v.curriculum === "replace") t.push("совпадающие учебные записи обновятся из файла, остальные сохранятся");
       $("#impHint", md.el).textContent = t.length ? `Итог: ${t.join("; ")}.` : "";
     };
     $$("[data-imp]", md.el).forEach((x) => (x.onchange = hint));
@@ -11210,8 +11221,8 @@ function importPartsModal(lead, has, noOriginals) {
     $("#impGo", md.el).onclick = () => {
       const v = Object.fromEntries($$("[data-imp]", md.el).map((x) => [x.dataset.imp, x.value]));
       const on = (k) => !!v[k] && v[k] !== "skip";
-      if (!["session", "journal", "settings", "results", "looks"].some(on)) { toast("Выберите, что загрузить"); return; }
-      fin({ settings: on("settings"), session: on("session"), journal: on("journal"), results: on("results"), looks: on("looks"), keys: false, files: false, merge: false, modes: { session: v.session === "merge" ? "merge" : "replace", journal: v.journal === "merge" ? "merge" : "replace" }, wipe: $("#impWipe", md.el).checked });
+      if (!["session", "journal", "curriculum", "settings", "results", "looks"].some(on)) { toast("Выберите, что загрузить"); return; }
+      fin({ settings: on("settings"), curriculum: on("curriculum"), session: on("session"), journal: on("journal"), results: on("results"), looks: on("looks"), keys: false, files: false, merge: false, modes: { session: v.session === "merge" ? "merge" : "replace", journal: v.journal === "merge" ? "merge" : "replace", curriculum: v.curriculum === "replace" ? "replace" : "merge" }, wipe: $("#impWipe", md.el).checked });
     };
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
@@ -11233,19 +11244,23 @@ async function openImport() {
   const c = man.counts || {};
   const when = man.created ? new Date(man.created * 1000).toLocaleString("ru-RU") : "";
   const noOriginals = has.session && has.files === false && !c.files && (c.tasks || c.works);
-  const parts = await importPartsModal(`Файл от ${esc(when)}${c.works != null ? `: работ — ${c.works}` : ""}${c.journal != null ? `, оценок в журнале — ${c.journal}` : ""}${has.partial ? " (выгружена часть работ или групп)" : ""}.`, has, noOriginals);
+  const study = has.curriculum && c.subjects != null ? `, предметов — ${+c.subjects || 0}, компетенций и результатов — ${+c.competencies || 0}` : "";
+  const parts = await importPartsModal(`Файл от ${esc(when)}${c.works != null ? `: работ — ${+c.works || 0}` : ""}${c.journal != null ? `, оценок в журнале — ${+c.journal || 0}` : ""}${study}${has.partial ? " (выгружена часть работ или групп)" : ""}.`, has, noOriginals);
   if (!parts) return;
   try {
+    let overlaps = "";
     const ok = await withProgress("Загрузка данных", async (step) => {
       step("Читаю файл…", null);
       S.state = await api("import_all", { path: picked[0], parts, ...key });
       S.journal = null;
+      const conflicts = Number(S.state.curriculum_conflicts) || 0;
+      if (conflicts > 0) overlaps = ` Сохранены ваши учебные данные в совпавших записях: ${conflicts}.`;
       step("Применяю оформление и шрифты…", 0.95);
       applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
       updateRail(); go(S.view);
-      return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}.${parts.wipe ? "" : " Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z."}` };
+      return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}.${overlaps}${parts.wipe ? "" : " Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z."}` };
     });
-    if (ok) toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}`, "ok", parts.wipe ? undefined : { label: "Отменить", run: undoLast });
+    if (ok) toast(`Загружено: ${(S.state.imported || []).join(", ") || "ничего"}.${overlaps}`, "ok", parts.wipe ? undefined : { label: "Отменить", run: undoLast });
   } catch (e) { toast(String(e), "err"); }
 }
 

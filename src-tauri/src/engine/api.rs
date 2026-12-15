@@ -4452,7 +4452,8 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
         "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), || pack_code(core, &p)),
         "import_all" => {
             let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")), || pack_code(core, &p))?;
-            Ok(core.state_json().with("imported", r.get("imported").clone()))
+            Ok(core.state_json().with("imported", r.get("imported").clone())
+                .with("curriculum_conflicts", r.get("curriculum_conflicts").clone()))
         }
 
         // ---- свои темы и шрифты

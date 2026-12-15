@@ -1,6 +1,6 @@
 //! Экспорт и импорт всего, что есть в приложении, одним файлом .proverka (zip):
 //! настройки (по желанию — без ключей API), работы и результаты проверки, журнал групп,
-//! кэш результатов, свои темы и шрифты, а при желании — и сами файлы заданий и работ.
+//! предметы и компетенции, кэш результатов, оформление и по желанию исходные файлы.
 //! Так приложение переносится на другой компьютер или сохраняется целиком.
 
 use super::core::{now_s, Core};
@@ -8,11 +8,18 @@ use super::json::{self, Json};
 use super::zip::{ZipArchive, ZipWriter};
 use std::path::{Path, PathBuf};
 
+mod curriculum;
+#[cfg(test)]
+mod tests_curriculum;
+
 pub const KIND: &str = "proverka-export";
 
 #[derive(Clone, Debug, Default)]
 pub struct Parts {
     pub settings: bool,
+    pub curriculum: bool,
+    /// Обновить совпадения, не удаляя записи, которых в пакете нет.
+    pub update_curriculum: bool,
     pub keys: bool,
     /// Выбор для одного экспорта. Без него следуем настройке хранилища.
     pub encrypt: Option<bool>,
@@ -40,6 +47,8 @@ impl Parts {
         let list = |k: &str| if j.get(k).is_null() { None } else { Some(j.get(k).str_list()) };
         Parts {
             settings: b("settings", true),
+            curriculum: b("curriculum", true),
+            update_curriculum: j.get("modes").get("curriculum").as_str() == Some("replace"),
             keys: b("keys", false),
             encrypt: j.get("encrypt").as_bool(),
             session: b("session", true),
@@ -383,7 +392,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     if dest.trim().is_empty() {
         return Err("Не выбран файл".into());
     }
-    if (parts.session || parts.journal || parts.results) && super::vault::is_locked_in(&core.data_dir) {
+    if (parts.session || parts.journal || parts.results || parts.curriculum) && super::vault::is_locked_in(&core.data_dir) {
         return Err("откройте хранилище перед экспортом данных".into());
     }
     busy(core, "Сохраняю текущие данные", 0, 0);
@@ -408,8 +417,18 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     };
     let mut files: Vec<Json> = Vec::new();
     let mut counts = Json::obj();
+    let settings = (parts.curriculum || parts.settings || parts.looks).then(|| core.settings());
+    if parts.curriculum {
+        let data = curriculum::export_section(core, settings.as_ref().unwrap(), parts);
+        curriculum::validate(&data)?;
+        for (k, n) in curriculum::counts(&data) {
+            counts.set(k, n);
+        }
+        z.add("curriculum.json", data.to_string().as_bytes())?;
+    }
     if parts.settings || parts.looks {
-        let mut st = core.settings();
+        let mut st = settings.unwrap();
+        curriculum::remove_from(&mut st);
         super::settings::discard_protected_credentials(&mut st);
         if !parts.keys {
             st = super::settings::public(&st);
@@ -506,6 +525,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
             "parts",
             Json::obj()
                 .with("settings", parts.settings)
+                .with("curriculum", parts.curriculum)
                 .with("keys", parts.keys && parts.settings)
                 .with("session", parts.session)
                 .with("journal", parts.journal)
@@ -560,7 +580,26 @@ fn pack_bytes(path: &str, code: impl FnOnce() -> Result<String, String>) -> Resu
 /// Что лежит в файле экспорта.
 pub fn inspect(path: &str, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
     let data = pack_bytes(path, code)?;
-    manifest(&ZipArchive::open(&data)?)
+    let z = ZipArchive::open(&data)?;
+    let mut m = manifest(&z)?;
+    let new_section = m.get("parts").get("curriculum").bool_or(z.names().contains(&"curriculum.json"));
+    let legacy = m.get("parts").get("curriculum").is_null()
+        && !new_section && archive_parts(&m, &z).settings;
+    let legacy_settings = if legacy { read_settings(&z, &m)? } else { None };
+    let section = read_curriculum(&z, &m, legacy_settings.as_ref())?;
+    let mut parts = m.get("parts").clone();
+    if !matches!(parts, Json::Obj(_)) { parts = Json::obj(); }
+    parts.set("curriculum", section.is_some());
+    m.set("parts", parts);
+    if let Some(section) = section {
+        let mut counts = m.get("counts").clone();
+        if !matches!(counts, Json::Obj(_)) { counts = Json::obj(); }
+        for (k, n) in curriculum::counts(&section) {
+            counts.set(k, n);
+        }
+        m.set("counts", counts);
+    }
+    Ok(m)
 }
 
 fn manifest(z: &ZipArchive<'_>) -> Result<Json, String> {
@@ -678,13 +717,67 @@ fn checked_entry(z: &ZipArchive<'_>, name: &str) -> Result<Vec<u8>, String> {
     z.read_exact(name).ok_or_else(|| format!("В пакете отсутствует или повреждён файл «{name}»"))
 }
 
+// Для отсутствующих флагов в старых манифестах определяем наличие
+// раздела по ZIP, не по умолчанию выбора пользователя.
+fn archive_parts(m: &Json, z: &ZipArchive<'_>) -> Parts {
+    let p = m.get("parts");
+    let names = z.names();
+    let file = |flag, name| p.get(flag).bool_or(names.contains(&name));
+    Parts {
+        settings: file("settings", "settings.json"),
+        looks: file("looks", "settings.json"),
+        session: file("session", "session.json"),
+        journal: file("journal", "journal.json"),
+        files: p.get("files").bool_or(false),
+        results: p.get("results").bool_or(names.iter().any(|n| n.starts_with("data/results/"))),
+        ..Default::default()
+    }
+}
+
+fn read_object(z: &ZipArchive<'_>, name: &str) -> Result<Json, String> {
+    let text = String::from_utf8(checked_entry(z, name)?).map_err(|_| format!("Повреждён {name}"))?;
+    let data = json::parse(&text).map_err(|e| format!("Повреждён {name}: {e}"))?;
+    if !matches!(data, Json::Obj(_)) {
+        return Err(format!("Повреждён {name}"));
+    }
+    Ok(data)
+}
+
+fn read_settings(z: &ZipArchive<'_>, m: &Json) -> Result<Option<Json>, String> {
+    let p = m.get("parts");
+    if p.get("settings").bool_or(false) || p.get("looks").bool_or(false)
+        || z.names().contains(&"settings.json")
+    {
+        read_object(z, "settings.json").map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_curriculum(z: &ZipArchive<'_>, m: &Json, old: Option<&Json>) -> Result<Option<Json>, String> {
+    let flag = m.get("parts").get("curriculum");
+    if flag.bool_or(z.names().contains(&"curriculum.json")) {
+        let data = read_object(z, "curriculum.json")?;
+        curriculum::validate(&data)?;
+        for (k, n) in curriculum::counts(&data) { check_count(m, k, n)?; }
+        return Ok(Some(curriculum::section(&data)));
+    }
+    if flag.is_null() {
+        if let Some(data) = old.map(curriculum::section).filter(curriculum::has_data) {
+            curriculum::validate(&data)?;
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
+
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
 pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
     busy(core, "Открываю файл переноса", 0, 0);
     let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data)?;
     let m = manifest(&z)?;
-    let has = Parts::from_json(m.get("parts"));
+    let has = archive_parts(&m, &z);
     let dd = core.data_dir.clone();
     let folder = super::crypto::to_code(&super::crypto::random(10)?);
     let sections = [
@@ -750,18 +843,20 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         }
         check_count(&m, section, count)?;
     }
-    let incoming_settings = if (want.settings && has.settings) || (want.looks && has.looks) {
-        if m.get("parts").get("settings").bool_or(false) || m.get("parts").get("looks").bool_or(false)
-            || z.names().contains(&"settings.json")
-        {
-            let text = String::from_utf8(checked_entry(&z, "settings.json")?).map_err(|_| "Повреждён settings.json")?;
-            let st = json::parse(&text).map_err(|e| format!("Повреждён settings.json: {e}"))?;
-            if !matches!(st, Json::Obj(_)) {
-                return Err("Повреждён settings.json".into());
-            }
-            Some(st)
-        } else { None }
+    let ordinary_settings = (want.settings && has.settings) || (want.looks && has.looks);
+    let legacy_curriculum = want.curriculum && has.settings && m.get("parts").get("curriculum").is_null()
+        && !z.names().contains(&"curriculum.json");
+    let mut incoming_settings = if ordinary_settings || legacy_curriculum {
+        read_settings(&z, &m)?
+    } else {
+        None
+    };
+    let incoming_curriculum = if want.curriculum {
+        read_curriculum(&z, &m, if legacy_curriculum { incoming_settings.as_ref() } else { None })?
     } else { None };
+    if !ordinary_settings {
+        incoming_settings = None;
+    }
     // В старых пакетах без флага journal могут быть только работы.
     let journal_present = m.get("parts").get("journal").bool_or(z.names().contains(&"journal.json"));
     let incoming_journal = if want.journal && has.journal && journal_present {
@@ -775,6 +870,24 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
     } else {
         None
     };
+    if incoming_curriculum.is_some() {
+        if super::vault::is_locked_in(&dd) {
+            return Err("Откройте хранилище перед импортом учебных данных".into());
+        }
+        if session.is_none() {
+            core.ensure_loaded()?;
+        }
+        if incoming_journal.is_none() {
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+        }
+    }
+    let save_settings = incoming_settings.is_some() || incoming_curriculum.is_some();
+    if save_settings {
+        import_target(&dd, Path::new("settings.json"), false)?;
+        // Снимку нужен и файл настроек пустого профиля: Отменить должно
+        // вернуть пустой справочник после импорта только учебных данных.
+        core.try_save_settings()?;
+    }
     core.snapshot("импорт из файла")?;
     let mut done: Vec<&str> = Vec::new();
     // Файлы работ всегда изолируются в новой папке импорта.
@@ -839,9 +952,9 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
     if want.results && has.results && unpack("results")? > 0 {
         done.push("кэш результатов");
     }
-    if let Some(mut incoming) = incoming_settings {
+    let mut settings_next = save_settings.then(|| core.settings());
+    if let (Some(mut incoming), Some(cur)) = (incoming_settings, settings_next.as_mut()) {
         super::settings::discard_protected_credentials(&mut incoming);
-        let mut cur = core.settings();
         if want.settings && has.settings {
             // ключи API: если в файле их нет — оставляем свои
             let mine = cur.get("providers").clone();
@@ -875,7 +988,8 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
                     next.set(k, cur.get(k).clone());
                 }
             }
-            cur = next;
+            curriculum::preserve_in(&mut next, cur);
+            *cur = next;
             done.push("настройки");
         } else {
             for k in ["theme", "look_style", "font_ui", "font_head", "font_size", "custom_themes", "custom_styles", "custom_fonts"] {
@@ -888,10 +1002,16 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             unpack("fonts")?;
             done.push("оформление");
         }
-        import_target(&dd, Path::new("settings.json"), false)?;
-        core.write_settings_file(&cur)?;
     }
-    core.reload_from_disk();
+    let mut conflicts = 0;
+    if let (Some(data), Some(cur)) = (incoming_curriculum, settings_next.as_mut()) {
+        conflicts = curriculum::apply(cur, &data, want.update_curriculum);
+        done.push("предметы, компетенции и рубрики");
+    }
+    if let Some(cur) = &settings_next {
+        core.write_settings_file(cur)?;
+    }
+    core.reload_from_disk_with_settings(settings_next);
     core.ensure_loaded().map_err(|_| "Часть данных не удалось восстановить. Исходная копия для отмены сохранена.")?;
     core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
     if want.wipe {
@@ -901,7 +1021,8 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         done.push("заменённое удалено с концами");
     }
     core.log(&format!("Импорт из файла: {}", done.join(", ")));
-    Ok(Json::obj().with("imported", done.into_iter().map(String::from).collect::<Vec<_>>()))
+    Ok(Json::obj().with("imported", done.into_iter().map(String::from).collect::<Vec<_>>())
+        .with("curriculum_conflicts", conflicts))
 }
 
 #[cfg(test)]
