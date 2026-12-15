@@ -70,11 +70,10 @@ function openPracticeChart(group) {
 
 // Источник документа — только состав открытой работы. Текст замечания не может
 // задать путь, команду или селектор. По книге из нескольких файлов не гадаем.
-function workRemarks(w) {
+function workRemarks(w, workspace) {
   const books = [...new Set([w.path,...(w.source_paths || [])])].filter(p=>/\.(xlsx|xlsm|xltx)$/i.test(p));
   const jumps = [];
-  const render = (text, mark = null, source = null) => {
-    const targets = [];
+  const reference = (text, source, item) => {
     const control = source && typeof source === "object";
     let paths = control ? books.filter(p=>/\.xlsx$/i.test(p)) : books;
     let message = String(text || "");
@@ -85,21 +84,31 @@ function workRemarks(w) {
         message = message.slice(named[0].split(/[\\/]/).pop().length+2);
       }
     }
-    if (paths.length===1) {
-      for (const cell of remarkCells(message,source)) {
-        const index = jumps.push({path:paths[0], cell}) - 1;
+    const cells = paths.length && source !== "access" ? remarkCells(message,source) : [];
+    return {text:String(text || ""),item:item || {},books:paths,cells,source};
+  };
+  const proof = (text,item) => workspace?.proof(reference(text,null,item)) || "";
+  const render = (text, mark = null, source = null, item = null) => {
+    const info = reference(text,source,item);
+    const why = workspace?.proof(info) || "";
+    const targets = [];
+    if (!info.item.hallucinated && info.books.length === 1) {
+      for (const cell of info.cells) {
+        const index = jumps.push({path:info.books[0], cell}) - 1;
         targets.push([`data-cell-jump="${index}"`, "→ " + (cell.sheet ? cell.sheet+"!" : "") + cell.ref]);
       }
     }
-    if (mark) targets.push([`data-mark="${esc(mark)}"`, "→ показать в тексте"]);
-    if (!targets.length) return esc(text);
-    return targets.map(([attrs,caption],i)=>`<button type="button" class="remark-link lock-ok${attrs.startsWith("data-mark")?" to-mark":""}" ${attrs}>${i===0?esc(text)+" ":""}<span>${esc(caption)}</span></button>`).join(" ");
+    if (mark && !info.item.hallucinated) targets.push([`data-mark="${esc(mark)}"`, "→ показать в тексте"]);
+    if (!targets.length) return esc(text) + why;
+    return targets.map(([attrs,caption],i)=>`<button type="button" class="remark-link lock-ok${attrs.startsWith("data-mark")?" to-mark":""}" ${attrs}>${i===0?esc(text)+" ":""}<span>${esc(caption)}</span></button>`).join(" ") + why;
   };
   const bind = root => $$("[data-cell-jump]",root).forEach(button=>button.onclick=()=>{
     const jump = jumps[+button.dataset.cellJump];
-    if (jump) openDocView(jump.path,{targetCell:jump.cell});
+    if (!jump) return;
+    if (workspace) workspace.show(jump.path, {cell:jump.cell});
+    else openDocView(jump.path,{targetCell:jump.cell});
   });
-  return {render,bind};
+  return {render,proof,bind};
 }
 
 function remarkCells(message,source) {

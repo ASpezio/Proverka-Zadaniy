@@ -129,7 +129,7 @@ const accessPreview = (() => {
     return count ? "Элементов: " + count + (partial ? ", показаны условно: " + partial : "") + "." : "В секциях нет элементов.";
   }
 
-  function open(root, db, form) {
+  function open(root, db, form, selectedName) {
     const kind = form ? "forms" : "reports", names = db[kind];
     const owner = db.path && works().find(w => w.path === db.path || w.source_paths?.includes(db.path));
     const valid = path => (form ? /\.(pdf|txt)$/i : /\.pdf$/i).test(path);
@@ -272,6 +272,10 @@ const accessPreview = (() => {
       if (e.target.value !== "") show(paths[+e.target.value]);
       else { stop(); status.textContent = ""; view.replaceChildren(); }
     });
+    if (selectedName) {
+      const match = [...list.children].find(button => button.textContent === selectedName);
+      if (match) showObject(match,selectedName);
+    }
     return stop;
   }
   return {open};

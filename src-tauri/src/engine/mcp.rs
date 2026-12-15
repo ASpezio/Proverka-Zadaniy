@@ -390,7 +390,11 @@ impl McpServer {
                     .with("matches", Json::Arr(list.iter().map(|(n, s)| Json::obj().with("work", n.as_str()).with("similarity_percent", (s * 100.0).round())).collect())))
             }
             "get_grading_criteria" => {
-                let mut t = self.criteria_text(core.free_check(&wid));
+                let free = core.free_check(&wid);
+                let mut t = self.criteria_text(free);
+                if free && !args.get("max_chars").is_null() {
+                    t = text::clip(&t, part_chars);
+                }
                 if !wid.is_empty() {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = ws.works.iter().find(|w| w.id == wid) {
@@ -402,6 +406,10 @@ impl McpServer {
                         if !r.items.is_empty() {
                             t.push_str("\n\n");
                             t.push_str(&r.prompt());
+                            if w.free_check() {
+                                t.push('\n');
+                                t.push_str(&super::free_rubric::instruction(&core.free_rubric(w)));
+                            }
                         }
                     }
                     drop(ws);
@@ -494,7 +502,8 @@ impl McpServer {
         // новая проверка — прежнее решение по ИИ больше не действует
         let mut wd = w.clone();
         wd.deadline = core.deadline_of(&ws, &w);
-        // рубрика: оценка — по сумме баллов
+        // Снимок берём из настроек, никогда из ответа модели.
+        if w.free_check() { llm.set("free_rubric", core.free_rubric(&w)); }
         rub.apply(&mut llm, half);
         let v = core.finalize(&wd, &scan, &llm, &pinfo, "");
         let (grade, reasons, violation) = (v.grade, v.reasons.clone(), v.violation.clone());
@@ -610,6 +619,7 @@ pub fn preview_grade(core: &Core, wid: &str, args: &Json, checks: &Json) -> Resu
     let mut wd = w.clone();
     wd.deadline = core.deadline_of(&ws, &w);
     let rub = core.rubric_for(&ws, &w);
+    if w.free_check() { llm.set("free_rubric", core.free_rubric(&w)); }
     rub.apply(&mut llm, half);
     Ok(core.finalize(&wd, &scan, &llm, &pinfo, "").grade)
 }

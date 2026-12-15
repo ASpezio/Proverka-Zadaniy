@@ -1,0 +1,69 @@
+/* Небольшая строка под полем формулы в обычном просмотрщике Excel. */
+.dv-xl:has(.xr-inspector) { grid-template-rows:auto auto minmax(0,1fr) auto auto; min-width:0; grid-template-columns:minmax(0,1fr); }
+.dv-xl:has(.xr-inspector) .dv-fbar { flex-wrap:wrap; gap:6px; }
+.dv-xl:has(.xr-inspector) .dv-fbar .input { min-width:80px; }
+.xr-inspector, .xr-detail { color:var(--ink-2); font:13px/1.6 var(--font-ui); overflow:auto; overflow-wrap:anywhere; }
+.xr-inspector { padding:5px 12px; max-height:84px; border-bottom:1px solid var(--line); }
+.dv-xl:has(.xr-inspector) .dv-grid td { scroll-margin:28px 0 0 48px; }
+.xr-inspector strong, .xr-detail strong { color:var(--ink); }
+.xr-source { display:inline-block; max-width:100%; vertical-align:middle; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:12px; font-family:var(--font-mono, monospace); background:var(--paper); color:var(--ink); border:1px solid var(--line-2); border-radius:6px; padding:2px 6px; margin:2px 0; }
+button.xr-source:hover { text-decoration:underline; border-color:currentColor; }
+.xr-inspector .btn.sm { padding:3px 6px; }
+.xr-inspector .xr-text, .xr-detail .xr-text { font-variant-numeric:tabular-nums; white-space:pre-wrap; }
+
+/* При сравнении важны одинаковые координаты, а не размеры из двух книг. */
+.modal-veil.xr-veil { z-index:180; padding:12px; }
+.xr-veil .xr-modal { width:min(1500px,calc(100vw - 24px)); height:calc(100vh - 24px); max-height:none; min-width:0;
+  display:flex; flex-direction:column; gap:10px; padding:16px; overflow:auto; }
+.xr-header, .xr-options, .xr-footer, .xr-sheet, .xr-options label { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
+.xr-header h2 { margin:0; font-size:20px; }
+.xr-header .btn { margin-left:auto; }
+.xr-options, .xr-footer { font-size:13px; font-variant-numeric:tabular-nums; }
+.xr-options label { gap:5px; }
+.xr-options input.input { width:145px; }
+.xr-options input[aria-invalid="true"] { border-color:var(--pen); }
+.xr-options label:has(.cbx) { margin-left:6px; cursor:pointer; }
+.xr-stage { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; flex:1; min-height:300px; }
+.xr-pane { display:grid; grid-template-rows:auto auto minmax(105px,1fr) clamp(74px,14vh,130px); grid-template-columns:minmax(0,1fr);
+  min-width:0; min-height:0; overflow:hidden; background:var(--card); border:1px solid var(--line-2); border-radius:12px; }
+.xr-files { display:grid; align-items:center; grid-template-columns:auto minmax(0,1fr) auto; gap:8px; padding:8px 10px 0; font-size:14px; }
+.xr-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink-2); font-size:13px; }
+.xr-sheet { font-size:13px; padding:6px 10px; }
+.xr-sheet select.input { width:0; min-width:0; flex:1; }
+.xr-detail { padding:6px 10px; }
+.xr-detail code { background:var(--paper); color:var(--ink); padding:2px 5px; user-select:text; white-space:pre-wrap; }
+.xr-notice { margin:0; font-size:13px; overflow-wrap:anywhere; }
+.xr-notice:empty { display:none; }
+.xr-footer #xrCurrent { font-weight:600; }
+.xr-footer .xr-warn, .xr-notice { color:var(--ink); border-left:3px solid var(--g3); padding-left:8px; }
+
+.xr-scroll { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; overflow-anchor:none;
+  color:var(--ink); background:var(--card); border-block:1px solid var(--line); }
+.xr-scroll:focus-visible { outline:2px solid currentColor; outline-offset:-2px; }
+.xr-canvas { position:relative; overflow:hidden; contain:strict; white-space:nowrap; font:13px/1.4 var(--font-ui); font-variant-numeric:tabular-nums; }
+.xr-data, .xr-rows, .xr-columns, .xr-corner { position:absolute; top:0; left:0; }
+.xr-data [role="row"], .xr-columns { display:flex; }
+.xr-columns, .xr-rows, .xr-corner { background:var(--paper); z-index:1; font-weight:600; text-align:center; }
+.xr-columns span, .xr-rows span, .xr-cell, .xr-corner { display:block; height:var(--xr-h); width:var(--xr-w);
+  line-height:calc(var(--xr-h) - 1px); border-right:1px solid var(--line); border-bottom:1px solid var(--line); }
+.xr-rows span, .xr-corner { width:var(--xr-g); }
+.xr-corner { z-index:2; }
+.xr-cell { padding-inline:7px; cursor:cell; overflow:hidden; text-overflow:ellipsis; }
+.xr-cell i, .xr-cell b { margin-right:5px; font-weight:700; }
+.xr-cell i { font-family:var(--font-mono, monospace); font-size:11px; }
+.xr-cell.xr-diff { background:color-mix(in srgb,var(--g3) 18%,var(--card)); }
+.xr-cell.xr-replaced { background:color-mix(in srgb,var(--pen) 16%,var(--card)); box-shadow:inset 3px 0 var(--pen); }
+.xr-cell[aria-selected="true"] { outline:2px solid currentColor; outline-offset:-2px; }
+@media (max-width:760px) {
+  .xr-veil .xr-modal { gap:6px; padding:10px; }
+  .xr-stage { gap:4px; min-height:332px; }
+  .xr-files { grid-template-columns:minmax(0,1fr) auto; padding:6px 6px 0; gap:4px; }
+  .xr-files .btn.sm { grid-column:2; grid-row:1; padding-inline:5px; }
+  .xr-name { grid-column:1 / -1; }
+  .xr-sheet { padding:4px 6px; }
+}
+@media (forced-colors:active) {
+  .xr-cell.xr-diff { border:1px dashed ButtonText; }
+  .xr-cell.xr-replaced { border-left:3px solid Highlight; }
+  .xr-cell[aria-selected="true"] { outline-color:Highlight; }
+}

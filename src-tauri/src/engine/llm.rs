@@ -156,7 +156,7 @@ impl Provider {
     /// llama.cpp, LM Studio) по адресу этого компьютера или локальной сети. Всё
     /// остальное — облако или сервер в интернете: туда только обезличенные данные.
     pub fn is_private(&self) -> bool {
-        self.is_local() && local_http_address(&self.base_url)
+        self.is_local() && local_http_address(&self.base_url) && !self.model.to_ascii_lowercase().contains("cloud")
     }
     pub fn is_local(&self) -> bool {
         matches!(self.kind.as_str(), "ollama" | "llamacpp" | "lmstudio")
@@ -218,6 +218,8 @@ pub struct ChatResult {
 
 #[derive(Debug)]
 pub enum LlmError {
+    /// Ошибка транспорта, HTTP 408, 429 или 5xx после допустимых повторов.
+    Unavailable(String),
     ToolsUnsupported(String),
     /// Запрос не помещается в контекст модели (n_ctx, prompt_tokens — если сервер их сообщил)
     Context { n_ctx: Option<i64>, prompt_tokens: Option<i64> },
@@ -233,7 +235,7 @@ impl std::fmt::Display for LlmError {
                 "запрос не помещается в контекст модели{}. Увеличьте длину контекста в LM Studio / Ollama или уменьшите «Максимум символов работы»",
                 n_ctx.map(|n| format!(" ({} токенов)", n)).unwrap_or_default()
             ),
-            LlmError::Other(s) => write!(f, "{}", s),
+            LlmError::Unavailable(s) | LlmError::Other(s) => write!(f, "{}", s),
         }
     }
 }
@@ -374,7 +376,7 @@ pub fn chat_cancellable(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools
     loop {
         transport.wait(0)?;
         match chat_once(&transport, p, msgs, tools, schema) {
-            Err(LlmError::Other(e)) if attempt < p.retries && (e.contains("соедин") || e.contains("onnect") || e.contains("timed out") || e.contains("таймаут") || e.contains("reset")) => {
+            Err(LlmError::Unavailable(e)) if attempt < p.retries && (e.contains("соедин") || e.contains("onnect") || e.contains("timed out") || e.contains("таймаут") || e.contains("reset")) => {
                 attempt += 1;
                 transport.wait(1500 * attempt as u64)?;
             }
@@ -424,7 +426,7 @@ fn send(transport: &ChatTransport<'_>, p: &Provider, url: &str, body: &Json, wit
                         return Err(e);
                     }
                 }
-                if r.status == 429 || r.status >= 500 {
+                if matches!(r.status, 408 | 429) || r.status >= 500 {
                     last_err = format!("HTTP {}: {}", r.status, short(&credential_error(&r.body, secret)));
                     continue;
                 }
@@ -446,7 +448,7 @@ fn send(transport: &ChatTransport<'_>, p: &Provider, url: &str, body: &Json, wit
             }
         }
     }
-    Err(LlmError::Other(last_err))
+    Err(LlmError::Unavailable(last_err))
 }
 
 /// Число сразу после шаблона (пропуская кавычки, двоеточия, пробелы, скобки).

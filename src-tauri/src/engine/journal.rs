@@ -401,6 +401,7 @@ pub struct GroupInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
+    pub(super) preview_only: bool,
     /// Ошибка открытия запрещает запись. После ошибки записи изменения остаются в памяти.
     pub read_error: Option<String>,
     pub save_error: Option<String>,
@@ -603,8 +604,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
-        self.ensure_readable()?;
+    pub(super) fn document(&self) -> Json {
         let mut ro = Json::obj();
         for (g, l) in &self.rosters {
             ro.set(g, l.clone());
@@ -675,6 +675,13 @@ impl Journal {
                 Json::Arr(self.groups.iter().map(|g| Json::obj().with("name", g.name.as_str()).with("program", g.program.as_str()).with("note", g.note.as_str())).collect()),
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
+        doc
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.ensure_readable()?;
+        if self.preview_only { return Ok(()); }
+        let doc = self.document();
         let result = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes())
             .map_err(|e| format!("Не удалось сохранить журнал: {}. Изменения остались в памяти. Повторите запись до выхода из программы.", e));
         self.save_error = result.as_ref().err().cloned();

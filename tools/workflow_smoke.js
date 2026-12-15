@@ -146,10 +146,6 @@ async function remarkJumps(page) {
     requests.push(route.request().postDataJSON().path);
     return route.fulfill({json:book});
   });
-  const close = async () => {
-    await page.click("#dvClose");
-    await page.locator(".dv-veil").waitFor({state:"detached"});
-  };
   const cell = async (target,tab) => {
     await page.locator(`.dv-grid td.on.error-location[data-ref="${target}"]`).waitFor();
     assert.equal(await page.locator(".dv-tab.on").textContent(),tab);
@@ -161,6 +157,12 @@ async function remarkJumps(page) {
     assert.equal(await links.filter({hasText:/Вымышленная|сравнения|Повторная/}).count(),0);
     await links.filter({hasText:"Лишняя"}).click();
     assert.equal(await page.locator("#wdText mark.flash").textContent(),"одна цитата");
+    const excelRemark = page.locator(".wk-details li").filter({hasText:"Проверьте"});
+    await excelRemark.locator("[data-proof]").click();
+    await excelRemark.locator(".wk-source").filter({hasText:"Лист итогов!D414 · формула: =D12 · значение: 123"}).waitFor();
+    await cell("D414","Лист итогов");
+    await page.locator(".task-row [data-proof]").click();
+    await page.locator(".task-row .wk-source").filter({hasText:"Лист не указан"}).waitFor();
     await links.filter({hasText:"Проверьте"}).click();
     await cell("D414","Лист итогов");
     assert.equal(await page.locator("#dvFx").inputValue(),"=D12");
@@ -169,25 +171,27 @@ async function remarkJumps(page) {
       return {shown:pos.top>wrap.top+20 && pos.bottom<=wrap.bottom,still:getComputedStyle(td).animationName==="none"};
     });
     assert.ok(shown && still);
-    await close();
     await links.filter({hasText:"Неверная формула"}).click();
     await page.locator('[data-jump-sheet="1"]').waitFor();
     assert.equal(await page.locator(".dv-grid td.on").count(),0);
     await page.click('[data-jump-sheet="1"]');
     await cell("D14","Лист итогов");
-    await close();
     await links.filter({hasText:"В целевой"}).click();
     await cell("E7","Вход");
-    await close();
     await links.filter({hasText:"→ Лист итогов!D7"}).click();
     await cell("D7","Лист итогов");
-    await close();
+    const gone = page.locator(".wk-details li").filter({hasText:"Отсутствует"});
+    await gone.locator("[data-proof]").click();
+    await gone.locator(".wk-source").filter({hasText:"Подтверждение не найдено"}).waitFor();
     await links.filter({hasText:"Отсутствует"}).click();
     await page.locator(".dv-target").waitFor();
     assert.match(await page.locator(".dv-target").textContent(),/не найден/);
     assert.equal(await page.locator(".error-location").count(),0);
-    assert.deepEqual(requests,Array(5).fill(report.path));
-    await close();
+    // Все переходы остаются в том же просмотрщике и не скачивают
+    // книгу снова. Для разметки оценка и источник не меняются.
+    assert.deepEqual(requests,[report.path]);
+    assert.equal(await page.locator(".dv-veil").count(),0);
+    assert.ok(await page.isVisible(".wk-review"));
   } finally {
     await page.emulateMedia({reducedMotion:null});
     await page.evaluate(()=>closeDrawer());
@@ -198,6 +202,7 @@ async function remarkJumps(page) {
 
 module.exports = async page => {
   await remarkJumps(page);
+  await require("./evidence_workspace_smoke")(page);
   await batchProgress(page);
   await frozenHeaders(page);
   await practiceChart(page);

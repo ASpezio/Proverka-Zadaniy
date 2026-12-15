@@ -408,7 +408,9 @@ async function checkSubjectLaunch(browser) {
     await page.unroute(docRoute);
   }
   await checkPictures(page);
+  await require("./excel_review_smoke")(page);
   await require("./access_rpd_smoke")(page);
+  await require("./batch_smoke")(page);
   await checkTeaching(page);
   await checkTeachingEditors(page);
   await require("./workflow_smoke")(page);
@@ -495,7 +497,10 @@ async function checkSubjectLaunch(browser) {
   await shot("archive");
 
   await checkLookAndMotion(browser);
+  await require("./journal_layout_smoke")(browser, base);
+  await require("./review_filters_smoke")(browser);
   await checkSubjectLaunch(browser);
+  await require("./journal_insights_smoke")(browser,base);
   await browser.close();
   if (errors.length) {
     console.error("Ошибки интерфейса:\n - " + errors.join("\n - "));

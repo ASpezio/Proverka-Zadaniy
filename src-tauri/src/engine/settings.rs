@@ -113,6 +113,8 @@ pub fn defaults() -> Json {
         .with("learning_links", Json::obj())
         // рубрики по наборам заданий: {id набора: {items: [{name, max, desc}], scale: {"5": 85, "4": 70, "3": 50}}}
         .with("rubrics", Json::obj())
+        .with("free_rubric", super::free_rubric::defaults())
+        .with("blind_review", false)
         .with("subject_checks", Json::obj())
         // архив работ прошлых лет: класть проверенные работы, сравнивать с той же работой (или со всеми)
         .with("archive", Json::obj().with("enabled", true).with("all_codes", false))

@@ -97,6 +97,7 @@ function journalPreview(form, readOptions, closeForm) {
       const path=await pickSave(`Журнал_${(options.group||"все группы").replace(/[\\/:*?"<>|]/g,"")}.${format}`,format);
       if(!path || !panel.isConnected)return;
       await api("journal_export",{...options,path});
+      await JournalInsights.refreshGrade(options);
       toast("Журнал сохранён: "+path);
     } catch(e){await refresh();info.textContent=String(e);}
   });

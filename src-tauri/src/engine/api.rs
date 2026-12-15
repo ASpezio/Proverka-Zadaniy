@@ -34,6 +34,9 @@ pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String,
 
 /// Команды, которые меняют то, что сейчас проверяется. Во время проверки они запрещены.
 const LOCKED_WHILE_RUNNING: &[&str] = &[
+    "operation_apply",
+    "operation_restore",
+    "operation_preview",
     "add_paths",
     "doc_save",
     "doc_restore",
@@ -64,6 +67,8 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "undo",
     "backup_restore",
     "local_stop",
+    "feedback_packet",
+    "feedback_pdf",
     "import_all",
     "update_apply",
     "rubric_set",
@@ -74,20 +79,22 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "trap_apply",
     "subject_install",
     "pause_discard",
+    "finish_checkpoint",
     "vault_unlock",
 ];
 
 pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — изменения недоступны. Дождитесь окончания или нажмите «Остановить».";
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
-    let _transition = (method.starts_with("validation_") || LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
-        "start_check" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
+    let _transition = (method.starts_with("journal_") || method.starts_with("validation_") || LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
+        "intake_plan" | "operation_history" | "set_override" | "set_deadline" | "moodle_import_grades" | "moodle_ws_grades" | "moodle_ws_fetch" |
+        "set_work_tag" | "review_preset" | "start_check" | "check_privacy" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
     if matches!(method, "trial_start" | "start_check" | "resume_check") && super::validation::busy(core) {
         return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
     }
-    if core.running.load(Ordering::SeqCst) {
+    if core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst) {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
             let s = p.get("settings");
@@ -155,9 +162,10 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     res
 }
 
-fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
+pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     match method {
         "state" => Ok(core.state_json()),
+        "operation_preview" | "operation_apply" | "operation_history" | "operation_restore" | "intake_plan" => super::operations::handle(core,method,p),
         name if name.starts_with("validation_") => super::validation::handle(core, name, p),
 
         "undo" => {
@@ -203,6 +211,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
         }
 
         "ctt" => Ok(super::ctt::analyze(core,p)),
+        "set_work_tag" => super::review::set_tag(core, p),
+        "review_preset" => super::review::edit_preset(core, p),
         "filter_works" => {
             let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
             Ok(Json::obj().with("ids",core.filter_ids(&ws,p.get("filter"))?))
@@ -598,23 +608,50 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             }
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let main = ws.works.iter().find(|w| w.id == ids[0]).ok_or("Работа не найдена")?;
-                if ws.works.iter().any(|w| ids.contains(&w.id) && w.semester != main.semester) {
-                    return Err("Нельзя объединить в одну работу файлы разных семестров.".into());
+                // Сначала собрать комплект отдельно. Если вложение исчезло, список
+                // и прежние оценки остаются на месте.
+                if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+                    return Err("В списке есть повторные работы.".into());
                 }
-                let mut extra: Vec<String> = Vec::new();
+                let mut main = ws.works.iter().find(|w| w.id == ids[0]).cloned().ok_or("Работа не найдена")?;
+                let key = |w: &super::core::Work| core.set_for_work(&ws, w).map(|s| s.id.clone());
+                let task = key(&main);
+                let mut db = std::iter::once(&main.path).chain(&main.sources)
+                    .filter(|p| matches!(super::core::ext_of(p).as_str(), "mdb" | "accdb")).count();
+                let mut tags = main.review_tags.clone();
                 for id in &ids[1..] {
-                    if let Some(w) = ws.works.iter().find(|w| &w.id == id) {
-                        extra.push(w.path.clone());
-                        extra.extend(w.sources.iter().cloned());
+                    let w = ws.works.iter().find(|w| &w.id == id).ok_or("Работа уже удалена. Повторите выбор.")?;
+                    tags.extend(w.review_tags.iter().cloned());
+                    if w.student == main.student && w.confirmed_student { main.confirmed_student = true; }
+                    if w.semester != main.semester {
+                        return Err("Нельзя объединить в одну работу файлы разных семестров.".into());
+                    }
+                    if w.group != main.group || w.free_check() != main.free_check() || key(w) != task {
+                        return Err("Сначала назначьте всем файлам одну группу и задание.".into());
+                    }
+                    if !w.student.is_empty() && !main.student.is_empty() && w.student != main.student {
+                        return Err("Файлы закреплены за разными студентами. Уточните ФИО при разборе папки.".into());
+                    }
+                    if main.student.is_empty() && !w.student.is_empty() {
+                        main.student = w.student.clone();
+                        main.confirmed_student = w.confirmed_student;
+                    }
+                    for path in std::iter::once(&w.path).chain(&w.sources) {
+                        if path == &main.path || main.sources.contains(path) { continue; }
+                        if matches!(super::core::ext_of(path).as_str(), "accdb" | "mdb") {
+                            db += 1;
+                            if db > 1 {return Err("Оставьте в комплекте одну базу Access.".into());}
+                        }
+                        let bytes = super::vault::read_document(path)
+                            .map_err(|e| format!("Не удалось присоединить «{}»: {e}", super::core::file_name(path)))?;
+                        core.attach_one(&mut main, path, &bytes)?;
                     }
                 }
+                core.finish_bundle(&mut main);
                 ws.works.retain(|w| !ids[1..].contains(&w.id));
-                for id in &ids[1..] {
-                    ws.outcomes.remove(id);
-                }
-                let main = ws.works.iter_mut().find(|w| w.id == ids[0]).ok_or("работа не найдена")?;
-                core.attach_sources(main, &extra);
+                for id in &ids[1..] { ws.outcomes.remove(id); }
+                main.review_tags = super::review::tags(&Json::from(tags));
+                *ws.works.iter_mut().find(|w| w.id == ids[0]).ok_or("работа не найдена")? = main;
                 if let Some(o) = ws.outcomes.get_mut(&ids[0]) {
                     *o = super::core::Outcome { status: "pending".into(), ..Default::default() };
                 }
@@ -675,6 +712,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next = settings::merge(&st, &new);
+                if !new.get("free_rubric").is_null() {
+                    super::free_rubric::validate(next.get("free_rubric"))?;
+                }
+                if !new.get("blind_review").is_null() && new.get("blind_review").as_bool().is_none() {
+                    return Err("Неизвестный режим показа имён.".into());
+                }
                 settings::discard_protected_credentials(&mut next);
                 if let Some(opaque) = st.get("protected_service_credentials").as_str() {
                     next.set("protected_service_credentials", opaque);
@@ -779,6 +822,11 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(out)
         }
 
+        "check_privacy" => {
+            let action = p.get("action").str_or("start_check");
+            let ids = super::privacy::select(core, &action, p)?;
+            super::privacy::preview(core, &action, &ids)
+        }
         "start_check" => {
             if core.running.load(Ordering::SeqCst) {
                 return Err("Проверка уже идёт".into());
@@ -786,36 +834,12 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if grader::TRIAL.load(Ordering::SeqCst) {
                 return Err("Идёт пробный прогон — дождитесь его или остановите".into());
             }
-            let mut ids = p.get("ids").str_list();
-            let only_new = p.get("only_unchecked").bool_or(false);
-            {
-                let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                if ws.works.is_empty() {
-                    return Err("Сначала загрузите работы студентов".into());
-                }
-                if ids.is_empty() {
-                    ids = ws
-                        .works
-                        .iter()
-                        .filter(|w| !only_new || ws.outcomes.get(&w.id).map(|o| o.status != "done").unwrap_or(true))
-                        .map(|w| w.id.clone())
-                        .collect();
-                }
-                // PDF, которые интерфейс ещё не успел прочитать, — проверяются без них
-                let pdf_wait: Vec<String> = ws.works.iter().filter(|w| ids.contains(&w.id) && w.needs_pdf && w.visible.is_empty() && w.pages.is_empty()).map(|w| w.id.clone()).collect();
-                if !pdf_wait.is_empty() && pdf_wait.len() == ids.len() {
-                    return Err("PDF-файлы ещё читаются — подождите пару секунд и запустите проверку снова".into());
-                }
-                ids.retain(|i| !pdf_wait.contains(i));
-            }
-            if ids.is_empty() {
-                return Err("Нет работ для проверки".into());
-            }
+            let ids = super::privacy::verify(core, method, p)?;
             grader::start(core, ids, p.get("fresh").bool_or(false), false)
         }
 
         "dequeue" => grader::dequeue(core, &p.get("ids").str_list(), request_run_id(&p)),
-        "enqueue" => grader::enqueue(core, p.get("ids").str_list(), request_run_id(&p)),
+        "enqueue" => grader::enqueue(core, super::privacy::verify(core, method, p)?, request_run_id(&p)),
         "cancel_check" => grader::stop(core, request_run_id(&p), false),
 
         // пробный прогон: 3–5 уже оценённых работ заново текущей моделью, без сохранения
@@ -824,20 +848,9 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if core.running.load(Ordering::SeqCst) {
                 return Err("Сейчас идёт проверка — пробный прогон можно запустить после неё".into());
             }
+            let ids = super::privacy::verify(core, method, p)?;
             if grader::TRIAL.swap(true, Ordering::SeqCst) {
                 return Err("Пробный прогон уже идёт".into());
-            }
-            let mut ids = p.get("ids").str_list();
-            if ids.is_empty() {
-                ids = grader::trial_pick(core, p.get("n").i64_or(5).clamp(1, 10) as usize);
-            }
-            if ids.is_empty() {
-                grader::TRIAL.store(false, Ordering::SeqCst);
-                return Err("Нет проверенных работ: сначала проверьте хотя бы несколько — прогон сравнивает с прежними оценками".into());
-            }
-            if grader::active_provider(core).map(|p| p.model.is_empty()).unwrap_or(true) {
-                grader::TRIAL.store(false, Ordering::SeqCst);
-                return Err("Не выбрана модель — откройте раздел «Модель» и выберите её".into());
             }
             core.cancel.store(false, Ordering::SeqCst);
             let c = core.clone();
@@ -878,16 +891,35 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
                 return Err("Очередь на паузе уже изменилась".into());
             }
+            super::privacy::verify(core, method, p)?;
             grader::start(core, Vec::new(), false, true)
         }
 
-        "pause_discard" => {
+        // Если приложение закрылось между сохранением последней оценки и
+        // автозаписью, завершаем только запись в журнал, без повторного запуска.
+        "finish_checkpoint" | "pause_discard" => {
             if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
                 return Err("Очередь на паузе уже изменилась".into());
             }
+            if method == "finish_checkpoint" {
+                let ids = {
+                    let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                    if !ws.paused.is_empty() || ws.checkpoint.completed.is_empty() || !super::recovery::journal_auto_pending(core) {
+                        return Err("Нет отложенной записи в журнал.".into());
+                    }
+                    super::recovery::validate(core, &ws, None)?;
+                    ws.checkpoint.completed.clone()
+                };
+                core.journal_add_selected("", "", Some(&ids))?;
+            }
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                ws.paused.clear();
+                let saved = (ws.paused.clone(), ws.paused_fresh, ws.checkpoint.clone());
+                super::recovery::discard(&mut ws);
+                if let Err(e) = core.write_session_locked(&ws) {
+                    (ws.paused, ws.paused_fresh, ws.checkpoint) = saved;
+                    return Err(e);
+                }
                 for o in ws.outcomes.values_mut() {
                     if o.phase == "paused" {
                         o.phase.clear();
@@ -895,7 +927,6 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
                     }
                 }
             }
-            core.save_session();
             Ok(core.state_json())
         }
 
@@ -984,7 +1015,7 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             core.save_session();
             let mut added = 0;
             let mut error = String::new();
-            if core.settings().get("journal_auto").bool_or(false) {
+            if core.journal_auto_allowed() {
                 let decided = ids.into_iter().collect();
                 match core.journal_add_selected("", "", Some(&decided)) {
                     Ok(n) => added = n,
@@ -2204,6 +2235,8 @@ fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String
             Ok(Json::obj().with("path", out.to_string_lossy().to_string()).with("filled", hit).with("not_found", miss))
         }
 
+        "feedback_packet" => super::feedback::packet(core, p),
+        "feedback_pdf" => super::feedback::save(core, p),
         "export_feedback" => {
             let path = p.get("path").str_or("");
             let only = p.get("ids").str_list();
@@ -5721,6 +5754,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                         Json::obj()
                             .with("grade", val)
                             .with("raw", raw)
+                            .with("missing_two", as_two)
                             .with("violation", eff.as_str())
                             .with("violation_own", e.violation.as_str())
                             .with("flag", flag.as_str())
@@ -5916,12 +5950,26 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
                     cx.names.insert(super::calc::norm(&c.name), v);
                 }
             }
+            // Используем то же окно оценок, что и в формулах. В tv уже учтены
+            // замены двоек и правила, исключающие долг из среднего.
+            let average = avg(sa, na);
+            let threshold = final_thr(p);
+            let na_debt = p.get("final_na").bool_or(false);
+            let included = tv.iter()
+                .filter(|(_, grade, kind)| grade.is_some() && !matches!(kind.as_str(), "custom" | "exam"))
+                .map(|(code, _, _)| code.clone()).collect::<Vec<_>>();
+            debug_assert_eq!(included.len(), na as usize);
+            let result = Json::obj()
+                .with("sum", sa).with("count", na).with("included", included)
+                .with("threshold", threshold).with("na_debt", na_debt)
+                .with("grade", final_grade(average.as_f64(), threshold, missing, na_debt));
             rows.push(
                 Json::obj()
                     .with("name", stu.as_str())
                     .with("in_roster", roster.contains(stu))
                     .with("cells", cells)
-                    .with("avg", avg(sa, na))
+                    .with("semester_result", result)
+                    .with("avg", average)
                     .with("avg_works", avg(sw, nw))
                     .with("avg_tests", avg(stt, nt))
                     .with("avg_exam", avg(sex, nex))

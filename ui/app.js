@@ -44,6 +44,7 @@ async function devHeaders() {
 async function api(method, payload = {}) {
   // часовой пояс компьютера: даты в ведомости и время сдачи из архивов Moodle
   payload = { ...payload, tz: -new Date().getTimezoneOffset() };
+  if (Batch.reviews(method, payload)) return Batch.run(method, payload);
   let j;
   try {
     if (TAURI) {
@@ -71,7 +72,7 @@ async function api(method, payload = {}) {
   if (j?.works && j.run_seq != null) journalWarning(j);
   else if (j?.state?.works && j.state.run_seq != null) journalWarning(j.state);
   else if ($("#journalWarning") && method.startsWith("journal_")) await refresh();
-  return j;
+  return BlindReview.present(method,j,payload);
 }
 
 function journalWarning(st) {
@@ -199,7 +200,7 @@ async function renderLearnInfo() {
 
 /** Пробный прогон: события trial_progress / trial_done. */
 async function startTrial(n) {
-  try { const r = await api("trial_start", { n }); S.trial = { running: true, i: 0, n: r.count, rows: null }; renderTrial(); }
+  try { const r = await CheckSafety.launch("trial_start", { n }); if (!r) return; S.trial = { running: true, i: 0, n: r.count, rows: null }; renderTrial(); }
   catch (e) { toast(String(e), "err"); }
 }
 onEvent("trial_progress", (e) => { S.trial = { ...(S.trial || {}), running: true, i: e.i, n: e.n, name: e.name }; renderTrial(); });
@@ -213,7 +214,9 @@ function renderTrial() {
   const box = $("#trialOut");
   const btn = $("#trialBtn");
   if (!box) return;
-  const t = S.trial;
+  const t = S.trial && BlindReview.active()
+    ? {...S.trial, name:BlindReview.redact(S.trial.name),rows:S.trial.rows?.map(r=>({...r,name:BlindReview.label(r.id),error:BlindReview.redact(r.error)}))}
+    : S.trial;
   if (btn) btn.disabled = !!t?.running;
   if (!t) { box.innerHTML = ""; return; }
   if (t.running) {
@@ -397,7 +400,7 @@ const PRESETS = [
 const KIND_LABEL = { lmstudio: "LM Studio", ollama: "Ollama", llamacpp: "llama.cpp", openai: "OpenAI-совместимый API", anthropic: "Anthropic API" };
 
 const settings = () => S.state?.settings || {};
-const works = () => S.state?.works || [];
+const works = () => BlindReview.list();
 const sets = () => S.state?.sets || [];
 const activeProvider = () => (settings().providers || []).find((p) => p.id === settings().active_provider);
 
@@ -470,10 +473,11 @@ async function saveSettings(patch, quiet = true) {
   try {
     const st = await api("set_settings", { settings: patch });
     S.state.settings = st;
+    if (S.view === "check" && !S.run.running && ["links","media","privacy","providers","active_provider","double_check","mode","subject_checks"].some(k => k in patch)) renderRunBtn();
     updateRail();
     if (!quiet) toast("Настройки сохранены");
     return true;
-  } catch (e) { toast(String(e), "err"); return false; }
+  } catch (e) { if (e !== Batch.CANCEL) toast(String(e), "err"); else if (S.view === "check") VIEWS.check($("#view")); return false; }
 }
 
 // ---------------------------------------------------------------- мелочи интерфейса
@@ -490,6 +494,7 @@ function stopChartMotion() {
 motionMq?.addEventListener?.("change", stopChartMotion);
 
 function toast(text, kind = "ok", action) {
+  text = BlindReview.redact(text);
   const t = document.createElement("div");
   t.className = "toast " + kind;
   t.innerHTML = `<span class="t-dot"></span><div>${esc(text)}${action ? ` <a>${esc(action.label)}</a>` : ""}</div>`;
@@ -962,7 +967,9 @@ async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
     const semester = kind === "works" ? S.workSemester : S.taskSemester;
     const assignment = kind === "works" ? workAssignment(newWorkAssignment()) : {};
     if (assignment.free_check) assignment.free_note = S.addFreeNote || "";
-    try { st = await api("add_paths", { kind, paths, scope: S.addScope || "", group, semester, ...assignment }); } finally { clearTimeout(slow); }
+    const request = { kind, paths, scope: S.addScope || "", group, semester, ...assignment };
+    try { st = kind === "works" ? await Batch.intake(request, () => clearTimeout(slow)) : await api("add_paths", request); } finally { clearTimeout(slow); }
+    if (!st) return;
     S.state = st;
     updateRail();
     const after = kind === "tasks" ? st.tasks.length : st.works.length;
@@ -973,7 +980,7 @@ async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
       else if (S.filters.taskTerm != null) S.filters.taskTerm = semester;
       SND.play("add");
     }
-    toast(added > 0 ? `Добавлено файлов: ${added}` : "Новых файлов не найдено (повторы пропущены)", added > 0 ? "ok" : "err");
+    toast(st.added_files ? `Добавлено файлов: ${st.added_files}, работ: ${added}` : added > 0 ? `Добавлено файлов: ${added}` : "Новых файлов не найдено (повторы пропущены)", added > 0 ? "ok" : "err");
     await extractPdfs();
     if (kind === "works" && runId != null && added) {
       // Не запускать новую проверку, если при выборе файлов прежняя очередь закрылась.
@@ -1934,11 +1941,11 @@ async function openSubjectChecks(id) {
 
 function subjectReport(data, remarks) {
   if (!data) return "";
-  const row = (x,excel) => `<div class="ev"><span class="w ${x.status==="pass"?"ok":x.status==="fail"?"bad":"medium"}"></span><div>${excel && remarks && x.status!=="pass" ? remarks.render(x.message,null,x) : esc(x.message)}</div></div>`;
+  const row = (x,kind) => `<div class="ev"><span class="w ${x.status==="pass"?"ok":x.status==="fail"?"bad":"medium"}"></span><div>${remarks && x.status!=="pass" ? remarks.render(x.message,null,kind==="Excel" ? x : kind==="Access" ? "access" : null,x) : esc(x.message)}</div></div>`;
   const group=(title,rows)=>rows?.length ? `<details class="sub-result" ${rows.some(r=>r.status!=="pass")?"open":""}>
-    <summary>${title} · подтверждено ${rows.filter(x=>x.status==="pass").length} из ${rows.length}</summary>${rows.map(x=>row(x,title==="Excel")).join("")}</details>` : "";
+    <summary>${title} · подтверждено ${rows.filter(x=>x.status==="pass").length} из ${rows.length}</summary>${rows.map(x=>row(x,title)).join("")}</details>` : "";
   const code=data.code;
-  return `<h3 class="sec">Предметная проверка</h3>
+  return `<h3 class="sec" data-wk-remarks>Предметная проверка</h3>
     ${data.info||data.warning ? `<p class="muted small">${esc(data.info||data.warning)}</p>` : ""}
     ${group("Access",data.access)}${group("MCP",data.mcp)}${group("Excel",data.excel)}${group("SymPy",data.math)}
     ${code?.message ? row(code) : code ? `<p>Python · пройдено тестов <b>${esc(code.passed)} из ${esc(code.passed+code.failed)}</b></p>
@@ -2174,7 +2181,7 @@ async function openSet(code) {
 
 // ---------------------------------------------------------------- 2. Работы
 VIEWS.works = (v, opts = {}) => {
-  const st = S.state;
+  const st = {...S.state, works: works()};
   const F = S.filters;
   const q = trimText(F.wQuery).toLowerCase();
   const groups = groupsList();
@@ -2190,7 +2197,7 @@ VIEWS.works = (v, opts = {}) => {
     }
   };
   const groupOk = (w) => F.wGroup === "all" || w.group === F.wGroup || (F.wGroup.startsWith("prog:") && w.program === F.wGroup.slice(5));
-  const shown = st.works.filter((w) => groupOk(w) && statusOk(w) && (!q || `${w.name} ${w.student} ${w.group}`.toLowerCase().includes(q)));
+  const shown = st.works.filter((w) => groupOk(w) && statusOk(w) && ReviewFilters.matches("works", w) && (!q || `${w.name} ${w.student} ${w.group}`.toLowerCase().includes(q)));
   S.sel = new Set([...S.sel].filter((id) => st.works.some((w) => w.id === id)));
   const progs = [...new Set(groups.map((g) => g.program).filter(Boolean))];
   v.innerHTML = `
@@ -2198,7 +2205,8 @@ VIEWS.works = (v, opts = {}) => {
       <h1 class="page-title">Работы студентов</h1>
       <p class="page-lead">Выберите семестр один раз на всю партию. Задания подбираются только в этом семестре. Для прежних наборов выберите «Без семестра». Работы также можно проверить без задания.</p>
     </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
-    ${dropzone("works", "Перетащите сюда работы или папку с работами", "Word, PDF, Excel, Access, PowerPoint, фото и скриншоты. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
+    ${BlindReview.controls()}
+    ${dropzone("works", "Перетащите сюда работы или папку с работами", "Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать Word, Excel и Access в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
     <div class="toolbar" style="margin-top:18px">
       <input class="input search" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
@@ -2209,6 +2217,7 @@ VIEWS.works = (v, opts = {}) => {
       </select>
       <div class="fchips">${[["all", "Все"], ["new", "Не проверены"], ["done", "Проверены"], ["signs", "Есть признаки ИИ"], ["viol", "Нарушения"], ["look", "Нужен ваш взгляд"]].map(([k, l]) => `<span class="chip ${F.wStatus === k ? "on" : ""}" data-ws="${k}">${l}</span>`).join("")}</div>
     </div>
+    <div data-rv-filters></div>
     <div id="bulkBox"></div>
     <h3 class="sec">Показано <span class="count">${shown.length} из ${st.works.length}</span></h3>
     <table class="table">
@@ -2220,15 +2229,27 @@ VIEWS.works = (v, opts = {}) => {
   $("#moodleBtn").onclick = openMoodleImport;
   $("#arcBtn").onclick = openArchive;
   $("#photoBtn").onclick = openPhotoWork;
-  $("#filterWorks")?.addEventListener("click",()=>removeByFilter());
+  ReviewFilters.bind("works");
+  $("#filterWorks")?.addEventListener("click",()=>removeByFilter(shown.map(w => w.id)));
   $("#clearWorks")?.addEventListener("click", async () => {
     if (!(await askConfirm("Убрать из приложения все работы и их результаты? Файлы на диске не удаляются, журнал группы сохранится."))) return;
     S.state = await api("clear", { kind: "works" }); updateRail(); SND.play("delete"); go("works");
   });
+  BlindReview.bind(v);
   const re = () => { VIEWS.works(v); applyLock(); };
   const wq = $("#wq");
   if (wq) {
-    wq.oninput = () => { F.wQuery = wq.value; clearTimeout(S.wqT); S.wqT = setTimeout(() => { re(); const n = $("#wq"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 250); };
+    wq.oninput = () => {
+      F.wQuery = wq.value;
+      clearTimeout(S.wqT);
+      S.wqT = setTimeout(() => {
+        if (S.view !== "works" || !wq.isConnected) return;
+        const focused = document.activeElement === wq;
+        re();
+        const n = $("#wq");
+        if (n && focused) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); }
+      }, 250);
+    };
   }
   $("#wg")?.addEventListener("change", (e) => { F.wGroup = e.target.value; re(); });
   $$("[data-ws]", v).forEach((c) => (c.onclick = () => { F.wStatus = c.dataset.ws; re(); }));
@@ -2348,7 +2369,7 @@ function renderBulk() {
   $("#bulkDeq")?.addEventListener("click", () => dequeueWorks([...S.sel]));
   $("#bulkMerge")?.addEventListener("click", async () => {
     const ids = S.state.works.filter((w) => S.sel.has(w.id)).map((w) => w.id);
-    const first = S.state.works.find((w) => w.id === ids[0]);
+    const first = works().find((w) => w.id === ids[0]);
     if (!(await askConfirm(`Объединить ${ids.length} файла(ов) в одну работу «${first?.student || first?.name}»? Страницы пойдут в порядке списка, результаты проверки этих работ сбросятся.`))) return;
     try {
       S.state = await api("merge_works", { ids });
@@ -2414,10 +2435,10 @@ function workRow(w, i, fresh) {
   return `<tr class="row ${fresh ? "in" : ""}" data-id="${w.id}" style="animation-delay:${Math.min(i, 20) * 25}ms">
     <td class="check"><input type="checkbox" class="cbx lock-ok" data-id="${w.id}" ${S.sel.has(w.id) ? "checked" : ""}></td>
     <td>${fileIco(w.name)}</td>
-    <td style="max-width:260px"><div class="item-title">${esc(w.student_in_roster ? w.student : w.name)}${w.authors?.length > 1 ? ` <span class="chip uv" title="Работа в паре: оценка ставится обоим">пара</span>` : ""}${w.team_twin?.length ? ` <span class="chip" title="Эту же работу сдал напарник: ${esc(w.team_twin.join(", "))}. Списыванием не считается">та же у напарника</span>` : ""}</div>${w.student_in_roster ? `<div class="item-sub">${esc(w.name)}</div>` : ""}${pagesChip(w)}${w.notes.length ? `<div class="item-sub" title="${esc(w.notes.join("\n"))}">${esc(w.notes[0])}</div>` : ""}</td>
+    <td style="max-width:260px"><div class="item-title">${esc(w.student_in_roster ? w.student : w.name)}${w.authors?.length > 1 ? ` <span class="chip uv" title="Работа в паре: оценка ставится обоим">пара</span>` : ""}${w.team_twin?.length ? ` <span class="chip" title="Эту же работу сдал напарник: ${esc(w.team_twin.join(", "))}. Списыванием не считается">та же у напарника</span>` : ""}</div>${w.student_in_roster ? `<div class="item-sub">${esc(w.name)}</div>` : ""}${pagesChip(w)}${ReviewFilters.badges(w)}${w.notes.length ? `<div class="item-sub" title="${esc(w.notes.join("\n"))}">${esc(w.notes[0])}</div>` : ""}</td>
     <td><div>${esc(w.group || "—")}</div>${w.program ? `<div class="item-sub">${esc(w.program)}</div>` : ""}</td>
     <td>${varCell}</td>
-    <td>${w.semester ? `<div class="small muted">${esc(w.semester)}</div>` : ""}${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:235px"><option value="">${w.free_check ? "автоматически" : "авто: " + esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${freeOption(w.free_check)}${(fitting.length ? fitting : termSets).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>${w.free_check ? `<label class="field small muted" style="max-width:235px">${FREE_HINT}<input class="input sm" maxlength="500" data-free-note="${w.id}" value="${esc(w.free_note || "")}" placeholder="Например, проверь расчёты"></label>` : ""}</td>
+    <td>${w.semester ? `<div class="small muted">${esc(w.semester)}</div>` : ""}${w.assignment_foreign ? `<div><span class="chip warn" title="Подходящего по группе задания нет, взято задание для «${esc(w.assignment_scope)}». Загрузите задание для этой группы или выберите вручную.">задание для ${esc(w.assignment_scope)}</span></div>` : ""}<select class="select input" data-code-w="${w.id}" style="width:auto;max-width:235px"><option value="">${w.free_check ? "автоматически" : "авто: " + esc(w.assignment || "—")}${w.assignment_scope ? ` • ${esc(w.assignment_scope)}` : ""}</option>${freeOption(w.free_check)}${(fitting.length ? fitting : termSets).map((s) => `<option value="${esc(s.id)}" ${w.assignment_manual === s.id || w.assignment_manual === s.code ? "selected" : ""}>${esc(s.code)}${s.scope ? ` • ${esc(s.scope)}` : ""}</option>`).join("")}</select>${w.free_check ? `<label class="field small muted" style="max-width:235px">${FREE_HINT}<input class="input sm" maxlength="500" data-free-note="${w.id}" ${w.masked_note?"readonly title=\"Верните ФИО, чтобы изменить пожелание\"":""} value="${esc(w.free_note || "")}" placeholder="Например, проверь расчёты"></label>${w.free_rubric ? `<small class="muted">Шаблон: ${esc(w.free_rubric.title)}</small>` : ""}` : ""}</td>
     <td class="num">${w.pages && !w.transcribed && w.words < 20 ? `<span class="muted small" title="Текст с изображений распознает модель при проверке">фото</span>` : w.words}</td>
     <td>${signs}</td>
     <td>${gradeSvg(w.outcome.final_grade, null, "sm")}</td>
@@ -2478,7 +2499,7 @@ function highlightWork(raw, ev, llm, o) {
     }
     return null;
   };
-  const errIds = (llm.error_details || llm.errors.map(text=>({text}))).map(e=>markError(e,e.text));
+  const errIds = (llm.error_details?.length ? llm.error_details : llm.errors.map(text=>({text}))).map(e=>markError(e,e.text));
   const taskIds = (llm.tasks || []).map(t=>t.status!=="верно" && markError(t,`Задание ${t.n}: ${t.comment}`));
   ranges.sort((a, b) => a[0] - b[0]);
   let html = "", pos = 0;
@@ -3054,19 +3075,19 @@ async function openWorkTask(id, which) {
 function competencyList(value) {
   return (Array.isArray(value) ? value : [String(value||"")]).flatMap(v=>v.split(/[,;]+/)).flatMap(v=>trimText(v).match(/(?:ОК|ПК|ОПК|УК)\s+\d+(?:\.\d+)*|\S+/giu)||[]);
 }
-function rubricRow(c, i) {
+function rubricRow(c, i, remarks) {
   const jump = !c.hallucinated && trimText(c.quote);
   const conf = Number.isFinite(c.confidence) ? Math.round(c.confidence * 100) : null;
-  return `<tr ${jump ? `data-rubric-jump="${i}" tabindex="0" role="button" title="Показать цитату в работе"` : ""}>
+  return `<tr ${jump ? `data-rubric-jump="${i}" title="Показать источник в работе"` : ""}>
     <td>${esc(c.name)}${c.competencies?.length ? `<div class="small muted">${esc(competencyList(c.competencies).join(", "))}</div>` : ""}</td>
     <td class="rub-pts"><b>${c.points != null ? fmtG(c.points) : "—"}</b> из ${fmtG(c.max)}
     <div class="small muted" title="Уверенность модели по этому критерию">${conf == null ? "Уверенность —" : `<meter min="0" max="100" value="${conf}"></meter> ${conf} %`}</div></td>
-    <td class="small">${esc(c.comment || "")}${quoteWarning(c)}${jump ? `<div class="rub-quote">«${esc(c.quote)}» ↗</div>` : ""}</td></tr>`;
+    <td class="small">${esc(c.comment || "")}${quoteWarning(c)}${remarks.proof(c.comment || c.quote,c)}</td></tr>`;
 }
 
 // Одна цитата может пересекать границы абзацев и фрагментов с разным начертанием.
 // Ищем на копии текста, размечаем только совпавшие участки исходных узлов.
-function markCriterion(root, criterion) {
+function markCriterion(root, criterion, unique = false) {
   if (!root || !criterion?.quote || criterion.hallucinated) return false;
   const needle = trimText(trimText(criterion.quote).replace(/^[«"“\x60](.*)[»"”\x60]$/s, "$1"));
   if (!needle) return false;
@@ -3083,8 +3104,8 @@ function markCriterion(root, criterion) {
     parts.push({node, start:text.length});
     text += node.data;
   }
-  const match = new RegExp(pattern, "iu").exec(text);
-  if (!match) return false;
+  const re = new RegExp(pattern, "giu"), match = re.exec(text);
+  if (!match || (unique && re.exec(text))) return false;
   const ratio = criterion.max > 0 && criterion.points != null ? criterion.points / criterion.max : null;
   let first;
   for (const {node, start} of parts) {
@@ -3120,13 +3141,14 @@ async function openWork(id, order = works().map((w) => w.id)) {
   llm.ai_evidence = textItems(llm.ai_evidence);
   if (Array.isArray(llm.tasks)) llm.tasks = llm.tasks.map((t) => ({ ...t, n: itemText(t.n), status: itemText(t.status), comment: itemText(t.comment) }));
   const hl = highlightWork(w.text || "", ev, llm, o);
-  const details = llm.error_details || llm.errors.map((text) => ({ text }));
-  const remarks = workRemarks(w);
-  const text = hl.html;
-  openDrawer(`
+  const details = llm.error_details?.length ? llm.error_details : llm.errors.map((text) => ({ text }));
+  const workspace = ReviewWorkspace.create(w);
+  const remarks = workRemarks(w,workspace);
+  openDrawer(`${workspace.panel(hl.legend, pipeTablesHtml(hl.html))}
     ${pos >= 0 ? `<div class="small muted">Работа ${pos + 1} из ${order.length}</div>` : ""}
     <h2>${esc(w.student_in_roster ? w.student : w.name)}</h2>
-    <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • ${w.free_check ? "Свободная проверка" : "вариант " + (w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан")} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${esc(w.path)}</div>
+    ${ReviewFilters.editor(w)}
+    <div class="muted small" style="margin-bottom:16px">${w.student_in_roster ? esc(w.name) + " • " : ""}${esc(w.group)} • ${w.free_check ? "Свободная проверка" : "вариант " + (w.variant ? esc(w.variant) + ({ name: " (из названия файла)", text: " (из текста)", roster: " (по списку группы)" }[w.variant_source] || "") : w.variant_checked ? `не указан (по содержанию похоже на ${esc(w.variant_checked)})` : "не указан")} • ${w.words} слов${w.images ? ` • изображений: ${w.images}` : ""} • ${BlindReview.active() ? "Путь скрыт" : esc(w.path)}</div>
     ${w.assignment_id ? `<div class="wd-task section-actions" style="margin:-8px 0 14px"><button class="btn ghost sm lock-ok" data-wtask="task" title="Условие задания, которое решал студент">Условие${w.variant || w.variant_checked ? ` варианта ${esc(w.variant || w.variant_checked)}` : ""} (${esc(w.assignment)})</button>${w.assignment_has_key ? `<button class="btn ghost sm lock-ok" data-wtask="key" title="Ответы к этому варианту">Ответы${w.variant || w.variant_checked ? ` к варианту ${esc(w.variant || w.variant_checked)}` : ""}</button>` : ""}</div>` : ""}
     ${o.checked_at || o.tokens_in || o.tokens_out ? `<div class="muted small" style="margin:-10px 0 16px">${o.checked_at && (o.status === "done" || o.override_grade != null) ? `Проверено: <b>${esc(fmtWhen(o.checked_at))}</b>` : ""}${o.model ? ` • модель ${esc(o.model)}` : ""}${o.duration_ms ? ` • ${(o.duration_ms / 1000).toFixed(0)} с` : ""}${o.tokens_in || o.tokens_out ? ` • токенов: отправлено ${fmtTok(o.tokens_in)}, получено ${fmtTok(o.tokens_out)}` : ""}${o.from_cache ? ` • <span title="Работа, задание и модель не менялись — нейросеть не вызывалась">результат прошлой проверки (${esc(fmtWhen(o.from_cache))})</span>` : ""}${o.status === "done" && !S.run.running ? ` <button class="btn ghost sm lock-ok" id="wdFresh" title="Проверить нейросетью ещё раз, не беря сохранённый результат">Проверить заново</button>` : ""}</div>` : ""}
     <div style="display:flex;gap:18px;align-items:center;margin-bottom:8px">
@@ -3139,31 +3161,33 @@ async function openWork(id, order = works().map((w) => w.id)) {
     ${o.review?.length ? `<div class="review"><b>Нужен ваш взгляд.</b> ${o.review.map(esc).join(" ")}</div>` : ""}
     ${aiPending(w) ? `<div class="ai-ask"><b>Признаки ИИ — решите, как оценить.</b> По содержанию «${fmtG(o.ai_suspect.content_grade)}».<div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="aiOpen">Посмотреть, где замечено</button></div></div>` : o.ai_decision ? `<div class="small muted" style="margin:6px 0 10px">Решение по ИИ: ${o.ai_decision === "two" ? "поставлена «2»" : "оценено по содержанию"}. <a href="#" id="aiUndo">Пересмотреть</a></div>` : ""}
     ${(llm.opinions?.length ? llm.opinions : llm.second_opinion ? [llm.second_opinion] : []).map((op, k) => `<div class="ev"><span class="w weak"></span><div>Модель ${k + 2} (${esc(op.model)}) поставила «${fmtG(op.grade)}»${op.ai_detected ? `, подозревает ИИ (${Math.round((op.ai_confidence > 1 ? op.ai_confidence / 100 : op.ai_confidence || 0) * 100)} %)` : ""}.${op.summary ? `<small>${esc(op.summary)}</small>` : ""}${[op.summary_detail, ...op.error_details || [], ...op.tasks || [], ...op.rubric || [], ...op.ai_details || []].filter((x) => x?.hallucinated).map((x) => `<small>${esc(x.text || x.comment || x.name || "")}${quoteWarning(x)}</small>`).join("")}</div></div>`).join("")}
+    ${workspace.criteria()}
     ${subjectReport(llm.subject_check,remarks)}
     ${[w.name,...(w.sources||[])].some(n=>/\.xlsx$/i.test(n)) && Object.values(settings().subject_checks?.[w.assignment_id]||{}).some(c=>c.excel) ?
       '<button class="btn sm" id="wdSubExcel">Проверить подстановки Excel без нейросети</button>' : ""}
     ${o.reasons?.length ? `<h3 class="sec">Применённые правила</h3>${o.reasons.map((r) => `<div class="ev"><span class="w strong"></span><div>${esc(r)}</div></div>`).join("")}` : ""}
-    ${llm.rubric?.length ? `<h3 class="sec">Рубрика${llm.rubric_total != null ? ` — ${fmtG(llm.rubric_total)} из ${fmtG(llm.rubric_max)} баллов` : ""}</h3>
-      <p class="small muted">Индикатор показывает уверенность модели. Нажмите на критерий с цитатой, чтобы увидеть её в документе. Зелёный — от 80 % баллов, жёлтый — от 50 %, красный — ниже 50 %.</p>
-      <table class="tp-table rub-table"><tbody>${llm.rubric.map(rubricRow).join("")}</tbody></table>
-      <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.raw_grade == null && llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. Пороги и критерии — кнопка «Рубрика» на карточке задания.` : "Рубрика неполная. Итог по баллам не рассчитан. Проверьте оценку модели."}</div>` : ""}
-    ${llm.tasks?.length ? `<h3 class="sec">Разбор по заданиям</h3>${llm.tasks.map((t,i) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${t.hallucinated || t.status==="верно" ? esc(t.comment) : remarks.render(t.comment,hl.taskIds[i])}${quoteWarning(t)}</span></div>`).join("")}` : ""}
-    ${details.length ? `<h3 class="sec">Ошибки</h3><ul>${details.map((e,i) =>
-      `<li>${e.type ? `<b>${esc(e.type)}</b> · ` : ""}${e.hallucinated ? esc(e.text) : remarks.render(e.text,hl.errIds[i])}${quoteWarning(e)}</li>`).join("")}</ul>` : ""}
+    ${FreeRubric.result(llm, w)}
+    ${llm.rubric?.length ? `<h3 class="sec" id="wkCriteria">Рубрика${llm.rubric_total != null ? ` — ${fmtG(llm.rubric_total)} из ${fmtG(llm.rubric_max)} баллов` : ""}</h3>
+      <p class="small muted">Индикатор показывает уверенность модели. Нажмите «Почему так решил?», чтобы сверить источник с работой.</p>
+      <table class="tp-table rub-table"><tbody>${llm.rubric.map((c,i) => rubricRow(c,i,remarks)).join("")}</tbody></table>
+      <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.raw_grade == null && llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. ${w.free_check ? "" : "Пороги и критерии — кнопка «Рубрика» на карточке задания."}` : "Рубрика неполная. Итог по баллам не рассчитан. Проверьте оценку модели."}</div>` : ""}
+    ${llm.tasks?.length ? `<h3 class="sec" data-wk-remarks>Разбор по заданиям</h3>${llm.tasks.map((t,i) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${t.status==="верно" ? esc(t.comment) : remarks.render(t.comment,hl.taskIds[i],null,t)}${quoteWarning(t)}</span></div>`).join("")}` : ""}
+    ${details.length ? `<h3 class="sec" data-wk-remarks>Ошибки</h3><ul>${details.map((e,i) =>
+      `<li>${e.type ? `<b>${esc(e.type)}</b> · ` : ""}${remarks.render(e.text,hl.errIds[i],null,e)}${quoteWarning(e)}</li>`).join("")}</ul>` : ""}
     <h3 class="sec">Признаки ИИ и списывания <span class="count">${ev.length + (w.plag || []).length + (w.archive_hits || []).length}</span></h3>
     ${(w.archive_hits || []).map((h) => `<div class="ev"><span class="w medium"></span><div>Совпадение с работой прошлых лет: <b>${esc(h.who)}</b> — ${Math.round(h.score * 100)} %<small>Работа из архива («Работы студентов» → «Архив прошлых лет»). Оценку приложение само не снижает: решите, списана ли работа, и поставьте оценку вручную.</small></div></div>`).join("")}
-    ${ev.map((e) => `<div class="ev"><span class="w ${e.weight}"></span><div>${esc(e.what)}${e.snippet ? `<small>${esc(e.snippet)}</small>` : ""}</div></div>`).join("") || `<p class="muted">Ловушки не сработали, следов скрытого текста нет.</p>`}
+    ${ev.map((e) => `<div class="ev"><span class="w ${e.weight}"></span><div>${esc(e.what)}${e.snippet ? `<small>${esc(e.snippet)}</small>` : ""}${remarks.proof(e.what,e)}</div></div>`).join("") || `<p class="muted">Ловушки не сработали, следов скрытого текста нет.</p>`}
     ${(w.plag || []).map((p) => `<div class="ev"><span class="w strong"></span><div>Совпадение с работой «${esc(p.name)}»: ${p.score} %${p.id ? ` <button class="btn ghost sm lock-ok" data-cmp="${esc(p.id)}">Сравнить рядом</button>` : ""}</div></div>`).join("")}
     ${(() => {
       const all = llm.ai_evidence || [];
       const ok = all.filter((x) => (o.ai_evidence || []).includes(x));
       const bad = all.filter((x) => !ok.includes(x));
-      return (ok.length ? `<div class="small" style="margin-top:6px"><b>Нейросеть отметила (есть в тексте):</b> ${ok.map(esc).join("; ")}</div>` : "") +
-        (bad.length ? `<div class="small muted" style="margin-top:4px">Доводы об ИИ, которые не учтены. ${bad.map((x) => esc(x) + quoteWarning(llm.ai_details?.find((d) => d.text === x))).join("; ")}</div>` : "");
+      return (ok.length ? `<div class="small" style="margin-top:6px"><b>Нейросеть отметила (есть в тексте):</b> ${ok.map(x=>esc(x)+remarks.proof(x,llm.ai_details?.find(d=>d.text===x))).join("; ")}</div>` : "") +
+        (bad.length ? `<div class="small muted" style="margin-top:4px">Доводы об ИИ, которые не учтены. ${bad.map((x) => esc(x) + quoteWarning(llm.ai_details?.find((d) => d.text === x)) + remarks.proof(x,llm.ai_details?.find(d=>d.text===x))).join("; ")}</div>` : "");
     })()}
     ${w.deadline ? `<div class="ev" style="margin:10px 0"><span class="w ${w.late ? "strong" : "ok"}"></span><div>${w.late ? "<b>Сдано позже срока.</b> " : "Сдано в срок. "}Сдано: ${esc(fmtWhen(w.submitted_at))}, срок: ${esc(fmtWhen(w.deadline))}.</div></div>` : ""}
     ${w.missing_files?.length ? `<div class="ev" style="margin:10px 0"><span class="w strong"></span><div><b>Не сдан обязательный файл: ${esc(w.missing_files.join(", "))}</b><small>По условию нужно сдать: ${esc((w.required_files || []).join(", "))}.</small></div></div>` : ""}
-    ${w.excel_findings?.length || w.excel_ok?.length ? `<h3 class="sec">Проверка Excel без нейросети</h3>
+    ${w.excel_findings?.length || w.excel_ok?.length ? `<h3 class="sec" data-wk-remarks>Проверка Excel без нейросети</h3>
       ${(w.excel_findings || []).map((x) => `<div class="ev"><span class="w strong"></span><div>${remarks.render(x,null,"formula")}</div></div>`).join("")}
       ${(w.excel_ok || []).map((x) => `<div class="ev"><span class="w ok"></span><div>${esc(x)}</div></div>`).join("")}` : ""}
     ${w.file_meta?.length ? `<h3 class="sec">Свойства файла</h3>
@@ -3171,7 +3195,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       ${w.file_meta.map((x) => `<div class="ev"><span class="w ${/python-docx|openpyxl|python-pptx|xlsxwriter|generated by|chatgpt|openai|gemini|deepseek|gigachat/i.test(x) ? "medium" : "ok"}"></span><div>${esc(x)}</div></div>`).join("")}` : ""}
     <h3 class="sec">Файлы работы <span class="count">${(w.source_paths || []).length + 1}</span></h3>
       ${w.source_paths?.length ? `<div class="small muted" style="margin-bottom:8px">Нейросеть проверяет все файлы вместе: их текст идёт подряд, каждый под заголовком «=== Файл … ===».</div>` : ""}
-      <div class="link-list">${[w.path, ...(w.source_paths || [])].map((p, k) => `<div class="link-row"><a href="#" data-view-doc="${esc(p)}" title="Посмотреть и поправить в приложении">${esc(p.split(/[\\/]/).pop())}</a>${k === 0 && w.source_paths?.length ? ` <span class="small muted">— главный</span>` : ""}${fileTimeNote(w, p)} <a href="#" class="small muted" data-open-path="${esc(p)}" title="Открыть файл в Word, Excel или другой программе">в программе</a> <a href="#" class="small muted" data-open-path="${esc(p)}" data-select="1" title="Открыть папку с этим файлом">в папке</a></div>`).join("")}</div>
+      <div class="link-list">${[w.path, ...(w.source_paths || [])].map((p, k) => `<div class="link-row"><a href="#" data-review-file="${k}" title="Показать в карточке">${esc(BlindReview.active() ? (k ? w.sources[k-1] : w.name) : p.split(/[\\/]/).pop())}</a>${k === 0 && w.source_paths?.length ? ` <span class="small muted">— главный</span>` : ""}${fileTimeNote(w, p)} <a href="#" class="small muted" data-open-path="${esc(p)}" title="Открыть файл в Word, Excel или другой программе">в программе</a> <a href="#" class="small muted" data-open-path="${esc(p)}" data-select="1" title="Открыть папку с этим файлом">в папке</a></div>`).join("")}</div>
     ${w.links?.length ? `<h3 class="sec">Ссылки в работе <span class="count">${w.links.length}</span></h3>
       ${!settings().links?.enabled ? `<div class="small muted" style="margin-bottom:8px">Нейросеть их не открывает. Чтобы открывала, включите «Открывать ссылки из работ» на шаге «Проверка» и проверьте работу заново.</div>` : ""}
       <div class="link-list">${w.links.map((u) => {
@@ -3185,7 +3209,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       <div class="small muted" style="margin-bottom:8px">${w.transcribed ? (w.doc_photos ? "Модель описала их, описание добавлено к тексту работы." : "Текст с них распознан и добавлен к работе — сверьте при спорной оценке.") : w.doc_photos && settings().media?.images === false && w.words >= 40 ? "Нейросеть их не смотрит: включите «Смотреть картинки внутри документов» на шаге «Проверка»." : "Их прочитает модель с поддержкой изображений (vision) при проверке."}</div>
       <div class="thumbs">${w.page_list.map((p) => `<button class="thumb" data-thumb="${p.i}" title="${esc(p.name)} — открыть"><span class="spinner"></span></button>`).join("")}</div>` : ""}
     ${w.hidden.length ? `<h3 class="sec">Невидимый текст внутри работы</h3>${w.hidden.map((h) => `<div class="hidden-frag reveal">${esc(h)}</div>`).join("")}` : ""}
-    <h3 class="sec">Оценка преподавателя</h3>
+    <h3 class="sec" id="wkGrade">Оценка преподавателя</h3>
     <div class="override" id="ovr">${gradeScale().map((g) => `<button class="g${Math.floor(g)} ${o.override_grade === g ? "on" : ""}" data-g="${g}">${fmtG(g)}</button>`).join("")}
       <button class="btn ghost sm" data-g="" title="Вернуть оценку нейросети">Сбросить</button></div>
     <label class="field jc-any"><span>или точная оценка (например, 2,7)</span><input class="input" id="ovrAny" inputmode="decimal" placeholder="от 2 до 5" value="${o.override_grade != null && !gradeScale().includes(o.override_grade) ? fmtG(o.override_grade) : ""}"></label>
@@ -3206,15 +3230,14 @@ async function openWork(id, order = works().map((w) => w.id)) {
     <div id="oralBox">${oralHtml(o.oral)}</div>
     <h3 class="sec">Отзыв студенту</h3>
     <div id="fbBox"><div class="section-actions"><button class="btn" id="fbOpen">Показать отзыв</button></div></div>
-    <h3 class="sec">Текст работы</h3>${hl.legend}<div class="work-text" id="wdText">${pipeTablesHtml(text)}</div>`);
+    </div></section>`);
+  workspace.mount($("#drawerBody"));
   $$("[data-cmp]").forEach((b) => (b.onclick = () => openCompare(id, b.dataset.cmp)));
+  ReviewFilters.bindEditor(w);
   remarks.bind($("#drawerBody"));
-  $$("[data-rubric-jump]").forEach(row => {
-    row.onclick = () => openDocView(w.path, {title:w.name, criterion:llm.rubric[+row.dataset.rubricJump], sourceText:w.text || ""});
-    row.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.click(); } };
-  });
   $$(".to-mark, .hl-legend [data-first]").forEach((a) => (a.onclick = (e) => {
     e.preventDefault();
+    workspace.showText();
     const m = document.getElementById(a.dataset.mark || a.dataset.first);
     if (!m) return;
     m.scrollIntoView({ behavior: reducedMotion() ? "instant" : "smooth", block: "center" });
@@ -3222,7 +3245,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     void m.offsetWidth; m.classList.add("flash");
   }));
   bindOral(id, w);
-  remarkChips($("#ovrRemarks"), $("#ovrComment"), { id });
+  if (!BlindReview.active()) remarkChips($("#ovrRemarks"), $("#ovrComment"), { id });
   $("#fbOpen").onclick = () => showFeedback(id, w);
   $("#aiOpen")?.addEventListener("click", () => { closeDrawer(); openAiDecide([id]); });
   $("#aiUndo")?.addEventListener("click", async (e) => { e.preventDefault(); try { S.state = await api("ai_decide", { id, decision: "" }); closeDrawer(); openAiDecide([id]); } catch (er) { toast(String(er), "err"); } });
@@ -3240,7 +3263,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     if (save.disabled) return;
     save.disabled = advance.disabled = true;
     try {
-      S.state = await api("set_override", { id, grade: sel, comment: $("#ovrComment").value, violation: viol });
+      S.state = await api("set_override", { id, grade: sel, comment: BlindReview.comment(w, $("#ovrComment")), violation: viol });
       toast("Оценка сохранена");
       updateRail();
       const view = $("#view"), top = view.scrollTop;
@@ -3267,7 +3290,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     } catch (e) {toast(String(e),"err");}
     finally {this.disabled=false;}
   });
-  $("#viewFile").onclick = () => openDocView(w.path, { title: w.student_in_roster ? `${w.student} — ${w.name}` : w.name });
+  $("#viewFile").onclick = () => workspace.expand(w.path);
   $$("[data-open-path]").forEach(a=>{
     const path=a.dataset.openPath,select=a.dataset.select==="1";
     if(!select && /\.(mdb|accdb)$/i.test(path)){a.remove();return;}
@@ -3275,6 +3298,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   });
   $$("[data-wtask]").forEach((b) => (b.onclick = () => openWorkTask(id, b.dataset.wtask)));
   $$("[data-url]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); api("open_url", { url: a.dataset.url }).catch((x) => toast(String(x), "err")); }));
+  BlindReview.drawer(w);
   workThumbnails(w);
   $("#showPrompt").onclick = async () => {
     try {
@@ -3362,18 +3386,28 @@ async function showFeedback(id, w) {
 }
 
 function openDrawer(html) {
+  ReviewWorkspace.close();
   stopThumbnails();
+  $("#drawer").setAttribute("aria-hidden","false");
+  $("#drawer").inert = false;
   if (!$("#drawer").classList.contains("on")) SND.play("drawer");
   ($("#drawerBody") || {}).innerHTML = html;
   $("#drawerBody").scrollTop = 0;
   $("#drawer").classList.add("on");
   $("#drawerBackdrop").classList.add("on");
 }
-function closeDrawer() { stopThumbnails(); $("#drawer").classList.remove("on"); $("#drawerBackdrop").classList.remove("on"); }
+function closeDrawer() {
+  stopThumbnails();
+  ReviewWorkspace.close();
+  $("#drawer").inert = true;
+  $("#drawer").setAttribute("aria-hidden","true");
+  $("#drawer").classList.remove("on");
+  $("#drawerBackdrop").classList.remove("on");
+}
 $("#drawerClose").onclick = closeDrawer;
 $("#drawerBackdrop").onclick = closeDrawer;
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeDrawer();
+  if (e.key === "Escape" && !e.defaultPrevented && !$(".modal-veil.on, .dv-veil")) closeDrawer();
   if (e.key !== "Enter" || !e.ctrlKey || e.shiftKey || e.altKey || e.isComposing || e.repeat || e.defaultPrevented) return;
   const next = $("#drawer.on #ovrNext");
   if (next && !$(".modal-veil.on, .dv-veil")) { e.preventDefault(); next.click(); }
@@ -3997,7 +4031,7 @@ function renderCtxPrivacy() {
   box.innerHTML = `
     <div class="small" style="margin:0 0 10px;max-width:85ch">Если работа не помещается в контекст модели, её нужно сократить. Выберите как:</div>
     <div class="cmp-list" role="radiogroup">${COMPRESS.map(([k, t, d]) => `<label class="cmp ${mode === k ? "on" : ""}"><input type="radio" name="cmp" value="${k}" ${mode === k ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}</div>
-    <div class="ev" style="margin-top:18px"><span class="w ok"></span><div><b>Обезличивание для облака — всегда (152-ФЗ).</b> Всё, что уходит облачной нейросети или серверу в интернете (в том числе LM Studio или Ollama на чужом адресе), отправляется без персональных данных: ФИО студентов из работ и списков групп → «Студент 1», «Студент 2»; любые другие ФИО по виду («Иванов И. И.», «Выполнила: …», имя с отчеством, автор в свойствах файла) → «[ФИО]»; почта и телефоны → пометки. В ведомость и отзывы возвращаются настоящие имена. Фото списка группы облаку не отправляется вовсе. Модели на этом компьютере или в локальной сети получают работы как есть.${cloud ? " <b>Сейчас выбрана облачная модель или сервер в интернете.</b>" : ""}</div></div>
+    <div class="ev" style="margin-top:18px"><span class="w ok"></span><div><b>Маскировка текста для облака включена всегда.</b> На шаге «Проверка» перед запуском видны адресаты и состав запроса. Маскировка может пропустить отдельные данные: ФИО студентов из работ и списков групп → «Студент 1», «Студент 2»; любые другие ФИО по виду («Иванов И. И.», «Выполнила: …», имя с отчеством, автор в свойствах файла) → «[ФИО]»; почта и телефоны → пометки. В ведомость и отзывы возвращаются настоящие имена. Фото списка группы облаку не отправляется вовсе. Модели на этом компьютере или в локальной сети получают работы как есть.${cloud ? " <b>Сейчас выбрана облачная модель или сервер в интернете.</b>" : ""}</div></div>
     <label class="switch" style="margin-top:12px"><input type="checkbox" id="cloudImgs" ${imgs ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Отправлять облачной модели картинки и фото работ</b><small>Обезличить картинки нельзя: на фото тетради или скриншоте могут быть ФИО и лица. По умолчанию выключено — облако получает только текст, а задания, которые видны только на картинке, модель просит посмотреть вас. Включайте, только если уверены, что на картинках нет персональных данных.</small></span></label>
     <div class="section-actions" style="margin-top:12px"><button class="btn sm ghost" id="anonTry">Посмотреть, что уйдёт в облако</button></div>
     <div id="anonOut"></div>`;
@@ -4502,6 +4536,7 @@ VIEWS.check = (v) => {
       <h1 class="page-title">Проверка</h1>
       <p class="page-lead">Нейросеть проверяет работы по заданию и эталону. В режиме «Без задания» она оценивает содержание без эталона и ловушек. Правила ниже применяются поверх её решения.</p>
     </div></div>
+    ${BlindReview.controls()}
     <div class="run-area">
       <div id="runBtnWrap"></div>
       <div class="progress-wrap">
@@ -4598,6 +4633,7 @@ VIEWS.check = (v) => {
         <div class="speed-card" id="speedCard"></div>
       </div>
     </div>`;
+  BlindReview.bind(v);
   renderRunBtn();
   renderQueueFilters();
   renderQueue();
@@ -4783,20 +4819,7 @@ function renderRunBtn() {
     const what = g && k ? `«${esc(setShort(k))}» у ${esc(g)}` : k ? `«${esc(setShort(k))}»` : g ? `группу «${esc(g)}»` : "все работы";
     // проверка на паузе — сначала предлагаем продолжить
     const paused = (S.state?.paused || []).filter((id) => works().some((x) => x.id === id));
-    if (paused.length) {
-      w.innerHTML = `<div class="paused-box"><div><b>Проверка на паузе.</b> Осталось работ: ${paused.length}.</div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px"><button class="run-btn" id="runResume"><span class="pen">${ICON.pen}</span>Продолжить проверку</button>
-        <button class="btn ghost" id="runDiscard" title="Забыть очередь на паузе — проверить потом как обычно">Не продолжать</button></div></div>`;
-      $("#runResume").onclick = resumeCheck;
-      $("#runDiscard").onclick = async () => {
-        try {
-          S.state = await api("pause_discard", { run_id: S.run.id });
-          renderRunBtn();
-          if (VIEWS[S.view]) VIEWS[S.view]($("#view"));
-        } catch (e) { toast(String(e), "err"); }
-      };
-      return;
-    }
+    if (CheckSafety.recovery(w,paused)) return;
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       ${groups.length > 1 ? `<label class="run-group"><span class="small muted">Группа</span><select class="select input" id="runGroup"><option value="">все группы (${works().length})</option>${groups.map((x) => `<option value="${esc(x)}" ${x === g ? "selected" : ""}>${esc(x)} (${works().filter((y) => y.group === x).length})</option>`).join("")}</select></label>` : ""}
       ${setsHere.length > 1 || k ? `<label class="run-group"><span class="small muted">Задание</span><select class="select input" id="runSet" title="Проверять и показывать в очереди только работы по этому заданию"><option value="">все задания (${inG.length})</option>${setsHere.map((x) => `<option value="${esc(x)}" ${x === k ? "selected" : ""}>${esc(setShort(x))} (${inG.filter(y => scopeMatches(y, x)).length})</option>`).join("")}</select></label>` : ""}
@@ -4804,6 +4827,7 @@ function renderRunBtn() {
       ${left && left < ws.length ? `<button class="btn" id="runAll">Перепроверить ${what}</button>` : ""}
       <button class="btn" id="runPick" ${ws.length ? "" : "disabled"}>Выбрать работы…</button>
       ${settings().cache_results !== false && ws.some((x) => x.outcome.status === "done") ? `<button class="btn ghost sm" id="runFresh" title="Работы без изменений обычно не проверяются заново — берётся прошлый результат. Эта кнопка заставит нейросеть проверить всё ещё раз">Проверить заново без кэша</button>` : ""}</div>`;
+    if (ws.length) CheckSafety.show(w, "start_check", { ids: left && left < ws.length ? leftIds : ws.map(x=>x.id) });
     renderReadiness(w, left ? ws.filter((x) => x.outcome.status !== "done") : ws);
     $("#runGroup")?.addEventListener("change", (e) => { S.checkGroup = e.target.value; syncCheckScope(); });
     $("#runSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
@@ -4886,6 +4910,7 @@ setInterval(() => {
 // ---------------------------------------------------------------- 7. Журнал MCP
 const ML = { filter: "all", q: "", work: "", follow: true };
 VIEWS.mcplog = (v) => {
+  if (BlindReview.guard(v,"Журнал MCP")) return;
   const tags = [...new Set(S.mcpLog.filter((m) => m.tag).map((m) => m.tag))];
   v.innerHTML = `
     <div class="page-head"><div>
@@ -4945,11 +4970,13 @@ function renderMlStats() {
     ${top.length ? `<div class="ml-tools">${top.map(([t, n]) => `<span class="chip"><code>${esc(t)}</code> ×${n}</span>`).join("")}</div>` : ""}`;
 }
 
-function removeByFilter(scope=works().map(w=>w.id)) {
+function removeByFilter(scope) {
+  if (!scope.length) return toast("Фильтру не соответствует ни одна работа");
+  const limited = scope.length < works().length;
   const picked=scope.filter(id=>S.sel.has(id));
   const groups=[...new Set(works().map(w=>w.group))].sort();
   const md=simpleModal("Удалить работы по фильтру…",`
-    <p class="small">Фильтры применяются вместе ко всему списку работ. Файлы преподавателя и оценки в журнале сохранятся.</p>
+    <p class="small">Условия применяются только к видимым работам (${scope.length}). Файлы преподавателя и оценки в журнале сохранятся.</p>
     <div class="grid2"><label class="field"><span>Группа</span><select id="rmGroup" class="input select"><option value="">Любая</option>${groups.map((g,i)=>labOption(i,g||"Без группы")).join("")}</select></label>
     <label class="field"><span>Задание</span><select id="rmSet" class="input select"><option value="">Любое</option>${sets().map(s=>labOption(s.id,s.id+" "+s.title)).join("")}</select></label></div>
     <label class="field"><span>Статус</span><select id="rmStatus" class="input select"><option value="">Любой</option><option value="unchecked">Непроверенные</option><option value="read">С ошибкой чтения</option><option value="late">Сданные позже срока</option></select></label>
@@ -4960,7 +4987,7 @@ function removeByFilter(scope=works().map(w=>w.id)) {
   async function preview() {
     const n=++seq;
     q("#rmApply").disabled=true;
-    const filter={group:groups[q("#rmGroup").value],task:q("#rmSet").value||undefined,status:q("#rmStatus").value,selected:q("#rmPicked").checked?picked:[]};
+    const filter={group:groups[q("#rmGroup").value],task:q("#rmSet").value||undefined,status:q("#rmStatus").value,selected:q("#rmPicked").checked?picked:limited ? scope : []};
     try {
       const {ids}=await api("filter_works",{filter});
       if(n!==seq)return;
@@ -4983,7 +5010,8 @@ function removeByFilter(scope=works().map(w=>w.id)) {
 
 async function enqueueWorks(ids, runId) {
   try {
-    const r = await api("enqueue", { ids, run_id: runId });
+    const r = await CheckSafety.launch("enqueue", { ids, run_id: runId });
+    if (!r) return;
     updateRunState(r);
     toast(r.added ? `Добавлено в очередь: ${r.added}` : r.waiting ? "Файлы ещё готовятся" : "Эти работы уже в очереди");
     if (r.waiting) toast(`Не добавлены до завершения подготовки: ${r.waiting}`, "err");
@@ -5074,7 +5102,8 @@ async function startCheck(ids, onlyUnchecked = false, fresh = false) {
   if (ids && !ids.length) return;
   try {
     await extractPdfs();
-    const r = await api("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh });
+    const r = await CheckSafety.launch("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh });
+    if (!r) return;
     updateRunState(r);
     if (S.run.id !== r.run_id || !S.run.running) return;
     SND.play("start");
@@ -5090,7 +5119,12 @@ async function startCheck(ids, onlyUnchecked = false, fresh = false) {
 }
 
 async function resumeCheck() {
-  try { updateRunState(await api("resume_check", { run_id: S.run.id })); }
+  try {
+    const run_id = S.run.id;
+    await extractPdfs();
+    const r = await CheckSafety.launch("resume_check", { run_id });
+    if (r) updateRunState(r);
+  }
   catch (e) { toast(String(e), "err"); }
 }
 
@@ -5112,7 +5146,8 @@ function renderQueueFilters() {
       ${setsIn.length > 1 ? `<select class="select input" id="qfSet" aria-label="Работа"><option value="">все задания</option>${setsIn.map((c) => `<option value="${esc(c)}" ${S.qf.set === c ? "selected" : ""}>${esc(c === "__none" ? "без задания" : setTitle(c))}</option>`).join("")}</select>` : ""}
       ${groupsIn.length > 1 ? `<select class="select input" id="qfGroup" aria-label="Группа"><option value="">все группы</option>${groupsIn.map((g) => `<option ${S.qf.group === g ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>` : ""}
       <input class="input" id="qfQ" placeholder="Поиск: фамилия или файл" value="${esc(S.qf.q)}">
-    </div>`;
+    </div><div data-rv-filters></div>`;
+  ReviewFilters.bind("check");
   $("#clearIssue", box)?.addEventListener("click", () => { delete S.qf.issue; renderQueueFilters(); renderQueue(); });
   $$("[data-qst]", box).forEach((b) => (b.onclick = () => { delete S.qf.issue; S.qf.st = b.dataset.qst; renderQueueFilters(); renderQueue(); }));
   $("#qfSet")?.addEventListener("change", (e) => { S.checkSet = e.target.value; syncCheckScope(); });
@@ -5163,7 +5198,7 @@ function setTitle(id) {
 }
 function qfMatch(w) {
   const f = S.qf || { st: "all" }, o = w.outcome, s = o.status;
-  if (!inCheckScope(w)) return false;
+  if (!inCheckScope(w) || !ReviewFilters.matches("check", w)) return false;
   if (f.issue && !f.issueIds.has(w.id)) return false;
   if (f.q) {
     const q = f.q.toLowerCase();
@@ -5261,7 +5296,7 @@ function queueItem(w, oldStatus) {
   const student = w.student_in_roster && w.student ? w.student + " · " + w.name : w.name;
   return `<div class="q-item ${s}${oldStatus && oldStatus!==s ? " q-changed" : ""}" data-id="${w.id}" data-status="${s}" style="cursor:pointer">
     <div class="q-state">${state}</div>
-    <div style="min-width:0"><button class="q-name lock-ok" title="${esc(w.name)}">${esc([w.group,student].filter(Boolean).join(" / "))}</button><div class="q-phase" title="${esc(issues || phase)}">${when}${esc(issues || phase)}</div></div>
+    <div style="min-width:0"><button class="q-name lock-ok" title="${esc(w.name)}">${esc([w.group,student].filter(Boolean).join(" / "))}</button><div class="q-phase" title="${esc(issues || phase)}">${when}${esc(issues || phase)}</div>${ReviewFilters.badges(w)}</div>
     <div class="q-act">${S.run.running ? (s === "queued" || s === "running" ? `<button class="q-btn lock-ok" data-deq="${w.id}" title="Снять с проверки${s === "running" ? " (прервать)" : ""}" aria-label="Снять с проверки">✕</button>` : `<button class="q-btn lock-ok" data-enq="${w.id}" title="Добавить в проверку" aria-label="Добавить в проверку">+</button>`) : ""}${o.violation && s === "done" ? `<span class="chip solid-bad">${o.violation === "ai" ? "ИИ" : "списано"}</span>` : ""}${o.review?.length && s === "done" ? `<span class="chip look" title="${esc(o.review.join("\n"))}">взгляд</span>` : ""}</div></div>`;
 }
 function updateCurrentWork() {
@@ -5349,6 +5384,7 @@ onEvent("tokens", (t) => {
   renderTokens();
 });
 onEvent("progress", (p) => {
+  if (BlindReview.active()) p = {...p, message:BlindReview.redact(p.message)};
   const run = S.run;
   if (p.run_id < run.id || p.run_seq <= run.snapshotSeq || p.run_seq <= (run.progress.get(p.work_id)?.run_seq ?? -1)) return;
   run.progress.set(p.work_id, p);
@@ -5392,7 +5428,8 @@ onEvent("run_state", (r) => {
     loadPerf();
     if (r.cancelled) toast("Проверка остановлена");
     if (r.paused) {
-      toast(`Проверка на паузе: осталось ${r.left}. Продолжить можно в любой момент — кнопка на шаге «Проверка»`, "ok", {
+      const why = { network:"Нет связи с моделью", storage:"Ошибка сохранения", worker:"Проверка прервана" }[r.pause_reason];
+      toast(`${why || "Проверка на паузе"}: осталось ${r.left}. Продолжите на шаге «Проверка».`, why ? "err" : "ok", {
         label: "Продолжить", run: () => { if (S.run.id === r.run_id && !S.run.running) resumeCheck(); }
       });
     }
@@ -5545,6 +5582,7 @@ VIEWS.report = async (v) => {
       <button class="btn" data-exp="xlsx">${ICON.down}Excel</button>
       <button class="btn" data-exp="csv">${ICON.down}CSV</button>
       <button class="btn" id="fbAll">${ICON.down}Отзывы всем</button>
+      <button class="btn" id="fbPdf" disabled title="По одному PDF на студента · выбранные или видимые работы">Персональные PDF…</button>
       <button class="btn" id="toJournal" title="Записать оценки в журнал группы — только работы, выбранные в «Ведомость для»">${(() => { const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup; const k = S.filters.rSet || ""; return g || k ? `В журнал: ${esc([g, k ? setShort(k) : ""].filter(Boolean).join(", "))}` : "В журнал группы"; })()}</button>
       <button class="btn" id="toMoodle" title="Заполнить таблицу оценок Moodle">Оценки в Moodle</button>
       <button class="btn" id="anBtn" title="Какие задания решают неверно, где больше ИИ, частые ошибки">Аналитика</button>
@@ -5552,7 +5590,7 @@ VIEWS.report = async (v) => {
     </div></div>
     ${pendingAi().length ? `<div class="ai-ask" style="margin-bottom:16px"><b>Признаки ИИ ждут вашего решения: ${pendingAi().length}.</b> Пока у этих работ стоит оценка по содержанию. <button class="btn sm primary" id="aiOpenRep" style="margin-left:10px">Решить</button></div>` : ""}
     ${(() => {
-      const multiG = groupsInWorks().length > 1;
+      const multiG = groupsInWorks().length > 1 || S.filters.rGroup !== "all";
       const rg0 = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
       const inG = works().filter((w) => !rg0 || w.group === rg0 || w.program === rg0);
       const ks = checkScopes(inG);
@@ -5618,6 +5656,7 @@ VIEWS.report = async (v) => {
     toast(`Записано в журнал${what ? ` (${what})` : ""}: ${r.added}`, "ok", { label: "Открыть журнал", run: () => { if (g && groupsList().some((x) => x.name === g)) S.jGroup = g; go("journal"); } });
   };
   const rg = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
+  BlindReview.report(v);
   const rep = await api("report_preview", { group: rg, set: S.filters.rSet || "" });
   const s = rep.stats;
   if (!rep.rows.length) {
@@ -5626,8 +5665,9 @@ VIEWS.report = async (v) => {
   }
   const max = Math.max(1, s.g5, s.g4, s.g3, s.g2);
   const f = S.reportFilter;
-  const byId = (id) => works().find((w) => w.id === id);
-  const rows = rep.rows.filter((r) => f === "all" || (f === "viol" ? r.violation.startsWith("Да") : f === "none" ? r.grade == null : f === "quotes" ? r.hallucinations > 0 : f === "look" ? byId(r.id)?.outcome.review?.length : String(Math.floor(r.grade)) === f));
+  const workIndex = new Map(works().map(w => [w.id, w]));
+  const byId = id => workIndex.get(id);
+  const rows = rep.rows.filter((r) => ReviewFilters.matches("report", byId(r.id)) && (f === "all" || (f === "viol" ? r.violation.startsWith("Да") : f === "none" ? r.grade == null : f === "quotes" ? r.hallucinations > 0 : f === "look" ? byId(r.id)?.outcome.review?.length : String(Math.floor(r.grade)) === f)));
   const groups = [...new Set(rep.rows.map((r) => r.group))];
   ($("#repBody") || {}).innerHTML = `
     <div class="stats">
@@ -5641,6 +5681,7 @@ VIEWS.report = async (v) => {
       ${[["all", "Все"], ["5", "«5»"], ["4", "«4»"], ["3", "«3»"], ["2", "«2»"], ["viol", "Нарушения"], ["look", "Нужен ваш взгляд"], ["quotes", `Галлюцинации · ${s.hallucinations} из ${s.quotes_checked} цитат`], ["none", "Не проверены"]].map(([k, l]) => `<span class="chip ${f === k ? "on" : ""}" data-f="${k}">${l}</span>`).join("")}
       <span class="small muted" style="margin-left:auto">${rows.length} строк</span>
     </div>
+    <div data-rv-filters></div>
     <div class="section-actions"><button class="btn sm" id="filterReport">Удалить работы по фильтру…</button><button class="btn sm" id="repFgos" ${rows.length ? "" : "disabled"}>Матрица компетенций ФГОС</button></div>
     <div class="section-actions research-actions">
       <b class="small">Обезличенные данные</b>
@@ -5654,7 +5695,7 @@ VIEWS.report = async (v) => {
         return `<tr class="row in" data-id="${w?.id}" style="animation-delay:${Math.min(i, 25) * 22}ms">
           <td><input type="checkbox" class="cbx" data-rep-check="${esc(r.id)}" aria-label="Выбрать работу" ${S.sel.has(r.id)?"checked":""}></td>
           <td class="num muted">${r.n}</td>
-          <td style="max-width:220px"><div class="item-title">${esc(r.file)}</div></td>
+          <td style="max-width:220px"><div class="item-title">${esc(BlindReview.reportName(r,w))}</div>${ReviewFilters.badges(w)}</td>
           ${groups.length > 1 ? `<td>${esc(r.group)}</td>` : ""}
           <td>${esc(r.variant)}</td>
           <td><span class="viol ${r.violation.startsWith("Да") ? "yes" : ""}">${esc(r.violation)}</span>${aiPending(w) ? `<div><span class="chip solid-bad" title="Нужно решить: по содержанию или «2»">ИИ? решить</span></div>` : ""}${w?.outcome.review?.length ? `<div><span class="chip look" title="${esc(w.outcome.review.join("\n"))}">нужен ваш взгляд</span></div>` : ""}</td>
@@ -5673,8 +5714,12 @@ VIEWS.report = async (v) => {
   });
   all.onchange=()=>{const on=all.checked;boxes.forEach(b=>{b.checked=on;b.onchange();});};
   markAll();
+  ReviewFilters.bind("report");
   $("#filterReport",v).onclick=()=>removeByFilter(rows.map(r=>r.id));
   $("#repFgos", v).onclick = () => openCompetencies(null, rows);
+  if (BlindReview.active()) BlindReview.withhold($("#repFgos",v));
+  $("#fbPdf", v).disabled = !!window.BlindReview?.active() || !rows.some(r => r.grade != null);
+  $("#fbPdf", v).onclick = () => JournalInsights.feedback(rows);
   $$("[data-research]", v).forEach((btn) => btn.onclick = async () => {
     const format = btn.dataset.research;
     const path = await pickSave(`Проверки_${new Date().toISOString().slice(0, 10)}.${format}`, format);
@@ -6352,7 +6397,7 @@ S.jFilter = { semester: "", subject: "" };
 try { Object.assign(S.jFilter, JSON.parse(localStorage.getItem("jFilter") || "{}")); } catch (e) { /* нет хранилища */ }
 /** Журнал с текущим фильтром (семестр, предмет). */
 async function loadJournal(method = "journal", payload = {}) {
-  S.journal = await api(method, { ...payload, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
+  S.journal = await api(method, { ...JournalInsights.options(), ...payload, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
   return S.journal;
 }
 const violName = (v) => ({ ai: "ИИ", plagiarism: "списывание", mixed: "ИИ или списывание" }[v] || "нарушение");
@@ -6371,7 +6416,7 @@ function calcCell(v, c) {
 function jHidden() {
   try { return JSON.parse(localStorage.getItem("jHide") || "{}"); } catch (_) { return {}; }
 }
-const J_COLS = [["avg", "Средний"], ["avg_works", "По работам"], ["avg_tests", "По тестам"], ["own", "Свои средние"], ["violations", "Нарушения"], ["missing", "Долги"]];
+const J_COLS = [["avg", "Средний"], ["semester_result", "Итог из среднего"], ["avg_works", "По работам"], ["avg_tests", "По тестам"], ["own", "Свои средние"], ["violations", "Нарушения"], ["missing", "Долги"]];
 function openJournalCols() {
   const hid = jHidden();
   const md = simpleModal("Столбцы журнала", `<p class="small muted" style="margin-top:0">Что показывать в журнале на этом компьютере. На расчёты и выгрузку не влияет — в выгрузке столбцы выбираются в её окне.</p>
@@ -6510,12 +6555,13 @@ async function openCalcs(group, focus) {
     try {
       await loadJournal("journal_calcs", { group, calcs: clean.map(({ name, expr, digits, as_grade }) => ({ name: trimText(name), expr: trimText(expr), digits, as_grade })), to });
       close(); renderJournal();
-      toast(clean.length ? `Расчётных столбцов: ${clean.length}${to.length ? ` (и в группах: ${to.join(", ")})` : ""}` : "Расчётные столбцы убраны", "ok", { label: "Отменить", run: undoLast });
+      toast(clean.length ? `Расчётных столбцов: ${clean.length}${to.length ? ` (и в группах: ${to.join(", ")})` : ""}` : "Расчётные столбцы убраны");
     } catch (e) { $("#clMsg", m).textContent = String(e); }
   };
 }
 
 VIEWS.journal = async (v) => {
+  if (BlindReview.guard(v,"Журнал группы")) return;
   if (S.state?.journal_read_error && !S.state.vault_locked) {
     v.innerHTML = emptyArt("Журнал недоступен", "Повторите чтение файла или восстановите журнал из резервной копии в настройках.");
     journalWarning(S.state);
@@ -6632,7 +6678,7 @@ function renderJournal() {
     </div>
     ${g.students.length ? `<div class="journal-wrap"><table class="jt">
       <thead><tr><th class="num">№</th><th class="name">Студент</th>${g.roster.length ? `<th class="jvar" title="Вариант студента. Щёлкните по клетке, чтобы поставить одному, или «Варианты…» — раздать всем">Вар.</th>` : ""}${topics.map(head).join("")}
-        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
+        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid.semester_result ? "" : `<th class="sum" title="Нажмите на итог, чтобы увидеть расчёт">Итог${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
         ${calcs.map((c, k) => `<th class="sum calc ${c.error ? "bad" : ""}" data-calc="${k}" title="${esc(c.error ? `Ошибка в формуле: ${c.error}` : `= ${c.expr}`)}. Щёлкните, чтобы изменить">${esc(c.name)}</th>`).join("")}
         ${hid.violations ? "" : `<th class="sum">Нарушения</th>`}${hid.missing ? "" : `<th class="sum">Долги</th>`}</tr></thead>
       <tbody>${sortStudents(g.students, g).map((s, i) => `<tr style="animation:fadeIn .4s ${Math.min(i, 30) * 18}ms both">
@@ -6640,7 +6686,7 @@ function renderJournal() {
         <td class="name ${s.in_roster || !g.roster.length ? "" : "notroster"}" data-stud="${esc(s.name)}" title="${s.in_roster || !g.roster.length ? "Щёлкните: история студента, переименовать, удалить" : "Нет в списке группы — щёлкните: история, переименовать, объединить или удалить"}">${esc(s.name)}${g.teams?.[s.name] ? ` <span class="j-var" title="Работает в паре">пара ${esc(g.teams[s.name])}</span>` : ""}${!g.roster.length && g.variants?.[s.name] ? ` <span class="j-var" title="Вариант по списку группы">в. ${esc(g.variants[s.name])}</span>` : ""}</td>
         ${g.roster.length ? `<td class="jvar ${s.in_roster ? "" : "off"}" ${s.in_roster ? `data-var="${esc(s.name)}" title="Щёлкните, чтобы поставить или сменить вариант"` : `title="Студента нет в списке группы — вариант не ставится"`}>${g.variants?.[s.name] ? esc(g.variants[s.name]) : `<span class="miss">·</span>`}</td>` : ""}
         ${topics.map((t) => cell(s, t)).join("")}
-        ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
+        ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${hid.semester_result ? "" : `<td class="avg">${JournalInsights.gradeButton(s)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
         ${calcs.map((c) => `<td class="avg calc">${calcCell(s.calc?.[c.name], c)}</td>`).join("")}
         ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad" title="ИИ: ${s.viol_ai || 0}, списано: ${s.viol_copy || 0}">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
         ${hid.missing ? "" : `<td>${s.missing ? `<span class="chip warn">${s.missing}</span>` : `<span class="muted">0</span>`}</td>`}
@@ -6665,6 +6711,8 @@ function renderJournal() {
   $("#jRoster").onclick = () => editRoster(S.jGroup);
   $("#jPractice").onclick = () => openPracticeChart(g);
   $("#jFgos")?.addEventListener("click", () => openCompetencies(g.name));
+  $$("[data-jr-final]", body).forEach(b => b.onclick = () =>
+    JournalInsights.calculation(g, g.students.find(s => s.name === b.dataset.jrFinal), filt));
   $("#jVariants")?.addEventListener("click", () => openVariants(S.jGroup));
   $$(".jt td[data-var]").forEach((td) => (td.onclick = () => openVariantOne(S.jGroup, td.dataset.var)));
   $("#jTopics").onclick = () => editTopics(S.jGroup);
@@ -6679,8 +6727,9 @@ function renderJournal() {
     const miss = g.students.reduce((a, s) => a + s.missing, 0);
     if (!miss) { toast("Долгов нет — у всех есть оценки"); return; }
     if (!(await askConfirm(`Поставить «2» за несданные работы и тесты группы «${g.name}»? Это ${miss} клеток в темах: ${due.join(", ")}. Отменить можно сразу после.`))) return;
-    const r = await loadJournal("journal_fill", { group: g.name, codes: due, grade: 2 });
-    renderJournal(); toast(`Поставлено «2»: ${r.filled}`, "ok", { label: "Отменить", run: undoLast });
+    const r = await loadJournal("journal_fill", { group: g.name, codes: due, grade: 2 }).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
+    if (!r) return;
+    renderJournal(); toast(`Поставлено «2»: ${r.filled}`);
   };
   $("#jClear").onclick = async () => {
     if (!(await askConfirm(`Удалить все оценки группы «${S.jGroup}» из журнала? Списки студентов и календарь останутся.`))) return;
@@ -6790,7 +6839,7 @@ function bindAttendance(g) {
     td.textContent = m; td.className = `acell ${attCls(m)} ${td.classList.contains("future") ? "future" : ""}${td.dataset.mk != null ? " mk" : ""}`;
     td.title = `${td.dataset.s} — ${fmtDay(td.dataset.d)}: ${ATT_TIP[m]}`;
     try {
-      const r = await api("journal_marks", { group, marks: [{ student: td.dataset.s, date: td.dataset.d, mark: m }], f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
+      const r = await api("journal_marks", { ...JournalInsights.options(), group, marks: [{ student: td.dataset.s, date: td.dataset.d, mark: m }], f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
       S.journal = r;
       redrawRow(td.dataset.s);
     } catch (e) { td.textContent = prev; toast(String(e), "err"); }
@@ -6953,7 +7002,7 @@ async function deleteGroup(name) {
     withWorks = how === "all";
   } else if (!(await askConfirm(`Удалить группу «${name}»? Пропадут её список студентов${n ? ` (${n} чел.)` : ""}, оценки журнала, темы и календарь. Отменить можно сразу после.`))) return;
   try {
-    const r = await api("group_delete", { name, entries: true, works: withWorks, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
+    const r = await api("group_delete", { ...JournalInsights.options(), name, entries: true, works: withWorks, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
     S.state = r; S.journal = r.journal; S.repGroups = null;
     if (S.jGroup === name) S.jGroup = null;
     updateRail(); if (S.view === "journal") renderJournal();
@@ -7018,8 +7067,9 @@ function editTopic(group, code, kindNew = "") {
   };
   $("#tpFill")?.addEventListener("click", async () => {
     if (!(await askConfirm(`Поставить «2» по «${code}» всем, у кого нет оценки (${missing} чел.)?`))) return;
-    const r = await loadJournal("journal_fill", { group, codes: [code], grade: 2 });
-    closeDrawer(); renderJournal(); toast(`Поставлено «2»: ${r.filled}`, "ok", { label: "Отменить", run: undoLast });
+    const r = await loadJournal("journal_fill", { group, codes: [code], grade: 2 }).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
+    if (!r) return;
+    closeDrawer(); renderJournal(); toast(`Поставлено «2»: ${r.filled}`);
   });
   $("#tpDel")?.addEventListener("click", async () => {
     if (!(await askConfirm(`Удалить тему «${code}» в группе «${group}»${t.graded ? ` вместе с оценками (${t.graded})` : ""}? Она перестанет считаться долгом. Отменить можно сразу после.`))) return;
@@ -8090,12 +8140,13 @@ async function openJournalStats() {
   let j = j0;
   const m = document.createElement("div");
   m.className = "modal-veil";
-  m.innerHTML = `<div class="modal an-modal js-modal" role="dialog" aria-modal="true"><div class="modal-head"><h2>Статистика журнала</h2>
-      <div class="an-filters"><select class="select input sm" id="jsGroup">${j0.groups.map((g) => `<option ${g.name === st.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}${j0.groups.length > 1 ? `<option value="__all">все группы — сравнение</option>` : ""}</select>
-      <select class="select input sm" id="jsSem"><option value="">все семестры</option>${(j0.semesters || []).map((x) => `<option ${x === st.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
-      ${(j0.subjects || []).length ? `<select class="select input sm" id="jsSub"><option value="">все предметы</option>${j0.subjects.map((x) => `<option ${x === st.subject ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}
+  m.innerHTML = `<div class="modal an-modal js-modal" role="dialog" aria-modal="true" aria-labelledby="jsTitle"><div class="modal-head"><h2 id="jsTitle">Статистика журнала</h2>
+      <button class="btn sm" id="jsPick" title="Какие графики и разделы показывать и выгружать">Графики и разделы…</button>
+      <div class="an-filters"><select class="select input sm" id="jsGroup" aria-label="Группа">${j0.groups.map((g) => `<option ${g.name === st.group ? "selected" : ""}>${esc(g.name)}</option>`).join("")}${j0.groups.length > 1 ? `<option value="__all">все группы — сравнение</option>` : ""}</select>
+      <select class="select input sm" id="jsSem" aria-label="Семестр"><option value="">все семестры</option>${(j0.semesters || []).map((x) => `<option ${x === st.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
+      ${(j0.subjects || []).length ? `<select class="select input sm" id="jsSub" aria-label="Предмет"><option value="">все предметы</option>${j0.subjects.map((x) => `<option ${x === st.subject ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}
       <div class="seg" id="jsKind"><button data-k="all" class="on">Всё</button><button data-k="work">Работы</button><button data-k="test">Тесты</button>${j0.groups.some((g) => (g.topics || []).some((t) => t.kind === "exam")) ? `<button data-k="exam">Итоговая</button>` : ""}</div>
-      <button class="btn sm" id="jsPick" title="Какие графики и разделы показывать и выгружать">Графики и разделы…</button></div></div>
+      </div></div>
     <div class="modal-body" id="jsBody"></div>
     <div class="modal-foot"><span class="small muted">Выгрузить выбранное:</span>
       <button class="btn sm" id="jsDocx">${ICON.down}Word с графиками</button><button class="btn sm" id="jsXlsx">${ICON.down}Excel</button><button class="btn sm" id="jsHtml" title="Отчёт для браузера: графики, выводы и таблицы — можно распечатать в PDF">${ICON.down}HTML-отчёт</button><span style="flex:1"></span><button class="btn ghost sm" id="jsClose">Закрыть</button></div></div>`;
@@ -8311,6 +8362,16 @@ async function openJournalStats() {
       ${secs.has("groups_t") && byGroup.length > 1 && model.groups.length > 1 ? `<h3 class="sec">По группам</h3><table class="hist-table an-table"><thead><tr><th>Группа</th><th>Студентов</th><th>Оценок</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th></tr></thead><tbody>${byGroup.map((x) => `<tr><td><b>${esc(x.g.name)}</b></td><td>${x.students}</td><td>${x.n}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.w)}</td><td>${fmtNum(x.tst)}</td><td>${fmtNum(x.med)}</td><td>${fmtP(x.pass)}</td><td>${fmtP(x.quality)}</td><td>${fmtP(x.sou)}</td></tr>`).join("")}</tbody></table>` : ""}
       ${secs.has("how") ? `<h3 class="sec">Как считается</h3><dl class="js-how">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>` : ""}`;
     const ms = $("#jsMetric", m); if (ms) { ms.value = st.metric; ms.onchange = (e) => { st.metric = e.target.value; draw(); }; }
+    // Широкую таблицу прокручиваем отдельно, не растягивая графики и текст.
+    $$("#jsBody > table", m).forEach(table => {
+      const box = document.createElement("div");
+      box.className = "js-table-scroll";
+      box.tabIndex = 0;
+      box.setAttribute("role", "region");
+      box.setAttribute("aria-label", table.previousElementSibling?.textContent || "Таблица");
+      table.replaceWith(box);
+      box.append(table);
+    });
     animateCharts($("#jsBody", m));
     $$("[data-png]", m).forEach((b) => (b.onclick = async () => {
       const c = charts.find((x) => x.id === b.dataset.png);
@@ -8759,7 +8820,7 @@ function openVariants(group) {
     try {
       const r = await loadJournal("journal_variants", { group, variants: plan, merge: false });
       md.close(); renderJournal();
-      toast(`Варианты сохранены (изменено ${g.roster.filter((n) => (cur[n] || "") !== (plan[n] || "")).length})`, "ok", { label: "Отменить", run: undoLast });
+      toast(`Варианты сохранены (изменено ${g.roster.filter((n) => (cur[n] || "") !== (plan[n] || "")).length})`);
       return r;
     } catch (e) { toast(String(e), "err"); }
   };
@@ -8992,7 +9053,7 @@ function editRoster(group) {
     await refresh();
     toast(clean.length ? `Список сохранён: ${clean.length} чел.${Object.keys(variants).length ? `, вариантов роздано: ${Object.keys(variants).length}` : ""}` : isNewGroup ? `Группа «${name}» создана — добавьте список студентов, когда будет готов` : "Список группы очищен");
   };
-  $("#rgSave").onclick = () => save(rows);
+  $("#rgSave").onclick = () => save(rows).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
   $("#rgDel")?.addEventListener("click", () => save([]));
 }
 
@@ -9021,11 +9082,7 @@ function openCompetencies(group, rows = null) {
         out.textContent = "Для этой выборки нет баллов по компетенциям. Укажите коды в рубрике задания и пересчитайте работы." + (rows ? "" : " Затем запишите результаты в журнал.");
         return;
       }
-      const line = s => `<tr><th>${esc(s.name)}</th>${s.cells.map(c=>c == null ? "<td>—</td>" :
-        `<td><b>${fmtG(c.pct)} %</b><div class="muted small">${fmtG(c.points)} из ${fmtG(c.max)}</div></td>`).join("")}</tr>`;
-      out.innerHTML = `<p class="small muted">Сумма полученных баллов делится на сумму максимальных по каждому коду. Итог группы учитывает вес критериев. Прочерк означает отсутствие данных.</p>
-        <div class="fg-scroll"><table class="tp-table"><thead><tr><th>Студент</th>${data.codes.map(c=>`<th>${esc(c)}</th>`).join("")}</tr></thead>
-        <tbody>${data.rows.map(line).join("")}</tbody><tfoot>${line(data.total)}</tfoot></table></div>`;
+      JournalInsights.matrix(out, data);
       buttons.forEach(b=>b.disabled=false);
     } catch (e) { if (p.group === select.value) out.textContent=String(e); }
   };
@@ -9265,7 +9322,7 @@ async function importJournalXlsx() {
       }
       S.jGroup = st.group; md.close(); renderJournal(); SND.play("done");
       const g = r.imported?.groups?.[0] || {};
-      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}`, "ok", { label: "Отменить", run: undoLast });
+      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}`);
     } catch (e) { toast(String(e), "err"); }
   };
   draw();
@@ -9394,7 +9451,7 @@ async function openCommentReview() {
       // правило важнее «не учитывать», если раньше комментарий был скрыт
       const k = ignore.findIndex((t) => cmNorm(t) === x.key); if (k >= 0) ignore.splice(k, 1);
     }
-    await saveSettings({ journal_opts: { ...o, text_rules: rules, comment_ignore: ignore, comment_seen: seenL.slice(-3000) } });
+    if (!await saveSettings({ journal_opts: { ...o, text_rules: rules, comment_ignore: ignore, comment_seen: seenL.slice(-3000) } })) return;
     md.close();
     await loadJournal();
     if (S.view === "journal") renderJournal();
@@ -9442,7 +9499,7 @@ function openJournalRules() {
   $("#jrVd", md.el).onchange = vdUi; vdUi();
   $("[data-close2]", md.el).onclick = md.close;
   $("#jrSave", md.el).onclick = async () => {
-    await saveSettings({ journal_opts: { ...(settings().journal_opts || {}), viol_debt: $("#jrVd", md.el).value, viol_debt_grade: $("#jrVdg", md.el).value, att_excused: $("#jrExc", md.el).value, tests_min2: $("#jrMin2", md.el).checked, text_rules: rules.map((r) => ({ text: trimText(r.text), as: r.as })).filter((r) => r.text) } });
+    if (!await saveSettings({ journal_opts: { ...(settings().journal_opts || {}), viol_debt: $("#jrVd", md.el).value, viol_debt_grade: $("#jrVdg", md.el).value, att_excused: $("#jrExc", md.el).value, tests_min2: $("#jrMin2", md.el).checked, text_rules: rules.map((r) => ({ text: trimText(r.text), as: r.as })).filter((r) => r.text) } })) return;
     md.close();
     await loadJournal();
     if (S.view === "journal") renderJournal();
@@ -9596,7 +9653,7 @@ async function exportJournal(fmt) {
     let payload;
     try { payload = readOptions(); } catch(e) { toast(e.message,"err"); return; }
     const {group:grp,att_labels} = payload;
-    try { localStorage.setItem("jexpCols", JSON.stringify(cols)); localStorage.setItem("jexpMarks", JSON.stringify(marks)); } catch (e) { /* нет хранилища */ }
+    try { localStorage.setItem("jexpMarks", JSON.stringify(marks)); } catch (e) { /* нет хранилища */ }
     const name = `Журнал_${(grp || "все_группы").replace(/[\\/:*?"<>|]/g, "")}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}.${fmt}`;
     const path = await pickSave(name, fmt);
     if (!path) return;
@@ -9605,6 +9662,7 @@ async function exportJournal(fmt) {
       Object.assign(payload, {path,format:fmt});
       close();
       await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
+      await JournalInsights.refreshGrade(payload);
     } catch (e) { toast(String(e), "err"); }
   };
 }
@@ -11356,6 +11414,10 @@ async function openSettings({ installSubject = false } = {}) {
     </div>
     <div class="set-sec"><h3>Резервные копии</h3>
       <p class="small muted" style="margin:0">Раз в день (при запуске и после проверки) приложение сохраняет копию сессии, журнала и настроек; хранятся последние 10 дней. После удаления работ, студентов или оценок внизу появляется «Отменить».</p>
+      <h4>История массовых изменений</h4>
+      <p class="small muted">Последние 8 операций. Откат не затронет другие настройки. Если данные изменились, откат будет заблокирован.</p>
+      <div id="batchHistory" class="bk-list"><div class="spinner"></div></div>
+      <h4>Копии по дням</h4>
       <div id="bkList" class="bk-list"><div class="spinner"></div></div>
       <div class="section-actions"><button class="btn sm" id="bkNow">Сделать копию сейчас</button><button class="btn sm ghost" id="bkDir">Открыть папку копий</button></div>
       <label class="field"><span>Ещё одна копия — в свою папку (Яндекс.Диск, OneDrive, флешка)</span>
@@ -11426,6 +11488,7 @@ async function openSettings({ installSubject = false } = {}) {
     }));
   };
   let bkDir = "";
+  Batch.history();
   api("backups").then((r) => { bkDir = r.dir; bkRender(r.list); }).catch(() => (($("#bkList") || {}).innerHTML = ""));
   $("#bkNow").onclick = async () => { try { const r = await api("backup_now"); bkRender(r.list); toast(r.external_error ? `Копия сохранена здесь, но не в вашу папку: ${r.external_error}` : r.external ? "Копия сохранена — и в вашу папку" : "Копия сохранена", r.external_error ? "err" : "ok"); } catch (e) { toast(String(e), "err"); } };
   const moveData = async (dir, reset = false, use_existing = false) => {
@@ -12182,7 +12245,7 @@ function accessViewer(root, db) {
   let stop;
   const table = (heads, rows) => labTable(heads, rows.map(row =>
     `<tr>${row.map(v=>`<td>${v == null ? '<span class="muted">NULL</span>' : esc(v)}</td>`).join("")}</tr>`).join(""));
-  function draw(tab, index = 0) {
+  function draw(tab, index = 0, objectName) {
     stop?.();
     const t = db.tables[index];
     let html = tab >= 3 ? '<div data-db-object></div>' : "";
@@ -12191,19 +12254,29 @@ function accessViewer(root, db) {
        ${table(t.fields.map(f=>f.name+" · "+f.type), t.rows)}`;
     if (tab===1) html = db.relations.length ? table(["Главная таблица и поле","Зависимая таблица и поле","Связь","Целостность"],
       db.relations.map(r=>[r.from,r.to,r.type,r.integrity?"Да":"Нет"])) : "Связей нет";
-    if (tab===2) html = db.queries.map(q=>`<h3>${esc(q.name)}</h3><pre class="edu-sql">${esc(q.sql)}</pre>`).join("") || "Сохранённых запросов нет";
+    if (tab===2) html = db.queries.map((q,i)=>`<h3 data-db-query="${i}">${esc(q.name)}</h3><pre class="edu-sql">${esc(q.sql)}</pre>`).join("") || "Сохранённых запросов нет";
     if (db.read_error && tab < 3) html = `<p class="small">${esc(db.read_error)}. Для просмотра макета из базы откройте «Формы» или «Отчёты».</p>`;
     root.innerHTML=`<div class="card edu-panel"><div class="section-actions">${tabs.map((s,i)=>`<button class="btn sm ${i===tab?"primary":""}" data-db-tab="${i}">${s}</button>`).join("")}</div>${html}</div>`;
-    if (tab >= 3) stop = accessPreview.open($("[data-db-object]",root), db, tab === 3);
+    if (tab >= 3) stop = accessPreview.open($("[data-db-object]",root), db, tab === 3, objectName);
+    if (objectName) {
+      root.scrollTop = 0;
+      const title = tab === 2 && $$("[data-db-query]",root)[index];
+      if (title) { title.classList.add("wk-match"); title.scrollIntoView({block:"center"}); }
+    }
     $$("[data-db-tab]",root).forEach(b=>{b.setAttribute("aria-pressed", String(+b.dataset.dbTab===tab));b.onclick=()=>draw(+b.dataset.dbTab);});
     $("#dbTable",root)?.addEventListener("change",e=>draw(0,+e.target.value));
   }
   draw(0);
-  return () => stop?.();
+  return {stop:() => stop?.(), show:({tab,index,name}) => draw(tab,index,name)};
 }
 
-async function openDocView(path, { title = "", criterion = null, sourceText = "", targetCell = null } = {}) {
-  const owner = !criterion && works().find(w => w.pages && (w.path === path || w.source_paths?.includes(path)));
+// Общий просмотрщик. В карточке — панель чтения, в отдельном окне — редактор.
+async function openDocView(path, { title = "", criterion = null, sourceText = "", targetCell = null, inline = null, onClose = null, originalConfirmed = false } = {}) {
+  if (!originalConfirmed && BlindReview.active() && works().some(w=>w.path===path || w.source_paths?.includes(path))) {
+    if (!await askConfirm("В оригинале видны текст, изображения и свойства файла. Они могут раскрыть имя студента.", {title:"Показать оригинал?",ok:"Открыть оригинал"})) return;
+    title = BlindReview.redact(title) || "Работа";
+  }
+  const owner = !inline && !criterion && works().find(w => w.pages && (w.path === path || w.source_paths?.includes(path)));
   async function gallery() {
     if (owner) {
       try {
@@ -12219,18 +12292,26 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       openPictures({name, text:sourceText, page_list:[{src:path, name}]});
     }
   }
-  if (!criterion && photoPath(path)) return gallery();
+  if (!inline && !criterion && photoPath(path)) return gallery();
   const m = document.createElement("div");
-  m.className = "modal-veil dv-veil";
-  m.innerHTML = `<div class="modal dv-modal" role="dialog" aria-modal="true">
-    <div class="dv-head"><div class="dv-title"><h2>${esc(title || path.split(/[\\/]/).pop())}</h2><span class="small muted" id="dvSub"></span></div>
-      <div class="dv-tools" id="dvTools"></div>
-      ${owner ? `<button class="btn sm" id="dvGallery">Фото и текст · ${esc(owner.pages)}</button>` : ""}
-      <button class="btn ghost sm" id="dvExt" title="Открыть в Word, Excel или PowerPoint">В программе</button>
-      <button class="btn ghost sm" id="dvClose" title="Закрыть (Esc)">${ICON.x}</button></div>
-    <div class="dv-body" id="dvBody"><div class="thinking"><div class="spinner"></div><span>Открываю документ…</span></div></div></div>`;
-  document.body.appendChild(m);
-  requestAnimationFrame(() => m.classList.add("on"));
+  const heading = `<div class="dv-title">${inline ? "" : `<h2>${esc(title || path.split(/[\\/]/).pop())}</h2>`}<span class="small muted" id="dvSub"></span></div>
+      <div class="dv-tools" id="dvTools"></div>`;
+  const content = '<div class="dv-body" id="dvBody" tabindex="0" aria-label="Страницы документа"><div class="thinking"><div class="spinner"></div><span>Открываю документ…</span></div></div>';
+  if (inline) {
+    m.className = "wk-viewer";
+    m.innerHTML = `<div class="dv-head">${heading}</div>${content}`;
+    inline.root.replaceChildren(m);
+  } else {
+    m.className = "modal-veil dv-veil";
+    m.innerHTML = `<div class="modal dv-modal" role="dialog" aria-modal="true">
+      <div class="dv-head">${heading}
+        ${owner ? `<button class="btn sm" id="dvGallery">Фото и текст · ${esc(owner.pages)}</button>` : ""}
+        <button class="btn ghost sm" id="dvExt" title="Открыть в Word, Excel или PowerPoint">В программе</button>
+        <button class="btn ghost sm" id="dvClose" title="Закрыть (Esc)">${ICON.x}</button></div>
+      ${content}</div>`;
+    document.body.appendChild(m);
+    requestAnimationFrame(() => m.classList.add("on"));
+  }
   const st = { M: null, edit: false, dirty: false, hid: true, zoom: 1, sheet: 0, slide: 0, cells: {}, sel: null };
   try { st.hid = localStorage.getItem("dvHid") !== "0"; } catch (e) { /* нет хранилища */ }
   const body = $("#dvBody", m), tools = $("#dvTools", m);
@@ -12239,20 +12320,28 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (e.key === "Escape" && !document.querySelector(".modal-veil.on:not(.dv-veil) .modal")) { e.preventDefault(); e.stopPropagation(); close(); }
     if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "ы")) { e.preventDefault(); if (st.dirty) save(); }
   };
-  document.addEventListener("keydown", key, true);
+  const dispose = () => {
+    document.removeEventListener("keydown", key, true);
+    window.removeEventListener("resize", resize);
+    st.access?.stop();
+    st.pdf?.doc?.destroy()?.catch(() => {});
+  };
   const close = async () => {
     if (st.saving) return;
     if (st.dirty && !(await askConfirm("Изменения не сохранены. Закрыть без сохранения?", { ok: "Закрыть", cancel: "Вернуться" }))) return;
-    document.removeEventListener("keydown", key, true);
-    window.removeEventListener("resize", resize);
-    st.stopAccess?.();
-    m.classList.remove("on"); setTimeout(() => m.remove(), 250);
+    dispose();
+    m.classList.remove("on");
+    setTimeout(() => { m.remove(); onClose?.(); }, 250);
   };
-  $("#dvClose", m).onclick = close;
-  $("#dvGallery", m)?.addEventListener("click", gallery);
-  $("#dvExt", m).hidden=/\.(mdb|accdb)$/i.test(path);
-  $("#dvExt", m).onclick = () => api("open_path", { path }).catch((e) => toast(String(e), "err"));
-  m.addEventListener("mousedown", (e) => { if (e.target === m) close(); });
+  if (inline) inline.dispose = dispose;
+  else {
+    document.addEventListener("keydown", key, true);
+    $("#dvClose", m).onclick = close;
+    $("#dvGallery", m)?.addEventListener("click", gallery);
+    $("#dvExt", m).hidden=/\.(mdb|accdb)$/i.test(path);
+    $("#dvExt", m).onclick = () => api("open_path", { path }).catch((e) => toast(String(e), "err"));
+    m.addEventListener("mousedown", (e) => { if (e.target === m) close(); });
+  }
   const markDirty = () => { if (!st.dirty) { st.dirty = true; drawTools(); } };
 
   const jumpToCriterion = () => {
@@ -12276,9 +12365,10 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   };
 
   const load = async () => {
-    try { st.M = await api("doc_view", { path }); } catch (e) { if (criterion) return jumpToCriterion(); body.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    try { st.M = inline ? {...inline.model, editable:false} : await api("doc_view", { path }); } catch (e) { if (criterion) return jumpToCriterion(); body.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
     st.dirty = false; st.cells = {};
     const M = st.M;
+    if (inline && M.kind === "docx" && M.page?.w > 0) st.zoom = Math.max(.4,Math.min(1,(body.clientWidth - 32) / M.page.w));
     st.codeText = null;
     $("#dvSub", m).textContent = [{ access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
     if (targetCell) {
@@ -12297,7 +12387,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (criterion) return;
     const M = st.M; if (!M) return;
     const fmt = st.edit && !st.saving && (M.kind === "docx" || M.kind === "pptx");
-    tools.innerHTML = `${M.editable ? `<button class="btn sm ${st.edit ? "primary" : ""}" id="dvEdit" title="Править текст прямо здесь">${st.edit ? "Правка включена" : "Править"}</button>` : M.kind === "docx" || M.kind === "xlsx" || M.kind === "pptx" ? `<span class="small muted">файл только для чтения</span>` : ""}
+    tools.innerHTML = `${M.editable ? `<button class="btn sm ${st.edit ? "primary" : ""}" id="dvEdit" title="Править текст прямо здесь">${st.edit ? "Правка включена" : "Править"}</button>` : !inline && (M.kind === "docx" || M.kind === "xlsx" || M.kind === "pptx") ? `<span class="small muted">файл только для чтения</span>` : ""}
       ${fmt ? `<span class="dv-fmt"><button class="btn sm ghost" data-cmd="bold" title="Жирный (Ctrl+B)"><b>Ж</b></button><button class="btn sm ghost" data-cmd="italic" title="Курсив (Ctrl+I)"><i>К</i></button><button class="btn sm ghost" data-cmd="underline" title="Подчёркнутый (Ctrl+U)"><u>Ч</u></button><button class="btn sm ghost" data-cmd="strikeThrough" title="Зачёркнутый"><s>З</s></button><button class="btn sm ghost" data-cmd="undo" title="Отменить (Ctrl+Z)">↶</button><button class="btn sm ghost" data-cmd="redo" title="Повторить (Ctrl+Y)">↷</button></span>` : ""}
       ${st.edit && M.kind === "pdf" ? `<span class="dv-fmt">${[["sel", "↖", "Выбрать, двигать (Delete — удалить)"], ["pen", "✎", "Ручка"], ["text", "T", "Надпись: щёлкните по месту на странице"], ["hl", "▮", "Маркер — выделить фрагмент"], ["wo", "▭", "Замазка — закрыть текст белым"]].map(([k, ic, t]) => `<button class="btn sm ${st.pdf.tool === k ? "primary" : "ghost"}" data-ptool="${k}" title="${t}">${ic}</button>`).join("")}</span>
         ${st.pdf.tool === "text" ? `<select class="select input sm" id="dvPsz" title="Размер надписи">${[10, 12, 14, 18, 24, 36].map((z) => `<option ${z === st.pdf.size ? "selected" : ""}>${z}</option>`).join("")}</select>` : ""}
@@ -12340,7 +12430,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     drawTools();
     body.classList.toggle("dv-showhid", st.hid);
     body.classList.toggle("dv-editing", st.edit);
-    if (M.kind === "access") st.stopAccess = accessViewer(body,M);
+    if (M.kind === "access") st.access = accessViewer(body,M);
+    else if (M.kind === "image") body.innerHTML = `<img class="wk-image" alt="Изображение работы" style="width:${st.zoom*100}%" src="${esc(M.src)}">`;
     else if (M.kind === "docx") dvDrawWord(body, st, markDirty);
     else if (M.kind === "pptx") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
@@ -12466,7 +12557,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
         const al = (style.align === "centerContinuous" ? "center" : dvAlign(style.align)) || (num ? "right" : "");
         if (al) css.push(`text-align:${al}`);
         if (style.wrap) css.push("white-space:pre-wrap");
-        rows += `<td data-ref="${ref}"${sp ? ` colspan="${sp.cs}" rowspan="${sp.rs}"` : ""} class="${changed ? "dv-chg" : ""}${cell?.f ? " dv-fx" : ""}"${css.length ? ` style="${css.join(";")}"` : ""}>${esc(v || "")}</td>`;
+        rows += `<td data-ref="${ref}"${sp ? ` colspan="${sp.cs}" rowspan="${sp.rs}"` : ""} class="${changed ? "dv-chg" : ""}${(changed ? M.kind === "xlsx" && ch[ref].startsWith("=") : cell?.f) ? " dv-fx" : ""}"${css.length ? ` style="${css.join(";")}"` : ""}>${esc(v || "")}</td>`;
       }
       rows += "</tr>";
     }
@@ -12476,6 +12567,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       <div class="dv-tabs">${M.sheets.map((x, i) => `<button class="dv-tab ${i === st.sheet ? "on" : ""}${x.hidden ? " muted" : ""}" data-sh="${i}">${esc(x.name)}${x.hidden ? " (скрыт)" : ""}${st.cells[i] && Object.keys(st.cells[i]).length ? " •" : ""}</button>`).join("")}</div>
       ${st.edit ? `<p class="small muted dv-xnote">Excel пересчитает формулы при открытии файла; здесь у изменённых ячеек видно введённое значение. Двойной щелчок или ввод с клавиатуры — правка ячейки, Enter — записать, Esc — отменить.</p>` : ""}</div>`;
     placeDrawings(sh, body, st.M.sheets || []);
+    const inspect = M.kind === "xlsx" && !criterion ? ExcelReview.attach(body, st, drawSheet) : null;
     $("#dvMore", body)?.addEventListener("click", () => { st.rowsShown = Math.min(sh.rows, limit + 1000); drawSheet(); });
     $$("[data-sh]", body).forEach((b) => (b.onclick = () => { st.sheet = +b.dataset.sh; st.sel = null; st.rowsShown = 0; drawSheet(); }));
     const fx = $("#dvFx", body);
@@ -12494,6 +12586,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       st.sel = ref;
       $("#dvRef", body).textContent = ref;
       fx.value = rawOf(ref);
+      inspect?.(ref);
       fx.title = sh.cells[ref]?.shared && ch[ref] == null ? "Формула протянута из первой ячейки диапазона (общая формула Excel)" : "";
       if (jump) showErrorCell(td);
       else td.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -12502,7 +12595,13 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       const orig = sh.cells[ref] ? (sh.cells[ref].shared ? null : sh.cells[ref].raw) : "";
       if (val === orig || (val === "" && !sh.cells[ref])) delete ch[ref]; else ch[ref] = val;
       const td = $(`td[data-ref="${ref}"]`, body);
-      if (td) { td.textContent = ch[ref] != null ? ch[ref] : sh.cells[ref]?.v || ""; td.classList.toggle("dv-chg", ch[ref] != null); }
+      if (td) {
+        const cell = sh.cells[ref];
+        td.textContent = ch[ref] ?? (cell?.v || (cell?.f ? cell.raw : ""));
+        td.classList.toggle("dv-chg", ch[ref] != null);
+        td.classList.toggle("dv-fx", ch[ref] != null ? M.kind === "xlsx" && ch[ref].startsWith("=") : !!cell?.f);
+      }
+      if (ref === st.sel) { fx.value = rawOf(ref); inspect?.(ref); }
       st.dirty = Object.values(st.cells).some((x) => Object.keys(x).length);
       drawTools();
       $$(".dv-tab", body)[st.sheet].textContent = sh.name + (Object.keys(ch).length ? " •" : "");
@@ -12525,7 +12624,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       let done = false;
       const fin = (ok, dc = 0, dr = 0, blur = false) => {
         if (done) return; done = true;
-        if (ok) commit(ref, inp.value); else { td.textContent = ch[ref] != null ? ch[ref] : sh.cells[ref]?.v || ""; }
+        if (ok) commit(ref, inp.value); else { td.textContent = ch[ref] ?? (sh.cells[ref]?.v || (sh.cells[ref]?.f ? sh.cells[ref].raw : "")); }
         if (dc || dr) move(dc, dr); else select(ref);
         if (!blur) $(".dv-grid-wrap", body)?.focus({ preventScroll: true });
       };
@@ -12551,14 +12650,14 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       if (k === "ArrowDown") { e.preventDefault(); move(0, 1); }
       else if (k === "ArrowUp") { e.preventDefault(); move(0, -1); }
       else if (k === "ArrowLeft") { e.preventDefault(); move(-1, 0); }
-      else if (k === "ArrowRight" || k === "Tab") { e.preventDefault(); move(1, 0); }
+      else if (k === "ArrowRight" || (k === "Tab" && !inline)) { e.preventDefault(); move(1, 0); }
       else if (k === "Enter" || k === "F2") { e.preventDefault(); inline(st.sel || "A1"); }
       else if ((k === "Delete" || k === "Backspace") && st.edit && st.sel) { e.preventDefault(); commit(st.sel, ""); }
       else if (k.length === 1 && !e.ctrlKey && !e.metaKey && st.edit && st.sel) { e.preventDefault(); inline(st.sel, k); }
     };
     select(st.jumpRef || st.sel || "A1", !!st.jumpRef);
     st.jumpRef = null;
-    grid.focus({ preventScroll: true });
+    if (!inline) grid.focus({ preventScroll: true });
   };
 
   // PDF: страницы рисует pdf.js; поверх — слой правок (надписи, ручка, маркер, замазка),
@@ -12591,6 +12690,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       const pdfjs = await import("./vendor/pdf.min.js");
       pdfjs.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.js";
       if (!P.doc) P.doc = await pdfjs.getDocument({ data: b64ToBytes(st.M.b64) }).promise;
+      if (!m.isConnected) { await P.doc.destroy(); return; }
       const doc = P.doc;
       const box = $(".dv-pdf", body); box.innerHTML = "";
       const W = Math.min(body.clientWidth - 60, 1000) * st.zoom;
@@ -12819,7 +12919,15 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
 
   const resize = () => { if (!criterion && m.isConnected && st.M?.kind === "pptx") { if (st.edit) collectSlide(); drawSlides(); } };
   window.addEventListener("resize", resize);
-  load();
+  if (inline) inline.jump = target => {
+    if (target.cell) openRemarkCell(st,body,target.cell,draw);
+    else if (target.sheet != null) {
+      st.sheet = target.sheet; st.rowsShown = 0; st.sel = null;
+      draw();
+    } else if (target.object) st.access?.show(target.object);
+    else if ($(".dv-target",body)) draw();
+  };
+  return load();
 }
 
 /** Markdown → HTML для просмотра (без внешних библиотек): заголовки, списки, цитаты, код, жирный/курсив, ссылки. */

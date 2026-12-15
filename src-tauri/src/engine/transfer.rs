@@ -347,6 +347,10 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     if parts.session {
         let text = super::vault::read_to_string(dd.join("session.json")).unwrap_or_else(|_| "{}".into());
         let mut sess = json::parse(&text).unwrap_or(Json::Null);
+        if parts.works.is_some() || parts.groups.is_some() {
+            // Именованные фильтры могут содержать фамилии невыбранных студентов.
+            sess.remove("review_presets");
+        }
         // только выбранные работы
         if let Some(only) = &parts.works {
             let ws: Vec<Json> = sess.get("works").as_arr().iter().filter(|w| only.contains(&w.get("path").str_or(""))).cloned().collect();

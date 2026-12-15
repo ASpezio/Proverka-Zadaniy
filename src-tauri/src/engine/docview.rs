@@ -1739,6 +1739,7 @@ fn x_display(c: &El, book: &XBook) -> (String, String, bool) {
     let shown = match t.as_str() {
         "s" => book.shared.get(v.trim().parse::<usize>().unwrap_or(usize::MAX)).cloned().unwrap_or_default(),
         "inlineStr" => c.kid("is").map(x_string).unwrap_or_default(),
+        "b" if v.trim().is_empty() => String::new(),
         "b" => if v.trim() == "1" { "ИСТИНА".into() } else { "ЛОЖЬ".into() },
         "e" | "str" => v.clone(),
         _ => match v.trim().parse::<f64>() {
@@ -2031,6 +2032,9 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
     let book = x_book(&zip)?;
     let mut media = Media { zip: &zip, budget: 30_000_000, cache: HashMap::new() };
     let mut sheets = Vec::new();
+    // В т. ч. развёрнутые общие строки/формулы. Не сравниваем молча урезанные значения.
+    let mut text_left = 64usize << 20;
+    let mut cells_left = 1_000_000usize;
     for (name, path, hidden) in &book.sheets {
         let Some(xml) = zip.read_string(path) else { continue };
         let t = checked_tree(&xml)?;
@@ -2047,8 +2051,10 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 }
             }
         }
-        let mut cells = Json::obj();
+        // Json::set делает линейный поиск; на плотном листе это квадратичное время.
+        let mut cells = std::collections::BTreeMap::new();
         let mut heights = Json::obj();
+        let mut arrays = Vec::new();
         let (mut max_r, mut max_c) = (0usize, 0usize);
         let mut truncated = false;
         // общие формулы (Excel хранит текст только у первой ячейки): номер → (столбец, строка, текст)
@@ -2058,6 +2064,11 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 for c in row.kids_named("c") {
                     if let Some(f) = c.kid("f") {
                         let txt = f.text();
+                        if matches!(f.attr("t").as_deref(), Some("array" | "dataTable")) {
+                            if let Some(area) = f.attr("ref") {
+                                arrays.push(Json::Str(area));
+                            }
+                        }
                         if f.attr("t").as_deref() == Some("shared") && !txt.is_empty() {
                             if let (Some(si), Some((ci, ri))) = (f.attr("si"), cell_pos(&c.attr("r").unwrap_or_default())) {
                                 shared_f.insert(si, (ci, ri, txt));
@@ -2072,7 +2083,7 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 let rn = row.num("r") as usize;
                 if rn > X_MAX_ROWS {
                     truncated = true;
-                    break;
+                    continue;
                 }
                 if row.attr("ht").is_some() && row.attr("customHeight").is_some() {
                     heights.set(&rn.to_string(), (row.num("ht") * 1.333).round());
@@ -2083,7 +2094,7 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 for c in row.kids_named("c") {
                     let r = c.attr("r").unwrap_or_default();
                     let Some((ci, ri)) = cell_pos(&r) else { continue };
-                    if ci >= X_MAX_COLS {
+                    if ci >= X_MAX_COLS || ri > X_MAX_ROWS {
                         truncated = true;
                         continue;
                     }
@@ -2096,10 +2107,25 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                         }
                     }
                     let s = c.num("s");
-                    if shown.is_empty() && raw.is_empty() && s == 0.0 {
+                    if shown.is_empty() && raw.is_empty() && s == 0.0 && c.kid("f").is_none() {
                         continue;
                     }
+                    cells_left = cells_left.checked_sub(1).ok_or("Слишком много ячеек для просмотра")?;
+                    text_left = text_left.checked_sub(shown.len() + raw.len()).ok_or("Слишком много текста для просмотра Excel")?;
+                    // Отображение может округлять число, а строка «42» не равна числу 42.
+                    // num — исходное число/кэш, не результат пересчёта и не текст для записи.
                     let mut j = Json::obj().with("v", shown);
+                    match c.attr("t").as_deref() {
+                        None | Some("n") => {
+                            if let Some(v) = c.kid("v").and_then(|v| v.text().trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                                j.set("num", v);
+                            }
+                        }
+                        Some("b") => j.set("valueType", "boolean"),
+                        Some("e") => j.set("valueType", "error"),
+                        Some("d") => j.set("valueType", "date"),
+                        _ => j.set("valueType", "text"),
+                    }
                     j.set("raw", raw);
                     if s > 0.0 {
                         j.set("s", s);
@@ -2110,7 +2136,9 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                     if c.kid("f").is_some() {
                         j.set("f", true);
                     }
-                    cells.set(&r, j);
+                    if cells.insert(r.to_ascii_uppercase(), j).is_some() {
+                        return Err(format!("Повтор адреса {r} на листе «{name}»"));
+                    }
                     max_r = max_r.max(ri);
                     max_c = max_c.max(ci + 1);
                 }
@@ -2133,7 +2161,8 @@ pub fn xlsx_model(bytes: &[u8]) -> Result<Json, String> {
                 .with("cols", ncols)
                 .with("widths", Json::Arr(w))
                 .with("heights", heights)
-                .with("cells", cells)
+                .with("cells", Json::Obj(cells.into_iter().collect()))
+                .with("arrays", Json::Arr(arrays))
                 .with("merges", Json::Arr(merges))
                 .with("freeze", freeze)
                 .with("drawings", Json::Arr(xlsx_drawings(&zip, path, &mut media)))
@@ -3082,6 +3111,31 @@ mod tests {
         assert!(!z.read_string("xl/_rels/workbook.xml.rels").unwrap().contains("calcChain"));
         let m2 = xlsx_model(&out).unwrap();
         assert_eq!(m2.get("sheets").as_arr()[0].get("cells").get("A3").get("v").str_or(""), "Лесовикова");
+    }
+
+    #[test]
+    fn excel_review_preserves_types_cache_and_arrays() {
+        let bytes = xlsx_book(r#"<worksheet><sheetData>
+            <row r="1"><c r="A1" s="3"><v>0.2560007</v></c>
+             <c r="B1" t="inlineStr"><is><t>0.2560007</t></is></c>
+             <c r="C1" t="b"><f>A1&gt;0</f></c>
+             <c r="D1"><f t="array" ref="D1:D3">A1:A3*2</f><v>0.5120014</v></c>
+             <c r="E1"><f t="shared" si="1" ref="E1:E2">A1+$B$1</f><v>0</v></c></row>
+            <row r="2"><c r="E2"><f t="shared" si="1"/></c>
+             <c r="A4000"><v>123</v></c></row>
+            </sheetData></worksheet>"#);
+        let book = xlsx_model(&bytes).unwrap();
+        let sheet = &book.get("sheets").as_arr()[0];
+        let cells = sheet.get("cells");
+        assert_eq!(cells.get("A1").get("num"), &Json::Num(0.2560007));
+        assert_eq!(cells.get("A1").get("v").str_or(""), "25,60%");
+        assert_eq!(cells.get("B1").get("valueType").str_or(""), "text");
+        assert!(cells.get("B1").get("num").is_null());
+        assert_eq!(cells.get("C1").get("v").str_or("?"), "");
+        assert_eq!(cells.get("E1").get("num"), &Json::Num(0.0));
+        assert_eq!(cells.get("E2").get("raw").str_or(""), "=A2+$B$1");
+        assert_eq!(sheet.get("arrays").as_arr()[0].str_or(""), "D1:D3");
+        assert!(cells.get("A4000").is_null() && sheet.get("truncated").bool_or(false));
     }
 
     #[test]

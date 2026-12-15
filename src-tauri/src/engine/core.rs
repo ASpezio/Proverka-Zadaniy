@@ -43,7 +43,7 @@ pub struct Page {
     pub ready: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Work {
     pub id: String,
     pub path: String,
@@ -62,8 +62,12 @@ pub struct Work {
     pub semester: String,
     /// Some("") — свободная проверка без пожелания, None — обычный подбор задания.
     pub free_note: Option<String>,
+    /// Личные метки преподавателя; не участвуют в проверке, кэше и отзыве.
+    pub review_tags: Vec<String>,
     /// ФИО студента, если известно точно (например, из Moodle)
     pub student: String,
+    /// Преподаватель указал единственного автора, а не подсказку к автопоиску.
+    pub confirmed_student: bool,
     /// изображения для распознавания (фото, сканы)
     pub pages: Vec<Page>,
     /// другие файлы, присоединённые к этой работе (страницы-фото, второй файл)
@@ -321,7 +325,7 @@ impl Work {
         !self.pages.is_empty()
             && !docx::is_image(&self.path)
             && (ext_of(&self.path) != "pdf" || self.pages.iter().all(|p| is_pdf_figure(&p.file)))
-            && self.pages.iter().all(|p| p.src == self.path)
+            && self.pages.iter().all(|p| p.src == self.path || (p.file != p.src && self.sources.contains(&p.src) && !docx::is_image(&p.src) && ext_of(&p.src) != "pdf"))
     }
 
     /// Все ссылки работы: гиперссылки из файлов и адреса в тексте (в том числе из PDF и с фото).
@@ -346,11 +350,13 @@ pub struct PlagInfo {
     pub note: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Workspace {
     pub tasks: Vec<TaskDoc>,
     pub sets: Vec<AssignmentSet>,
     pub works: Vec<Work>,
+    /// Именованные фильтры хранятся с сессией: в поиске могут быть ФИО.
+    pub review_presets: Vec<Json>,
     pub outcomes: HashMap<String, Outcome>,
     pub plag: Vec<(String, String, f64)>,
     /// одинаковые работы напарников (одна работа пары, сданная двумя студентами)
@@ -361,6 +367,7 @@ pub struct Workspace {
     pub paused: Vec<String>,
     /// очередь на паузе была «без кэша» (Проверить заново без кэша)
     pub paused_fresh: bool,
+    pub checkpoint: super::recovery::Checkpoint,
     pub run_originals: HashMap<String, Option<Outcome>>,
 }
 
@@ -389,6 +396,7 @@ pub struct Core {
     next_id: AtomicU64,
     restoring: AtomicBool,
     pub journal: Mutex<Journal>,
+    preview_only: bool,
 }
 
 pub fn now_s() -> u64 {
@@ -408,7 +416,7 @@ pub fn file_name(p: &str) -> String {
     Path::new(p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string())
 }
 
-fn parent_name(p: &str) -> String {
+pub(super) fn parent_name(p: &str) -> String {
     Path::new(p).parent().and_then(|x| x.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
 }
 
@@ -547,7 +555,7 @@ pub fn moodle_siblings(path: &str) -> Vec<String> {
 }
 
 /// Делит найденные файлы на работы и присоединяемые к ним фото.
-fn group_pages(files: &[String], roots: &[String]) -> (Vec<String>, HashMap<String, Vec<String>>) {
+pub(super) fn group_pages(files: &[String], roots: &[String]) -> (Vec<String>, HashMap<String, Vec<String>>) {
     let mut dirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for f in files {
         let d = Path::new(f).parent().map(|x| x.to_path_buf()).unwrap_or_default();
@@ -889,28 +897,7 @@ impl Core {
         };
         let st = settings::merge(&settings::defaults(), &saved);
         let data_dir_for_journal = data_dir.clone();
-        let core = Arc::new(Core {
-            data_dir,
-            http,
-            emit,
-            ws: Mutex::new(Workspace::default()),
-            settings: Mutex::new(st),
-            running: AtomicBool::new(false),
-            run_transition: Mutex::new(()),
-            validation: Mutex::new(Json::obj()),
-            queue: Mutex::new(super::grader::RunQueue::default()),
-            run_id: AtomicU64::new(0),
-            event_seq: AtomicU64::new(0),
-            run_tokens_in: std::sync::atomic::AtomicI64::new(0),
-            run_tokens_out: std::sync::atomic::AtomicI64::new(0),
-            cancel: AtomicBool::new(false),
-            llama_cancel: AtomicBool::new(false),
-            pause: AtomicBool::new(false),
-            no_cache: AtomicBool::new(false),
-            next_id: AtomicU64::new(1),
-            restoring: AtomicBool::new(true),
-            journal: Mutex::new(Journal::load(&data_dir_for_journal)),
-        });
+        let core = Self::bare(data_dir, http, emit, st, Journal::load(&data_dir_for_journal), false);
         if legacy_credentials {
             core.save_settings();
         }
@@ -941,6 +928,41 @@ impl Core {
         core
     }
 
+    fn bare(data_dir: PathBuf, http: Arc<dyn HttpClient>, emit: Emitter, st: Json, journal: Journal, preview_only: bool) -> Arc<Self> {
+        Arc::new(Core {
+            data_dir,
+            http,
+            emit,
+            ws: Mutex::new(Workspace::default()),
+            settings: Mutex::new(st),
+            running: AtomicBool::new(false),
+            run_transition: Mutex::new(()),
+            validation: Mutex::new(Json::obj()),
+            queue: Mutex::new(super::grader::RunQueue::default()),
+            run_id: AtomicU64::new(0),
+            event_seq: AtomicU64::new(0),
+            run_tokens_in: std::sync::atomic::AtomicI64::new(0),
+            run_tokens_out: std::sync::atomic::AtomicI64::new(0),
+            cancel: AtomicBool::new(false),
+            llama_cancel: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            no_cache: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            restoring: AtomicBool::new(true),
+            journal: Mutex::new(journal),
+            preview_only,
+        })
+    }
+
+    /// Только для разрешённых локальных пересчётов. Ни записи, ни событий, ни запуска хранилища.
+    pub(super) fn preview_copy(&self) -> Arc<Self> {
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        journal.preview_only = true;
+        let copy = Self::bare(self.data_dir.clone(), self.http.clone(), Arc::new(|_, _| {}), self.settings(), journal, true);
+        *copy.ws.lock().unwrap_or_else(|e| e.into_inner()) = self.ws.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        copy
+    }
+
     /// Ключ открыт (код восстановления или файл ключа): перечитать работы и журнал.
     /// Блокировка паролем: работы, журнал и результаты убираются из памяти (на диске
     /// они остаются зашифрованными); сохранение сессии выключено до ввода пароля —
@@ -949,6 +971,13 @@ impl Core {
         self.restoring.store(true, Ordering::SeqCst);
         *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::default();
+    }
+
+    pub(super) fn ensure_loaded(&self) -> Result<(), String> {
+        if self.restoring.load(Ordering::SeqCst) || super::vault::is_locked_in(&self.data_dir) {
+            return Err("Сначала откройте хранилище и восстановите сессию.".into());
+        }
+        Ok(())
     }
 
     pub fn reload_after_unlock(&self) {
@@ -1242,6 +1271,7 @@ impl Core {
                 if name.starts_with("~$") || name.starts_with('.') {
                     continue;
                 }
+                if p.is_symlink() { continue; }
                 if p.is_dir() {
                     if skip_dir(&name) {
                         continue;
@@ -1276,7 +1306,7 @@ fn skip_dir(name: &str) -> bool {
 }
 
 /// Отступы определяют структуру Python. Для исходного кода не сворачиваем пробелы.
-fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> String {
+pub(super) fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> String {
     if ext_of(path) == "py" { text::decode_bytes(bytes) } else { ex.visible() }
 }
 
@@ -1574,86 +1604,14 @@ impl Core {
                     continue;
                 }
             };
-            let ex = match extract_safe(&p, &bytes) {
-                Ok(x) => x,
-                Err(e) => {
-                    errors.push(e);
-                    continue;
-                }
-            };
             let (group, assignment) = match meta.and_then(|m| m.get(&p)) {
                 Some((g, a)) => (g.clone(), a.clone()),
                 None => (if group.trim().is_empty() { parent_name(&p) } else { group.trim().to_string() }, None),
             };
-            let visible = work_text(&p, &bytes, &ex);
-            let hidden = ex.hidden();
-            let mut w = Work {
-                id: self.new_id("w"),
-                name: file_name(&p),
-                group,
-                path: p.clone(),
-                visible,
-                hidden,
-                marked: ex.marked,
-                notes: ex.notes,
-                images: ex.images,
-                needs_pdf: ex.needs_pdf,
-                hash: fnv(&bytes),
-                size: bytes.len() as u64,
-                assignment,
-                semester: String::new(),
-                free_note: None,
-                student: String::new(),
-                pages: Vec::new(),
-                sources: Vec::new(),
-                transcribed: false,
-                transcript: String::new(),
-                urls: super::links::find_in_file(&p, &bytes, ""),
-                link_docs: Vec::new(),
-                pending_pdf: Vec::new(),
-                extra_kinds: embedded_kinds(&bytes),
-                xlsx: super::office::xlsx_facts(&bytes).map(|f| vec![(file_name(&p), f)]).unwrap_or_default(),
-                deadline: 0,
-                submitted: 0,
+            let mut w = match self.load_work(&p, &bytes, group, assignment, selection) {
+                Ok(w) => w,
+                Err(e) => { errors.push(e); continue; }
             };
-            if let Some(p) = selection {
-                w.select_assignment(p);
-            }
-            w.submitted = w.file_time(&self.data_dir);
-            // файлы в папке студента Moodle, которые не читаются (схема draw.io, архив…), — тоже сданы
-            for f in moodle_folder_files(&p) {
-                let k = detect::file_kind(&f);
-                if !SUPPORTED.contains(&ext_of(&f).as_str()) && k != "other" {
-                    w.extra_kinds.push((k.to_string(), file_name(&f)));
-                }
-            }
-            if ex.needs_images {
-                w.pages.push(self.page_for(&p, &bytes));
-            }
-            // картинки внутри Word, PowerPoint, Excel: фото тетради, скриншоты, схемы —
-            // их распознаёт модель с поддержкой изображений (решение — при проверке)
-            if !ex.needs_images && !w.needs_pdf && bytes.starts_with(b"PK") {
-                w.pages = self.media_pages(&w.path, &bytes);
-            }
-            if w.needs_pdf {
-                // скан PDF, страницы которого уже были подготовлены раньше
-                let pdf_pages = self.cached_pdf_pages(&w);
-                if !pdf_pages.is_empty() {
-                    w.pages = pdf_pages;
-                    w.needs_pdf = false;
-                    w.notes.push(format!("PDF без текста (скан): страниц — {}; текст распознаёт модель", w.pages.len()));
-                }
-            }
-            // ответ из Moodle: ФИО — из имени файла или папки, имя файла — без служебной части
-            let parent = Path::new(&w.path).parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            if let Some((s, _)) = super::moodle::parse_name(&w.name).or_else(|| super::moodle::parse_name(&parent)) {
-                w.student = s;
-            }
-            if let Some(i) = w.name.find("_assignsubmission_") {
-                let rest = &w.name[i + "_assignsubmission_".len()..];
-                let short = rest.strip_prefix("file_").or_else(|| rest.strip_prefix("onlinetext_")).unwrap_or(rest).to_string();
-                w.name = if short.starts_with("onlinetext") { "Текст ответа в Moodle".to_string() } else { short };
-            }
             if let Some(extra) = attach.get(&p) {
                 self.attach_sources(&mut w, extra);
             }
@@ -1673,6 +1631,83 @@ impl Core {
         }
         self.save_session();
         errors
+    }
+
+    /// Основной файл проходит один путь извлечения и для старой загрузки, и для подтверждённой партии.
+    pub(super) fn load_work(&self, p: &String, bytes: &[u8], group: String, assignment: Option<String>, selection: Option<&Json>) -> Result<Work, String> {
+        let ex = extract_safe(p, bytes)?;
+        let visible = work_text(p, bytes, &ex);
+        let hidden = ex.hidden();
+        let mut w = Work {
+            id: self.new_id("w"),
+            name: file_name(p),
+            group,
+            path: p.clone(),
+            visible,
+            hidden,
+            marked: ex.marked,
+            notes: ex.notes,
+            images: ex.images,
+            needs_pdf: ex.needs_pdf,
+            hash: fnv(bytes),
+            size: bytes.len() as u64,
+            assignment,
+            semester: String::new(),
+            free_note: None,
+            review_tags: Vec::new(),
+            student: String::new(),
+            confirmed_student: false,
+            pages: Vec::new(),
+            sources: Vec::new(),
+            transcribed: false,
+            transcript: String::new(),
+            urls: super::links::find_in_file(p, bytes, ""),
+            link_docs: Vec::new(),
+            pending_pdf: Vec::new(),
+            extra_kinds: embedded_kinds(bytes),
+            xlsx: super::office::xlsx_facts(bytes).map(|f| vec![(file_name(p), f)]).unwrap_or_default(),
+            deadline: 0,
+            submitted: 0,
+        };
+        if let Some(p) = selection {
+            w.select_assignment(p);
+        }
+        w.submitted = w.file_time(&self.data_dir);
+        // файлы в папке студента Moodle, которые не читаются (схема draw.io, архив…), — тоже сданы
+        for f in moodle_folder_files(p) {
+            let k = detect::file_kind(&f);
+            if !SUPPORTED.contains(&ext_of(&f).as_str()) && k != "other" {
+                w.extra_kinds.push((k.to_string(), file_name(&f)));
+            }
+        }
+        if ex.needs_images {
+            w.pages.push(self.page_for(p, bytes));
+        }
+        // картинки внутри Word, PowerPoint, Excel: фото тетради, скриншоты, схемы —
+        // их распознаёт модель с поддержкой изображений (решение — при проверке)
+        if !ex.needs_images && !w.needs_pdf && bytes.starts_with(b"PK") {
+            w.pages = self.media_pages(&w.path, bytes);
+        }
+        if w.needs_pdf {
+            // скан PDF, страницы которого уже были подготовлены раньше
+            let pdf_pages = self.cached_pdf_pages(&w);
+            if !pdf_pages.is_empty() {
+                w.pages = pdf_pages;
+                w.needs_pdf = false;
+                w.notes.push(format!("PDF без текста (скан): страниц — {}; текст распознаёт модель", w.pages.len()));
+            }
+        }
+        // ответ из Moodle: ФИО — из имени файла или папки, имя файла — без служебной части
+        let parent = Path::new(&w.path).parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some((s, _)) = super::moodle::parse_name(&w.name).or_else(|| super::moodle::parse_name(&parent)) {
+            w.student = s;
+        }
+        if let Some(i) = w.name.find("_assignsubmission_") {
+            let rest = &w.name[i + "_assignsubmission_".len()..];
+            let short = rest.strip_prefix("file_").or_else(|| rest.strip_prefix("onlinetext_")).unwrap_or(rest).to_string();
+            w.name = if short.starts_with("onlinetext") { "Текст ответа в Moodle".to_string() } else { short };
+        }
+        Ok(w)
     }
 
     // -------------------------------------------------------------- фото, сканы, вложения
@@ -1845,48 +1880,59 @@ impl Core {
                     continue;
                 }
             };
-            w.sources.push(p.clone());
-            w.size += bytes.len() as u64;
-            for k in embedded_kinds(&bytes) {
-                if !w.extra_kinds.contains(&k) {
-                    w.extra_kinds.push(k);
-                }
-            }
-            if let Some(f) = super::office::xlsx_facts(&bytes) {
-                w.xlsx.push((file_name(p), f));
-            }
-            if docx::is_image(p) {
-                w.pages.push(self.page_for(p, &bytes));
-                w.images += 1;
-                continue;
-            }
-            match extract_safe(p, &bytes) {
-                Ok(ex) => {
-                    if ex.needs_pdf {
-                        // текст PDF прочитает интерфейс и пришлёт через set_source_text
-                        w.pending_pdf.push(p.clone());
-                        continue;
-                    }
-                    for u in super::links::find_in_file(p, &bytes, "") {
-                        if !w.urls.contains(&u) {
-                            w.urls.push(u);
-                        }
-                    }
-                    let head = format!("\n\n=== Файл «{}» ===\n", file_name(p));
-                    self.reset_transcript(w);
-                    w.visible = format!("{}{}{}", w.visible, head, work_text(p, &bytes, &ex)).trim().to_string();
-                    w.marked = format!("{}{}{}", w.marked, head, ex.marked).trim().to_string();
-                    w.hidden.extend(ex.hidden());
-                    w.images += ex.images;
-                    for n in ex.notes {
-                        w.notes.push(format!("{}: {}", file_name(p), n));
-                    }
-                }
-                Err(e) => w.notes.push(e),
+            if let Err(e) = self.attach_one(w, p, &bytes) {
+                w.notes.push(e);
             }
         }
+        self.finish_bundle(w);
+    }
+
+    pub(super) fn finish_bundle(&self, w: &mut Work) {
         self.reset_transcript(w);
         self.load_cached_transcripts(w);
+    }
+
+    /// При подтверждении ошибка не проглатывается: неполный комплект в список не попадает.
+    pub(super) fn attach_one(&self, w: &mut Work, p: &String, bytes: &[u8]) -> Result<(), String> {
+        w.sources.push(p.clone());
+        w.size += bytes.len() as u64;
+        for k in embedded_kinds(bytes) {
+            if !w.extra_kinds.contains(&k) {
+                w.extra_kinds.push(k);
+            }
+        }
+        if let Some(f) = super::office::xlsx_facts(bytes) {
+            w.xlsx.push((file_name(p), f));
+        }
+        if docx::is_image(p) {
+            w.pages.push(self.page_for(p, bytes));
+            w.images += 1;
+            return Ok(());
+        }
+        let ex = extract_safe(p, bytes)?;
+        if ex.needs_pdf {
+            // текст PDF прочитает интерфейс и пришлёт через set_source_text
+            w.pending_pdf.push(p.clone());
+            return Ok(());
+        }
+        if bytes.starts_with(b"PK") {
+            w.pages.extend(self.media_pages(p, bytes));
+        }
+        for u in super::links::find_in_file(p, bytes, "") {
+            if !w.urls.contains(&u) {
+                w.urls.push(u);
+            }
+        }
+        let head = format!("\n\n=== Файл «{}» ===\n", file_name(p));
+        self.reset_transcript(w);
+        w.visible = format!("{}{}{}", w.visible, head, work_text(p, bytes, &ex)).trim().to_string();
+        w.marked = format!("{}{}{}", w.marked, head, ex.marked).trim().to_string();
+        w.hidden.extend(ex.hidden());
+        w.images += ex.images;
+        for n in ex.notes {
+            w.notes.push(format!("{}: {}", file_name(p), n));
+        }
+        Ok(())
     }
 
     /// Текст присоединённого PDF (прочитан интерфейсом); `images` — страницы скана.
@@ -1952,8 +1998,15 @@ impl Core {
         w.transcribed = false;
     }
 
-    /// Рубрика (критерии с баллами) набора заданий этой работы: settings.rubrics[set.id].
+    pub fn free_rubric(&self, w: &Work) -> Json {
+        if !w.free_check() { return Json::Null; }
+        let st = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        super::free_rubric::selected(w, st.get("free_rubric"))
+    }
+
+    /// Шаблон свободной проверки никогда не заимствует ключ или рубрику задания.
     pub fn rubric_for(&self, ws: &Workspace, w: &Work) -> Rubric {
+        if w.free_check() { return Rubric::from_json(&self.free_rubric(w)); }
         let Some(set) = self.set_for_work(ws, w) else { return Rubric::default() };
         Rubric::from_json(self.settings().get("rubrics").get(&set.id))
     }
@@ -2785,6 +2838,8 @@ impl Core {
         }
         if let Some(note) = &w.free_note {
             parts.push(format!("free-v1:{}", note));
+            let template = self.free_rubric(w);
+            if !template.is_null() { parts.push(template.to_string()); }
         } else if let Some(set) = self.set_for_work(ws, w) {
             parts.push(set.id.clone());
             let sc = self.scan(ws, w);
@@ -2916,9 +2971,11 @@ impl Core {
         if ws.outcomes.get(wid).map(|o| o.llm.is_null()).unwrap_or(true) {
             return Err("работа ещё не проверена".into());
         }
-        let rub = {
-            let set = self.set_for_work(&ws, &w).map(|s| s.id.clone()).unwrap_or_default();
-            Rubric::from_json(self.settings().get("rubrics").get(&set))
+        // Настройки следующей свободной проверки не меняют оценки задним числом.
+        let rub = if w.free_check() {
+            ws.outcomes.get(wid).map(|o| Rubric::from_json(o.llm.get("free_rubric"))).unwrap_or_default()
+        } else {
+            self.rubric_for(&ws, &w)
         };
         let o = ws.outcomes.get_mut(wid).ok_or("работа ещё не проверена")?;
         let mut llm = o.llm.clone();
@@ -2953,6 +3010,11 @@ impl Core {
             o.llm.set("rubric_incomplete", false);
             llm.set("rubric_incomplete", false);
         }
+        // Обе модели уже выставили баллы по свободному шаблону. Пересчёт
+        // первичной рубрики не должен заменять согласованный итог двух моделей.
+        if !llm.get("free_rubric").is_null() {
+            if let Some(merged) = llm.get("merged_grade").as_f64() { llm.set("grade", merged); }
+        }
         let v = self.finalize(&w, &scan, &llm, &pinfo, &o.ai_decision);
         o.plag = pinfo.list;
         o.grade = Some(v.grade);
@@ -2975,6 +3037,7 @@ impl Core {
     }
 
     pub(super) fn write_settings_file(&self, st: &Json) -> Result<(), String> {
+        if self.preview_only { return Ok(()); }
         let disk = settings::disk_settings(st)?.pretty();
         super::vault::write_import_file(&self.data_dir.join("settings.json"), disk.as_bytes(), false)
             .map_err(|e| format!("не удалось сохранить настройки: {}", e))
@@ -3015,10 +3078,32 @@ impl Core {
     }
 
     pub fn save_session(&self) {
-        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
-        if self.restoring.load(Ordering::SeqCst) {
-            return;
+        if !self.restoring.load(Ordering::SeqCst) {
+            if let Err(e) = self.try_save_session() {
+                self.log(&e);
+            }
         }
+    }
+
+    pub fn try_save_session(&self) -> Result<(), String> {
+        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_session_locked(&ws)
+    }
+
+    /// Порядок блокировок: run_transition → queue → ws. Сохраняющая
+    /// функция уже держит ws и не должна брать queue или run_transition.
+    pub(super) fn write_session_locked(&self, ws: &Workspace) -> Result<(), String> {
+        if self.restoring.load(Ordering::SeqCst) {
+            return Err("Сохранение сессии приостановлено: восстановите доступ к данным.".into());
+        }
+        let doc = self.session_document(ws);
+        // Не отпускаем блокировку до замены файла: параллельный старый
+        // снимок не должен затереть новую оценку.
+        super::vault::write_sealed_atomic(&self.data_dir.join("session.json"), doc.to_string().as_bytes())
+            .map_err(|e| format!("Не удалось сохранить сессию: {}", e))
+    }
+
+    pub fn session_document(&self, ws: &Workspace) -> Json {
         let mut tasks = Json::arr();
         for t in &ws.tasks {
             tasks.push(Json::obj().with("path", t.path.as_str()).with("kind", t.kind.as_str()).with("scope", t.scope.as_str())
@@ -3032,8 +3117,12 @@ impl Core {
             if let Some(note) = &w.free_note {
                 o.set("free_note", note.as_str());
             }
+            if !w.review_tags.is_empty() {
+                o.set("review_tags", w.review_tags.clone());
+            }
             if !w.student.is_empty() {
                 o.set("student", w.student.as_str());
+                if w.confirmed_student { o.set("confirmed_student", true); }
             }
             if !w.sources.is_empty() {
                 o.set("sources", w.sources.clone());
@@ -3044,6 +3133,7 @@ impl Core {
             if w.submitted > 0 {
                 o.set("submitted", w.submitted);
             }
+            ws.checkpoint.save_work(&w.id, &mut o);
             if let Some(&order) = pause_order.get(&w.id) {
                 o.set("paused", true);
                 o.set("pause_order", order);
@@ -3053,21 +3143,22 @@ impl Core {
                 None => ws.outcomes.get(&w.id),
             };
             if let Some(oc) = outcome {
-                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some() {
+                if oc.grade.is_some() || oc.status == "done" || oc.override_grade.is_some()
+                    || !oc.override_comment.is_empty() || !oc.override_violation.is_empty() || !oc.feedback.is_empty() || !oc.oral.is_null() {
                     o.set("outcome", oc.to_json(&w.id, &w.path));
                 }
             }
             works.push(o);
         }
         let mut doc = Json::obj().with("version", 1).with("tasks", tasks).with("works", works);
+        if !ws.review_presets.is_empty() {
+            doc.set("review_presets", ws.review_presets.clone());
+        }
         if !ws.paused.is_empty() && ws.paused_fresh {
             doc.set("paused_fresh", true);
         }
-        let result = super::vault::write_sealed_atomic(&self.data_dir.join("session.json"), doc.to_string().as_bytes());
-        drop(ws);
-        if let Err(e) = result {
-            self.log(&format!("Не удалось сохранить сессию: {}", e));
-        }
+        ws.checkpoint.save(&mut doc);
+        doc
     }
 
     fn load_session(&self) {
@@ -3123,8 +3214,10 @@ impl Core {
         let mut wpaths = Vec::new();
         let mut saved_out: HashMap<String, Json> = HashMap::new();
         let mut free_notes = HashMap::new();
+        let mut review_tags = HashMap::new();
         let mut semesters = HashMap::new();
         let mut students: HashMap<String, String> = HashMap::new();
+        let mut confirmed = HashSet::new();
         let mut sources: HashMap<String, Vec<String>> = HashMap::new();
         let mut deadlines: HashMap<String, u64> = HashMap::new();
         let mut submitted: HashMap<String, u64> = HashMap::new();
@@ -3150,8 +3243,12 @@ impl Core {
             if let Some(note) = w.get("free_note").as_str() {
                 free_notes.insert(p.clone(), note.to_string());
             }
+            if !w.get("review_tags").is_null() {
+                review_tags.insert(p.clone(), super::review::tags(w.get("review_tags")));
+            }
             if let Some(s) = w.get("student").as_str() {
                 students.insert(p.clone(), s.to_string());
+                if w.get("confirmed_student").bool_or(false) { confirmed.insert(p.clone()); }
             }
             meta.insert(p.clone(), (w.get("group").str_or(""), w.get("assignment").as_str().map(|s| s.to_string())));
             if !w.get("outcome").is_null() {
@@ -3161,12 +3258,15 @@ impl Core {
         }
         self.add_works(&wpaths, Some(&meta), "");
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        ws.review_presets = super::review::restore(doc.get("review_presets"));
         let mut repaired: Vec<String> = Vec::new();
         for w in ws.works.iter_mut() {
             w.free_note = free_notes.remove(&w.path);
+            w.review_tags = review_tags.remove(&w.path).unwrap_or_default();
             w.semester = semesters.remove(&w.path).unwrap_or_default();
             if let Some(s) = students.get(&w.path) {
                 w.student = s.clone();
+                w.confirmed_student = confirmed.contains(&w.path);
             }
             if let Some(d) = deadlines.get(&w.path) {
                 w.deadline = *d;
@@ -3188,7 +3288,14 @@ impl Core {
         }
         paused.sort_by_key(|(order, _)| *order);
         let work_ids: HashMap<_, _> = ws.works.iter().map(|w| (&w.path, &w.id)).collect();
+        let checkpoint = super::recovery::Checkpoint::read(&doc, &work_ids);
         ws.paused = paused.iter().filter_map(|(_, path)| work_ids.get(path).map(|id| (*id).clone())).collect();
+        ws.checkpoint = checkpoint;
+        if ws.paused.is_empty() && !ws.checkpoint.has_missing()
+            && !super::recovery::journal_auto_pending(self) {
+            // Ручная запись: после последней оценки уже нечего возобновлять.
+            super::recovery::discard(&mut ws);
+        }
         ws.paused_fresh = doc.get("paused_fresh").bool_or(false);
         let ids: Vec<(String, String)> = ws.works.iter().map(|w| (w.id.clone(), w.path.clone())).collect();
         for (id, path) in ids {
@@ -3231,7 +3338,9 @@ impl Core {
             .with("group", w.group.as_str())
             .with("semester", w.semester.as_str())
             .with("free_check", w.free_check())
+            .with("free_rubric", self.free_rubric(w))
             .with("free_note", w.free_note.clone())
+            .with("review_tags", w.review_tags.clone())
             .with("assignment", if w.free_check() { Some(FREE_LABEL.to_string()) } else { set.map(|s| s.code.clone()) })
             .with("assignment_id", set.map(|s| s.id.clone()))
             .with("assignment_scope", set.map(|s| s.scope.clone()))
@@ -3239,6 +3348,7 @@ impl Core {
             .with("program", self.program_of(&w.group))
             .with("assignment_foreign", set.map(|s| w.assignment.is_none() && !self.set_fits(s, &w.group, &self.program_of(&w.group))).unwrap_or(false))
             .with("assignment_manual", w.assignment.clone())
+            .with("confirmed_student", w.confirmed_student)
             .with("deadline", w.deadline)
             .with("deadline_plan", if w.deadline == 0 { self.deadline_of(ws, w) } else { 0 })
             .with("submitted_at", w.submitted_at(&self.data_dir))
@@ -3371,13 +3481,16 @@ impl Core {
                 .filter(|s| !s.is_empty()).cloned().collect::<std::collections::BTreeSet<_>>();
             (j.read_error.clone(), j.save_error.clone(), names.into_iter().collect::<Vec<_>>())
         };
+        let settings = self.public_settings();
         Json::obj()
             .with("semesters", semesters)
+            .with("free_templates", super::free_rubric::catalog())
             .with("journal_read_error", read_error)
             .with("journal_save_error", save_error)
             .with("tasks", tasks)
             .with("sets", sets)
             .with("works", works)
+            .with("review_presets", if settings.get("blind_review").bool_or(false) { Vec::new() } else { ws.review_presets.clone() })
             .with("vault_locked", super::vault::is_locked_in(&self.data_dir))
             .with("session_recovery_failed", self.restoring.load(Ordering::SeqCst) && !super::vault::is_locked_in(&self.data_dir))
             .with("vault_pw", super::vault::has_password())
@@ -3392,8 +3505,9 @@ impl Core {
             .with("run_tokens_out", self.run_tokens_out.load(Ordering::SeqCst))
             .with("pausing", self.pause.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))
             .with("stopping", self.cancel.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))
-            .with("paused", ws.paused.clone())
-            .with("settings", self.public_settings())
+            .with("paused", if self.running.load(Ordering::SeqCst) { Vec::<String>::new() } else { ws.paused.clone() })
+            .with("checkpoint", if self.running.load(Ordering::SeqCst) { Json::Null } else { ws.checkpoint.summary() })
+            .with("settings", settings)
             .with("groups", self.groups_json(&ws))
             .with("data_dir", self.data_dir.to_string_lossy().to_string())
     }
@@ -3466,6 +3580,7 @@ impl Core {
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = ws.works.iter().find(|w| w.id == wid).cloned() else { return };
         let mut checked = super::evidence::prepare(&w.visible, j, half);
+        if w.free_check() { checked.set("free_rubric", self.free_rubric(&w)); }
         self.rubric_for(&ws, &w).apply(&mut checked, half);
         let j = &checked;
         let Some(o) = ws.outcomes.get_mut(wid) else { return };
@@ -3611,6 +3726,7 @@ impl Core {
     /// Авторы работы: тот, кто сдал (или чья фамилия в имени файла), плюс напарники —
     /// по парам из списка группы и по фамилиям одногруппников в имени файла и в начале работы.
     pub fn authors(&self, ws: &Workspace, w: &Work) -> (Vec<String>, bool) {
+        if w.confirmed_student && !w.student.is_empty() { return (vec![w.student.clone()], true); }
         let (main, in_roster) = self.main_student(ws, w);
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let roster = match j.rosters.get(&w.group) {
@@ -3666,6 +3782,7 @@ impl Core {
 
     /// Кто сдал работу (один студент).
     pub fn main_student(&self, ws: &Workspace, w: &Work) -> (String, bool) {
+        if w.confirmed_student && !w.student.is_empty() { return (w.student.clone(), true); }
         if !w.student.is_empty() {
             // ФИО известно (Moodle): если студент есть в списке группы — берём запись из списка
             let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -3685,7 +3802,15 @@ impl Core {
         self.journal_add_selected(group, set, None)
     }
 
+    pub(super) fn journal_auto_allowed(&self) -> bool {
+        let st = self.settings();
+        st.get("journal_auto").bool_or(false) && !st.get("blind_review").bool_or(false)
+    }
+
     pub(super) fn journal_add_selected(&self, group: &str, set: &str, ids: Option<&HashSet<String>>) -> Result<usize, String> {
+        if self.settings().get("blind_review").bool_or(false) {
+            return Err("Сначала верните ФИО в ведомости и сверьте студентов перед записью в журнал.".into());
+        }
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = Vec::new();
@@ -4177,21 +4302,27 @@ impl Rubric {
                 None
             };
             let pts = g.and_then(|x| x.get("points").as_f64().or_else(|| x.get("points").str_or("").replace(',', ".").parse::<f64>().ok())).filter(|v| v.is_finite());
-            if pts.is_some() {
-                answered += 1;
-            }
+            let pts = if llm.get("free_rubric").is_null() { pts } else {
+                pts.and_then(|n| super::free_rubric::normalize(n, c.max))
+            };
             let mut row = g.cloned().unwrap_or_else(Json::obj);
             row.set("name", c.name.as_str());
             row.set("max", c.max);
             row.set("competencies", c.competencies.clone());
             if row.get("comment").is_null() { row.set("comment", ""); }
             // Всегда начинаем с исходного балла: при смене порогов возврат не удваивается.
-            let points = pts.map(|v| {
+            let points = pts.and_then(|v| {
                 let original = row.get("raw_points").f64_or(v);
                 row.set("raw_points", original);
                 let value = super::evidence::criterion_points(llm, &mut row, original, c.max);
+                // Возврат за неподтверждённую цитату не должен порождать
+                // произвольную часть штрафа. Неясная разбивка требует сверки.
+                let value = if llm.get("free_rubric").is_null() { value } else {
+                    super::free_rubric::normalize(value, c.max)?
+                };
+                answered += 1;
                 total += value;
-                (value * 100.0).round() / 100.0
+                Some((value * 100.0).round() / 100.0)
             });
             row.set("points", points);
             out.push(row);

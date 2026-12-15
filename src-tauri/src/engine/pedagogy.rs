@@ -71,6 +71,7 @@ pub fn snapshot(llm: &Json, title: &str, code: &str) -> Json {
                 scores.push(
                     Json::obj()
                         .with("code", id)
+                        .with("criterion", text::clip(c.get("name").as_str().unwrap_or("").trim(), 300))
                         .with("points", points)
                         .with("max", max),
                 );
@@ -99,10 +100,15 @@ struct Gap {
 struct Profile {
     gaps: BTreeMap<String, Gap>,
     scores: BTreeMap<String, (f64, f64)>,
+    // Старые строки не отличали критерий от оценки за ПР. Никогда не
+    // примешиваем эти проценты к баллам подтверждённых критериев.
+    archive: BTreeMap<String, (f64, f64)>,
+    evidence: Vec<Json>,
 }
 
 impl Profile {
     fn add(&mut self, work: &str, learning: &Json) {
+        let label = learning.get("work_label").as_str().unwrap_or(work);
         for g in learning.get("gaps").as_arr() {
             let topic = g.get("topic").str_or("");
             let gap = self
@@ -114,9 +120,25 @@ impl Profile {
             gap.kinds.insert(g.get("kind").str_or(""));
         }
         for c in learning.get("scores").as_arr() {
-            let v = self.scores.entry(c.get("code").str_or("")).or_default();
-            v.0 += c.get("points").f64_or(0.0);
-            v.1 += c.get("max").f64_or(0.0);
+            let code = c.get("code").str_or("");
+            let Some(points) = c.get("points").as_f64() else { continue };
+            let max = c.get("max").f64_or(0.0);
+            if code.is_empty() || max <= 0.0 || !max.is_finite() || !(0.0..=max).contains(&points) {
+                continue;
+            }
+            let criterion = c.get("criterion").str_or("");
+            let mut v = self.scores.entry(code.clone()).or_default();
+            if criterion.trim().is_empty() {
+                v = self.archive.entry(code.clone()).or_default();
+            }
+            v.0 += points;
+            v.1 += max;
+            self.evidence.push(Json::obj().with("work", label).with("code", code)
+                .with("criterion", criterion).with("points", points).with("max", max));
+        }
+        for code in learning.get("linked").str_list() {
+            self.scores.entry(code.clone()).or_default();
+            self.evidence.push(Json::obj().with("work", label).with("code", code));
         }
     }
     fn row(self, name: &str, codes: &[String]) -> Json {
@@ -137,10 +159,15 @@ impl Profile {
                 let Some(&(pts, max)) = self.scores.get(id) else {
                     return Json::Null;
                 };
-                if max <= 0.0 {
-                    return Json::Null;
-                }
+                let archived = max <= 0.0;
+                let (pts, max) = if archived {
+                    let Some(&v) = self.archive.get(id) else { return Json::Null };
+                    v
+                } else {
+                    (pts, max)
+                };
                 Json::obj()
+                    .with("archived", archived)
                     .with("points", pts)
                     .with("max", max)
                     .with("pct", (1000.0 * pts / max).round() / 10.0)
@@ -149,6 +176,7 @@ impl Profile {
         Json::obj()
             .with("name", name)
             .with("gaps", gaps)
+            .with("evidence", self.evidence)
             .with("cells", cells)
     }
 }
@@ -156,6 +184,11 @@ impl Profile {
 fn matrix(group: &str, students: BTreeMap<String, Profile>) -> Json {
     let mut total = Profile::default();
     for s in students.values() {
+        for (code, (pts, max)) in &s.archive {
+            let v = total.archive.entry(code.clone()).or_default();
+            v.0 += pts;
+            v.1 += max;
+        }
         for (code, (pts, max)) in &s.scores {
             let v = total.scores.entry(code.clone()).or_default();
             v.0 += pts;
@@ -174,6 +207,11 @@ fn matrix(group: &str, students: BTreeMap<String, Profile>) -> Json {
         .with("codes", codes)
 }
 
+fn work_label(code: &str, file: &str, term: &str) -> String {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or("");
+    [code, term, name].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 pub fn from_journal(view: &Json, p: &Json) -> Result<Json, String> {
     let group = p.get("group").str_or("");
     let g = view
@@ -182,11 +220,15 @@ pub fn from_journal(view: &Json, p: &Json) -> Result<Json, String> {
         .iter()
         .find(|g| g.get("name").as_str() == Some(&group))
         .ok_or("Группа не найдена в журнале")?;
+    let terms = g.get("topics").as_arr().iter()
+        .map(|t| (t.get("code").str_or(""), t.get("semester").str_or("")))
+        .collect::<BTreeMap<_,_>>();
     let mut students = BTreeMap::new();
     for s in g.get("students").as_arr() {
         let mut profile = Profile::default();
         for (code, cell) in s.get("cells").as_obj() {
-            profile.add(code, cell.get("learning"));
+            let label = work_label(code, &cell.get("file").str_or(""), terms.get(code).map_or("", String::as_str));
+            profile.add(code, &cell.get("learning").clone().with("work_label", label));
         }
         students.insert(s.get("name").str_or(""), profile);
     }
@@ -209,14 +251,14 @@ pub fn from_works(core: &Core, p: &Json) -> Json {
             continue;
         }
         let set = core.set_for_work(&ws, w);
-        let code = set.map(|s| s.code.as_str()).unwrap_or("Работа");
+        let code = set.map(|s| s.code.as_str()).unwrap_or(if w.free_check() { super::core::FREE_LABEL } else { "Работа" });
         let title = set.map(|s| s.title.as_str()).unwrap_or("");
         let learning = ws
             .outcomes
             .get(&w.id)
             .filter(|o| o.final_grade().is_some())
             .map(|o| super::curriculum::learning(core,set,o,title,code))
-            .unwrap_or_default();
+            .unwrap_or_default().with("work_label", work_label(code, &w.name, &w.semester));
         for student in core.authors(&ws, w).0 {
             students.entry(student).or_default().add(code, &learning);
         }
@@ -243,7 +285,7 @@ fn document(data: &Json, p: &Json) -> Result<Vec<u8>, String> {
     } else {
         " · выборка ведомости"
     });
-    let note = "Процент от суммы возможных баллов. Прочерк — нет данных. Итог группы взвешен по максимумам критериев.";
+    let note = "Баллы по связанным критериям, % от максимума. Прочерк — нет данных. Архив: критерий не сохранён, освоение не подтверждено; в новые суммы не входит.";
     let mut heads = vec!["Студент".to_owned()];
     heads.extend(codes);
     let rows = data
@@ -258,7 +300,7 @@ fn document(data: &Json, p: &Json) -> Result<Vec<u8>, String> {
                     .as_arr()
                     .iter()
                     .map(|c| match c.get("pct").as_f64() {
-                        Some(v) => format!("{} %", v.to_string().replace('.', ",")),
+                        Some(v) => format!("{}{} %", if c.get("archived").bool_or(false) { "архив: " } else { "" }, v.to_string().replace('.', ",")),
                         None => "—".into(),
                     }),
             );
@@ -445,6 +487,57 @@ mod tests {
         assert_eq!(student.get("cells").idx(0).get("pct").as_f64(), Some(75.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn matrix_distinguishes_tagged_rubrics_archive_and_rpd_only() {
+        let mut student = Profile::default();
+        student.add("ПР-2", &snapshot(&parse(r#"{"rubric":[
+            {"name":"Формула","competencies":["УК-1"],"points":1,"max":4},
+            {"name":"Не подтверждено","competencies":["ПК-2"],"points":4,"max":4,"hallucinated":true}]}"#).unwrap(), "", "ПР-2"));
+        student.add("ПР-3", &parse(r#"{"scores":[{"code":"УК-1","points":1,"max":1}],"linked":["ПК-2"]}"#).unwrap());
+        let m = matrix("Т", BTreeMap::from([("Лесовиков".to_owned(),student)]));
+        assert_eq!(m.get("codes").str_list(), ["ПК-2", "УК-1"]);
+        let s = m.get("rows").idx(0);
+        assert_eq!(s.get("evidence").idx(0).get("work").str_or(""),"ПР-2");
+        assert_eq!(s.get("evidence").idx(0).get("criterion").str_or(""),"Формула");
+        for r in [s,m.get("total")] {
+            assert!(r.get("cells").idx(0).is_null());
+            assert_eq!(r.get("cells").idx(1).get("pct").as_f64(),Some(25.0));
+            assert!(!r.get("cells").idx(1).get("archived").bool_or(true));
+        }
+    }
+
+    #[test]
+    fn semester_explains_same_weights_debts_and_scope_as_the_journal() {
+        use super::super::{api, http::StdHttp, journal::{Entry, Topic}};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("pv-result-{}",std::process::id()));
+        let core = Core::new(dir.clone(),Arc::new(StdHttp),Arc::new(|_,_|{}));
+        core.settings.lock().unwrap().set("journal_opts",parse(r#"{"tests_min2":true,"viol_debt":"all","viol_debt_grade":"drop"}"#).unwrap());
+        {
+            let mut j = core.journal.lock().unwrap();
+            j.ensure_group("Т-1");
+            for (code,kind,grade,sem,viol) in [
+                ("ПР1","work",5.0,"I",""), ("Тест","test",1.0,"I",""),
+                ("ПР2","work",4.0,"I","plagiarism"), ("Зачёт","exam",5.0,"I",""),
+                ("Заметки","custom",6.0,"I",""), ("ПР3","work",3.0,"II","")
+            ] {
+                j.set_topic("Т-1",code,Topic{kind:kind.into(),semester:sem.into(),..Default::default()});
+                j.upsert(Entry{group:"Т-1".into(),student:"Лесовиков".into(),code:code.into(),grade:Some(grade),violation:viol.into(),..Default::default()});
+            }
+        }
+        let params=Json::obj().with("f_semester","I");
+        let student = |p:&Json| api::journal_view(&core,p).get("groups").idx(0).get("students").idx(0).clone();
+        let row=student(&params);
+        let result=row.get("semester_result");
+        assert_eq!(result.get("count").as_f64(),Some(2.0));
+        assert_eq!(result.get("sum").as_f64(),Some(7.0));
+        assert_eq!(row.get("avg").as_f64(),Some(3.5));
+        assert_eq!(result.get("grade").as_str(),Some("4"));
+        assert_eq!(student(&params.clone().with("final_round","0.6")).get("semester_result").get("grade").as_str(),Some("3"));
+        assert_eq!(student(&params.with("final_na",true)).get("semester_result").get("grade").as_str(),Some("н/а"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }
 
 pub fn bloom(level: &str, focus: &str) -> &'static str {

@@ -4,6 +4,8 @@
 
 
 pub mod api;
+mod intake;
+mod operations;
 mod sounds;
 mod agreement;
 mod validation;
@@ -11,6 +13,7 @@ pub mod assign;
 pub mod core;
 pub mod detect;
 mod evidence;
+mod free_rubric;
 mod excel;
 pub(crate) mod subject_runtime;
 mod subject;
@@ -24,6 +27,8 @@ pub mod docx;
 pub mod docview;
 pub mod extras;
 pub mod grader;
+mod privacy;
+mod recovery;
 pub mod history;
 pub mod imgfit;
 pub mod lessons;
@@ -49,8 +54,10 @@ pub mod moodle;
 pub mod moodle_ws;
 pub mod office;
 pub mod report;
+mod review;
 mod research;
 mod pedagogy;
+mod feedback;
 pub mod roster;
 pub mod schedule;
 pub mod jimport;

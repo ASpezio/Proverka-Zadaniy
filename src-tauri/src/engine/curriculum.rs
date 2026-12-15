@@ -174,32 +174,22 @@ pub fn learning(
 ) -> Json {
     let mut out = super::pedagogy::snapshot(&o.llm, title, code);
     let Some(set) = set else { return out };
-    let Some(g) = o.final_grade() else { return out };
-    let mut scores = out.get("scores").as_arr().to_vec();
-    for item in selected(&core.settings(), &set.id) {
-        let key = item.get("code");
-        if scores.iter().any(|s| s.get("code") == key) {
-            continue;
-        }
-        let pct = match (
-            o.llm.get("rubric_total").as_f64(),
-            o.llm.get("rubric_max").as_f64(),
-        ) {
-            (Some(t), Some(m)) if m > 0. => t / m,
-            _ => (g - 2.) / 3.,
-        };
-        scores.push(
-            Json::obj()
-                .with("code", key.clone())
-                .with("points", pct.clamp(0., 1.))
-                .with("max", 1),
-        )
+    if o.final_grade().is_none() {
+        return out;
     }
-    if !scores.is_empty() {
+    // Связь ПР с РПД не доказывает освоение каждого критерия.
+    // Не переводим общую оценку и сумму по рубрике в баллы по компетенции.
+    let linked: Vec<String> = selected(&core.settings(), &set.id)
+        .iter()
+        .filter_map(|item| item.get("code").as_str())
+        .filter(|key| !key.is_empty() && !out.get("scores").as_arr().iter().any(|s| s.get("code").as_str() == Some(*key)))
+        .map(str::to_owned)
+        .collect();
+    if !linked.is_empty() {
         if out.is_null() {
-            out = Json::obj()
+            out = Json::obj();
         }
-        out.set("scores", scores)
+        out.set("linked", linked);
     }
     out
 }

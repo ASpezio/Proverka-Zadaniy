@@ -29,7 +29,7 @@ pub(super) fn competencies(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
         if codes.is_empty() {
             sh.legend = "В выбранных работах нет оценённых компетенций".into();
         } else {
-            sh.legend = "Набрано баллов от максимума, % · пусто — нет данных".into();
+            sh.legend = "Баллы по критериям, % · пусто — нет данных · архив — без подтверждения критерием".into();
             for c in codes {
                 sh.heads.push(c);
                 sh.wx.push(15);
@@ -40,7 +40,7 @@ pub(super) fn competencies(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
                 row.extend(s.get("cells").as_arr().iter().map(|x| {
                     x.get("pct")
                         .as_f64()
-                        .map(|n| n.to_string().replace('.', ","))
+                        .map(|n| format!("{}{}", if x.get("archived").bool_or(false) { "архив: " } else { "" }, n.to_string().replace('.', ",")))
                         .unwrap_or_default()
                 }));
                 sh.fills.push(vec![
