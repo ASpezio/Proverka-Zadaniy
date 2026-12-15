@@ -248,7 +248,7 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         if matches!(method, "set_work_assignment" | "set_work_group") {
             let count = result.get("reset_count").i64_or(0);
             lines.push(format!("Потребуется проверить заново: {count}. Для этих работ прежние оценки останутся в истории и на прежнем месте в журнале, а разбор и комментарии будут сброшены."));
-            if method == "set_work_group" || !p.get("new_group").str_or("").is_empty() {
+            if c.app_mode() != super::app_mode::Mode::Checking && (method == "set_work_group" || !p.get("new_group").str_or("").is_empty()) {
                 lines.push("У работ с прежним заданием связанные записи журнала перейдут в новую группу.".into());
             }
         }

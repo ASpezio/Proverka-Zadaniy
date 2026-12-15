@@ -69,6 +69,9 @@ module.exports = async function submissionSmoke(browser, base) {
       S.state = await api("state");
     }, ids);
     await page.click('[data-view="report"]');
+    // Первый ответ журнала заново рисует шапку и тело ведомости.
+    // Дожидаемся списка групп, чтобы не прочитать строки между двумя отрисовками.
+    await page.waitForFunction(() => Array.isArray(S.repGroups));
     await page.locator("[data-rep-check]").first().waitFor();
     assert.deepEqual(await page.locator("[data-rep-check]").evaluateAll(
       list => list.map(el => el.dataset.repCheck).sort()), ids);

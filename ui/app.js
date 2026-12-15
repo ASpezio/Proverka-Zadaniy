@@ -921,6 +921,7 @@ function emptyArt(title, text) {
 // ---------------------------------------------------------------- навигация
 const VIEWS = {};
 function go(view, opts = {}) {
+  if (!AppModules.allowed(view)) return;
   S.view = view;
   $$(".step").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   moveRibbon();
@@ -969,7 +970,7 @@ function updateRail() {
   pill.classList.toggle("on", !!p?.model && (det ? det.online : true));
   pill.classList.toggle("off", !!det && !det.online);
   $("#bModel").textContent = p?.model ? "✓" : "";
-  $("#brandSub").textContent = "проверка студенческих работ";
+  AppModules.rail();
 }
 
 // ---------------------------------------------------------------- загрузка файлов
@@ -1393,7 +1394,7 @@ function ensureAddGroup() {
   S.addGroup = null;
   return new Promise((resolve) => {
     let ok = false;
-    const md = simpleModal("В какую группу добавить работы?", `<p class="small muted" style="margin-top:0">Выберите группу — работы попадут в неё, а оценки потом — в её журнал. Нужной группы нет — выберите «+ новая группа…».</p>
+    const md = simpleModal("В какую группу добавить работы?", `<p class="small muted" style="margin-top:0">Выберите группу — работы попадут в неё${AppModules.full() ? ", а оценки потом — в её журнал" : ""}. Нужной группы нет — выберите «+ новая группа…».</p>
       <select class="select input need" id="agPick">${addGroupOptions(null)}</select>`, { width: 460, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="agOk" disabled>Добавить</button>` });
     const sel = $("#agPick", md.el), okb = $("#agOk", md.el);
     bindAddGroup(sel, () => (okb.disabled = false));
@@ -1411,6 +1412,7 @@ function setupDragDrop() {
   if (!TAURI?.webview) return;
   const veil = $("#dropVeil");
   TAURI.webview.getCurrentWebview().onDragDropEvent((ev) => {
+    if (!AppModules.checking()) return;
     const t = ev.payload.type;
     const kind = S.view === "tasks" ? "tasks" : "works";
     if (t === "enter" || t === "over") {
@@ -1461,13 +1463,14 @@ function scopeTag(scope) {
 }
 
 function openGroups() {
+  if (BlindReview.active()) return toast("Сначала верните ФИО в разделе «Работы студентов».");
   const gs = groupsList();
   openDrawer(`<h2>Группы и направления</h2>
-    <p class="muted small" style="margin-top:0">Группа — это учебная группа, работы которой вы проверяете (обычно её название совпадает с папкой: «1гр», «СПО-11-1», «ИВТ-21»). Направление объединяет группы: СПО-9, СПО-11, Специалитет, Бакалавриат… Задания можно выдать направлению целиком или отдельной группе.</p>
+    <p class="muted small" style="margin-top:0">Направление объединяет группы: СПО-9, СПО-11, Специалитет, Бакалавриат… ${AppModules.checking() ? "Задания можно выдать направлению целиком или отдельной группе." : "Для загрузки списка из файла откройте «Список и варианты» в журнале."}</p>
     <h3 class="sec">Группы <span class="count">${gs.length}</span></h3>
     <div class="group-list">${gs.map((g) => `
       <div class="group-row" data-g="${esc(g.name)}">
-        <div><b>${esc(g.name)}</b><div class="small muted">${g.works} работ • в списке ${g.roster} чел.${g.grades ? ` • оценок в журнале ${g.grades}` : ""}${g.registered ? "" : g.works ? " • из папки" : " • из журнала"}</div></div>
+        <div><b>${esc(g.name)}</b><div class="small muted">${g.works} работ • в списке ${g.roster} чел.${AppModules.journal() && g.grades ? ` • оценок в журнале ${g.grades}` : ""}${g.registered ? "" : g.works ? " • из папки" : " • из журнала"}</div></div>
         <select class="select input" data-prog>${[`<option value="">направление…</option>`, ...programs().map((p) => `<option ${g.program === p ? "selected" : ""}>${esc(p)}</option>`)].join("")}</select>
         <button class="btn sm" data-edit>Изменить</button>
         <button class="btn ghost sm danger" data-del title="Удалить группу">${ICON.trash}</button>
@@ -1482,16 +1485,18 @@ function openGroups() {
     $("[data-edit]", row).onclick = () => editGroup(name);
     $("[data-del]", row).onclick = async () => {
       const g = gs.find((x) => x.name === name);
-      const how = await askChoice(`Удалить группу «${name}»?`, [
+      const how = !AppModules.journal()
+        ? await askConfirm(`Убрать «${name}» из списка групп? Оценки и работы сохранятся.`) && "reg"
+        : await askChoice(`Удалить группу «${name}»?`, [
         ["all", `Целиком: список студентов${g?.grades ? `, оценки журнала (${g.grades})` : ""}, темы и календарь`],
-        ...((S.state?.works || []).some((w) => w.group === name) ? [["works", "Целиком и вместе с её работами в текущей проверке"]] : []),
+        ...(AppModules.checking() && (S.state?.works || []).some((w) => w.group === name) ? [["works", "Целиком и вместе с её работами в текущей проверке"]] : []),
         ["reg", "Только из списка групп — оценки журнала останутся (группа будет видна, пока в журнале есть её оценки)"],
       ]);
       if (!how) return;
       const r = await api("group_delete", { name, entries: how !== "reg", works: how === "works" });
       S.state = r; S.journal = r.journal; S.repGroups = null;
       SND.play("delete"); openGroups(); rerender();
-      toast(`Группа «${name}» удалена${how === "works" ? " вместе с её работами" : g?.works ? `. Её работы (${g.works}) остались на шаге «Работы студентов»` : ""}`, "ok", { label: "Отменить", run: undoLast });
+      toast(`Группа «${name}» удалена${how === "works" ? " вместе с её работами" : g?.works && AppModules.checking() ? `. Её работы (${g.works}) остались на шаге «Работы студентов»` : ""}`, "ok", { label: "Отменить", run: undoLast });
     };
   });
   $("#gNew").onclick = () => editGroup("");
@@ -1637,7 +1642,7 @@ VIEWS.tasks = (v, opts = {}) => {
       if (!subject) { sel.value = (settings().set_subjects || {})[sel.dataset.setSubj] || ""; return; }
     }
     S.state = await api("set_subject", { set: sel.dataset.setSubj, subject });
-    toast(subject ? `Предмет: ${subject}. В журнал оценки этого задания попадут с ним` : "Предмет убран");
+    toast(subject ? `Предмет: ${subject}${AppModules.journal() ? ". В журнал оценки этого задания попадут с ним" : ""}` : "Предмет убран");
     rerender();
   }));
 };
@@ -1650,7 +1655,7 @@ function subjectOptions(cur) {
 
 /** Сроки из календаря журнала: скоро срок, а сдали не все. Уведомление присылает ядро (один раз на срок). */
 async function checkReminders() {
-  if ((settings().reminders || {}).enabled === false) { S.reminders = []; return; }
+  if (!AppModules.journal() || (settings().reminders || {}).enabled === false) { S.reminders = []; return; }
   try { S.reminders = (await api("reminders_check")).items || []; } catch (e) { S.reminders = []; }
   if (S.view === "journal" && document.querySelector(".j-remind") == null && S.reminders.length) renderJournal();
 }
@@ -1785,11 +1790,6 @@ async function subjectStatus(root, autoInstall = false) {
       <p class="small">Эталоны и тесты задаются на карточке задания кнопкой «Предметные проверки».</p>`;
     root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="mcOpen">MCP-плагины</button>');
     $("#mcOpen",root).onclick=editLocalServers;
-    root.insertAdjacentHTML("beforeend",`<h3 class="sec">Настройки дисциплины</h3>
-      <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
-      <datalist id="catalogSubjects">${(settings().subjects||[]).map(s=>labOption(s,s)).join("")}</datalist>
-      <button class="btn sm" id="catalogOpen">Загрузить компетенции / результаты из файла РПД</button>`);
-    $("#catalogOpen",root).onclick=()=>openLearning("",trimText($("#catalogSubject",root).value));
     if(status.installed && status.odbc===false)root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="subInstall">Добавить pyodbc для Access</button><span id="subProgress" role="status"></span>');
     if (autoInstall) root.scrollIntoView({ block: "start" });
     const button = $("#subInstall", root);
@@ -2070,7 +2070,7 @@ async function readSyllabus(path) {
 
 function openLearning(id,subject=settings().set_subjects?.[id]) {
   if(!subject)return toast("Введите или выберите предмет");
-  const provider=activeProvider();
+  const provider=AppModules.checking() ? activeProvider() : null;
   const model=trimText(provider?.model);
   const external=provider && !isPrivate(provider);
   const link=settings().learning_links?.[id];
@@ -2084,9 +2084,9 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   }
   const catalog=settings().learning_catalogs?.[subject];
   let rows=Array.isArray(catalog) ? catalog.map(learningRow) : [];
-  const md=simpleModal("Результаты обучения · "+subject,`<p class="small">Справочник общий для дисциплины. ${id?"Галочками отметьте результаты для этого задания. Если баллы выключены, в матрице используется доля (оценка − 2) / 3.":"После сохранения выберите проверяемые результаты в карточках заданий."}</p>
+  const md=simpleModal("Результаты обучения · "+subject,`<p class="small">Справочник общий для дисциплины. ${id?"Галочками отметьте результаты для этого задания. Если баллы выключены, в матрице используется доля (оценка − 2) / 3.":AppModules.checking() ? "После сохранения выберите проверяемые результаты в карточках заданий." : "Результаты можно ввести вручную или загрузить из РПД."}</p>
     <div class="section-actions"><button class="btn sm" id="leFile">Загрузить компетенции / результаты из файла РПД</button><button class="btn sm" id="leEdit">Изменить справочник</button></div>
-    <p class="small" id="leModel">DOCX, DOC, ODT, PDF, RTF, TXT · Перечни результатов СОО читаются локально. Для других форматов: ${model?`Модель шага 3 — <b>${esc(model)}</b> (${esc(provider.name||provider.kind)})`:"Выберите модель на шаге 3"}
+    <p class="small" id="leModel">DOCX, DOC, ODT, PDF, RTF, TXT · Перечни результатов СОО читаются локально. ${!AppModules.checking() ? "Другие форматы можно заполнить вручную." : model?`Для других форматов: модель шага 3 — <b>${esc(model)}</b> (${esc(provider.name||provider.kind)})`:"Для других форматов выберите модель на шаге 3."}
       ${external?"<br>При разборе моделью раздел результатов будет отправлен внешнему провайдеру после автоматического обезличивания.":""}</p>
     <p class="small muted" id="leStatus" role="status"></p><details id="leSource" hidden><summary>Исходный текст результатов</summary><pre class="edu-sql"></pre></details>
     <div id="leRows"></div><button class="btn sm" id="leAdd">+ Результат</button>`,
@@ -2145,7 +2145,13 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
       const empty=rows.findIndex(r=>!trimText(r.code));
       if(empty!==-1) { editCode(empty); q("#leStatus").textContent="Укажите код результата или удалите пустую строку.";return; }
       S.state=await api("learning_save",{set:id,subject,items:rows,selected:rows.filter(r=>r.selected).map(r=>trimText(r.code).toUpperCase())});
-      md.close();if(id)rerender();else $("#catalogSubjects")?.append(new Option(subject,subject));toast("Результаты обучения сохранены");
+      md.close();
+      if(id)rerender();
+      else {
+        $("#catalogSubjects")?.append(new Option(subject,subject));
+        if (S.view === "journal") { await loadJournal(); renderJournal(); }
+      }
+      toast("Результаты обучения сохранены");
     }catch(e){toast(String(e),"err");}
   };
   draw();
@@ -2308,7 +2314,7 @@ VIEWS.works = (v, opts = {}) => {
     <div class="page-head"><div>
       <h1 class="page-title">Работы студентов</h1>
       <p class="page-lead">Выберите семестр один раз на всю партию. Задания подбираются только в этом семестре. Для прежних наборов выберите «Без семестра». Работы также можно проверить без задания.</p>
-    </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button><button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
+    </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button>${!AppModules.journal() && !BlindReview.active() ? `<button class="btn" id="wRoster">Список студентов и варианты</button>` : ""}<button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
     ${BlindReview.controls()}
     ${dropzone("works", "Перетащите сюда работы или папку с работами", "Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать Word, Excel и Access в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
@@ -2330,6 +2336,7 @@ VIEWS.works = (v, opts = {}) => {
     </table></div>`}`;
   bindPick(v);
   $("#grpBtn").onclick = openGroups;
+  $("#wRoster")?.addEventListener("click", AppModules.roster);
   $("#moodleBtn").onclick = openMoodleImport;
   $("#arcBtn").onclick = openArchive;
   $("#photoBtn").onclick = openPhotoWork;
@@ -2982,7 +2989,7 @@ async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup)
   let r, cal = null;
   try { r = await api("analytics", { group, assignment }); } catch (e) { toast(String(e), "err"); return; }
   const selected = sets().find(x => x.id === assignment);
-  try { if (!assignment || selected) cal = await api("calibration", { code: selected ? termCaption(selected) : "" }); } catch (e) { /* сверки нет */ }
+  try { if (AppModules.journal() && (!assignment || selected)) cal = await api("calibration", { code: selected ? termCaption(selected) : "" }); } catch (e) { /* сверки нет */ }
   const groups = groupsInWorks();
   const pct = (x, n) => (n ? Math.round((x / n) * 100) : 0);
   const bar = (parts) => `<div class="an-bar">${parts.map(([v, c, t]) => (v > 0 ? `<i class="${c}" style="flex:${v}" title="${esc(t)}"></i>` : "")).join("")}</div>`;
@@ -3279,7 +3286,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     </div>
     ${llm.summary_detail?.hallucinated ? `<div class="small">Вывод модели. ${esc(llm.summary_detail.text)}${quoteWarning(llm.summary_detail)}</div>` : ""}
     ${llm.raw_grade != null && llm.raw_grade !== llm.grade ? `<div class="small muted">Предложение модели «${fmtG(llm.raw_grade)}». После проверки доводов и рубрики «${fmtG(llm.grade)}».</div>` : ""}
-    ${o.review?.length ? `<div class="review"><b>${o.manual_review ? "На ручную проверку. В журнал не записывается." : "Оценка подтверждена преподавателем."}</b> ${o.review.map(esc).join(" ")}</div>` : ""}
+    ${o.review?.length ? `<div class="review"><b>${o.manual_review ? "На ручную проверку." : "Оценка подтверждена преподавателем."}</b> ${o.review.map(esc).join(" ")}</div>` : ""}
     ${aiPending(w) ? `<div class="ai-ask"><b>Признаки ИИ — решите, как оценить.</b> По содержанию «${fmtG(o.ai_suspect.content_grade)}».<div class="section-actions" style="margin-top:8px"><button class="btn sm primary" id="aiOpen">Посмотреть, где замечено</button></div></div>` : o.ai_decision ? `<div class="small muted" style="margin:6px 0 10px">Решение по ИИ: ${o.ai_decision === "two" ? "поставлена «2»" : "оценено по содержанию"}. <a href="#" id="aiUndo">Пересмотреть</a></div>` : ""}
     ${(llm.opinions?.length ? llm.opinions : llm.second_opinion ? [llm.second_opinion] : []).map((op, k) => `<div class="ev"><span class="w weak"></span><div>Модель ${k + 2} (${esc(op.model)}) поставила «${fmtG(op.grade)}»${op.ai_detected ? `, подозревает ИИ (${Math.round((op.ai_confidence > 1 ? op.ai_confidence / 100 : op.ai_confidence || 0) * 100)} %)` : ""}.${op.summary ? `<small>${esc(op.summary)}</small>` : ""}${[op.summary_detail, ...op.error_details || [], ...op.tasks || [], ...op.rubric || [], ...op.ai_details || []].filter((x) => x?.hallucinated).map((x) => `<small>${esc(x.text || x.comment || x.name || "")}${quoteWarning(x)}</small>`).join("")}</div></div>`).join("")}
     ${workspace.criteria()}
@@ -3332,7 +3339,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       <div class="thumbs">${w.page_list.map((p) => `<button class="thumb" data-thumb="${p.i}" title="${esc(p.name)} — открыть"><span class="spinner"></span></button>`).join("")}</div>` : ""}
     ${w.hidden.length ? `<h3 class="sec">Невидимый текст внутри работы</h3>${w.hidden.map((h) => `<div class="hidden-frag reveal">${esc(h)}</div>`).join("")}` : ""}
     <h3 class="sec" id="wkGrade">Оценка преподавателя</h3>
-    ${o.manual_review ? '<p class="review">Чтобы допустить работу в журнал, выберите оценку и сохраните её.</p>' : ""}
+    ${o.manual_review ? '<p class="review">Для подтверждения выберите оценку и сохраните её.</p>' : ""}
     <div class="override" id="ovr">${gradeScale().map((g) => `<button class="g${Math.floor(g)} ${o.override_grade === g ? "on" : ""}" data-g="${g}">${fmtG(g)}</button>`).join("")}
       <button class="btn ghost sm" data-g="" title="Вернуть оценку нейросети">Сбросить</button></div>
     <label class="field jc-any"><span>или точная оценка (например, 2,7)</span><input class="input" id="ovrAny" inputmode="decimal" placeholder="от 2 до 5" value="${o.override_grade != null && !gradeScale().includes(o.override_grade) ? fmtG(o.override_grade) : ""}"></label>
@@ -5791,7 +5798,7 @@ function openAiDecide(ids) {
         if (!left && m.classList.contains("on")) {
           if (result.journal_error) toast("Решения приняты. Журнал не удалось обновить.", "err");
           else if (result.journal_added > 0) toast(`Ведомость обновлена. Записей в журнале сохранено: ${result.journal_added}.`);
-          else toast("Ведомость обновлена. Журнал не изменён.", "ok", { label: "Открыть ведомость", run: () => go("report") });
+          else toast(AppModules.journal() ? "Ведомость обновлена. Журнал не изменён." : "Ведомость обновлена.", "ok", { label: "Открыть ведомость", run: () => go("report") });
           close();
         }
       }, 340);
@@ -5829,12 +5836,14 @@ VIEWS.report = async (v) => {
   v.innerHTML = `<div class="page-head"><div><h1 class="page-title">Итоговая ведомость</h1>
     <p class="page-lead">Оценки с обоснованием. Нажмите на строку, чтобы посмотреть разбор или поставить свою оценку. Ведомость сохраняется в Word, Excel или CSV.</p></div>
     <div class="head-actions">
-      <button class="btn primary" data-exp="docx">${ICON.down}Word</button>
-      <button class="btn" data-exp="xlsx">${ICON.down}Excel</button>
+      ${AppModules.full() ? `<button class="btn primary" data-exp="docx">${ICON.down}Word</button>
+      <button class="btn" data-exp="xlsx">${ICON.down}Excel</button>` :
+      `<button class="btn primary" id="reportGrades" data-exp="xlsx">${ICON.down}Выгрузить оценки в Excel</button>
+      <button class="btn" data-exp="docx">${ICON.down}Word</button>`}
       <button class="btn" data-exp="csv">${ICON.down}CSV</button>
       <button class="btn" id="fbAll">${ICON.down}Отзывы всем</button>
       <button class="btn" id="fbPdf" disabled title="По одному PDF на студента · выбранные или видимые работы">Персональные PDF…</button>
-      <button class="btn" id="toJournal" title="Записать оценки в журнал группы — только работы, выбранные в «Ведомость для»">${(() => { const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup; const k = S.filters.rSet || ""; return g || k ? `В журнал: ${esc([g, k ? setShort(k) : ""].filter(Boolean).join(", "))}` : "В журнал группы"; })()}</button>
+      ${AppModules.full() ? `<button class="btn" id="toJournal" title="Записать оценки в журнал группы — только работы, выбранные в «Ведомость для»">${(() => { const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup; const k = S.filters.rSet || ""; return g || k ? `В журнал: ${esc([g, k ? setShort(k) : ""].filter(Boolean).join(", "))}` : "В журнал группы"; })()}</button>` : ""}
       <button class="btn" id="toMoodle" title="Заполнить таблицу оценок Moodle">Оценки в Moodle</button>
       <button class="btn" id="anBtn" title="Какие задания решают неверно, где больше ИИ, частые ошибки">Аналитика</button>
       <button class="btn" id="defBtn" title="Кого вызвать на устную защиту: признаки ИИ, списывание, совпадения с архивом — с вопросами">План защиты</button>
@@ -5856,7 +5865,7 @@ VIEWS.report = async (v) => {
     <div class="grid3" style="margin-bottom:20px">
       <label class="field"><span>Дисциплина</span><input class="input" data-s="discipline" value="${esc(st.discipline || "")}"></label>
       <label class="field"><span>Группа в шапке ведомости</span><select class="select input" id="rHeadGroup">${(() => {
-        const known = [...new Set([...(S.repGroups || []), ...groupsInWorks()])].filter(Boolean);
+        const known = [...new Set([...(AppModules.journal() ? S.repGroups || [] : groupsList().map(g => g.name)), ...groupsInWorks()])].filter(Boolean);
         const cur = st.group_name || "";
         return `<option value="">— не указывать —</option>${known.map((g) => `<option ${g === cur ? "selected" : ""}>${esc(g)}</option>`).join("")}${cur && !known.includes(cur) ? `<option selected>${esc(cur)}</option>` : ""}<option value="__other">другая — ввести…</option>`;
       })()}</select></label>
@@ -5883,7 +5892,7 @@ VIEWS.report = async (v) => {
     VIEWS.report(v);
   };
   // группы из журнала (списки студентов) — для выбора в шапке
-  if (!S.repGroups) api("journal").then((j) => { S.repGroups = (j.groups || []).map((x) => x.name); if (S.view === "report") VIEWS.report(v); }).catch(() => { S.repGroups = []; });
+  if (AppModules.journal() && !S.repGroups) api("journal").then((j) => { S.repGroups = (j.groups || []).map((x) => x.name); if (S.view === "report") VIEWS.report(v); }).catch(() => { S.repGroups = []; });
   $("#fbAll").onclick = async () => {
     const path = await pickSave(`Отзывы_${sets().map((s) => s.code).join("_") || "работы"}.docx`, "docx");
     if (!path) return;
@@ -5897,7 +5906,7 @@ VIEWS.report = async (v) => {
   $("#toMoodle").onclick = moodleGrades;
   $("#anBtn").onclick = () => openAnalytics(undefined, S.filters.rSet || "");
   $("#defBtn").onclick = () => exportDefensePlan(S.filters.rGroup === "all" ? "" : S.filters.rGroup);
-  $("#toJournal").onclick = async () => {
+  if ($("#toJournal")) $("#toJournal").onclick = async () => {
     // только то, что выбрано в «Ведомость для»: группа (или направление) и задание
     const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
     const k = S.filters.rSet || "";
@@ -6146,7 +6155,7 @@ function openMoodleImport() {
       </select></label>
     <input class="input" id="mdNew" placeholder="Название новой группы, например ИТ-21" style="margin-top:8px;${groups.length ? "display:none" : ""}">
     <label class="field" style="margin-top:12px"><span>Срок сдачи (необязательно) — время сдачи каждого ответа берётся из архива, сданные позже получат «позже срока»</span><input class="input" type="datetime-local" id="mdDeadline" style="width:auto"></label>
-    <label class="switch" style="margin-top:12px"><input type="checkbox" id="mdRoster" checked><span class="track"></span><span class="lbl"><b>Добавить студентов в список группы</b><small>ФИО попадут в журнал группы, оценки будут записываться по фамилиям.</small></span></label>
+    <label class="switch" style="margin-top:12px"><input type="checkbox" id="mdRoster" checked><span class="track"></span><span class="lbl"><b>Добавить студентов в список группы</b><small>${AppModules.journal() ? "ФИО попадут в журнал группы, оценки будут записываться по фамилиям." : "ФИО помогут определить автора работы."}</small></span></label>
     <details class="adv" style="margin-top:14px" ${mwsOn() ? "open" : ""}><summary>Напрямую из Moodle — без архива</summary><div class="adv-body" style="display:grid;gap:10px">
       ${mwsOn() ? `<div id="mdWs"></div><div class="section-actions"><button class="btn primary" id="mdWsGo">${ICON.down}Скачать ответы и добавить</button></div>
         <p class="small muted" style="margin:0">Срок сдачи берётся из задания Moodle, если выше он не указан. Время сдачи каждого ответа — как в Moodle.</p>`
@@ -6849,13 +6858,13 @@ VIEWS.journal = async (v) => {
   }
   v.innerHTML = `<div class="page-head"><div>
       <h1 class="page-title">Журнал группы</h1>
-      <p class="page-lead">Оценки за семестр по работам и тестам, свои столбцы (пропуски, посещения), календарь заданий. Оценки проверки попадают сюда кнопкой «Записать текущую проверку» — сами не записываются.</p>
+      <p class="page-lead">Оценки за семестр по работам и тестам, свои столбцы (пропуски, посещения), календарь заданий. ${AppModules.full() ? "Оценки проверки попадают сюда кнопкой «Записать текущую проверку»." : "Вносите оценки вручную или загружайте из Excel и Moodle."}</p>
     </div><div class="head-actions">
-      <button class="btn primary" id="jAdd">Записать текущую проверку</button>
+      ${AppModules.full() ? `<button class="btn primary" id="jAdd">Записать текущую проверку</button>` : ""}
       <button class="btn" id="jAttestation">Аттестация</button>
       <button class="btn" id="jCal">${ICON.cal || ""}Календарь</button>
       <button class="btn" id="jMoodle" title="Загрузить оценки из Moodle в журнал или выгрузить журнал в Moodle">Moodle ⇄ журнал</button>
-      <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel или с фото; создать график; выгрузить график групп">График занятий</button>
+      <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel${AppModules.checking() ? " или с фото" : ""}; создать график; выгрузить график групп">График занятий</button>
       <button class="btn" id="jDates" title="Даты открытия и сроки сдачи заданий и тестов из Moodle — с сайта или из экспорта календаря (.ics)">Сроки из Moodle</button>
       <button class="btn" id="jAn" title="Средние, успеваемость, качество, СОУ, графики по темам и студентам, группа риска — с выгрузкой в Word, Excel и HTML">Статистика</button>
       <button class="btn" id="jGroups">Группы и направления</button>
@@ -6873,7 +6882,7 @@ VIEWS.journal = async (v) => {
   $("#jSched").onclick = () => openSchedule();
   $("#jDates").onclick = () => openMoodleDates();
   $("#jImp").onclick = () => importJournalXlsx();
-  $("#jAdd").onclick = async () => {
+  if ($("#jAdd")) $("#jAdd").onclick = async () => {
     // проверенные работы нескольких групп — спросить, писать ли только открытую
     const term = S.jFilter.semester;
     const graded = works().filter(w => w.outcome.final_grade != null && (!term || w.semester === term));
@@ -6928,7 +6937,7 @@ function renderJournal() {
       ${filt.semester || filt.subject ? `<button class="btn sm ghost" id="jfReset">Сбросить</button>` : ""}
     </div>`;
   if (!j.groups.length) {
-    body.innerHTML = emptyArt("Журнал пуст", "Проверьте работы и запишите оценки кнопкой «Записать текущую проверку», загрузите оценки из Moodle или добавьте список группы.") +
+    body.innerHTML = emptyArt("Журнал пуст", !AppModules.checking() ? "Добавьте группу и список студентов или загрузите готовый журнал из Excel." : "Проверьте работы и запишите оценки кнопкой «Записать текущую проверку», загрузите оценки из Moodle или добавьте список группы.") +
       `<div style="text-align:center"><button class="btn primary" id="jNewGroup">Добавить группу</button></div>`;
     $("#jNewGroup").onclick = () => editRoster("");
     return;
@@ -7302,7 +7311,7 @@ async function deleteGroup(name) {
   const n = S.journal?.groups.find((g) => g.name === name)?.students.length || 0;
   const works = (S.state?.works || []).filter((w) => w.group === name).length;
   let withWorks = false;
-  if (works) {
+  if (works && AppModules.checking()) {
     // работы группы в текущей проверке держат группу в списках — предлагаем убрать и их
     const how = await askChoice(`Удалить группу «${name}»? Пропадут список студентов${n ? ` (${n} чел.)` : ""}, оценки журнала, темы и календарь. Отменить можно сразу после.`, [
       ["all", `Вместе с её работами в проверке (${works})`],
@@ -7646,11 +7655,11 @@ function openSchedule(tab = "load") {
     body.innerHTML = `
       <div class="sc-src">
         <button class="btn" id="scFile">${ICON.plus}Из файла (Word, Excel)…</button>
-        <button class="btn" id="scPhoto" title="Фото или скан графика — прочитает нейросеть с поддержкой изображений">${ICON.plus}С фото…</button>
+        ${AppModules.checking() ? `<button class="btn" id="scPhoto" title="Фото или скан графика — прочитает нейросеть с поддержкой изображений">${ICON.plus}С фото…</button>` : ""}
         <span class="small muted">Шаблон для заполнения:</span><button class="btn sm ghost" data-tpl="docx">${ICON.down}Word</button><button class="btn sm ghost" data-tpl="xlsx">${ICON.down}Excel</button>
       </div>
       <div id="scBusy"></div>
-      ${!sc ? `<div class="sc-empty"><p><b>Загрузите график занятий</b> — таблицу «Дата | Вид занятия | № | Тема» из Word или Excel, фото графика или создайте его на вкладке «Создать график».</p><p class="small muted">Из графика в журнал попадают даты выдачи работ и тестов и сроки сдачи; лекции пропускаются. Если в файле несколько таблиц (подгрупп), выберете, какая таблица для какой группы — можно загрузить сразу во все группы направления.</p></div>` : `
+      ${!sc ? `<div class="sc-empty"><p><b>Загрузите график занятий</b> — таблицу «Дата | Вид занятия | № | Тема» из Word или Excel${AppModules.checking() ? ", фото графика" : ""} или создайте его на вкладке «Создать график».</p><p class="small muted">Из графика в журнал попадают даты выдачи работ и тестов и сроки сдачи; лекции пропускаются. Если в файле несколько таблиц (подгрупп), выберете, какая таблица для какой группы — можно загрузить сразу во все группы направления.</p></div>` : `
       <div class="sc-info"><b>${esc(sc.title || "График")}</b>${(sc.head || []).filter((h) => h !== sc.title).map((h) => `<div class="small muted">${esc(h)}</div>`).join("")}<div class="small muted">${esc(st.src)} · строк: ${sc.rows.length}${parts.length > 1 ? ` · таблиц: ${parts.length}` : ""}</div></div>
       <h3 class="sec">Куда загрузить</h3>
       <div class="sc-genrow">${progSelect("scProg", st.prog)}<button class="btn sm ghost" id="scAll">отметить все${st.prog ? " группы направления" : ""}</button><button class="btn sm ghost" id="scNone">снять</button><span class="small muted">${parts.length > 1 ? "Для каждой группы выберите её таблицу из графика." : "Один график можно загрузить сразу в несколько групп."}</span></div>
@@ -7678,7 +7687,7 @@ function openSchedule(tab = "load") {
       const picked = await pickFiles({ multiple: false, title: "График занятий", only: [{ name: "График: Word, Excel, CSV", extensions: ["docx", "xlsx", "csv", "txt"] }] });
       if (picked[0]) readSource({ path: picked[0] }, picked[0].split(/[\\/]/).pop());
     };
-    $("#scPhoto", el).onclick = async () => {
+    if ($("#scPhoto", el)) $("#scPhoto", el).onclick = async () => {
       const imgs = await pickPhotos("Фото графика занятий");
       if (imgs.length) readSource({ images: imgs.map(({ b64, mime }) => ({ b64, mime })) }, `фото: ${imgs.length}`);
     };
@@ -9226,11 +9235,11 @@ function editRoster(group) {
   const fit = sets().filter(x => (!S.jFilter.semester || x.semester === S.jFilter.semester) && (!x.scope || x.scope === group));
   const nVar = Math.max(0, ...fit.map((x) => x.variant_count || 0)) || 10;
   openDrawer(`<h2>${group ? `Список группы ${esc(group)}` : "Новая группа"}</h2>
-    <p class="muted small" style="margin-top:0">Список можно загрузить из Excel, Word или с фото (фото читает нейросеть с поддержкой изображений), вставить текстом или заполнить вручную. Варианты раздаются по порядку, по кругу, случайно или вписываются руками. Если студент не указал вариант в работе, проверка возьмёт вариант из этого списка.</p>
+    <p class="muted small" style="margin-top:0">Список можно загрузить из Excel, Word${AppModules.checking() ? " или с фото (фото читает нейросеть с поддержкой изображений)" : ""}, вставить текстом или заполнить вручную. Варианты раздаются по порядку, по кругу, случайно или вписываются руками.${AppModules.checking() ? " Если студент не указал вариант в работе, проверка возьмёт вариант из этого списка." : ""}</p>
     <label class="field"><span>Группа</span><input class="input" id="rgName" value="${esc(group)}" ${group ? "readonly" : ""} placeholder="например, 1гр"></label>
     <div class="rg-import">
-      <button class="btn sm" id="rgFile">${ICON.plus}Из файла: Excel, Word, фото</button>
-      <button class="btn sm" id="rgClip" title="Скопируйте снимок списка (Win+Shift+S) и нажмите сюда или Ctrl+V">Фото из буфера (Ctrl+V)</button>
+      <button class="btn sm" id="rgFile">${ICON.plus}Из файла: Excel, Word${AppModules.checking() ? ", фото" : ""}</button>
+      ${AppModules.checking() ? `<button class="btn sm" id="rgClip" title="Скопируйте снимок списка (Win+Shift+S) и нажмите сюда или Ctrl+V">Фото из буфера (Ctrl+V)</button>` : ""}
       <button class="btn sm ghost" id="rgTextBtn">Вставить текстом</button>
     </div>
     <div id="rgPasteBox" class="rg-paste" hidden>
@@ -9313,7 +9322,7 @@ function editRoster(group) {
   const busy = (t) => (($("#rgStatus") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>${esc(t)}</span></div>`);
   const fail = (e) => (($("#rgStatus") || {}).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`);
   $("#rgFile").onclick = async () => {
-    const picked = await pickFiles({ multiple: false, title: "Список группы", only: [{ name: "Список: Excel, Word, фото, текст", extensions: ["xlsx", "xlsm", "xls", "docx", "doc", "odt", "rtf", "txt", "csv", "jpg", "jpeg", "png", "webp", "bmp"] }] });
+    const picked = await pickFiles({ multiple: false, title: "Список группы", only: [{ name: AppModules.checking() ? "Список: Excel, Word, фото, текст" : "Список: Excel, Word, текст", extensions: ["xlsx", "xlsm", "xls", "docx", "doc", "odt", "rtf", "txt", "csv", ...(AppModules.checking() ? ["jpg", "jpeg", "png", "webp", "bmp"] : [])] }] });
     if (!picked.length) return;
     const img = /\.(jpe?g|png|webp|bmp)$/i.test(picked[0]);
     busy(img ? "Нейросеть читает фото списка…" : "Читаю файл…");
@@ -9327,7 +9336,7 @@ function editRoster(group) {
       merge(r.rows, "фото");
     } catch (e) { fail(e); }
   };
-  $("#rgClip").onclick = async () => {
+  if ($("#rgClip")) $("#rgClip").onclick = async () => {
     try {
       const items = await navigator.clipboard.read();
       for (const it of items) { const t = it.types.find((x) => x.startsWith("image/")); if (t) return fromImage(await it.getType(t)); }
@@ -9339,7 +9348,7 @@ function editRoster(group) {
     const f = [...(e.clipboardData?.items || [])].find((x) => x.type.startsWith("image/"));
     if (f) { e.preventDefault(); fromImage(f.getAsFile()); }
   };
-  document.addEventListener("paste", onPaste);
+  if (AppModules.checking()) document.addEventListener("paste", onPaste);
   $("#rgTextBtn").onclick = () => { $("#rgPasteBox").hidden = false; $("#rgPasteText").focus(); };
   $("#rgPasteNo").onclick = () => ($("#rgPasteBox").hidden = true);
   $("#rgPasteOk").onclick = async () => {
@@ -9368,6 +9377,11 @@ function editRoster(group) {
     closeDrawer();
     if (S.view === "journal") renderJournal();
     await refresh();
+    if (S.view === "works") {
+      S.addGroup = name;
+      S.repGroups = null;
+      rerender();
+    }
     toast(clean.length ? `Список сохранён: ${clean.length} чел.${Object.keys(variants).length ? `, вариантов роздано: ${Object.keys(variants).length}` : ""}` : isNewGroup ? `Группа «${name}» создана — добавьте список студентов, когда будет готов` : "Список группы очищен");
   };
   $("#rgSave").onclick = () => save(rows).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
@@ -9396,7 +9410,7 @@ function openCompetencies(group, rows = null) {
       const data = await api("learning",p);
       if (p.group !== select.value) return;
       if (!data.codes.length) {
-        out.textContent = "Для этой выборки нет баллов по компетенциям. Укажите коды в рубрике задания и пересчитайте работы." + (rows ? "" : " Затем запишите результаты в журнал.");
+        out.textContent = !AppModules.checking() ? "Для этой выборки нет баллов по компетенциям." : "Для этой выборки нет баллов по компетенциям. Укажите коды в рубрике задания и пересчитайте работы." + (rows ? "" : " Затем запишите результаты в журнал.");
         return;
       }
       JournalInsights.matrix(out, data);
@@ -9422,6 +9436,10 @@ async function studentGaps(group, student, root) {
     const gaps = data.rows.find(s=>s.name===student)?.gaps || [];
     if (!gaps.length) {
       root.textContent="В выбранных записях нет классифицированных предметных ошибок.";
+      return;
+    }
+    if (!AppModules.checking()) {
+      root.innerHTML = gaps.map(g => `<p><b>${esc(g.topic)}</b> · ${esc(g.kinds.join(", "))}<br><small>${esc(g.works.join(", "))}</small></p>`).join("");
       return;
     }
     const repeats = gaps.some(g=>g.works.length>=2);
@@ -9710,7 +9728,7 @@ async function openCommentReview() {
   const md = simpleModal("Комментарии к оценкам", `
     <p class="small muted" style="margin-top:0">Все отзывы и комментарии из журнала: ваши, из Moodle, из проверки. Приложение подсказывает, что они могут значить; решение — за вами. «Долг», «ИИ», «списывание» сохраняются правилом по ключевым словам — оно сработает и на новых комментариях с этими словами. «Не учитывать вообще» снимает и встроенные пометки (например, «ИИ не обнаружено» больше не будет считаться нарушением).</p>
     <div class="cm-bar"><div class="seg" id="cmView"><button data-v="pending">Требуют решения <span class="muted" id="cmNP"></span></button><button data-v="all">Все <span class="muted">${items.length}</span></button><button data-v="used">Уже учитываются</button><button data-v="ignored">Не учитываются</button></div>
-      <input class="input sm" id="cmFind" placeholder="Найти в тексте или по ФИО…"><button class="btn sm" id="cmAi" title="Нейросеть прочитает комментарии без подсказки и предложит, что они значат">Спросить нейросеть</button></div>
+      <input class="input sm" id="cmFind" placeholder="Найти в тексте или по ФИО…">${AppModules.checking() ? `<button class="btn sm" id="cmAi" title="Нейросеть прочитает комментарии без подсказки и предложит, что они значат">Спросить нейросеть</button>` : ""}</div>
     <div id="cmList" class="cm-list"></div>`,
     { width: 1040, foot: `<button class="btn sm ghost" id="cmTake" title="Для всех комментариев с подсказкой выбрать то, что предложено">Принять все подсказки</button><span style="flex:1"></span><span class="small muted" id="cmCnt"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="cmSave">Сохранить</button>` });
   const stName = { ignored: "не учитывается", rule: "по вашему правилу", auto: "учитывается автоматически", none: "на учёт не влияет" };
@@ -9733,7 +9751,7 @@ async function openCommentReview() {
   $$("#cmView button", md.el).forEach((b) => (b.onclick = () => { view = b.dataset.v; draw(); }));
   $("#cmFind", md.el).oninput = draw;
   $("#cmTake", md.el).onclick = () => { items.forEach((x) => { if (x.hint && x.status !== "ignored" && (x.status === "none" ? x.hint.as !== "none" : x.status === "auto" && x.hint.as === "none")) choice.set(x.key, { as: x.hint.as === "none" ? "ignore" : x.hint.as, phrase: x.hint.phrase || x.text }); }); draw(); };
-  $("#cmAi", md.el).onclick = async () => {
+  if ($("#cmAi", md.el)) $("#cmAi", md.el).onclick = async () => {
     const todo = items.filter((x) => x.status === "none" && !x.hint).slice(0, 80);
     if (!todo.length) { toast("Все комментарии уже с подсказками"); return; }
     const b = $("#cmAi", md.el); b.disabled = true; b.textContent = `Нейросеть читает ${todo.length}…`;
@@ -11094,11 +11112,11 @@ async function openFirstRun() {
         <label class="radio-row"><input type="radio" name="frV" value="on" ${vOn ? "checked" : ""}> <span><b>Включить</b> — данные студентов открываются только под вашей учётной записью Windows; пароль и флешку с ключом можно добавить потом</span></label></section>
       <section class="fr-sec"><h4>Обновления</h4>
         <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>Проверка закончилась, сроки сдачи, обновления</small></span></label></section>
-      <section class="fr-sec"><h4>Производительность</h4>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>${AppModules.checking() ? "Проверка закончилась, " : ""}${AppModules.journal() ? "сроки сдачи, " : ""}обновления</small></span></label></section>
+      ${AppModules.checking() ? `<section class="fr-sec"><h4>Производительность</h4>
         <p class="small muted" style="margin:0 0 6px">Анимации, картинки для модели, сколько работ проверять сразу. Каждую настройку можно поменять потом — «Настройки → Производительность».</p>
         ${Object.entries(PERF_PRESETS).map(([k, p]) => `<label class="radio-row"><input type="radio" name="frP" value="${k}" ${(perfProfile() === "custom" ? "normal" : perfProfile()) === k ? "checked" : ""}> <span><b>${esc(p.name)}</b> — ${esc(p.hint)}</span></label>`).join("")}
-        <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>
+        <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>` : ""}
     </div>
     <section class="fr-sec fr-wide"><h4>Оформление</h4>
       <p class="small muted" style="margin:0 0 8px">Меняется сразу — выбирайте, глядя на это окно.</p>
@@ -11141,7 +11159,7 @@ async function openFirstRun() {
     applyPerfUi({ ...settings(), animations: p.animations, perf: { ...(settings().perf || {}), effects: p.effects } });
   };
   $$('input[name="frP"]', md.el).forEach((x) => (x.onchange = perfHint));
-  perfHint();
+  if (AppModules.checking()) perfHint();
   $("#frDir", md.el).onclick = async () => {
     const d = await pickFiles({ directory: true, multiple: false, title: "Папка для данных приложения" });
     if (!d.length) return;
@@ -11214,12 +11232,16 @@ function importPartsModal(lead, has, noOriginals) {
       ["results", "Кэш результатов", "повторная проверка без изменений не тратит время", false],
       ["looks", "Оформление", "стиль, цвета, свои темы и шрифты", false],
     ].filter(([k]) => has[k]);
-    const opts = (_, mode) => [
+    const opts = (key, mode) => [
       ...(mode === "append" ? [["merge", "Добавить, не заменяя"], ["replace", "Обновить совпадающие записи"]] : mode
         ? [["merge", "Добавить к моему"], ["replace", "Заменить моё (моё удалить)"]]
         : [["replace", "Загрузить (заменить моё)"]]),
       ["skip", "Не загружать — оставить моё"],
-    ].map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
+    ].map(([v, t]) => {
+      const inactive = (key === "journal" && !AppModules.journal()) ||
+        (["session", "results"].includes(key) && !AppModules.checking());
+      return `<option value="${v}" ${inactive && v === "skip" ? "selected" : ""}>${t}</option>`;
+    }).join("");
     const md = simpleModal("Импорт", `<p class="small muted" style="margin-top:0">${lead}</p>
       <div class="imp-rows">${rows.map(([k, t, d, m]) => `<div class="imp-row"><div><b>${t}</b><small class="muted">${d}</small></div><select class="select input sm" data-imp="${k}">${opts(k, m)}</select></div>`).join("") || `<p class="muted">В файле нет данных для загрузки.</p>`}</div>
       <p class="small muted" id="impHint" style="margin:8px 0 0"></p>
@@ -11348,7 +11370,7 @@ function perfHtml2() {
     <p class="small muted" id="pfHint" style="margin:6px 0 0">${prof === "custom" ? "Свои настройки — ниже можно поменять любую." : esc(PERF_PRESETS[prof].hint)}</p>
     <details class="adv" id="pfMore" ${prof === "custom" ? "open" : ""}><summary>Все настройки производительности</summary><div class="adv-body pf-body">
       <div class="pf-grp">Окно приложения</div>
-      ${chk("pfAnim", v.animations, "Анимации", "Переходы и штамп «Проверено» работают, только если в Windows включены эффекты анимации.")}
+      ${chk("pfAnim", v.animations, "Анимации", "Переходы работают, только если в Windows включены эффекты анимации.")}
       ${chk("pfFx", v.effects, "Эффекты стекла и размытия", "Размытие под окнами и в стилях «Стекло» и Liquid Glass. Выключите для снижения нагрузки.")}
       ${chk("pfThumbs", v.thumbs, "Загружать миниатюры заранее", "Если выключено, миниатюры загрузятся при прокрутке к фотографиям")}
       ${row("Журнал MCP хранит", sel("pfLog", [[300, "300 сообщений"], [1500, "1500 сообщений"], [5000, "5000 сообщений"]], v.log_limit), "чем больше, тем больше памяти занимает окно")}
@@ -11738,7 +11760,7 @@ async function vaultFirstHint() {
 async function takeSubjectRequest() {
   if (!TAURI || firstRunActive || S.state?.vault_locked) return false;
   try {
-    if (!await api("take_subject_install_request")) return false;
+    if (!await api("take_subject_install_request") || !AppModules.checking()) return false;
     await openSettings({ installSubject: true });
     return true;
   } catch (e) {
@@ -11757,37 +11779,43 @@ async function openSettings({ installSubject = false } = {}) {
   const sw = (id, on, title, small, dis = false) => `<label class="switch ${dis ? "dis" : ""}"><input type="checkbox" id="${id}" ${on ? "checked" : ""} ${dis ? "disabled" : ""}><span class="track"></span><span class="lbl"><b>${title}</b>${small ? `<small>${small}</small>` : ""}</span></label>`;
   openDrawer(`
     <h2>Настройки</h2>
-    <div class="set-sec" id="sPerf">${perfHtml2()}</div>
-    <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>
+    ${AppModules.section()}
+    ${AppModules.checking() ? `<div class="set-sec" id="sPerf">${perfHtml2()}</div>
+    <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>` : ""}
+    <div class="set-sec" id="sCurriculum"><h3>Настройки дисциплины</h3>
+      <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
+      <datalist id="catalogSubjects">${(st.subjects||[]).map(s=>labOption(s,s)).join("")}</datalist>
+      <button class="btn sm" id="catalogOpen">Загрузить компетенции / результаты из файла РПД</button>
+    </div>
     <div class="set-sec" id="sVault"><h3>Приватность и шифрование</h3><p class="small muted">Загрузка…</p></div>
     <div class="set-sec"><h3>Внешний вид</h3>
       <button class="btn sm" id="sLook" style="justify-self:start">Темы и шрифты…</button>
-      ${sw("sAnim", st.animations !== false, "Анимации", "Переходы и штамп «Проверено» работают, только если в Windows включены эффекты анимации.")}
+      ${sw("sAnim", st.animations !== false, "Анимации", "Переходы работают, только если в Windows включены эффекты анимации.")}
     </div>
     <div class="set-sec"><h3>Звук</h3>
-      ${sw("sSnd", SND.enabled(), "Звуки", "Громкость всех сигналов, включая свои файлы и звуки ИИ.")}
+      ${sw("sSnd", SND.enabled(), "Звуки", AppModules.checking() ? "Громкость всех сигналов, включая свои файлы и звуки ИИ." : "Громкость сигналов интерфейса.")}
       <div class="set-vol"><span class="small muted">Громкость</span><input type="range" class="snd-vol" id="sVol" min="0" max="1" step="0.05" value="${SND.volume()}" ${SND.enabled() ? "" : "disabled"}><button class="btn sm ghost" id="sTest">Проверить</button></div>
-      <div class="set-sub"><span class="small muted">Когда звучать</span><div class="snd-ev">${[["ui", "щелчки и переключатели"], ["files", "добавление и удаление"], ["check", "каждая проверенная работа"], ["finish", "конец проверки"], ["warning", "признаки нарушений"], ["errors", "ошибки"], ["notify", "уведомления"]].map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-sev="${k}" ${(settings().sound_events || {})[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
+      <div class="set-sub"><span class="small muted">Когда звучать</span><div class="snd-ev">${[["ui", "щелчки и переключатели"], ["files", "добавление и удаление"], ["check", "каждая проверенная работа"], ["finish", "конец проверки"], ["warning", "признаки нарушений"], ["errors", "ошибки"], ["notify", "уведомления"]].filter(([k]) => AppModules.checking() || ["ui", "errors", "notify"].includes(k)).map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-sev="${k}" ${(settings().sound_events || {})[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
       <div class="set-vol"><span class="small muted">Звуки интерфейса</span><select class="select input" id="sPack" style="min-width:0">${[["", "Тетрадь — колокольчики и шелест"], ["soft", "Мягкий — тихие колокольчики"], ["crystal", "Стекло — хрустальный звон"], ["retro", "8 бит — как в старых играх"], ["typewriter", "Печатная машинка"], ["kalimba", "Калимба — звонкие щипки"], ["piano", "Пианино — аккорды"], ["drops", "Капли — вода и пузырьки"], ["space", "Космос — синтезатор и эхо"]].map(([v, t]) => `<option value="${v}" ${(settings().sound_pack || "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
       <div id="soundStudio"></div>
     </div>
     <div class="set-sec"><h3>Окно и трей</h3>
       ${!desk ? `<p class="small muted">Эти настройки работают в приложении для Windows.</p>` : ""}
-      ${sw("sCloseTray", tray.close_to_tray, "Закрытие окна — в трей", "Крестик не закрывает приложение, а прячет его к часам. Проверка, запущенные модели и llama.cpp продолжают работать.", !desk)}
+      ${sw("sCloseTray", tray.close_to_tray, "Закрытие окна — в трей", "Крестик не закрывает приложение, а прячет его к часам.", !desk)}
       ${sw("sMinTray", tray.minimize_to_tray, "Сворачивание — в трей", "Кнопка «Свернуть» тоже убирает окно с панели задач в трей.", !desk)}
       ${sw("sAuto", auto.enabled, "Запускать вместе с Windows", "Приложение откроется само после входа в систему.", !auto.supported)}
       ${sw("sAutoMin", auto.enabled ? auto.minimized : true, "…и сразу свёрнутым в трей", "", !auto.supported || !auto.enabled)}
-      <label class="field" style="margin-left:54px"><span>Ход проверки в подсказке у значка</span><select class="select input" id="sTrayProg" style="width:auto">${[["count", "количеством: «проверено 5 из 12»"], ["percent", "процентами: «проверено 42 %»"], ["left", "сколько осталось: «осталось 7 из 12»"]].map(([v, t]) => `<option value="${v}" ${(tray.progress || "count") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-      <p class="small muted" style="margin:8px 0 0">Открыть окно — щелчок по значку в трее. Правой кнопкой по значку — меню: сколько проверено и сколько осталось (с примерным временем), «Остановить проверку», звуки вкл/выкл, как показывать ход проверки, «Выход». Во время проверки ход виден и полоской на кнопке приложения в панели задач.</p>
+      ${AppModules.checking() ? `<label class="field" style="margin-left:54px"><span>Ход проверки в подсказке у значка</span><select class="select input" id="sTrayProg" style="width:auto">${[["count", "количеством: «проверено 5 из 12»"], ["percent", "процентами: «проверено 42 %»"], ["left", "сколько осталось: «осталось 7 из 12»"]].map(([v, t]) => `<option value="${v}" ${(tray.progress || "count") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
+      ${AppModules.checking() ? `<p class="small muted" style="margin:8px 0 0">Открыть окно — щелчок по значку в трее. Правой кнопкой по значку — меню: сколько проверено и сколько осталось (с примерным временем), «Остановить проверку», звуки вкл/выкл, как показывать ход проверки, «Выход». Во время проверки ход виден и полоской на кнопке приложения в панели задач.</p>` : ""}
     </div>
     <div class="set-sec"><h3>Уведомления</h3>
       ${sw("sNtf", (st.notify || {}).enabled !== false, "Уведомления Windows", "Сообщения в углу экрана, когда приложение занято своим делом.", !desk)}
-      ${sw("sPerfWarn", st.perf?.warn !== false, "Предупреждать о падении скорости модели", "Подсказка в окне приложения, если модель вдруг стала отвечать в разы медленнее обычного (обычно — не поместилась в видеопамять или LM Studio сменил движок).", false)}
+      ${AppModules.checking() ? sw("sPerfWarn", st.perf?.warn !== false, "Предупреждать о падении скорости модели", "Подсказка в окне приложения, если модель вдруг стала отвечать в разы медленнее обычного (обычно — не поместилась в видеопамять или LM Studio сменил движок).", false) : ""}
       ${sw("sNtfBg", (st.notify || {}).only_background !== false, "Только когда окно свёрнуто или в фоне", "Если вы смотрите на приложение, оно не отвлекает уведомлениями.", !desk)}
-      <div class="snd-ev" id="sNtfKinds">${NOTIFY_KINDS.map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-ntf="${k}" ${((st.notify || {}).kinds || {})[k] === false ? "" : "checked"} ${desk ? "" : "disabled"}><span>${t}</span></label>`).join("")}</div>
+      <div class="snd-ev" id="sNtfKinds">${NOTIFY_KINDS.filter(([k]) => k === "deadline" ? AppModules.journal() : k === "update" || AppModules.checking()).map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-ntf="${k}" ${((st.notify || {}).kinds || {})[k] === false ? "" : "checked"} ${desk ? "" : "disabled"}><span>${t}</span></label>`).join("")}</div>
       ${desk ? `<button class="btn sm ghost" id="sNtfTest" style="justify-self:start">Показать пример</button>` : `<p class="small muted" style="margin:0">Уведомления работают в приложении для Windows.</p>`}
-      <label class="field"><span>Напоминать о сроках сдачи из календаря журнала</span><select class="select input" id="sRemDays" style="width:auto">${[[0, "не напоминать"], [1, "за 1 день"], [2, "за 2 дня"], [3, "за 3 дня"], [7, "за неделю"]].map(([v, t]) => `<option value="${v}" ${((st.reminders || {}).enabled === false ? 0 : (st.reminders || {}).days ?? 2) === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-      <p class="small muted" style="margin:0">Напоминание приходит, если срок близко, а работу сдали не все: «Скоро срок ПР5 у ИС-21 — не сдали 7 из 25». В журнале такие темы видны над таблицей.</p>
+      ${AppModules.journal() ? `<label class="field"><span>Напоминать о сроках сдачи из календаря журнала</span><select class="select input" id="sRemDays" style="width:auto">${[[0, "не напоминать"], [1, "за 1 день"], [2, "за 2 дня"], [3, "за 3 дня"], [7, "за неделю"]].map(([v, t]) => `<option value="${v}" ${((st.reminders || {}).enabled === false ? 0 : (st.reminders || {}).days ?? 2) === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
+      ${AppModules.journal() ? `<p class="small muted" style="margin:0">Напоминание приходит, если срок близко, а работу сдали не все: «Скоро срок ПР5 у ИС-21 — не сдали 7 из 25». В журнале такие темы видны над таблицей.</p>` : ""}
     </div>
     <div class="set-sec" id="sMws">${mwsSettingsHtml()}</div>
     <div class="set-sec"><h3>Обновления</h3>
@@ -11817,7 +11845,7 @@ async function openSettings({ installSubject = false } = {}) {
     <div class="set-sec"><h3>О программе</h3>
       <div class="small">Проверка заданий${info.build ? ` <b>${esc(info.build)}</b>` : info.version ? `, версия ${esc(info.version)}` : ""}</div>
       <div class="small">Автор — <b>Spezio</b>. Вопросы, ошибки и идеи: <a href="#" id="sTg">Telegram @ASpezio</a></div>
-      <div class="small muted">Оценки, отзывы и признаки ИИ предлагает нейросеть — она может ошибаться. Окончательное решение остаётся за преподавателем.</div>
+      ${AppModules.checking() ? `<div class="small muted">Оценки, отзывы и признаки ИИ предлагает нейросеть — она может ошибаться. Окончательное решение остаётся за преподавателем.</div>` : ""}
       ${info.data_dir ? `<div class="small muted" style="margin-top:4px">Настройки, сессия и журнал: ${esc(info.data_dir)}</div>` : ""}
       <div class="section-actions" style="margin-top:10px">
         ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
@@ -11825,8 +11853,12 @@ async function openSettings({ installSubject = false } = {}) {
       </div>
     </div>`);
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
-  bindPerf($("#sPerf"));
-  subjectStatus($("#sSubjects"), installSubject);
+  AppModules.bind();
+  $("#catalogOpen").onclick=()=>openLearning("",trimText($("#catalogSubject").value));
+  if (AppModules.checking()) {
+    bindPerf($("#sPerf"));
+    subjectStatus($("#sSubjects"), installSubject);
+  }
   renderVault($("#sVault"));
   $("#sAnim").onchange = async (e) => { applyPerfUi({ ...settings(), animations: e.target.checked }); await saveSettings({ animations: e.target.checked }); };
   $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
@@ -11838,10 +11870,10 @@ async function openSettings({ installSubject = false } = {}) {
     ["add", "toggle", "notify"].forEach((n, i) => setTimeout(() => SND.play(n, 5), i * 450));
   };
   $$("[data-sev]").forEach((c) => (c.onchange = () => saveSettings({ sound_events: { ...(settings().sound_events || {}), [c.dataset.sev]: c.checked } })));
-  SoundStudio.mount($("#soundStudio"));
+  if (AppModules.checking()) SoundStudio.mount($("#soundStudio"));
   $("#sTest").onclick = () => SND.play("checked");
-  const saveTray = () => saveSettings({ tray: { close_to_tray: $("#sCloseTray").checked, minimize_to_tray: $("#sMinTray").checked, progress: $("#sTrayProg").value } });
-  $("#sTrayProg").onchange = saveTray;
+  const saveTray = () => saveSettings({ tray: { close_to_tray: $("#sCloseTray").checked, minimize_to_tray: $("#sMinTray").checked, progress: $("#sTrayProg")?.value || settings().tray?.progress || "count" } });
+  if ($("#sTrayProg")) $("#sTrayProg").onchange = saveTray;
   $("#sCloseTray").onchange = saveTray;
   $("#sMinTray").onchange = saveTray;
   const setAuto = async () => {
@@ -11855,10 +11887,10 @@ async function openSettings({ installSubject = false } = {}) {
   $("#sAuto").onchange = setAuto;
   $("#sAutoMin").onchange = setAuto;
   $("#sPerfWarn")?.addEventListener("change", (e) => saveSettings({ perf: { ...(settings().perf || {}), warn: e.target.checked } }));
-  const saveNtf = () => saveSettings({ notify: { ...(settings().notify || {}), enabled: $("#sNtf").checked, only_background: $("#sNtfBg").checked, kinds: Object.fromEntries($$("[data-ntf]").map((c) => [c.dataset.ntf, c.checked])) } });
+  const saveNtf = () => saveSettings({ notify: { ...(settings().notify || {}), enabled: $("#sNtf").checked, only_background: $("#sNtfBg").checked, kinds: { ...(settings().notify?.kinds || {}), ...Object.fromEntries($$("[data-ntf]").map((c) => [c.dataset.ntf, c.checked])) } } });
   $("#sNtf").onchange = saveNtf; $("#sNtfBg").onchange = saveNtf;
   $$("[data-ntf]").forEach((c) => (c.onchange = saveNtf));
-  $("#sRemDays").onchange = async (e) => { const d = +e.target.value; await saveSettings({ reminders: { ...(settings().reminders || {}), enabled: d > 0, days: d || 2 } }); checkReminders(); };
+  if ($("#sRemDays")) $("#sRemDays").onchange = async (e) => { const d = +e.target.value; await saveSettings({ reminders: { ...(settings().reminders || {}), enabled: d > 0, days: d || 2 } }); checkReminders(); };
   $("#sNtfTest")?.addEventListener("click", () => api("notify_test").then(() => toast("Пример отправлен — если окно в фокусе и стоит «только в фоне», уведомление не покажется")).catch((e) => toast(String(e), "err")));
   $("#sUpd").onchange = (e) => saveSettings({ updates: { mode: e.target.value } });
   $("#sUpdNow").onclick = () => checkUpdates(false);
@@ -13438,10 +13470,9 @@ document.addEventListener("click", (e) => {
   applyPerfUi();
   setupDragDrop();
   const st = S.state;
-  const first = !st.tasks.length && !st.works.some(w => w.free_check) ? "tasks" : !st.works.length ? "works" : !activeProvider()?.model ? "model" : "check";
-  go(first);
+  go(AppModules.home());
   splashDone();
-  extractPdfs();
+  if (AppModules.checking()) extractPdfs();
   // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
   $("#lockBtn")?.addEventListener("click", () => lockNow());
   document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && (S.state?.vault_pw || S.vault?.mode === "file")) { e.preventDefault(); lockNow(); } });

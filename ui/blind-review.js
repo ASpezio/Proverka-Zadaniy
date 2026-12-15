@@ -119,14 +119,14 @@ window.BlindReview = (() => {
     $("#drawerBody").replaceChildren();
     try { await refresh(); } catch (e) { toast(String(e), "err"); }
     go(S.view);
-    if (!on) toast("Имена возвращены. Сверьте ведомость перед записью в журнал.");
+    if (!on) toast(AppModules.journal() ? "Имена возвращены. Сверьте ведомость перед записью в журнал." : "Имена возвращены. Сверьте ведомость перед выгрузкой.");
   }
 
   function controls() {
     return `<div class="br-controls">
       <label class="switch"><input id="blindReview" type="checkbox" ${active()?"checked":""}><span class="track"></span>
         <span class="lbl"><b>Без имён</b><small>${active()
-          ? "Вместо ФИО показаны номера. Автозапись приостановлена: верните ФИО в ведомости и сверьте оценки."
+          ? "Вместо ФИО показаны номера. Верните ФИО в ведомости и сверьте оценки."
           : "Скрыть ФИО и названия файлов в списке, очереди, разборе и ведомости."}
         Только для экрана: текст самой работы может выдать автора. Данные для модели не меняются.</small></span></label>
       <button class="btn sm" id="freeRubricEdit">Критерии «Без задания» · ${esc(FreeRubric.title())}</button>
@@ -165,12 +165,12 @@ window.BlindReview = (() => {
 
   function report(v) {
     if (!active()) return;
-    for (const b of $$(".head-actions button",v)) if (b.id !== "toJournal") withhold(b);
-    const button = $("#toJournal",v);
+    const button = $("#toJournal, #reportGrades",v);
+    for (const b of $$(".head-actions button",v)) if (b !== button) withhold(b);
     button.textContent = "Вернуть ФИО и сверить";
-    button.title = "Отключить режим «Без имён». Оценки пока не запишутся.";
+    button.title = "Отключить режим «Без имён». Выгрузка не начнётся.";
     button.onclick = () => toggle(false);
-    $(".page-lead",v).textContent = "Без имён. Перед записью оценок, выгрузкой и подготовкой отзывов сначала верните ФИО.";
+    $(".page-lead",v).textContent = "Без имён. Перед выгрузкой и подготовкой отзывов сначала верните ФИО.";
   }
 
   function reportName(r,w) {

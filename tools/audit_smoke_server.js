@@ -9,9 +9,9 @@ module.exports = function testServers() {
   const app = path.join(process.env.CARGO_TARGET_DIR || path.resolve("tools/devserver/target"),
     process.env.PV_BUILD || "release", process.platform === "win32" ? "devserver.exe" : "devserver");
   const children = [];
-  async function server(data) {
+  async function server(data, program = app) {
     fs.mkdirSync(data, {recursive:true});
-    const child = spawn(app, ["serve", "0", process.env.PV_UI_DIR || "ui"], {env:{...process.env, PROVERKA_DATA:data}, stdio:["ignore","ignore","pipe"]});
+    const child = spawn(program, ["serve", "0", process.env.PV_UI_DIR || "ui"], {env:{...process.env, PROVERKA_DATA:data}, stdio:["ignore","ignore","pipe"]});
     children.push(child);
     const lines = require("node:readline").createInterface({input:child.stderr,crlfDelay:Infinity});
     let base, diagnostic="";
@@ -36,5 +36,5 @@ module.exports = function testServers() {
     if (child.exitCode!==null || !child.pid || child.signalCode!==null) return;
     const wait = once(child,"exit"); child.kill(); await wait;
   }
-  return {server, close:()=>Promise.all(children.map(stop))};
+  return {app,server, close:()=>Promise.all(children.map(stop))};
 };

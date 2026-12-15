@@ -1,7 +1,7 @@
 name: Release
 
 # Каждый push в main собирает приложение. Если версии из src-tauri/Cargo.toml
-# ещё нет среди релизов — создаётся релиз vX.Y.Z с ProverkaZadaniy.exe и установщиком,
+# ещё нет среди релизов — создаётся релиз vX.Y.Z с ProverkaZadaniy.exe и тремя установщиками,
 # и приложения у преподавателей предложат обновиться.
 on:
   push:
@@ -183,11 +183,9 @@ jobs:
           & $st.FullName sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/ProverkaZadaniy.exe
           if ($LASTEXITCODE -ne 0) { throw "signtool: ошибка $LASTEXITCODE" }
 
-      # установщик (NSIS — есть на сборочных машинах GitHub; если нет — ставится);
-      # не собрался — релиз всё равно выходит с ProverkaZadaniy.exe
-      - name: Установщик
+      # Все три установщика обязательны и используют один и тот же EXE.
+      - name: Установщики (выбор режима, журнал, проверка)
         shell: pwsh
-        continue-on-error: true
         timeout-minutes: 10
         run: |
           # makensis: в PATH, в Program Files или в пакетах choco; нет — ставим
@@ -213,17 +211,18 @@ jobs:
           }
           if (-not $nsis) { throw "NSIS (makensis) не найден и не установился" }
           Write-Host "makensis: $nsis"
-          & $nsis /V2 "/DVERSION=$env:VERSION" tools/setup.nsi
-          if ($LASTEXITCODE -ne 0) { throw "makensis завершился с ошибкой $LASTEXITCODE" }
+          ./tools/make_setup.ps1 -NoPause -Nsis $nsis -Binary dist/ProverkaZadaniy.exe
           if ($env:SIGN_PFX_BASE64) {
             $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
-            & $env:SIGNTOOL sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/Proverka-Setup.exe
+            foreach ($setup in Get-ChildItem dist/*-Setup.exe) {
+              & $env:SIGNTOOL sign /f $pfx /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setup.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool ($setup): ошибка $LASTEXITCODE" }
+            }
           }
           Get-ChildItem dist
 
       # установщик ставит программу в выбранную папку без вопросов (/S /D=…) и удаляет её
       - name: Проверка установщика
-        if: hashFiles('dist/Proverka-Setup.exe') != ''
         shell: pwsh
         timeout-minutes: 5
         run: |
@@ -266,6 +265,11 @@ jobs:
           if (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProverkaZadaniy") { throw "Установка для всех: запись в HKLM осталась" }
           "Установщик (для всех пользователей): установка и удаление прошли"
 
+      - name: Проверка трёх режимов и сохранения данных при обновлении
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./tools/editions_setup_smoke.ps1
+
       - uses: actions/upload-artifact@v6
         with:
           name: proverka-${{ env.VERSION }}
@@ -290,17 +294,30 @@ jobs:
           files: |
             dist/ProverkaZadaniy.exe
             dist/Proverka-Setup.exe
+            dist/Proverka-Journal-Setup.exe
+            dist/Proverka-Checking-Setup.exe
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
 
-      # релиз этой версии уже есть, но в нём нет установщика (в прошлый раз не собрался) — догрузить
-      - name: Догрузить установщик в релиз
-        if: steps.rel.outputs.exists == 'true' && hashFiles('dist/Proverka-Setup.exe') != ''
+      # При повторе той же сборки догружаем недостающие файлы, не заменяя опубликованные.
+      - name: Проверить комплект релиза
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $names = gh release view "v$env:VERSION" --repo "$env:GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
-          if ($names -notcontains "Proverka-Setup.exe") {
-            gh release upload "v$env:VERSION" dist/Proverka-Setup.exe --repo "$env:GITHUB_REPOSITORY"
-          } else { Write-Host "установщик уже в релизе" }
+          $expected = "ProverkaZadaniy.exe", "Proverka-Setup.exe", "Proverka-Journal-Setup.exe", "Proverka-Checking-Setup.exe"
+          function Missing-Assets {
+            $names = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:VERSION" --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name'
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось получить файлы релиза" }
+            $expected | Where-Object { $names -notcontains $_ }
+          }
+          $missing = @(Missing-Assets)
+          if ($missing.Count) {
+            $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/v$env:VERSION" --jq .sha
+            if ($LASTEXITCODE -ne 0 -or $commit -ne $env:GITHUB_SHA) { throw "Нельзя смешивать сборки разных коммитов в одном релизе" }
+            foreach ($file in $missing) {
+              gh release upload "v$env:VERSION" "dist/$file" --repo "$env:GITHUB_REPOSITORY"
+              if ($LASTEXITCODE -ne 0) { throw "Не удалось догрузить $file" }
+            }
+            if (Missing-Assets) { throw "Релиз всё ещё неполный" }
+          }

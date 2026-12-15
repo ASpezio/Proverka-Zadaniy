@@ -763,9 +763,41 @@ pub struct XBlock {
     pub formulas: Formulas,
     pub title: String,
     pub footer: String,
+    pub notes: Vec<String>,
+    /// Первые столбцы — ФИО и группа; остальные отметки центрируются.
+    pub lead: usize,
     pub heads: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub fills: Vec<Vec<String>>,
+}
+
+impl XBlock {
+    pub fn width(&self) -> usize {
+        self.heads.len().max(self.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1)
+    }
+
+    /// Номер первой строки данных используется и предпросмотром, и формулами.
+    pub fn data_start(&self, preceding: usize, gap: bool) -> usize {
+        preceding + usize::from(gap) + usize::from(!self.title.is_empty()) + usize::from(!self.heads.is_empty()) + 1
+    }
+
+    pub fn tail_rows(&self) -> usize {
+        usize::from(!self.notes.is_empty()) + self.notes.len() + usize::from(!self.footer.is_empty())
+    }
+
+    pub fn header_height(&self, widths: &[u32]) -> u32 {
+        self.heads.iter().zip(widths).map(|(h, w)| {
+            let across = w.saturating_sub(2).max(4);
+            let lines = h.lines().map(|l| (l.chars().count() as u32).max(1).div_ceil(across)).sum::<u32>();
+            (6 + lines * 14).clamp(24, 132)
+        }).max().unwrap_or(24)
+    }
+
+    pub fn note_height(&self, note: &str, widths: &[u32]) -> u32 {
+        let across = widths.iter().take(self.width()).sum::<u32>().saturating_sub(3).max(12);
+        let lines = note.lines().map(|l| (l.chars().count() as u32).max(1).div_ceil(across)).sum::<u32>();
+        (5 + lines * 13).clamp(18, 188)
+    }
 }
 
 /// Лист из нескольких блоков.
@@ -778,16 +810,19 @@ pub struct XPage {
 }
 
 fn page_xml(pg: &XPage) -> String {
-    let width = pg.blocks.iter().map(|b| b.heads.len().max(b.rows.iter().map(|r| r.len()).max().unwrap_or(0))).max().unwrap_or(1).max(1);
-    // один блок — закреплена шапка, несколько — только первые столбцы
-    let pane = if pg.blocks.len() <= 1 {
-        format!("<pane xSplit=\"{}\" ySplit=\"2\" topLeftCell=\"{}3\" activePane=\"bottomRight\" state=\"frozen\"/>", pg.frozen, col(pg.frozen))
+    // Один блок — закрепляем его шапку; несколько — только первые столбцы.
+    let header = pg.blocks.first().filter(|_| pg.blocks.len() == 1)
+        .map_or(0, |b| b.data_start(0, false) - 1);
+    let pane = if header > 0 {
+        let active = if pg.frozen > 0 { "bottomRight" } else { "bottomLeft" };
+        format!("<pane xSplit=\"{}\" ySplit=\"{}\" topLeftCell=\"{}{}\" activePane=\"{}\" state=\"frozen\"/>",
+            pg.frozen, header, col(pg.frozen), header + 1, active)
     } else if pg.frozen > 0 {
         format!("<pane xSplit=\"{}\" topLeftCell=\"{}1\" activePane=\"topRight\" state=\"frozen\"/>", pg.frozen, col(pg.frozen))
     } else {
         String::new()
     };
-    let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\">{}</sheetView></sheetViews><cols>", pane);
+    let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\">{}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/><cols>", pane);
     for (i, w) in pg.widths.iter().enumerate() {
         x.push_str(&format!("<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>", i + 1, i + 1, w));
     }
@@ -795,23 +830,29 @@ fn page_xml(pg: &XPage) -> String {
     let s = |r: usize, c: usize, v: &str, style: u32| format!("<c r=\"{}{}\" t=\"inlineStr\" s=\"{}\"><is><t xml:space=\"preserve\">{}</t></is></c>", col(c), r, style, xml_esc(v));
     let mut merges: Vec<String> = Vec::new();
     let mut rn = 0usize;
+    let merged = |x: &mut String, merges: &mut Vec<String>, row, width, v, style, height| {
+        x.push_str(&format!("<row r=\"{row}\" ht=\"{height}\" customHeight=\"1\">{}</row>", s(row, 0, v, style)));
+        if width > 1 { merges.push(format!("A{row}:{}{row}", col(width - 1))); }
+    };
     for (bi, b) in pg.blocks.iter().enumerate() {
+        let start = b.data_start(rn, bi > 0);
         if bi > 0 {
             rn += 1;
+            x.push_str(&format!("<row r=\"{rn}\" ht=\"8\" customHeight=\"1\"/>"));
         }
         if !b.title.is_empty() {
             rn += 1;
-            x.push_str(&format!("<row r=\"{}\" ht=\"{}\" customHeight=\"1\">{}</row>", rn, if b.title.contains('\n') { 105 } else { 22 }, s(rn, 0, &b.title, 1)));
-            merges.push(format!("A{}:{}{}", rn, col(width - 1), rn));
+            merged(&mut x, &mut merges, rn, b.width(), &b.title, 8, 20);
         }
         if !b.heads.is_empty() {
             rn += 1;
-            x.push_str(&format!("<row r=\"{}\">", rn));
+            x.push_str(&format!("<row r=\"{rn}\" ht=\"{}\" customHeight=\"1\">", b.header_height(&pg.widths)));
             for (i, h) in b.heads.iter().enumerate() {
                 x.push_str(&s(rn, i, h, 2));
             }
             x.push_str("</row>");
         }
+        debug_assert_eq!(rn + 1, start);
         for (k, r) in b.rows.iter().enumerate() {
             rn += 1;
             x.push_str(&format!("<row r=\"{}\">", rn));
@@ -823,10 +864,12 @@ fn page_xml(pg: &XPage) -> String {
                     "FFEB9C" => 6,
                     "F8CBAD" => 7,
                     "HEAD" => 2,
+                    _ if c >= b.lead => 11,
                     _ => 3,
                 };
+                let is_number = c >= b.lead || b.heads.get(c).is_some_and(|h| h == "№");
                 match t.replace(',', ".").parse::<f64>() {
-                    Ok(n) if !t.is_empty() && t.len() < 15 && n.is_finite() => {
+                    Ok(n) if is_number && !t.is_empty() && t.len() < 15 && n.is_finite() => {
                         let f = b.formulas.get(&(k,c)).map(|f| format!("<f>{}</f>", xml_esc(&f.replace('@',&rn.to_string())))).unwrap_or_default();
                         x.push_str(&format!("<c r=\"{}{}\" s=\"{}\">{}<v>{}</v></c>", col(c), rn, st, f, n));
                     }
@@ -835,10 +878,17 @@ fn page_xml(pg: &XPage) -> String {
             }
             x.push_str("</row>");
         }
+        if !b.notes.is_empty() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{rn}\" ht=\"5\" customHeight=\"1\"/>"));
+        }
+        for note in &b.notes {
+            rn += 1;
+            merged(&mut x, &mut merges, rn, b.width(), note, 9, b.note_height(note, &pg.widths));
+        }
         if !b.footer.is_empty() {
             rn += 1;
-            x.push_str(&format!("<row r=\"{}\" ht=\"22\" customHeight=\"1\">{}</row>", rn, s(rn, 0, &b.footer, 1)));
-            if width > 1 { merges.push(format!("A{}:{}{}", rn, col(width - 1), rn)); }
+            merged(&mut x, &mut merges, rn, b.width(), &b.footer, 10, 18);
         }
     }
     x.push_str("</sheetData>");
@@ -853,17 +903,17 @@ fn page_xml(pg: &XPage) -> String {
 pub fn xlsx_pages(pages: &[XPage]) -> Vec<u8> {
     let mut used: Vec<String> = Vec::new();
     let names: Vec<String> = pages.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
-    package_xlsx(&names, pages.iter().map(page_xml).collect())
+    package_xlsx(&names, pages.iter().map(page_xml).collect(), true)
 }
 
 /// Книга Excel из нескольких листов.
 pub fn xlsx_sheets(sheets: &[XSheet]) -> Vec<u8> {
     let mut used: Vec<String> = Vec::new();
     let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
-    package_xlsx(&names, sheets.iter().map(sheet_xml).collect())
+    package_xlsx(&names, sheets.iter().map(sheet_xml).collect(), false)
 }
 
-fn package_xlsx(names: &[String], xmls: Vec<String>) -> Vec<u8> {
+fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool) -> Vec<u8> {
     let wb = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets></workbook>",
         names.iter().enumerate().map(|(i, n)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", xml_esc(n), i + 1, i + 1)).collect::<String>()
@@ -887,11 +937,11 @@ fn package_xlsx(names: &[String], xmls: Vec<String>) -> Vec<u8> {
     for (i, sx) in xmls.iter().enumerate() {
         z.add_str(&format!("xl/worksheets/sheet{}.xml", i + 1), sx);
     }
-    z.add_str("xl/styles.xml", &xlsx_styles());
+    z.add_str("xl/styles.xml", &xlsx_styles(journal));
     z.finish()
 }
 
-fn xlsx_styles() -> String {
+fn xlsx_styles(journal: bool) -> String {
     let fills = ["C6EFCE", "DDEBF7", "FFEB9C", "F8CBAD"];
     let mut fill_xml = String::from("<fills count=\"7\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>");
     for f in fills {
@@ -899,14 +949,20 @@ fn xlsx_styles() -> String {
     }
     fill_xml.push_str("</fills>");
     let g = |fill: u32| format!("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"{}\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"top\"/></xf>", fill);
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"8\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
+    let style = |font, fill, border, align| format!("<xf numFmtId=\"0\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"{align}\" vertical=\"center\" wrapText=\"1\"/></xf>");
+    let out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"12\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
         fill_xml,
         g(3),
         g(4),
         g(5),
-        g(6)
-    )
+        g(6),
+        style(2, 2, 1, "left"), // заголовок раздела
+        style(0, 0, 0, "left"), // примечание внизу
+        style(2, 2, 1, "center"), // период
+        style(0, 0, 1, "center"), // обычная отметка
+    );
+    if journal { out.replace("Calibri", "Verdana") } else { out }
 }
 
 pub fn today_str() -> String {

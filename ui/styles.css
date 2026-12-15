@@ -2519,8 +2519,8 @@ img.dv-sh { object-fit: fill; }
 .jp-scroll :is(th,td) { padding:3px 6px; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid #999; vertical-align:top; }
 .jp-scroll th { color:#111; background:#d9e1f2; font-weight:bold; text-align:center; vertical-align:middle; }
 /* Заголовки блоков и ФИО закреплены только в макете Excel, не на листах А4. */
-.jp-scroll .jp-grid { font:11pt Calibri,Arial,sans-serif; border-collapse:separate; border-spacing:0; }
-.jp-grid :is(th,td) { border-width:0 1px 1px 0; }
+.jp-scroll .jp-grid { font:11pt Verdana,Arial,sans-serif; border-collapse:separate; border-spacing:0; }
+.jp-grid :is(th,td) { border-width:0 1px 1px 0; padding:1px 4px; box-sizing:border-box; }
 .jp-grid thead, .jp-grid .jp-fields { position:sticky; top:-18px; z-index:4; }
 .jp-grid thead th { height:26px; background:#eee; }
 .jp-grid .jp-fields { top:8px; z-index:3; }
@@ -2531,7 +2531,10 @@ img.dv-sh { object-fit: fill; }
 .jp-grid .jp-fields th { box-shadow:0 1px 0 #8291a6; }
 .jp-grid [data-cell]:focus { outline:2px solid #14814f; outline-offset:-2px; }
 .jp-grid [data-cell]:hover { cursor:cell; box-shadow:inset 0 0 0 1px #14814f; }
-.jp-grid .jp-title { height:105pt; font:bold 14pt Calibri,Arial,sans-serif; vertical-align:middle; }
+.jp-grid :is(.jp-title,.jp-semester) { background:#d9e1f2; font-weight:bold; vertical-align:middle; }
+.jp-grid .jp-semester { text-align:center; }
+.jp-grid :is(.jp-gap,.jp-note) { border:0; vertical-align:middle; }
+.jp-grid .jp-gap { padding:0; }
 .jp-a4 { width:297mm; min-height:210mm; box-sizing:border-box; margin:auto; padding:15mm 12.7mm; background:white; box-shadow:0 2px 12px #11224422; text-align:center; font:10.5pt "Times New Roman",serif; }
 .jp-a4 strong,.jp-a4 b { display:block; font-size:14pt; margin-bottom:4pt; }
 .jp-a4 b { font-size:12pt; }
@@ -2562,3 +2565,8 @@ img.dv-sh { object-fit: fill; }
   0%,55% { outline-color:#b64311; box-shadow:inset 0 0 0 80px #ffbd4338; }
   to { outline:2px solid #1a7f4b; outline-offset:-2px; box-shadow:none; }
 }
+
+/* Режимы приложения: flex/grid тем не должны переопределять hidden. */
+.rail [hidden] { display: none !important; }
+#sModules p { margin: 0; }
+#sModeApply { justify-self: start; }

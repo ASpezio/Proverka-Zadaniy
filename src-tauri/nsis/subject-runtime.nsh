@@ -11,6 +11,16 @@
   !define MUI_FINISHPAGE_RUN_FUNCTION LaunchProverka
 
   Function ShowSubjectOption
+    StrCpy $SubjectCheckbox ""
+    !ifdef EDITION
+      ; В журнале проверка выключена, а при обновлении режим выбирает
+      ; существующий профиль. Среду всегда можно установить позже.
+      ${If} $Edition == "journal"
+      ${OrIf} $Upgrade == 1
+      ${OrIf} $HasProfile == 1
+        Return
+      ${EndIf}
+    !endif
     ${If} $mui.FinishPage.Run == ""
       Return
     ${EndIf}
@@ -37,7 +47,10 @@
   FunctionEnd
 
   Function LaunchProverka
-    ${NSD_GetState} $SubjectCheckbox $0
+    StrCpy $0 ${BST_UNCHECKED}
+    ${If} $SubjectCheckbox != ""
+      ${NSD_GetState} $SubjectCheckbox $0
+    ${EndIf}
     !ifdef MAINBINARYNAME
       ; Сохраняем запуск от имени пользователя в стандартном шаблоне Tauri.
       ${If} $0 == ${BST_CHECKED}

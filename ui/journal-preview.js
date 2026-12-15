@@ -38,23 +38,28 @@ function journalPreview(form, readOptions, closeForm) {
     const line = (html, fields = false) => `<tr${fields && !doc ? ' class="jp-fields"' : ""}>${doc?"":`<th scope="row">${++row}</th>`}${html}</tr>`;
     // На одном листе у оценок, посещаемости и компетенций могут быть разные шапки.
     // Закрепляем до столбца с именем включительно, учитывая необязательный «№».
-    const lead = b => b.heads[0] === "№" ? 2 : 1;
-    const pin = (b, j, css = "") => doc || j >= lead(b) ? (css ? ` style="${css}"` : "") :
-      ` class="jp-fixed${j === lead(b)-1 ? " jp-name" : ""}" style="${css};--jp-left:${54 + (j ? p.widths[0]*7+6 : 0)}px"`;
+    const names = b => b.heads[0] === "№" ? 2 : 1;
+    const lead = b => b.lead ?? names(b);
+    const pin = (b,j,css="") => doc || j >= lead(b) ? (css ? ` style="${css}"` : "") :
+      ` class="jp-fixed${j === names(b)-1 ? " jp-name" : ""}" style="${css};--jp-left:${54 + p.widths.slice(0,j).reduce((sum,w)=>sum+w*7+6,0)}px"`;
     const table = (b, index) => {
-      const blank = index ? line(`<td colspan="${p.widths.length}"></td>`) : "";
-      const title = doc ? "" : line(`<td class="jp-title" colspan="${p.widths.length}">${esc(b.title)}</td>`);
-      const heads = line(b.heads.map((h,j)=>`<th scope="col"${pin(b,j)}>${esc(h)}</th>`).join(""), true);
+      const width = b.width || b.heads.length;
+      const merged = (content, cls, height) => line(`<td class="${cls}" colspan="${width}" style="height:${height}pt">${esc(content)}</td>`);
+      const blank = index ? merged("", "jp-gap", 8) : "";
+      const title = !doc && b.title ? merged(b.title, "jp-title", 20) : "";
+      const heads = line(b.heads.map((h,j)=>`<th scope="col"${pin(b,j,!doc?`height:${b.header_height??24}pt`:"")}>${esc(h)}</th>`).join(""), true);
       const rows = b.rows.map((r,i)=>line(r.map((v,j)=>{
         const fill = b.fills[i][j], formula = b.formulas?.[i+":"+j];
         const color = fill==="HEAD"?"D9E1F2":fill==="E2F0D9"&&!doc?"C6EFCE":fill;
         const style = (/^[0-9A-F]{6}$/.test(color)?`background:#${color};font-weight:bold;`:"") +
-          (doc ? (j && p.widths[j]<3000?"text-align:center":"text-align:left") : fill?"text-align:center":/^-?\d+(,\d+)?$/.test(v)?"text-align:right":"");
+          (doc ? (j && p.widths[j]<3000?"text-align:center":"text-align:left") : j >= lead(b) || b.heads[j] === "№" ? "text-align:center" : "text-align:left");
         const label = doc ? "" : `${column(j)}${row+1} · ${b.heads[j]}: ${v}${formula?" ="+formula:""}`;
         return `<td${pin(b,j,style)} ${doc?"":`tabindex="0" data-cell="${esc(label)}" title="${esc(label)}"`}>${esc(v)}</td>`;
       }).join(""))).join("");
-      const footer = !doc && b.footer ? line(`<td class="jp-title" style="height:22pt" colspan="${p.widths.length}">${esc(b.footer)}</td>`) : "";
-      return blank+title+heads+rows+footer;
+      const notes = !doc && b.notes?.length ? merged("", "jp-gap", 5) +
+        b.notes.map(n => merged(n.text, "jp-note", n.height)).join("") : "";
+      const footer = !doc && b.footer ? merged(b.footer, "jp-semester", 18) : "";
+      return blank+title+heads+rows+notes+footer;
     };
     const total = p.widths.reduce((sum,n)=>sum+n,0);
     const cols = p.widths.map(w=>`<col style="width:${doc?w*100/total+"%":w*7+6+"px"}">`).join("");

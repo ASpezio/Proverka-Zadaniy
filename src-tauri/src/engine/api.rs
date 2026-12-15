@@ -54,6 +54,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "set_page_image",
     "merge_works",
     "reset_settings",
+    "set_app_mode",
     "group_save",
     "moodle_import",
     "llama_start",
@@ -109,7 +110,12 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "set_work_tag" | "review_preset" | "start_check" | "check_privacy" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
-    if matches!(method, "trial_start" | "start_check" | "resume_check") && super::validation::busy(core) {
+    // До снимка отмены, в том числе для обёрнутых массовых команд.
+    let (target, args) = if matches!(method, "operation_preview" | "operation_apply") {
+        (p.get("target").as_str().unwrap_or(""), p.get("params"))
+    } else { (method, p) };
+    core.app_mode().check(target, args)?;
+    if matches!(method, "trial_start" | "start_check" | "resume_check" | "set_app_mode") && super::validation::busy(core) {
         return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
     }
     if core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst) {
@@ -217,7 +223,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
         "set_settings" => !p.get("settings").get("attestation_rules").is_null(),
         _ => false,
     };
-    if affects_marks && !core.settings().get("attestation_rules").as_obj().is_empty() {
+    if affects_marks && core.app_mode() != super::app_mode::Mode::Checking && !core.settings().get("attestation_rules").as_obj().is_empty() {
         let view = journal_view(core, &Json::obj());
         if super::attestation::remember(core, &view, None)? && !result.get("groups").is_null() && !result.get("filter").is_null() {
             result.set("groups", journal_view(core, p).get("groups").clone());
@@ -229,6 +235,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
 fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     match method {
         "state" => Ok(core.state_json()),
+        "set_app_mode" => core.set_app_mode(p.get("app_mode").as_str().unwrap_or("")),
         "operation_preview" | "operation_apply" | "operation_history" | "operation_restore" | "intake_plan" => super::operations::handle(core,method,p),
         name if name.starts_with("validation_") => super::validation::handle(core, name, p),
 
@@ -382,7 +389,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         || prior != core.set_for_work(&ws, &next).map(|s| &s.id) {
                         reset.insert(w.id.clone());
                         if reviewed { count += 1; }
-                    } else if moving {
+                    } else if moving && core.app_mode() != super::app_mode::Mode::Checking {
                         let key = prior.cloned().unwrap_or_else(|| if w.free_check() { "__free".into() } else { "__none".into() });
                         transferable.insert(w.id.clone(), key);
                     }
@@ -806,7 +813,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
 
         "sound_generate" | "sound_store" | "sound_read" => super::sounds::handle(core, method, p),
         "set_settings" => {
-            let new = p.get("settings").clone();
+            let mut new = p.get("settings").clone();
+            new.remove("app_mode"); // только локальный выбор через set_app_mode
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next = settings::merge(&st, &new);
@@ -4409,30 +4417,26 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if preview { return Ok(view); }
                 super::report::docx_blocks(&doc_title, &blocks, true)
             } else {
-                use super::report::XPage;
-                let blk = |sh: &JSheet| layout::block(sh, &meta);
-                // ширины столбцов листа — наибольшие из блоков
-                let widest = |list: &[&JSheet]| -> Vec<u32> {
-                    let n = list.iter().map(|s| s.wx.len()).max().unwrap_or(0);
-                    (0..n).map(|i| list.iter().filter_map(|s| s.wx.get(i)).copied().max().unwrap_or(10)).collect()
-                };
-                let mut pages: Vec<XPage> = Vec::new();
+                let mut pages = Vec::new();
                 for (sem, sh, extra) in &sheets {
-                    let base = if sem.is_empty() { "Журнал".to_string() } else { sem.clone() };
+                    let base = if sem.is_empty() {
+                        if sh.title.starts_with("Посещаемость") { "Посещаемость" } else { "Журнал" }.into()
+                    } else { sem.clone() };
                     if one_sheet {
                         let mut all: Vec<&JSheet> = vec![sh];
                         all.extend(extra.iter());
-                        pages.push(XPage { name: base, widths: widest(&all), frozen: sh.frozen, blocks: all.iter().map(|x| blk(x)).collect() });
+                        pages.push(layout::page(base, &all));
                     } else {
-                        pages.push(XPage { name: base.clone(), widths: sh.wx.clone(), frozen: sh.frozen, blocks: vec![blk(sh)] });
+                        pages.push(layout::page(base, &[sh]));
                         for x in extra {
                             let nm = if x.title.starts_with("С учётом") { "С «2» за несданные".to_string() } else { x.title.replace("Посещаемость группы ", "Посещаемость ") };
-                            pages.push(XPage { name: if sem.is_empty() { nm } else { format!("{} {}", nm, sem) }, widths: x.wx.clone(), frozen: x.frozen, blocks: vec![blk(x)] });
+                            let name = if sem.is_empty() || nm.contains(sem) { nm } else { format!("{} {}", nm, sem) };
+                            pages.push(layout::page(name, &[x]));
                         }
                     }
                 }
                 if let Some(sh) = &summary {
-                    pages.push(XPage { name: "Итог по семестрам".into(), widths: sh.wx.clone(), frozen: sh.frozen, blocks: vec![blk(sh)] });
+                    pages.push(layout::page("Итоги по семестрам".into(), &[sh]));
                 }
                 let view = layout::snapshot(layout::excel(&pages), p)?;
                 if preview { return Ok(view); }
@@ -5508,7 +5512,9 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::At
     let saved = core.settings().get("journal_opts").get("att_labels").clone();
     let label = |m: &str| -> String {
         let x = p.get("att_labels").get(m).as_str().map(|s| s.to_string()).or_else(|| saved.get(m).as_str().map(|s| s.to_string())).unwrap_or_default();
-        if x.trim().is_empty() { m.to_string() } else { x.trim().to_string() }
+        if x.trim().is_empty() {
+            if m == "у" { "Уваж".to_string() } else { m.to_owned() }
+        } else { x.trim().to_string() }
     };
     let mut out = Vec::new();
     for g in v.get("groups").as_arr().iter().filter(|g| only.as_ref().map(|o| o == &g.get("name").str_or("")).unwrap_or(true)) {
@@ -5527,6 +5533,8 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::At
         heads.extend(["Посещено".to_string(), "Пропущено".to_string(), "Посещаемость, %".to_string()]);
         let mut rows = Vec::new();
         let mut fills = Vec::new();
+        let mut marks = std::collections::BTreeSet::new();
+        let mut has_closed = false;
         for (i, st) in g.get("students").as_arr().iter().enumerate() {
             let mut r = vec![(i + 1).to_string(), st.get("name").str_or("")];
             let mut f = vec![String::new(), String::new()];
@@ -5536,7 +5544,14 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::At
                 // пропуск, закрытый отработкой: «н (отр. 28.11)», зелёным
                 let by = st.get("att_closed").get(&d).str_or("");
                 f.push(if !by.is_empty() { "E2F0D9" } else { match m.as_str() { "+" => "C6EFCE", "+-" => "FFEB9C", "н" => "F8CBAD", "у" => "DDEBF7", _ => "" } }.to_string());
-                let shown = if m.is_empty() { m } else { label(&m) };
+                has_closed |= !by.is_empty();
+                let shown = if m.is_empty() {
+                    if !by.is_empty() { marks.insert("н".to_owned()); }
+                    String::new()
+                } else {
+                    marks.insert(m.clone());
+                    label(&m)
+                };
                 r.push(if by.is_empty() { shown } else { format!("{} (отр. {})", if shown.is_empty() { label("н") } else { shown }, dm(&by)) });
             }
             r.push(st.get("att_present").i64_or(0).to_string());
@@ -5565,21 +5580,21 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::At
         let mut sh = JSheet {
             title: format!("Посещаемость группы {}", gname),
             footer: layout::block_footer(core, &filter, lessons.iter()),
-            legend: format!(
-                "Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине ({}){}",
-                lessons.iter().filter(|l| !l.get("makeup").bool_or(false)).count(),
-                held,
-                label("+"),
-                label("+-"),
-                label("н"),
-                label("у"),
-                match g.get("att_excused_mode").str_or("").as_str() {
-                    "skip" => "не считается пропуском, занятие студенту не учитывается",
-                    "present" => "считается присутствием",
-                    _ => "считается пропуском",
-                },
-                if lessons.iter().any(|l| l.get("makeup").bool_or(false)) { ". Отработка: отсутствие на ней не пропуск; «(отр. дата)» — пропуск закрыт отработкой" } else { "" }
-            ),
+            legend: if marks.is_empty() {
+                String::new()
+            } else {
+                let excused = match g.get("att_excused_mode").str_or("").as_str() {
+                    "skip" => "по уважительной причине (занятие не учитывается)",
+                    "present" => "по уважительной причине (считается присутствием)",
+                    _ => "по уважительной причине (считается пропуском)",
+                };
+                let mut notes = [("+", "был"), ("+-", "опоздал или ушёл раньше"), ("н", "не был"), ("у", excused)]
+                    .into_iter().filter(|(mark, _)| marks.contains(*mark))
+                    .map(|(mark, desc)| format!("«{}» — {desc}", label(mark))).collect::<Vec<_>>();
+                if has_closed { notes.push("«отр. дата» — пропуск закрыт отработкой".into()); }
+                format!("Занятий: {}, проведено {held}. {}.",
+                    lessons.iter().filter(|l| !l.get("makeup").bool_or(false)).count(), notes.join("; "))
+            },
             heads,
             rows,
             fills,

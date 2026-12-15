@@ -422,7 +422,8 @@ pub struct Core {
     next_id: AtomicU64,
     restoring: AtomicBool,
     pub journal: Mutex<Journal>,
-    preview_only: bool,
+    pub(super) preview_only: bool,
+    pub(super) profile: Mutex<super::app_mode::Mode>,
 }
 
 pub fn now_s() -> u64 {
@@ -743,7 +744,7 @@ pub fn installer_data_dir() -> Option<PathBuf> {
 /// Что лежит в папке данных (для удаления приложения, когда папка выбрана вручную и в ней может быть чужое).
 #[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
 pub const DATA_ENTRIES: &[&str] = &[
-    "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
+    super::app_mode::PROFILE, "profile-mode.txt.tmp", "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
     "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы",
 ];
@@ -890,6 +891,8 @@ pub fn migrate_data_dir(old: &Path, new: &Path) {
 impl Core {
     pub fn new(data_dir: PathBuf, http: Arc<dyn HttpClient>, emit: Emitter) -> Arc<Core> {
         let _ = std::fs::create_dir_all(&data_dir);
+        let exe = std::env::current_exe().ok();
+        let profile = super::app_mode::Mode::startup(&data_dir, exe.as_deref().and_then(Path::parent));
         // шифрование персональных данных (152-ФЗ): ключ, расшифрованные копии, старые файлы
         super::vault::init(&data_dir);
         super::vault::clean_temp();
@@ -923,7 +926,7 @@ impl Core {
         };
         let st = settings::merge(&settings::defaults(), &saved);
         let data_dir_for_journal = data_dir.clone();
-        let core = Self::bare(data_dir, http, emit, st, Journal::load(&data_dir_for_journal), false);
+        let core = Self::bare(data_dir, http, emit, st, Journal::load(&data_dir_for_journal), profile, false);
         if legacy_credentials {
             core.save_settings();
         }
@@ -957,13 +960,14 @@ impl Core {
         core
     }
 
-    fn bare(data_dir: PathBuf, http: Arc<dyn HttpClient>, emit: Emitter, st: Json, journal: Journal, preview_only: bool) -> Arc<Self> {
+    fn bare(data_dir: PathBuf, http: Arc<dyn HttpClient>, emit: Emitter, st: Json, journal: Journal, profile: super::app_mode::Mode, preview_only: bool) -> Arc<Self> {
         Arc::new(Core {
             data_dir,
             http,
             emit,
             ws: Mutex::new(Workspace::default()),
             settings: Mutex::new(st),
+            profile: Mutex::new(profile),
             running: AtomicBool::new(false),
             run_transition: Mutex::new(()),
             validation: Mutex::new(Json::obj()),
@@ -987,7 +991,7 @@ impl Core {
     pub(super) fn preview_copy(&self) -> Arc<Self> {
         let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         journal.preview_only = true;
-        let copy = Self::bare(self.data_dir.clone(), self.http.clone(), Arc::new(|_, _| {}), self.settings(), journal, true);
+        let copy = Self::bare(self.data_dir.clone(), self.http.clone(), Arc::new(|_, _| {}), self.settings(), journal, self.app_mode(), true);
         *copy.ws.lock().unwrap_or_else(|e| e.into_inner()) = self.ws.lock().unwrap_or_else(|e| e.into_inner()).clone();
         copy
     }
@@ -3200,6 +3204,9 @@ impl Core {
 
     pub fn public_settings(&self) -> Json {
         let mut st = settings::public(&self.settings());
+        let profile = self.app_mode();
+        st.set("app_mode", profile.name());
+        if profile != super::app_mode::Mode::Full { st.set("journal_auto", false); }
         // В интерфейсе, предпросмотре и при отправке запроса должен быть один
         // признак локального адреса, в том числе для IPv6 и имён в локальной сети.
         if let Some(Json::Arr(rows)) = st.get_mut("providers") {
@@ -3991,7 +3998,7 @@ impl Core {
 
     pub(super) fn journal_auto_allowed(&self) -> bool {
         let st = self.settings();
-        st.get("journal_auto").bool_or(false) && !st.get("blind_review").bool_or(false)
+        self.app_mode() == super::app_mode::Mode::Full && st.get("journal_auto").bool_or(false) && !st.get("blind_review").bool_or(false)
     }
 
     pub(super) fn journal_add_selected(&self, group: &str, set: &str, ids: Option<&HashSet<String>>) -> Result<usize, String> {
@@ -4000,6 +4007,7 @@ impl Core {
 
     pub(super) fn journal_add_resolved(&self, group: &str, set: &str, ids: Option<&HashSet<String>>, choices: Option<&Json>) -> Result<(usize, usize, Option<Json>), String> {
         use super::submission::{Origin, Placement};
+        self.app_mode().check("journal_add", &Json::Null)?;
         if self.settings().get("blind_review").bool_or(false) {
             return Err("Сначала верните ФИО в ведомости и сверьте студентов перед записью в журнал.".into());
         }
@@ -4146,6 +4154,7 @@ impl Core {
     /// Сроки из Moodle или введённые вручную обновляются сразу. При переносе
     /// ведомости записываем их вместе с оценками одной атомарной операцией.
     pub fn deadlines_to_journal(&self, ws: &Workspace, ids: &[String]) -> Result<(), String> {
+        if self.app_mode() != super::app_mode::Mode::Full { return Ok(()); }
         let deadlines = self.journal_deadlines(ws, ids);
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         j.ensure_readable()?;

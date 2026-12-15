@@ -177,8 +177,7 @@ impl Attestations {
                 }
             }
         }
-        if !sh.legend.is_empty() { sh.legend.push_str("; "); }
-        sh.legend.push_str("результат аттестации — по правилам предмета, пусто — пока не выставлен");
+
     }
 }
 
@@ -194,41 +193,43 @@ pub(super) fn competencies(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             continue;
         };
         let codes = m.get("codes").str_list();
+        let scores = m.get("total").get("cells").as_arr();
+        let indices: Vec<_> = codes.iter().enumerate()
+            .filter(|(i, _)| scores.get(*i).is_some_and(|c| c.get("pct").as_f64().is_some()))
+            .collect();
+        // Связь с темой не равна оценке компетенции. Не печатаем
+        // пустые колонки/разделы, но оставляем действительные нули и архив.
+        if indices.is_empty() {
+            continue;
+        }
         let mut sh = JSheet {
             title: format!("Компетенции · {}", name),
             heads: vec!["Результаты обучения".into()],
             wx: vec![34],
             wd: vec![3400],
             frozen: 1,
+            legend: "Баллы по критериям, % · пусто — нет данных · архив — без подтверждения критерием".into(),
             ..Default::default()
         };
-        if codes.is_empty() {
-            sh.legend = "В выбранных работах нет оценённых компетенций".into();
-        } else {
-            sh.legend = "Баллы по критериям, % · пусто — нет данных · архив — без подтверждения критерием".into();
-            for c in codes {
-                sh.heads.push(c);
-                sh.wx.push(15);
-                sh.wd.push(1300);
-            }
-            for s in m.get("rows").as_arr().iter().chain([m.get("total")]) {
-                let mut row = vec![s.get("name").str_or("")];
-                row.extend(s.get("cells").as_arr().iter().map(|x| {
-                    x.get("pct")
-                        .as_f64()
-                        .map(|n| format!("{}{}", if x.get("archived").bool_or(false) { "архив: " } else { "" }, n.to_string().replace('.', ",")))
-                        .unwrap_or_default()
-                }));
-                sh.fills.push(vec![
-                    if std::ptr::eq(s, m.get("total")) {
-                        "HEAD".into()
-                    } else {
-                        String::new()
-                    };
-                    row.len()
-                ]);
-                sh.rows.push(row);
-            }
+        for (_, code) in &indices {
+            sh.heads.push((*code).clone());
+            sh.wx.push(15);
+            sh.wd.push(1300);
+        }
+        for student in m.get("rows").as_arr().iter().chain([m.get("total")]) {
+            let mut row = vec![student.get("name").str_or("")];
+            row.extend(indices.iter().map(|(i, _)| {
+                let x = student.get("cells").idx(*i);
+                x.get("pct").as_f64().map(|n| {
+                    let prefix = if x.get("archived").bool_or(false) { "архив: " } else { "" };
+                    format!("{prefix}{}", n.to_string().replace('.', ","))
+                }).unwrap_or_default()
+            }));
+            sh.fills.push(vec![
+                if std::ptr::eq(student, m.get("total")) { "HEAD".into() } else { String::new() };
+                row.len()
+            ]);
+            sh.rows.push(row);
         }
         out.push(sh)
     }
@@ -268,21 +269,23 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
                 .iter()
                 .enumerate()
                 .map(|(i, b)| {
-                    rn += if i == 0 { 2 } else { 3 };
+                    let start = b.data_start(rn, i > 0);
                     let mut formulas = Json::obj();
                     for ((r, c), v) in &b.formulas {
-                        formulas.set(
-                            &format!("{r}:{c}"),
-                            v.replace('@', &(rn + r + 1).to_string()),
-                        );
+                        formulas.set(&format!("{r}:{c}"), v.replace('@', &(start + r).to_string()));
                     }
-                    rn += b.rows.len() + usize::from(!b.footer.is_empty());
+                    rn = start - 1 + b.rows.len() + b.tail_rows();
                     Json::obj()
                         .with("title", &b.title)
                         .with("heads", b.heads.as_slice())
                         .with("rows", matrix(&b.rows))
                         .with("fills", matrix(&b.fills))
                         .with("formulas", formulas)
+                        .with("lead", b.lead)
+                        .with("width", b.width())
+                        .with("header_height", b.header_height(&pg.widths))
+                        .with("notes", b.notes.iter().map(|n| Json::obj().with("text", n)
+                            .with("height", b.note_height(n, &pg.widths))).collect::<Vec<_>>())
                         .with("footer", &b.footer)
                 })
                 .collect::<Vec<_>>();
@@ -296,19 +299,67 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
     Json::from(pages)
 }
 
-pub(super) fn block(sh: &JSheet, meta: &str) -> XBlock {
-    let mut title = format!("{}\n{}", sh.title, meta);
-    if !sh.legend.is_empty() {
-        title.push_str(&format!("\n{}", sh.legend));
-    }
-    XBlock {
-        title,
-        footer: sh.footer.clone(),
-        heads: sh.heads.clone(),
-        rows: sh.rows.clone(),
-        fills: sh.fills.clone(),
-        formulas: sh.formulas.clone(),
-    }
+/// Макет как в ведомости: в A1 сразу шапка. Служебные сведения
+/// не занимают отдельную шапку перед каждой таблицей.
+pub(super) fn page(name: String, sheets: &[&JSheet]) -> XPage {
+    let count = sheets.iter().map(|s| s.wx.len()).max().unwrap_or(0);
+    let widths = (0..count)
+        .map(|i| sheets.iter().filter_map(|s| s.wx.get(i)).copied().max().unwrap_or(10))
+        .collect();
+    let same_period = sheets.first().is_some_and(|first| !first.footer.is_empty()
+        && sheets.iter().all(|s| s.footer == first.footer));
+    let blocks = sheets.iter().enumerate().map(|(i, sh)| {
+        let last = i + 1 == sheets.len();
+        let title = if sh.title.starts_with("С учётом") {
+            // Начало этой надписи ещё и не даёт импорту принять условные двойки за реальные.
+            "С учётом того, что несданные работы — это «2»".into()
+        } else if i > 0 {
+            sh.title.clone()
+        } else {
+            String::new()
+        };
+        let mut notes = Vec::new();
+        let attendance = sh.title.starts_with("Посещаемость");
+        if attendance {
+            if !sh.legend.is_empty() {
+                let marks = sh.legend.strip_prefix("Занятий: ").and_then(|s| s.split_once(". "))
+                    .map_or(sh.legend.as_str(), |(_, marks)| marks);
+                notes.push(marks.to_owned());
+            }
+        } else {
+            // В Excel остаются только пояснения к реально встречающимся пометкам.
+            // Это сохраняет их смысл и при обратном импорте книги.
+            let has_mark = |mark| sh.rows.iter().flat_map(|r| r.iter().skip(sh.frozen)).any(|v| {
+                let score = v.trim_end_matches(['*', '•']);
+                v[score.len()..].contains(mark) && score.replace(',', ".").parse::<f64>().is_ok()
+            });
+            let explanations = sh.legend.split("; ").filter(|s| {
+                s.starts_with("* —") && has_mark('*') || s.starts_with("• —") && has_mark('•')
+            }).collect::<Vec<_>>();
+            if !explanations.is_empty() { notes.push(format!("Пояснение: {}", explanations.join("; "))); }
+        }
+        let mut fills = sh.fills.clone();
+        if attendance {
+            // В журнале посещаемости обычные «+» и «Уваж» — текстовые отметки.
+            // Цвет оставляем нарушениям, отработкам и итогам, а не всему листу.
+            for f in &mut fills {
+                for fill in f.iter_mut().take(sh.heads.iter().position(|h| h == "Посещено").unwrap_or(0)).skip(2) {
+                    if matches!(fill.as_str(), "C6EFCE" | "DDEBF7") { fill.clear(); }
+                }
+            }
+        }
+        XBlock {
+            title,
+            footer: if same_period && !last { String::new() } else { sh.footer.clone() },
+            notes,
+            lead: sh.frozen,
+            heads: sh.heads.clone(),
+            rows: sh.rows.clone(),
+            fills,
+            formulas: sh.formulas.clone(),
+        }
+    }).collect();
+    XPage { name, widths, frozen: sheets.first().map_or(0, |s| s.frozen), blocks }
 }
 
 // Альбомная A4, отступы по 720 твипов. На продолжениях повторяем ФИО и шапку.
@@ -511,11 +562,10 @@ mod tests {
         for rows in [&all.rows,&all.fills] {
             assert!(rows.iter().all(|r| r.len() == all.heads.len()));
         }
-        let output = report::xlsx_pages(&[XPage {
-            name: "Журнал".into(), widths: all.wx.clone(), frozen:2, blocks:vec![block(&all,"")],
-        }]);
+        let output = report::xlsx_pages(&[page("Журнал".into(), &[&all])]);
         let xml = ZipArchive::open(&output).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
         assert!(xml.contains("<v>4</v>") && xml.contains("<v>5</v>") && xml.contains(">+</t>"));
+        assert!(!xml.contains("результат аттестации") && !xml.contains("Дисциплина:"));
         let (pages, blocks) = word(&[&sh, &all], "", "");
         assert_eq!(pages.idx(0).get("footer").as_str(),Some("1 семестр 2026/2027"));
         let doc = report::docx_blocks("Тест", &blocks, true);
@@ -556,7 +606,13 @@ mod tests {
             let pages = preview.get("pages");
             let tables = if fmt == "xlsx" { pages.idx(0).get("blocks") } else { pages };
             assert!(tables.as_arr().len() >= 3);
-            assert!(tables.as_arr().iter().all(|table| table.get("footer").str_or("") == "1 семестр 2026/2027"));
+            if fmt == "xlsx" {
+                assert_eq!(tables.idx(0).get("title").as_str(), Some(""));
+                assert!(tables.as_arr().iter().take(2).all(|t| t.get("footer").as_str() == Some("")));
+                assert_eq!(tables.idx(2).get("footer").as_str(), Some("1 семестр 2026/2027"));
+            } else {
+                assert!(tables.as_arr().iter().all(|table| table.get("footer").as_str() == Some("1 семестр 2026/2027")));
+            }
             handle(&core,"journal_export",&options.with("snapshot",preview.get("snapshot").clone())).unwrap();
             let bytes = std::fs::read(path).unwrap();
             let xml = ZipArchive::open(&bytes).unwrap().read_string(if fmt == "xlsx" {
@@ -564,9 +620,25 @@ mod tests {
             } else { "word/document.xml" }).unwrap();
             assert!(xml.rfind("1 семестр 2026/2027").unwrap() > xml.rfind("Было на занятии").unwrap());
             if fmt == "xlsx" {
-                assert!(tables.idx(1).get("formulas").to_string().contains("AVERAGE(C8)"));
-                assert!(xml.contains("<f>ROUND(AVERAGE(C8),2)</f><v>4</v>"));
-                assert!(xml.contains("mergeCell ref=\"A4:"));
+                assert!(xml.contains("<c r=\"A1\" t=\"inlineStr\" s=\"2\"><is><t xml:space=\"preserve\">№</t>"));
+                assert!(!xml.contains("ht=\"105\""));
+                assert!(!xml.contains("Дисциплина:") && !xml.contains("результат аттестации"));
+                assert!(!xml.contains("отметка о нарушении") && !xml.contains("пустая клетка"));
+                assert!(tables.idx(1).get("formulas").to_string().contains("AVERAGE(C6)"));
+                assert!(xml.contains("<f>ROUND(AVERAGE(C6),2)</f><v>4</v>"));
+                assert_eq!(xml.matches("1 семестр 2026/2027").count(), 1);
+                let final_row = xml.rsplit("<row ").next().unwrap();
+                assert!(final_row.contains("1 семестр 2026/2027"));
+                let mut imported = crate::engine::journal::Journal::default();
+                let import_opts = crate::engine::jimport::Opts {
+                    group: "Выгрузка".into(), grades: true, attendance: true, add_students: true,
+                    ..Default::default()
+                };
+                crate::engine::jimport::run(&mut imported, &bytes, &import_opts, true, 2026, 0).unwrap();
+                assert_eq!(imported.rosters["Выгрузка"], vec!["Тестов Лев"]);
+                assert_eq!(imported.entries.len(), 1);
+                assert_eq!(imported.entries[0].grade, Some(4.));
+                assert_eq!(imported.mark("Выгрузка", "Тестов Лев", "2026-09-10"), "у");
             }
         }
         drop(core);
@@ -722,7 +794,7 @@ mod tests {
             )
             .unwrap();
             let layout = out.get("pages").to_string();
-            assert!(layout.contains("Посещаемость группы"));
+            assert!(layout.contains("Посещаемость, %"));
             assert!(!layout.contains("Итог за год"));
         }
         // Во втором семестре студент пришёл на отработку за первый семестр.
@@ -738,6 +810,82 @@ mod tests {
             assert_eq!(s.get("att_pct").as_f64(), Some(pct));
             assert_eq!(s.get("att_closed").get("2025-11-12").as_str(), Some("2026-02-02"));
         }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attendance_notes_only_describe_labels_that_are_used() {
+        let (dir, core) = fixture("att-notes");
+        let p = Json::obj().with("group", "Тест")
+            .with("parts", vec!["attendance".to_owned()])
+            .with("att_labels", Json::obj().with("у", "Уваж").with("н", "Нет").with("+-", "Опоздал"));
+        let date = "2025-11-11";
+        let name = "Тестов Марк";
+        {
+            let mut j = core.journal.lock().unwrap();
+            j.rosters.insert("Тест".into(), vec![name.into()]);
+            for day in [date, "2999-11-12"] {
+                j.set_lesson("Тест", "", crate::engine::journal::Lesson { date: day.into(), ..Default::default() });
+            }
+        }
+        let notes = |req: &Json| handle(&core,"journal_preview",req).unwrap()
+            .get("pages").idx(0).get("blocks").idx(0).get("notes").clone();
+        assert!(notes(&p).as_arr().is_empty(), "Никаких пояснений к пустым ячейкам");
+        core.journal.lock().unwrap().set_mark("Тест",name,date,"+");
+        let sample = notes(&p);
+        assert!(sample.to_string().contains("«+» — был"));
+        assert!(!sample.to_string().contains("Занятий:"));
+        for absent in ["Уваж", "Нет", "Опоздал", "отр."] { assert!(!sample.to_string().contains(absent)); }
+        core.journal.lock().unwrap().set_mark("Тест",name,date,"у");
+        for (mode, desc) in [("present", "считается присутствием"),("skip","занятие не учитывается"),("missed","считается пропуском")] {
+            core.settings.lock().unwrap().set("journal_opts", Json::obj().with("att_excused", mode));
+            let x = notes(&p).to_string();
+            assert!(x.contains("«Уваж» — по уважительной причине") && x.contains(desc));
+            assert!(!x.contains("«Нет»") && !x.contains("«+»"));
+            let doc = handle(&core,"journal_preview",&p.clone().with("format","docx")).unwrap();
+            assert!(doc.to_string().contains(desc));
+        }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_only_measured_competencies_and_keeps_real_zero() {
+        let (dir, core) = fixture("only-measured");
+        let p = Json::obj().with("group","Тест").with("competencies",true).with("layout","one").with("cols",Json::obj().with("num",false));
+        let req = p.clone().with("student","Тестов Лев").with("code","ПР1").with("grade",4);
+        handle(&core,"journal_set",&req).unwrap();
+        core.journal.lock().unwrap().entries[0].learning = Json::obj().with("linked", vec!["ПК-7".to_owned()]);
+        for format in ["xlsx","docx"] {
+            let view = handle(&core,"journal_preview",&p.clone().with("format",format)).unwrap().to_string();
+            assert!(!view.contains("Компетенции") && !view.contains("ПК-7"));
+        }
+        core.journal.lock().unwrap().entries[0].learning.set("scores", vec![
+            Json::obj().with("code","ПК-2").with("criterion","Расчёт").with("points",0).with("max",5),
+            Json::obj().with("code","ПК-3").with("points",1).with("max",2),
+        ]);
+        for format in ["xlsx","docx"] {
+            let req = p.clone().with("format",format);
+            let view = handle(&core,"journal_preview",&req).unwrap();
+            let x = view.to_string();
+            assert!(x.contains("Компетенции") && x.contains("ПК-2") && x.contains("ПК-3") && x.contains("архив: 50"));
+            assert!(!x.contains("ПК-7"));
+            let altitude = if format == "xlsx" { view.get("pages").idx(0).get("blocks").idx(1) } else { view.get("pages").idx(1) };
+            assert_eq!(altitude.get("rows").idx(0).idx(1).as_str(), Some("0"));
+        }
+        let options = p.clone()
+            .with("path", dir.join("no-numbers.xlsx").to_string_lossy().to_string())
+            .with("marks", Json::obj().with("violation", false).with("ai_text", false).with("copy_text", false));
+        handle(&core,"journal_export",&options).unwrap();
+        let data = std::fs::read(dir.join("no-numbers.xlsx")).unwrap();
+        let mut imported = crate::engine::journal::Journal::default();
+        crate::engine::jimport::run(&mut imported, &data, &crate::engine::jimport::Opts {
+            group: "Выгрузка".into(), add_students: true, grades: true, ..Default::default()
+        }, true, 2026, 0).unwrap();
+        assert_eq!(imported.rosters["Выгрузка"], vec!["Тестов Лев"]);
+        assert_eq!(imported.entries.len(), 1);
+        assert_eq!(imported.entries[0].grade, Some(4.));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -869,8 +1017,8 @@ mod tests {
                 assert!(xml.contains(label));
             }
             if fmt == "xlsx" {
-                assert!(xml.contains("<f>ROUND(AVERAGE(C3,D3),2)</f><v>4.5</v>"));
-                assert!(xml.contains("COUNT(C3,D3)*100/2"));
+                assert!(xml.contains("<f>ROUND(AVERAGE(C2,D2),2)</f><v>4.5</v>"));
+                assert!(xml.contains("COUNT(C2,D2)*100/2"));
                 assert!(zip
                     .read_string("xl/styles.xml")
                     .unwrap()

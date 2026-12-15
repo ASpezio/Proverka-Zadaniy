@@ -266,10 +266,11 @@ fn request_subject_install(args: &[String]) -> bool {
 #[tauri::command]
 async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
     if method == "take_subject_install_request" {
-        return Ok(SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel).to_string());
+        let requested = SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel);
+        return Ok((requested && state.checking_enabled()).to_string());
     }
     // Мастер может сменить папку данных до того, как WebView заберёт запрос.
-    let payload = if method == "app_restart" && SUBJECT_REQUEST.load(std::sync::atomic::Ordering::Acquire) {
+    let payload = if method == "app_restart" && state.checking_enabled() && SUBJECT_REQUEST.load(std::sync::atomic::Ordering::Acquire) {
         engine::json::Json::obj().with("install_subject", true).to_string()
     } else {
         payload
@@ -561,6 +562,12 @@ fn refresh_tray(app: &tauri::AppHandle) {
 /// Меню значка: ход проверки, «Остановить», звук, как показывать прогресс, выход.
 fn tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(app: &M, sound: bool, mode: &str, running: bool) -> tauri::Result<tauri::menu::Menu<R>> {
     use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+    if app.try_state::<Arc<Core>>().is_some_and(|core| !core.checking_enabled()) {
+        let show = MenuItem::with_id(app, "show", "Открыть журнал", true, None::<&str>)?;
+        let sound = CheckMenuItem::with_id(app, "sound", "Звуки", true, sound, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+        return Menu::with_items(app, &[&show, &sound, &quit]);
+    }
     let show = MenuItem::with_id(app, "show", "Открыть «Проверку заданий»", true, None::<&str>)?;
     let status = MenuItem::with_id(app, "status", tray_status(mode, true), false, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Остановить проверку", running, None::<&str>)?;

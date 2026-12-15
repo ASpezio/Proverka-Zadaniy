@@ -4,6 +4,7 @@
 
 
 pub mod api;
+mod app_mode;
 mod intake;
 mod operations;
 mod sounds;

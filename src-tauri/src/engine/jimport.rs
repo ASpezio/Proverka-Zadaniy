@@ -71,6 +71,14 @@ pub fn head_date(h: &str, start_year: i64) -> Option<(String, String)> {
 }
 
 /// Блоки всех листов книги.
+fn is_export_separator(s: &str) -> bool {
+    let v = norm(s);
+    // В выгрузке с выключенным «№» и ФИО, и объединённые строки
+    // начинаются в A. Число заполненных клеток их не различает.
+    ["дисциплина:", "пояснение:", "компетенции ·", "посещаемость группы ",
+        "с учетом того, что несданные работы"].iter().any(|label| v.starts_with(label))
+}
+
 fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64) -> Vec<Block> {
     let mut out = Vec::new();
     for (sheet, rows) in sheets {
@@ -97,7 +105,9 @@ fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64) -> Vec<Block> 
             while k < rows.len() {
                 let x = &rows[k];
                 let nonempty = x.iter().filter(|c| !c.trim().is_empty()).count();
-                if nonempty == 0 || x.iter().take(4).any(|c| is_name_head(c)) || (nonempty == 1 && x.get(nc).map(|c| c.trim().is_empty()).unwrap_or(true)) {
+                if nonempty == 0 || x.iter().take(4).any(|c| is_name_head(c))
+                    || (nonempty == 1 && (x.get(nc).is_none_or(|c| c.trim().is_empty() || is_export_separator(c))))
+                {
                     break;
                 }
                 body.push(x.clone());
@@ -561,6 +571,8 @@ mod tests {
             name: "Журнал «сети»".into(), widths: vec![30, 30], frozen: 1,
             blocks: vec![XBlock {
                 footer: String::new(),
+                notes: Vec::new(),
+                lead: 1,
                 formulas: Default::default(),
                 title: "Журнал Т-1".into(),
                 heads: vec!["Студент".into(), "Вычисления | C: сложение\nи округление".into()],
@@ -591,10 +603,10 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { footer: String::new(), formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
-                XBlock { footer: String::new(), formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
-                XBlock { footer: String::new(), formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
-                XBlock { footer: String::new(), formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp_{}", std::process::id()));
@@ -641,8 +653,8 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { footer: String::new(), formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
-                XBlock { footer: String::new(), formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
+                XBlock { footer: String::new(), notes: Vec::new(), lead: 2, formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp2_{}", std::process::id()));

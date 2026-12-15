@@ -47,6 +47,9 @@ pub fn parse(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
     if section.lines().next().is_some_and(prose::starts_with_code) {
         return Err("Не удалось однозначно определить границы перечня. Оставьте заголовок «Результаты обучения» и пункты с кодами, каждый с новой строки.".into());
     }
+    if !core.checking_enabled() {
+        return Err("Не удалось распознать справочник локально. Введите результаты вручную или включите проверку в разделе «Модули».".into());
+    }
     let provider = grader::active_provider(core)
         .filter(|v| !v.model.trim().is_empty())
         .ok_or("Выберите провайдера и модель на шаге 3")?;

@@ -8,6 +8,7 @@ use super::json::{self, Json};
 
 pub const REPO: &str = "ASpezio/Proverka-Zadaniy";
 pub const EXE_ASSET: &str = "ProverkaZadaniy.exe";
+const SETUP_ASSET: &str = "Proverka-Setup.exe";
 
 /// «1.10.2» > «1.9.9»; «v» в начале и хвосты вроде «-beta» не мешают.
 pub fn newer(remote: &str, local: &str) -> bool {
@@ -86,9 +87,10 @@ fn release_info(j: &Json, cur: &str) -> Result<Json, String> {
             .with("current", cur).with("version", version).with("page", j.get("html_url").str_or(""))
             .with("message", format!("Вышла версия {version}, но файл обновления пока недоступен. Повторите проверку позже.")));
     }
+    // Установщики с предвыбранными модулями не заменяют универсальный.
     let setup = assets.iter().find(|a| {
-        let n = a.get("name").str_or("").to_lowercase();
-        n.ends_with(".exe") && n != EXE_ASSET.to_lowercase()
+        a.get("name").str_or("") == SETUP_ASSET && a.get("state").str_or("uploaded") == "uploaded"
+            && !a.get("browser_download_url").str_or("").is_empty()
     });
     Ok(Json::obj()
         .with("available", newer(&tag, cur) && exe.is_some())
@@ -221,6 +223,28 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edition_installers_never_replace_the_shared_exe_or_default_setup() {
+        let asset = |name: &str| Json::obj().with("name", name).with("state", "uploaded")
+            .with("browser_download_url", format!("https://github.com/{name}")).with("size", 600_000);
+        let info = |assets| release_info(&Json::obj().with("tag_name", "v2.2.5")
+            .with("assets", Json::Arr(assets)), "2.2.4").unwrap();
+        let mut files = vec![asset("Proverka-Journal-Setup.exe"), asset("Proverka-Checking-Setup.exe")];
+        assert!(info(files.clone()).get("pending").bool_or(false));
+        files.push(asset(EXE_ASSET));
+        assert_eq!(info(files.clone()).get("setup_url").as_str(), Some(""));
+        files.push(asset(SETUP_ASSET).with("state", "starter"));
+        assert_eq!(info(files.clone()).get("setup_url").as_str(), Some(""));
+        files.push(asset(SETUP_ASSET));
+        for _ in 0..files.len() {
+            let result = info(files.clone());
+            assert!(result.get("available").bool_or(false));
+            assert_eq!(result.get("url").as_str(), Some("https://github.com/ProverkaZadaniy.exe"));
+            assert_eq!(result.get("setup_url").as_str(), Some("https://github.com/Proverka-Setup.exe"));
+            files.rotate_left(1);
+        }
+    }
+
     #[test]
     fn incomplete_update_is_not_reported_as_current_or_ready() {
         let j = Json::obj().with("tag_name", "v2.2.2");

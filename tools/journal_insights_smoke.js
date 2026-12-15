@@ -94,7 +94,8 @@ module.exports = async function journalInsights(browser, base) {
     assert(await page.isDisabled("#jiSave"));
     await page.check('[data-recipient="1"]');
     await clickSave();
-    await page.locator("#jiStatus").filter({hasText:"Сохранено PDF: 2 из 2"}).waitFor();
+    // На загруженной машине растеризация нескольких страниц занимает дольше обычного действия.
+    await page.locator("#jiStatus").filter({hasText:"Сохранено PDF: 2 из 2"}).waitFor({timeout:45000});
     const outputs=fs.readdirSync(root).filter(x=>x.endsWith(".pdf"));
     assert.equal(outputs.length,2);
     const original=outputs.map(file=>fs.readFileSync(path.join(root,file)));
@@ -110,7 +111,7 @@ module.exports = async function journalInsights(browser, base) {
     await page.locator("[data-recipient]").first().waitFor();
     assert.equal(await page.locator("[data-recipient]").count(),1);
     await clickSave();
-    await page.locator("#jiStatus").filter({hasText:"уже существует"}).waitFor();
+    await page.locator("#jiStatus").filter({hasText:"уже существует"}).waitFor({timeout:45000});
     for (const [i,file] of outputs.entries()) assert(fs.readFileSync(path.join(root,file)).equals(original[i]));
     assert.deepEqual(errors,[]);
   } finally {

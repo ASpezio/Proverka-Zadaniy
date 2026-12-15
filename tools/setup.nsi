@@ -1,5 +1,6 @@
 ﻿; Установщик «Проверки заданий» (NSIS, собирается в GitHub Actions).
-; Два режима:
+; Одна программа, три варианта первого запуска: full (с выбором), journal и checking.
+; Права установки не связаны с вариантом программы:
 ;   • только для меня — без прав администратора, по умолчанию в %LOCALAPPDATA%\Programs;
 ;   • для всех пользователей — в Program Files, установщик сам запрашивает права администратора.
 ; Папку программы и папку данных (задания, работы, журналы) можно выбрать.
@@ -15,8 +16,23 @@ Unicode true
   !define VERSION "1.0.0"
 !endif
 
+!ifndef EDITION
+  !define EDITION "full"
+!endif
+!if "${EDITION}" == "full"
+  OutFile "..\dist\Proverka-Setup.exe"
+  !define INTRO "При первой установке выберите, с чем работать: журнал, проверка заданий или все возможности."
+!else if "${EDITION}" == "journal"
+  OutFile "..\dist\Proverka-Journal-Setup.exe"
+  !define INTRO "Первый запуск: «Только журнал». Ведите группы, посещаемость и оценки без настройки нейросети."
+!else if "${EDITION}" == "checking"
+  OutFile "..\dist\Proverka-Checking-Setup.exe"
+  !define INTRO "Первый запуск: «Только проверка». Проверяйте работы студентов и готовьте отзывы без ведения журнала."
+!else
+  !error "EDITION: full, journal, checking"
+!endif
+
 Name "${APP}"
-OutFile "..\dist\Proverka-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APP}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -42,6 +58,16 @@ Var DirGiven        ; 1 — папку программы задали пара�
 Var DataCustom      ; 1 — данные в своей папке
 Var DataDir         ; своя папка данных
 Var Failed          ; 1 — установка не завершена
+Var Edition         ; начальный режим, а не настройка уже существующего профиля
+Var Upgrade         ; предыдущая программа или её файлы в папке установки
+Var HasProfile      ; существующий профиль, в том числе после удаления программы
+Var PreviousDir     ; предыдущая установка той же области (HKCU или HKLM)
+Var UserData        ; %APPDATA% пользователя даже при SetShellVarContext all
+!if "${EDITION}" == "full"
+  Var hFull
+  Var hJournal
+  Var hChecking
+!endif
 ; элементы страниц
 Var hModeMe
 Var hModeAll
@@ -59,7 +85,7 @@ Var BackupPath
 !define MUI_ABORTWARNING
 !define MUI_ABORTWARNING_TEXT "Прервать установку «${APP}»? Приложение не будет установлено."
 !define MUI_WELCOMEPAGE_TITLE "Установка «${APP}» ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "Приложение проверяет работы студентов нейросетью, ищет следы ИИ и списывание, собирает ведомость и журнал группы.$\r$\n$\r$\nДальше можно выбрать: для кого установить (только для вас или для всех пользователей компьютера), куда поставить программу и где хранить данные — задания, работы, журналы и настройки."
+!define MUI_WELCOMEPAGE_TEXT "${INTRO}$\r$\n$\r$\nРежим можно изменить в настройках без переустановки. При обновлении сохраняются прежний режим и данные."
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Папка для самой программы (данные хранятся отдельно — их место выбирается на следующем шаге)."
 !define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "Готово"
@@ -80,6 +106,9 @@ Page custom ModePage ModeLeave
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirLeave
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom DataPage DataLeave
+!if "${EDITION}" == "full"
+  Page custom EditionPage EditionLeave
+!endif
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPre
 !insertmacro NSIS_HOOK_PREFINISHPAGE
@@ -114,6 +143,8 @@ FunctionEnd
 Function .onInit
   ; установщик 32-битный: без этого записи HKLM уходят в WOW6432Node
   SetRegView 64
+  StrCpy $Edition "${EDITION}"
+  StrCpy $UserData "$APPDATA"
   StrCpy $Failed 0
   StrCpy $DataCustom 0
   StrCpy $AllUsers 0
@@ -199,7 +230,16 @@ Function ModePage
   Pop $hModeAll
   ${NSD_CreateLabel} 12u 59u -12u 30u "Программа ставится в Program Files, значки появятся у всех. Windows попросит подтвердить права администратора."
   Pop $0
-  ${NSD_Check} $hModeMe
+  ReadRegStr $0 HKLM "${REGKEY}" "InstallLocation"
+  ReadRegStr $1 HKCU "${REGKEY}" "InstallLocation"
+  ${If} $DirGiven == 0
+  ${AndIf} $1 == ""
+  ${AndIf} $0 != ""
+  ${AndIf} ${FileExists} "$0\${EXE}"
+    ${NSD_Check} $hModeAll
+  ${Else}
+    ${NSD_Check} $hModeMe
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
@@ -238,8 +278,106 @@ Function DirLeave
   Delete "$INSTDIR\proverka-write-test.tmp"
 FunctionEnd
 
+; Ищем только признаки профиля. Его настройки (в том числе зашифрованные)
+; читает приложение, установщик их никогда не изменяет.
+Function CheckProfile
+  ${If} ${FileExists} "$R3\profile-mode.txt"
+  ${OrIf} ${FileExists} "$R3\settings.json"
+  ${OrIf} ${FileExists} "$R3\journal.json"
+  ${OrIf} ${FileExists} "$R3\session.json"
+  ${OrIf} ${FileExists} "$R3\vault.json"
+  ${OrIf} ${FileExists} "$R3\moved_to.txt"
+    StrCpy $HasProfile 1
+  ${EndIf}
+FunctionEnd
+
+Function DetectExisting
+  StrCpy $Upgrade 0
+  StrCpy $HasProfile 0
+  StrCpy $PreviousDir ""
+  ${If} ${FileExists} "$INSTDIR\${EXE}"
+  ${OrIf} ${FileExists} "$INSTDIR\proverka-mode.txt"
+  ${OrIf} ${FileExists} "$INSTDIR\data_location.txt"
+  ${OrIf} ${FileExists} "$INSTDIR\portable.txt"
+    StrCpy $Upgrade 1
+  ${Else}
+    ${If} $AllUsers == 1
+      ReadRegStr $PreviousDir HKLM "${REGKEY}" "InstallLocation"
+    ${Else}
+      ReadRegStr $PreviousDir HKCU "${REGKEY}" "InstallLocation"
+    ${EndIf}
+    ${If} $PreviousDir != ""
+    ${AndIf} ${FileExists} "$PreviousDir\${EXE}"
+      StrCpy $Upgrade 1
+    ${Else}
+      StrCpy $PreviousDir ""
+    ${EndIf}
+  ${EndIf}
+  StrCpy $R3 "$UserData\proverka"
+  Call CheckProfile
+  StrCpy $R3 "$UserData\ru.pspu.proverka"
+  Call CheckProfile
+  StrCpy $R3 "$INSTDIR\Данные"
+  Call CheckProfile
+  ${If} $DataCustom == 1
+    StrCpy $R3 $DataDir
+    Call CheckProfile
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+!if "${EDITION}" == "full"
+Function EditionPage
+  Call DetectExisting
+  ${If} $Upgrade == 1
+  ${OrIf} $HasProfile == 1
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "Режим работы" "В любой момент можно изменить в настройках без потери данных."
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateRadioButton} 0 0 100% 14u "Полная версия"
+  Pop $hFull
+  ${NSD_CreateLabel} 12u 16u -12u 24u "Проверка работ и журнал группы вместе. Можно переносить оценки из результатов в журнал."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 44u 100% 14u "Только журнал"
+  Pop $hJournal
+  ${NSD_CreateLabel} 12u 60u -12u 24u "Группы, посещаемость, оценки и ведомости. Без настройки нейросети и среды проверки."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 88u 100% 14u "Только проверка"
+  Pop $hChecking
+  ${NSD_CreateLabel} 12u 104u -12u 24u "Задания, работы, проверка и отзывы. Без журнала и переноса оценок."
+  Pop $0
+  ${If} $Edition == "journal"
+    ${NSD_Check} $hJournal
+  ${ElseIf} $Edition == "checking"
+    ${NSD_Check} $hChecking
+  ${Else}
+    ${NSD_Check} $hFull
+  ${EndIf}
+  nsDialogs::Show
+FunctionEnd
+
+Function EditionLeave
+  ${NSD_GetState} $hJournal $0
+  ${NSD_GetState} $hChecking $1
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $Edition "journal"
+  ${ElseIf} $1 == ${BST_CHECKED}
+    StrCpy $Edition "checking"
+  ${Else}
+    StrCpy $Edition "full"
+  ${EndIf}
+FunctionEnd
+!endif
+
 ; ---------------------------------------------------------------- папка данных
 Function DataPage
+  Call DetectExisting
+  ${If} $Upgrade == 1
+  ${OrIf} $HasProfile == 1
+    Abort
+  ${EndIf}
   !insertmacro MUI_HEADER_TEXT "Где хранить данные" "Задания, работы студентов, журналы, результаты проверки и настройки."
   nsDialogs::Create 1018
   Pop $0
@@ -319,6 +457,21 @@ FunctionEnd
 ; ---------------------------------------------------------------- установка
 Section "!Приложение" SecMain
   SectionIn RO
+  ; Проверяем до распаковки EXE: /S не проходит по страницам мастера.
+  Call DetectExisting
+  ${If} $Upgrade == 1
+  ${OrIf} $HasProfile == 1
+    ; До появления режимов все возможности были включены. В дальнейшем
+    ; приоритет у профиля, даже если открыт установщик другого варианта.
+    StrCpy $Edition "full"
+  ${EndIf}
+  ${If} $PreviousDir != ""
+    ${If} ${FileExists} "$PreviousDir\portable.txt"
+    ${OrIf} ${FileExists} "$PreviousDir\Данные\settings.json"
+      SetErrorLevel 1
+      Abort "Для обновления переносимой установки выберите прежнюю папку программы."
+    ${EndIf}
+  ${EndIf}
   ; запущенное приложение (в том числе из трея) мешает заменить файл
   nsExec::Exec 'taskkill /IM "${EXE}" /F'
   Sleep 600
@@ -339,10 +492,30 @@ Section "!Приложение" SecMain
     Abort "Установка не завершена: не удалось записать программу удаления."
   ${EndIf}
 
-  ; папка данных, выбранная здесь: приложение читает data_location.txt рядом с собой
-  Delete "$INSTDIR\data_location.txt"
-  ${If} $DataCustom == 1
+  ; При смене пути программы переносим только два указателя прежней
+  ; установки. Профиль и сами данные остаются на своём месте.
+  ${If} $PreviousDir != ""
+    ClearErrors
+    ${If} ${FileExists} "$PreviousDir\data_location.txt"
+      CopyFiles /SILENT /FILESONLY "$PreviousDir\data_location.txt" "$INSTDIR"
+    ${EndIf}
+    ${If} ${FileExists} "$PreviousDir\proverka-mode.txt"
+      CopyFiles /SILENT /FILESONLY "$PreviousDir\proverka-mode.txt" "$INSTDIR"
+    ${EndIf}
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Не удалось сохранить режим и путь к данным. Выберите прежнюю папку программы."
+    ${EndIf}
+  ${EndIf}
+  ; Не удаляем data_location.txt при обновлении, в том числе при /S без /DATA.
+  ${If} $Upgrade == 0
+  ${AndIf} $DataCustom == 1
+    ClearErrors
     CreateDirectory "$DataDir"
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Не удалось создать папку данных."
+    ${EndIf}
     ClearErrors
     FileOpen $0 "$INSTDIR\data_location.txt" w
     ${IfNot} ${Errors}
@@ -350,11 +523,30 @@ Section "!Приложение" SecMain
       FileWriteUTF16LE $0 "$DataDir"
       FileClose $0
     ${EndIf}
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Не удалось сохранить путь к данным."
+    ${EndIf}
     ${If} $AllUsers == 1
       ; общая папка: пользователям — право изменять
       nsExec::Exec 'icacls "$DataDir" /grant *S-1-5-32-545:(OI)(CI)M /T /Q'
     ${EndIf}
     DetailPrint "Данные: $DataDir"
+  ${EndIf}
+
+  ; Только начальное значение для нового профиля. При переустановке не
+  ; перезаписываем даже до первого запуска программы. ASCII, без BOM.
+  ${IfNot} ${FileExists} "$INSTDIR\proverka-mode.txt"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\proverka-mode.txt" w
+    ${IfNot} ${Errors}
+      FileWrite $0 "$Edition"
+      FileClose $0
+    ${EndIf}
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Не удалось сохранить начальный режим работы."
+    ${EndIf}
   ${EndIf}
 
   Delete "$INSTDIR\allusers.flag"
@@ -517,6 +709,7 @@ Section "-un.Файлы программы"
   Delete "$INSTDIR\${EXE}.new"
   Delete "$INSTDIR\ИНСТРУКЦИЯ.md"
   Delete "$INSTDIR\data_location.txt"
+  Delete "$INSTDIR\proverka-mode.txt"
   Delete "$INSTDIR\allusers.flag"
   Delete "$INSTDIR\portable.txt"
   Delete "$INSTDIR\Удалить.exe"
