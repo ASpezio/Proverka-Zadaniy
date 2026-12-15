@@ -94,7 +94,7 @@ button { cursor: pointer; }
 :focus-visible { outline: none; box-shadow: var(--focus); border-radius: 6px; }
 ::selection { background: rgba(122,60,240,.25); }
 
-.app { display: grid; grid-template-columns: 252px 1fr; height: 100vh; }
+.app { --rail-width: 252px; display: grid; grid-template-columns: var(--rail-width) 1fr; height: 100vh; }
 /* Во всех стилях нижние пункты доступны даже в низком окне и при крупном шрифте. */
 .app > .rail { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 
@@ -1346,7 +1346,7 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 @keyframes workFade { from { opacity: 0; } }
 
 /* Liquid Glass. Ниже — непрозрачная основа, в т. ч. для режима высокой
-   контрастности. Отдельный слой [data-glass] открывает альфа-канал WebView2. */
+   контрастности. В обычном режиме доля стекла задаётся через --glass-clear. */
 :root[data-skin="liquid"], .pv[data-style="liquid"] {
   --r-s: 9px; --r-m: 16px; --r-l: 22px;
   --glass-edge: inset 0 1px 0 #ffffff60, inset 0 -1px 0 #ffffff18, 0 6px 24px -16px #0e173470;
@@ -1403,48 +1403,91 @@ pre.code { margin: 0; padding: 14px; border-radius: 12px; background: #0e1029; c
 #lkGlass output { text-align: right; font-variant-numeric: tabular-nums; }
 #lkGlass small { grid-column: 1 / -1; color: var(--ink-2); }
 
-/* Прозрачность задаётся фону, никогда не opacity для всего окна.
-   Ни одного сплошного слоя между рабочим листом и рабочим столом.
-   backdrop-filter размывает интерфейс под диалогом, но не окна ОС. */
-:root[data-glass], :root[data-glass] body { background: transparent; }
-:root[data-glass] #app {
-  background:
-    radial-gradient(ellipse 42% 86% at 0% 2%, color-mix(in srgb, var(--uv) 26%, transparent), transparent 80%),
-    radial-gradient(ellipse 40% 54% at 18% 105%, color-mix(in srgb, var(--fluo) 16%, transparent), transparent 80%);
+/* Доли прозрачности окна (0–30%) и матовости (0–100%) интерполируются
+   и на последнем шаге 1 → 0. Прозрачны только фоны, а не текст и оценки.
+   backdrop-filter размывает то, что под панелью в WebView2, а не рабочий стол. */
+@property --glass-clear { syntax: "<number>"; inherits: true; initial-value: 0; }
+@property --matte { syntax: "<number>"; inherits: true; initial-value: 0; }
+:root { --matte: 0; }
+:root:not([data-solid-glass]):not(:has(body.no-anim)) { transition: --matte .2s ease-out; }
+:root[data-skin="liquid"]:not([data-solid-glass]) body:not(.no-anim) {
+  transition: --glass-clear .2s ease-out;
 }
-:root[data-glass] #app > .rail {
+:root[data-skin="liquid"]:not([data-solid-glass]) body,
+:root[data-skin="liquid"]:not([data-solid-glass]) #app { background: transparent; }
+:root[data-skin="liquid"]:not([data-solid-glass]) #app > .rail {
   --cover-dim: var(--cover-ink);
-  background: linear-gradient(130deg, #ffffff0f, transparent 38%),
-    color-mix(in srgb, var(--cover) calc(100% - var(--glass-clear) * .78), transparent);
-  backdrop-filter: blur(18px) saturate(1.15);
+  z-index: 1;
+  background:
+    linear-gradient(130deg, #ffffff0f, transparent 38%),
+    radial-gradient(ellipse 180% 80% at 0% 2%, color-mix(in srgb, var(--uv) 20%, transparent), transparent 80%),
+    radial-gradient(ellipse 160% 45% at 85% 105%, color-mix(in srgb, var(--fluo) 12%, transparent), transparent 80%);
+  backdrop-filter: blur(calc(var(--glass-clear) * .6px)) saturate(1.15);
 }
-:root[data-glass] #sheet {
+:root[data-skin="liquid"]:not([data-solid-glass]) #sheet {
   --ink-2: color-mix(in srgb, var(--ink) 92%, var(--paper));
   --ink-3: color-mix(in srgb, var(--ink) 88%, var(--paper));
-  background: color-mix(in srgb, var(--paper) calc(100% - var(--glass-clear)), transparent);
-  box-shadow: var(--glass-edge); transition: none;
+  --glass-paper: color-mix(in srgb, var(--paper), var(--uv) calc(var(--matte) * .12%));
+  /* Обложка рисуется СНАРУЖИ листа, не вторым слоем под ним. Иначе при
+     последовательном наложении альфа-каналов шкала становится нелинейной. */
+  background: color-mix(in srgb, var(--glass-paper) calc(100% - var(--glass-clear) * 1%), transparent);
+  box-shadow: var(--glass-edge), 0 0 0 calc(var(--rail-width) + 32px)
+    color-mix(in srgb, var(--cover) calc(100% - var(--glass-clear) * .78%), transparent);
+  transition: none;
 }
-:root[data-glass] #sheet .page-head {
-  background: linear-gradient(125deg, #ffffff0e, transparent 55%), color-mix(in srgb, var(--paper-2) 38%, transparent);
-  backdrop-filter: blur(18px) saturate(1.15);
+:root[data-skin="liquid"]:not([data-solid-glass]) #sheet .page-head {
+  background: linear-gradient(125deg, #ffffff0e, transparent 55%),
+    color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 2%), transparent);
+  backdrop-filter: blur(calc(var(--glass-clear) * .6px + var(--matte) * .1px)) saturate(1.15);
 }
-:root[data-glass] #sheet .dropzone:not(.hot) { background: color-mix(in srgb, var(--paper-2) 48%, transparent); }
-:root[data-glass] :is(.modal-veil, .drawer-backdrop) { background: #10152e26; backdrop-filter: none; }
-:root[data-glass] :is(.modal, .drawer) {
+:root[data-skin="liquid"]:not([data-solid-glass]) #sheet .dropzone:not(.hot) {
+  background: color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 1.7%), transparent);
+}
+:root[data-skin="liquid"]:not([data-solid-glass]) :is(.modal-veil, .drawer-backdrop) {
+  background: color-mix(in srgb, #10152e calc(45% - var(--glass-clear) * 1%), transparent);
+  backdrop-filter: none;
+}
+:root[data-skin="liquid"]:not([data-solid-glass]) :is(.modal, .drawer) {
   background: linear-gradient(135deg, #ffffff0e, transparent 40%),
-    color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 1.12), transparent);
-  backdrop-filter: blur(24px) saturate(1.35);
+    color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 1.12%), transparent);
+  backdrop-filter: blur(calc(var(--glass-clear) * .8px + var(--matte) * .1px)) saturate(1.35);
   box-shadow: var(--glass-edge), 0 24px 80px -30px #060c27aa;
 }
-:root[data-glass] :is(.modal-head, .dv-head) {
-  background: linear-gradient(115deg, color-mix(in srgb, var(--uv) 9%, transparent), transparent);
+:root[data-skin="liquid"]:not([data-solid-glass]) :is(.modal-head, .dv-head) {
+  background: linear-gradient(115deg, color-mix(in srgb, var(--uv) 9%, transparent), transparent),
+    color-mix(in srgb, var(--paper-2) calc(100% - var(--glass-clear) * 3.3%), transparent);
 }
-:root[data-glass] :is(.jt, .hist-table, .tp-table, .table, .review, .work-text, .ev) { background-color: var(--card); }
-:root[data-glass] .drawer-body:has(.grade, .work-text, .review) {
+:root[data-skin="liquid"] :is(.jt, .hist-table, .tp-table, .table, .review, .work-text, .ev) { background-color: var(--card); }
+:root[data-skin="liquid"] .drawer-body:has(.grade, .work-text, .review) {
   background: var(--paper-2); margin: 6px; padding: 22px 24px 34px; border-radius: 15px;
 }
-@media (forced-colors: active), (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
-  :root[data-skin="liquid"] :is(.modal-veil, .drawer-backdrop) { backdrop-filter: none; }
+:root[data-solid-glass] :is(.modal-veil, .drawer-backdrop) { backdrop-filter: none; }
+
+/* На сплошной бумаге одно размытие карточек не видно. Вместе с радиусом
+   плавно меняется подложка; 0% воспроизводит исходный материал стиля.
+   В Liquid Glass матовость не должна открывать скрытый рабочий стол. */
+[data-style="fluent"] { --matte-sheet: var(--card); }
+[data-style="swiss"] { --matte-sheet: var(--paper-2); }
+[data-style="soft"] { --matte-card: var(--paper); }
+[data-style="glass"] {
+  --matte-sheet: color-mix(in srgb, var(--paper) 70%, transparent);
+  --matte-card: color-mix(in srgb, var(--card) 58%, transparent);
+}
+[data-style="terminal"] { --matte-card: transparent; }
+:root:not([data-solid-glass]) .pv[data-cstyle] .sheet,
+:root[data-cstyle]:not([data-solid-glass]):not([data-skin="liquid"]) #sheet {
+  background-color: color-mix(in srgb, var(--matte-sheet, var(--paper)) calc(100% - var(--matte) * .3%), transparent);
+  backdrop-filter: blur(calc(var(--matte) * .24px));
+  transition: none;
+}
+:root[data-cstyle][data-skin="glass"]:not([data-solid-glass]) #sheet,
+:root:not([data-solid-glass]) .pv[data-cstyle][data-style="glass"] .sheet {
+  backdrop-filter: blur(calc(26px + var(--matte) * .06px)) saturate(1.3);
+}
+:root[data-cstyle]:not([data-solid-glass]) #app :is(.card, .item),
+:root:not([data-solid-glass]) .pv[data-cstyle] :is(.card, .item) {
+  background-color: color-mix(in srgb, var(--matte-card, var(--card)) calc(100% - var(--matte) * .28%), transparent);
+  backdrop-filter: blur(calc(var(--matte) * .24px));
 }
 
 /* ---------- превью стилей в окне «Оформление» */

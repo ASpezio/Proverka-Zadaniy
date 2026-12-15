@@ -48,6 +48,11 @@ pub fn is_computed_head(h: &str) -> bool {
         || h.starts_with("итог ")
         || h.starts_with("итог(")
         || h.starts_with("итоговая оценка")
+        || h.starts_with("зачет за семестр (+/-)")
+        || h.starts_with("зачет с оценкой за семестр (балл)")
+        || h.starts_with("экзамен за семестр (балл)")
+        || h == "округленный средний"
+        || h.ends_with(": округленный средний")
         || h.starts_with("медиана")
         || h.starts_with("сдано")
 }
@@ -178,6 +183,12 @@ fn suggest(roster: &[String], name: &str) -> String {
         })
         .collect();
     if hits.len() == 1 { hits[0].clone() } else { String::new() }
+}
+
+// «Уваж» — подпись уважительного пропуска в печатной ведомости.
+// Произвольные подписи по-прежнему уточняются в окне импорта.
+fn attendance_mark(raw: &str) -> String {
+    if norm(raw) == "уваж" { "у".into() } else { att_norm(raw) }
 }
 
 /// Что значат «•» и «*» по пояснениям в книге («• - «2» за ИИ или списывание»,
@@ -336,7 +347,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                             continue;
                         }
                         let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
-                        if !raw.trim().is_empty() && att_norm(raw).is_empty() {
+                        if !raw.trim().is_empty() && attendance_mark(raw).is_empty() {
                             att_unknown.entry(word_key(raw)).or_insert_with(|| (raw.trim().to_string(), 0)).1 += 1;
                         }
                     }
@@ -455,7 +466,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     }
                     let Some((date, note)) = head_date(h, start_year) else { continue };
                     let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
-                    let mut m = att_norm(raw);
+                    let mut m = attendance_mark(raw);
                     if m.is_empty() && !raw.trim().is_empty() {
                         let k = word_key(raw);
                         match o.att_words.get(&k) {
@@ -523,6 +534,11 @@ mod tests {
     fn heads() {
         assert!(is_computed_head("Средний по работам и тестам"));
         assert!(is_computed_head("Итог (тесты+задания+итоговый тест)"));
+        assert!(is_computed_head("Зачёт за семестр (+/-) · 1 сем. · Тест"));
+        assert!(is_computed_head("Зачёт с оценкой за семестр (балл)"));
+        assert!(is_computed_head("Экзамен за семестр (балл) · 2 сем."));
+        assert!(is_computed_head("Итог по предмету: экзамен"));
+        assert!(!is_computed_head("Экзамен"));
         assert!(!is_computed_head("Итоговый тест"));
         assert!(!is_computed_head("ПР4.1"));
         assert_eq!(head_date("27.11 (Д)", 2026), Some(("2026-11-27".into(), "Д".into())));
@@ -531,6 +547,9 @@ mod tests {
         assert_eq!(cell_grade("2•"), Some(2.0));
         assert_eq!(cell_grade("4,5*"), Some(4.5));
         assert_eq!(cell_grade("+"), None);
+        assert_eq!(attendance_mark("Уваж"), "у");
+        assert_eq!(attendance_mark(""), "");
+        assert_eq!(attendance_mark("  "), "");
     }
 
     #[test]
@@ -541,6 +560,7 @@ mod tests {
         let book = xlsx_pages(&[XPage {
             name: "Журнал «сети»".into(), widths: vec![30, 30], frozen: 1,
             blocks: vec![XBlock {
+                footer: String::new(),
                 formulas: Default::default(),
                 title: "Журнал Т-1".into(),
                 heads: vec!["Студент".into(), "Вычисления | C: сложение\nи округление".into()],
@@ -571,10 +591,10 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
-                XBlock { formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
-                XBlock { formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
-                XBlock { formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "Журнал группы Т-1".into(), heads: s(&["№", "Студент", "ПР1", "ПР4.1", "Тест 1", "Средний", "Долги", "Итоговый тест", "Итог"]), rows: vec![s(&["1", "Грушин Олег", "5", "4,5", "3", "4,17", "0", "4", "4,1"]), s(&["2", "Сливкина Ада", "", "2•", "4", "3", "1", "", ""])], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "С учётом того, что несданные работы — это «2»".into(), heads: s(&["№", "Студент", "ПР1"]), rows: vec![s(&["1", "Грушин Олег", "5"]), s(&["2", "Сливкина Ада", "2"])], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "• — «2» за списывание; пустая клетка — оценки нет".into(), heads: vec![], rows: vec![], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "27.11 (Д)", "Посещено"]), rows: vec![s(&["1", "Грушин Олег", "+", "+-", "2"]), s(&["2", "Сливкина Ада", "", "н", "0"]), s(&["", "Было на занятии", "1", "1", ""])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp_{}", std::process::id()));
@@ -621,8 +641,8 @@ mod tests {
             widths: vec![5, 30],
             frozen: 2,
             blocks: vec![
-                XBlock { formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
-                XBlock { formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "Журнал".into(), heads: s(&["№", "Студент", "ПР1", "Зачёт"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "5", "зачтено"]), s(&["2", "Новенький Лев", "4", "н/я"])], fills: vec![] },
+                XBlock { footer: String::new(), formulas: Default::default(), title: "Посещаемость".into(), heads: s(&["№", "ФИО", "23.10", "30.10"]), rows: vec![s(&["1", "Морошкина Ада Петровна", "Уваж.", "не был"]), s(&["2", "Новенький Лев", "+", "был"])], fills: vec![] },
             ],
         }]);
         let dir = std::env::temp_dir().join(format!("pv_jimp2_{}", std::process::id()));

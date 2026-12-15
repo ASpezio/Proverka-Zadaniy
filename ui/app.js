@@ -6852,6 +6852,7 @@ VIEWS.journal = async (v) => {
       <p class="page-lead">Оценки за семестр по работам и тестам, свои столбцы (пропуски, посещения), календарь заданий. Оценки проверки попадают сюда кнопкой «Записать текущую проверку» — сами не записываются.</p>
     </div><div class="head-actions">
       <button class="btn primary" id="jAdd">Записать текущую проверку</button>
+      <button class="btn" id="jAttestation">Аттестация</button>
       <button class="btn" id="jCal">${ICON.cal || ""}Календарь</button>
       <button class="btn" id="jMoodle" title="Загрузить оценки из Moodle в журнал или выгрузить журнал в Moodle">Moodle ⇄ журнал</button>
       <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel или с фото; создать график; выгрузить график групп">График занятий</button>
@@ -6866,6 +6867,7 @@ VIEWS.journal = async (v) => {
     <div id="jBody"><div class="spinner"></div></div>`;
   $("#jGroups").onclick = openGroups;
   $("#jMoodle").onclick = () => openMoodleJournal();
+  $("#jAttestation").onclick = () => Attestation.open();
   $("#jCal").onclick = () => openCalendar();
   $("#jAn").onclick = () => openJournalStats();
   $("#jSched").onclick = () => openSchedule();
@@ -6975,15 +6977,15 @@ function renderJournal() {
       <button class="btn ghost sm danger" id="jDelGroup">${ICON.trash}Удалить группу</button>
     </div>
     ${g.students.length ? `<div class="journal-wrap"><table class="jt">
-      <thead><tr><th class="num">№</th><th class="name">Студент</th>${g.roster.length ? `<th class="jvar" title="Вариант студента. Щёлкните по клетке, чтобы поставить одному, или «Варианты…» — раздать всем">Вар.</th>` : ""}${topics.map(head).join("")}
-        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid.semester_result ? "" : `<th class="sum" title="Нажмите на итог, чтобы увидеть расчёт">Итог${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
+      <thead><tr><th class="num">№</th><th class="name">Студент</th>${g.roster.length ? `<th class="jvar" title="Вариант студента. Щёлкните по клетке, чтобы поставить одному, или «Варианты…» — раздать всем">Вар.</th>` : ""}${topics.map(head).join("")}${Attestation.head(g, filt)}
+        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid.semester_result ? "" : `<th class="sum" title="Нажмите на итог, чтобы увидеть расчёт">${g.students[0]?.attestations?.length ? "По среднему" : "Итог"}${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
         ${calcs.map((c, k) => `<th class="sum calc ${c.error ? "bad" : ""}" data-calc="${k}" title="${esc(c.error ? `Ошибка в формуле: ${c.error}` : `= ${c.expr}`)}. Щёлкните, чтобы изменить">${esc(c.name)}</th>`).join("")}
         ${hid.violations ? "" : `<th class="sum">Нарушения</th>`}${hid.missing ? "" : `<th class="sum">Долги</th>`}</tr></thead>
       <tbody>${sortStudents(g.students, g).map((s, i) => `<tr style="animation:fadeIn .4s ${Math.min(i, 30) * 18}ms both">
         <td class="num">${i + 1}</td>
         <td class="name ${s.in_roster || !g.roster.length ? "" : "notroster"}" data-stud="${esc(s.name)}" title="${s.in_roster || !g.roster.length ? "Щёлкните: история студента, переименовать, удалить" : "Нет в списке группы — щёлкните: история, переименовать, объединить или удалить"}">${esc(s.name)}${g.teams?.[s.name] ? ` <span class="j-var" title="Работает в паре">пара ${esc(g.teams[s.name])}</span>` : ""}${!g.roster.length && g.variants?.[s.name] ? ` <span class="j-var" title="Вариант по списку группы">в. ${esc(g.variants[s.name])}</span>` : ""}</td>
         ${g.roster.length ? `<td class="jvar ${s.in_roster ? "" : "off"}" ${s.in_roster ? `data-var="${esc(s.name)}" title="Щёлкните, чтобы поставить или сменить вариант"` : `title="Студента нет в списке группы — вариант не ставится"`}>${g.variants?.[s.name] ? esc(g.variants[s.name]) : `<span class="miss">·</span>`}</td>` : ""}
-        ${topics.map((t) => cell(s, t)).join("")}
+        ${topics.map((t) => cell(s, t)).join("")}${Attestation.cells(s, filt)}
         ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${hid.semester_result ? "" : `<td class="avg">${JournalInsights.gradeButton(s)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
         ${calcs.map((c) => `<td class="avg calc">${calcCell(s.calc?.[c.name], c)}</td>`).join("")}
         ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad" title="ИИ: ${s.viol_ai || 0}, списано: ${s.viol_copy || 0}">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
@@ -7006,6 +7008,7 @@ function renderJournal() {
   $("#jRules")?.addEventListener("click", () => openJournalRules());
   $("#jComments")?.addEventListener("click", () => openCommentReview());
   if (S.jMode === "att") { bindAttendance(g); return; }
+  $$("[data-at-sub]").forEach(b => b.onclick = () => Attestation.open(b.dataset.atSub, b.dataset.atName));
   $("#jRoster").onclick = () => editRoster(S.jGroup);
   $("#jPractice").onclick = () => openPracticeChart(g);
   $("#jFgos")?.addEventListener("click", () => openCompetencies(g.name));
@@ -7216,6 +7219,9 @@ function editLesson(group, idx) {
   const md = simpleModal(idx >= 0 ? `Занятие ${fmtDay(l.date)} (${wdShort(l.date)})` : "Новое занятие", `
     <div class="grid2"><label class="field"><span>Дата</span><input class="input" type="date" id="leDate" value="${esc(l.date)}"></label>
       <label class="field"><span>Пометка</span><input class="input" id="leNote" list="leNotes" value="${esc(l.note || "")}" placeholder="например, Д — дистанционно"><datalist id="leNotes">${notes.filter(Boolean).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label></div>
+    <label class="field"><span>Предмет занятия для аттестации</span>
+      <select class="select input" id="leSubject"><option value="">По выданным темам или единственному предмету группы</option>
+      ${[...new Set([...(S.journal.subjects || []),l.subject].filter(Boolean))].map(s=>`<option value="${esc(s)}" ${s===(idx>=0?l.subject:S.jFilter.subject)?"selected":""}>${esc(s)}</option>`).join("")}</select></label>
     <label class="switch" style="margin:4px 0 8px"><input type="checkbox" id="leMk" ${l.makeup ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Отработка</b><small>Не пришёл — это не пропуск. Пришёл — закрывается его пропуск основного занятия: самый ранний незакрытый или выбранный (в клетке студента — «за …»).</small></span></label>
     <div class="field" id="leCrF" ${l.makeup ? "" : "hidden"}><span>Приход на отработку</span>
       <label class="radio-row"><input type="radio" name="leCr" value="yes" ${l.no_credit ? "" : "checked"}> <span><b>Засчитывать за пару</b> — пропуск основного занятия закрывается</span></label>
@@ -7243,7 +7249,7 @@ function editLesson(group, idx) {
     if (!date) { toast("Укажите дату", "err"); return false; }
     const issue = $$("[data-lt]", el).filter((c) => c.checked).map((c) => c.dataset.lt);
     const makeup = $("#leMk", el).checked;
-    await loadJournal("journal_lesson", { group, date, old: idx >= 0 ? l.date : "", note: trimText($("#leNote", el).value), issue: topics.length ? issue : null, issue_scope: topics.map(t => t.code), makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
+    await loadJournal("journal_lesson", { group, date, subject: $("#leSubject", el).value, old: idx >= 0 ? l.date : "", note: trimText($("#leNote", el).value), issue: topics.length ? issue : null, issue_scope: topics.map(t => t.code), makeup, for: makeup ? $("#leFor", el).value : "", no_credit: makeup && $('input[name="leCr"]:checked', el)?.value === "no" });
     // срок сдачи — следующее занятие
     if (issue.length && $("#leDl", el)?.checked) {
       const g2 = S.journal.groups.find((x) => x.name === group);
@@ -9903,7 +9909,8 @@ async function exportJournal(fmt) {
         <label class="idea"><input type="checkbox" class="cbx" data-jp="grades" ${(cols.__parts || ["grades"]).includes("grades") ? "checked" : ""}><span>Оценки — как в журнале (несданные — пусто)</span></label>
         <label class="idea"><input type="checkbox" class="cbx" data-jp="twos" ${(cols.__parts || []).includes("twos") ? "checked" : ""}><span>Оценки с «2» за несданные — у просроченных работ вместо пустоты «2», средние пересчитаны</span></label>
         <label class="idea"><input type="checkbox" class="cbx" data-jp="attendance" ${(cols.__parts || []).includes("attendance") ? "checked" : ""}><span>Посещаемость — отметки по датам, «был / пропустил» и итог по дням</span></label></div>
-        <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${esc(k)}" style="width:72px"></label>`).join("")}</div>
+        <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${k === "у" ? "Уваж" : esc(k)}" style="width:72px"></label>`).join("")}</div>
+        <label id="jeAttendanceResultLabel" class="idea"><input class="cbx" type="checkbox" id="jeAttendanceResult">Итог аттестации в посещаемости</label>
         ${fmt === "xlsx" ? `<select class="select input sm" id="jeLayout" style="margin-top:6px"><option value="one" ${cols.__layout !== "sheets" ? "selected" : ""}>всё на одном листе, блоками друг под другом</option><option value="sheets" ${cols.__layout === "sheets" ? "selected" : ""}>каждый блок — своим листом</option></select>` : `<small class="muted">В Word — каждый блок своей таблицей.</small>`}</div>
       <label class="idea"><input class="cbx" type="checkbox" id="jeSkills" checked>Включить аналитику компетенций</label>
       <label class="idea"><input class="cbx" type="checkbox" id="jeRoundAvg">Округлять средний балл (только отображение)</label>
@@ -9917,8 +9924,19 @@ async function exportJournal(fmt) {
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#jeNo", m).onclick = close;
-  const attUi = () => { $("#jeAttL", m).style.display = $('[data-jp="attendance"]', m).checked ? "" : "none"; };
-  $('[data-jp="attendance"]', m).addEventListener("change", attUi);
+  const attUi = () => {
+    const visible = $('[data-jp="attendance"]', m).checked;
+    $("#jeAttL", m).style.display = visible ? "" : "none";
+    const hasRules = Object.keys(S.journal?.attestation_rules || S.state?.settings?.attestation_rules || {}).length > 0;
+    $("#jeAttendanceResultLabel", m).style.display = visible && hasRules ? "" : "none";
+    const withGrades = ["grades","twos"].some(k => $(`[data-jp="${k}"]`, m).checked);
+    const result = $("#jeAttendanceResult", m);
+    if (result.dataset.withGrades !== String(withGrades)) {
+      result.checked = withGrades;
+      result.dataset.withGrades = String(withGrades);
+    }
+  };
+  $$("[data-jp]", m).forEach(el => el.addEventListener("change", attUi));
   attUi();
   { const L = S.state?.settings?.journal_opts?.att_labels || {}; $$("[data-al]", m).forEach((i) => { if (L[i.dataset.al]) i.value = L[i.dataset.al]; }); }
   const semUi = () => {
@@ -9959,7 +9977,7 @@ async function exportJournal(fmt) {
     const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
     if (multi && !semesters.length) throw new Error("Отметьте хотя бы один семестр");
     const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
-    return { competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+    return { attendance_result: $("#jeAttendanceResult",m).checked, competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
   };
   $("#jePreview",m).onclick = () => journalPreview(m,readOptions,close);
   if (showPreview) {
@@ -10041,6 +10059,9 @@ const styleOf = (id) => {
   return STYLES[0];
 };
 const skinOf = (st) => st.skin || st.id;
+// В файлах оформления радиус стекла хранится в px, в редакторе показываем проценты.
+const mattePixels = (n) => Math.min(24, Math.max(0, Number(n) || 0));
+const mattePercent = (n) => Math.round(mattePixels(n) * 100 / 24);
 const CS_DEF = { radius: 14, shadow: "base", border: 1, pattern: "base", margin: "base", density: "normal", btn: "base", caps: false, blur: 0 };
 /** CSS своего стиля: переопределения поверх стиля-основы для :root[data-cstyle] и превью. */
 function customStyleCss(c) {
@@ -10069,7 +10090,7 @@ function customStyleCss(c) {
   if (o.density === "compact") out.push(`${sel(".view")} { padding-top: 22px !important; padding-bottom: 40px !important; } ${sel(".card.pad")}, ${sel(".pad")} { padding: 12px 14px !important; } ${sel(".btn")} { padding-top: 6px !important; padding-bottom: 6px !important; }`);
   if (o.density === "roomy") out.push(`${sel(".view")} { padding-top: 46px !important; padding-bottom: 80px !important; } ${sel(".card.pad")}, ${sel(".pad")} { padding: 26px 28px !important; } ${sel(".btn")} { padding-top: 11px !important; padding-bottom: 11px !important; }`);
   if (o.caps) out.push(`${sel(".page-title")}, ${sel("h2")}, ${sel("h3")} { text-transform: uppercase; letter-spacing: .04em; }`);
-  if (+o.blur > 0) out.push(`${sel(".card")}, ${sel(".rail")} { backdrop-filter: blur(${Math.min(30, +o.blur)}px); background-color: color-mix(in srgb, var(--card) 72%, transparent) !important; }`);
+  out.push(`${R}, ${P} { --matte: ${mattePixels(o.blur) * 100 / 24}; }`);
   return out.join("\n");
 }
 function installCustomStyleCss() {
@@ -10232,7 +10253,8 @@ function syncGlass(amount = glassAmount()) {
     !CSS.supports("background", "color-mix(in srgb, white 70%, transparent)") || !CSS.supports("backdrop-filter", "blur(1px)") ?
       "Для прозрачности нужен современный WebView2." : "";
   root.toggleAttribute("data-glass", liquid && !blocked && amount > 0);
-  root.style.setProperty("--glass-clear", amount + "%");
+  root.toggleAttribute("data-solid-glass", !!blocked);
+  document.body.style.setProperty("--glass-clear", String(liquid && !blocked ? amount : 0));
   const panel = $("#lkGlass");
   if (!panel) return;
   panel.hidden = !liquid;
@@ -10502,7 +10524,7 @@ function editStyle(c0, done) {
         ${opt("pattern", "Фон листа", [["base", "как в основе"], ["grid", "клетка"], ["lines", "линейка"], ["dots", "точки"], ["none", "чистый"]], c.opts.pattern)}
         ${opt("margin", "Красные поля", [["base", "как в основе"], ["on", "есть"], ["off", "нет"]], c.opts.margin)}
         ${opt("density", "Плотность", [["compact", "плотно"], ["normal", "обычно"], ["roomy", "просторно"]], c.opts.density)}
-        <label class="field"><span>Матовое стекло: <b id="csGv">${c.opts.blur}</b> px</span><input type="range" data-cs="blur" min="0" max="24" step="2" value="${c.opts.blur}"></label>
+        <label class="field"><span>Матовое стекло: <b id="csGv">${mattePercent(c.opts.blur)}</b> %</span><input type="range" data-cs="blur" min="0" max="100" step="1" value="${mattePercent(c.opts.blur)}"></label>
       </div>
       ${swHtml("csCaps", !!c.opts.caps, "Заголовки прописными буквами", "")}
       <p class="small muted" style="margin:0">Цвета берутся из выбранной цветовой схемы (у стилей «Брутализм», «Газета», «Терминал», «Неон» — свои цвета основы), шрифты — из раздела «Шрифты».</p>
@@ -10519,9 +10541,11 @@ function editStyle(c0, done) {
   live();
   m.querySelectorAll("[data-cs]").forEach((el) => (el.oninput = el.onchange = () => {
     const k = el.dataset.cs;
-    if (k === "base") c.base = el.value; else c.opts[k] = el.type === "range" ? +el.value : el.value;
-    $("#csRv", m).textContent = c.opts.radius; $("#csBv", m).textContent = c.opts.border; $("#csGv", m).textContent = c.opts.blur;
-    live();
+    if (k === "base") c.base = el.value;
+    else if (k === "blur") c.opts.blur = +el.value * 24 / 100;
+    else c.opts[k] = el.type === "range" ? +el.value : el.value;
+    $("#csRv", m).textContent = c.opts.radius; $("#csBv", m).textContent = c.opts.border; $("#csGv", m).textContent = mattePercent(c.opts.blur);
+    if (k === "blur") installCustomStyleCss(); else live();
   }));
   $("#csCaps", m).onchange = (e) => { c.opts.caps = e.target.checked; live(); };
   $("#csName", m).oninput = (e) => { c.name = trimText(e.target.value) || "Мой стиль"; };
@@ -10587,7 +10611,7 @@ function showLookSample() {
       ${row("name", "название — покажется после загрузки")}
       ${row("theme", `цветовая схема: <code>name</code>, <code>dark</code> (тёмная — <code>true</code>) и пять цветов в виде <code>#rrggbb</code>: <code>paper</code> — фон, <code>ink</code> — текст, <code>cover</code> — боковая панель, <code>accent</code> — акцент (кнопки, ссылки), <code>pen</code> — «красная ручка» (ошибки, «2»). Можно указать и готовую схему строкой: ${THEMES.slice(0, 6).map((t) => `<code>"${esc(t.id)}"</code>`).join(", ")}…`)}
       ${row("style", `готовый стиль: ${STYLES.map((x) => `<code>${x.id}</code> — ${esc(x.name)}`).join(", ")}`)}
-      ${row("custom_style", "свой стиль поверх готового: <code>base</code> — стиль-основа (из списка выше), <code>opts</code> — настройки: <code>radius</code> 0–30 (скругление, px), <code>btn</code> base | pill | square, <code>shadow</code> base | none | soft | strong | hard, <code>border</code> 0–4 (рамки, px), <code>pattern</code> base | grid | lines | dots | none (фон листа), <code>margin</code> base | on | off (красные поля), <code>density</code> compact | normal | roomy, <code>blur</code> 0–24 (матовое стекло, px), <code>caps</code> true | false (заголовки прописными)")}
+      ${row("custom_style", "свой стиль поверх готового: <code>base</code> — стиль-основа (из списка выше), <code>opts</code> — настройки: <code>radius</code> 0–30 (скругление, px), <code>btn</code> base | pill | square, <code>shadow</code> base | none | soft | strong | hard, <code>border</code> 0–4 (рамки, px), <code>pattern</code> base | grid | lines | dots | none (фон листа), <code>margin</code> base | on | off (красные поля), <code>density</code> compact | normal | roomy, <code>blur</code> 0–24 (радиус матового стекла, px; ползунок 0–100%), <code>caps</code> true | false (заголовки прописными)")}
       ${row("font_ui, font_head", "шрифт текста и заголовков — имя шрифта из раздела «Шрифты» (например, Inter, Lora) или своего шрифта")}
       ${row("font_size", "размер текста, 12,5–18")}
       ${row("fonts", "необязательно: свои шрифты вместе с файлами — экспорт кладёт их сам, вручную писать не нужно")}

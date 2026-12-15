@@ -6,6 +6,182 @@ use crate::engine::{
 };
 use std::sync::Arc;
 
+/// Режим «все вместе»: подпись только при единственном фактическом
+/// периоде всего блока. У одного предмета может быть правило лишь на осень,
+/// а в таблице одновременно лежать и весенние работы другого предмета.
+pub(super) fn block_footer<'a>(core: &Arc<Core>, p: &Json, mut records: impl Iterator<Item=&'a Json>) -> String {
+    if !p.get("f_semester").str_or("").is_empty() {
+        return semester_footer(core, p);
+    }
+    let Some(name) = records.next().and_then(|r| r.get("semester").as_str()) else {
+        return String::new();
+    };
+    if name.is_empty() || records.any(|r| r.get("semester").as_str() != Some(name)) {
+        return String::new();
+    }
+    semester_footer(core, &p.clone().with("f_semester", name))
+}
+
+/// Полная подпись периода на нижней строке выгрузки. У произвольных
+/// названий берём год из календаря только при однозначном совпадении.
+pub(super) fn semester_footer(core: &Arc<Core>, p: &Json) -> String {
+    let label = p.get("f_semester").str_or("");
+    if label.trim().is_empty() {
+        return String::new();
+    }
+    let semester = |name: &str| {
+        let n = name.split_whitespace().next()?.trim_end_matches("-й").parse::<u32>().ok()?;
+        (1..=2).contains(&n).then_some(n)
+    };
+    let year = |name: &str| {
+        let (start, end) = name.split_whitespace().find_map(|part| part.split_once('/'))?;
+        let start = start.parse::<u32>().ok()?;
+        let end = end.parse::<u32>().ok()?;
+        if (1900..9999).contains(&start) && (end == start + 1 || end == (start + 1) % 100) {
+            Some(start)
+        } else {
+            None
+        }
+    };
+    let format_label = |n, y| format!("{n} семестр {y}/{}", y + 1);
+    if let (Some(n), Some(y)) = (semester(&label), year(&label)) {
+        return format_label(n, y);
+    }
+    let j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+    let group = p.get("group").as_str().filter(|s| !s.is_empty());
+    let from_calendar = j.sem_periods.iter()
+        .filter(|sp| sp.name == label && group.is_none_or(|g| sp.groups.is_empty() || sp.groups.iter().any(|name| name == g)))
+        .filter_map(|sp| {
+            let from_date = super::super::journal::semester_of_date(&sp.start);
+            Some(format_label(semester(&label).or_else(|| semester(&from_date))?, year(&from_date)?))
+        }).collect::<std::collections::BTreeSet<_>>();
+    if from_calendar.len() == 1 { from_calendar.into_iter().next().unwrap_or(label) } else { label }
+}
+
+
+/// Единый снимок фактической аттестации. Условные двойки в альтернативном
+/// блоке отчёта влияют на средние, но не на зачёты и результаты экзаменов.
+#[derive(Default)]
+pub(super) struct Attestations {
+    // предмет → (группа, студент) → результат расчёта по этому предмету
+    subjects: std::collections::BTreeMap<String, std::collections::BTreeMap<(String, String), Json>>,
+}
+
+impl Attestations {
+    pub(super) fn read(core: &Arc<Core>, p: &Json) -> Self {
+        if core.settings().get("attestation_rules").as_obj().is_empty() {
+            return Self::default();
+        }
+        let v = journal_view(core, &p.clone().with("f_semester", "").with("missing_two", false));
+        Self::from_view(&v, p)
+    }
+
+    fn from_view(v: &Json, p: &Json) -> Self {
+        let mut table = Self::default();
+        for g in v.get("groups").as_arr() {
+            let group = g.get("name").str_or("");
+            if p.get("group").as_str().is_some_and(|x| x != group) {
+                continue;
+            }
+            for student in g.get("students").as_arr() {
+                let key = (group.clone(), student.get("name").str_or(""));
+                for a in student.get("attestations").as_arr() {
+                    let subject = a.get("subject").str_or("");
+                    if !subject.is_empty() && p.get("f_subject").as_str().is_none_or(|s| s.is_empty() || s == subject) {
+                        table.subjects.entry(subject).or_default().insert(key.clone(), a.clone());
+                    }
+                }
+            }
+        }
+        table
+    }
+
+    /// Совпадение по названию периода, а не позиции в отфильтрованном списке.
+    /// При выгрузке одного периода не показываем итог за другой или весь год.
+    pub(super) fn append(&self, sh: &mut JSheet, p: &Json, selected: &[String], attendance: bool) {
+        if self.subjects.is_empty() { return; }
+        let group = p.get("group").as_str();
+        let name_col = usize::from(sh.heads.first().is_some_and(|x| x == "№"));
+        let keys: Vec<_> = sh.rows.iter().map(|r| {
+            let g = group.unwrap_or_else(|| r.get(name_col + 1).map(String::as_str).unwrap_or(""));
+            (g.to_string(), r.get(name_col).cloned().unwrap_or_default())
+        }).collect();
+        let mut footer_labels = std::collections::BTreeSet::new();
+        let mut used = false;
+        for (subject, data) in &self.subjects {
+            let Some(policy) = keys.iter().find_map(|k| data.get(k)) else { continue };
+            let (kind, heading, credit) = match policy.get("kind").as_str() {
+                Some("credit") if attendance => ("зачёт", "Итог по семестру (+/-)", true),
+                Some("credit") => ("зачёт (+/-)", "Зачёт за семестр (+/-)", true),
+                Some("graded_credit") => ("зачёт с оценкой", "Зачёт с оценкой за семестр (балл)", false),
+                Some("exam") => ("экзамен", "Экзамен за семестр (балл)", false),
+                _ => continue,
+            };
+            let suffix = if p.get("f_subject").str_or("").is_empty() {
+                format!(" · {subject}")
+            } else { String::new() };
+            let terms = policy.get("semesters").as_arr();
+            let shown: Vec<_> = terms.iter().filter(|term| {
+                selected.is_empty() || selected.iter().any(|s| term.get("semester").as_str() == Some(s.as_str()))
+            }).collect();
+            if shown.is_empty() { continue; }
+            let mut add = |title: String, term: Option<&str>| {
+                sh.wx.push((title.chars().count() as u32 + 3).clamp(18, 35));
+                sh.wd.push(1750);
+                sh.heads.push(title);
+                for ((row, fills), key) in sh.rows.iter_mut().zip(&mut sh.fills).zip(&keys) {
+                    let result = data.get(key).and_then(|a| match term {
+                        Some(name) => a.get("semesters").as_arr().iter()
+                            .find(|t| t.get("semester").as_str() == Some(name)),
+                        None => Some(a)
+                    }).map(|x| x.get("result"));
+                    let (value, fill) = match result {
+                        Some(Json::Str(s)) if credit && s == "+" => ("+".to_string(), "C6EFCE"),
+                        Some(Json::Num(g)) if !credit && g.is_finite() => {
+                            let s = crate::engine::core::fmt_grade(*g);
+                            let fill = super::grade_fill(&s);
+                            (s, fill)
+                        }
+                        _ => (String::new(), ""),
+                    };
+                    row.push(value);
+                    fills.push(fill.into());
+                }
+            };
+            for term in &shown {
+                let Some(name) = term.get("semester").as_str() else { continue };
+                let n = term.get("number").i64_or(0);
+                let label = if shown.len() > 1 || selected.len() != 1 {
+                    format!(" · {}", super::semester_short(name))
+                } else { String::new() };
+                add(format!("{heading}{label}{suffix}"), Some(name));
+                if let Some(y) = policy.get("academic_year").as_str().filter(|s| !s.is_empty()) {
+                    if n > 0 { footer_labels.insert(format!("{n} семестр {y}")); }
+                }
+            }
+            if shown.len() > 1 && shown.len() == terms.len() && !attendance {
+                add(format!("Итог по предмету: {kind}{suffix}"), None);
+            }
+            used = true;
+        }
+        if !used { return; }
+        if selected.len() == 1 && footer_labels.len() == 1 && !sh.footer.contains('/') {
+            sh.footer = footer_labels.into_iter().next().unwrap_or_default();
+        }
+        if !attendance {
+            for head in sh.heads.iter_mut().skip(sh.frozen) {
+                if head == "Итог по среднему" || head == "Итог за год" {
+                    *head = "Округлённый средний".into();
+                } else if let Some(prefix) = head.strip_suffix(": итог").or_else(|| head.strip_suffix(": Итог по среднему")) {
+                    *head = format!("{prefix}: округлённый средний");
+                }
+            }
+        }
+        if !sh.legend.is_empty() { sh.legend.push_str("; "); }
+        sh.legend.push_str("результат аттестации — по правилам предмета, пусто — пока не выставлен");
+    }
+}
+
 pub(super) fn competencies(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
     let v = journal_view(core, &p.clone().with("learning", true));
     let mut out = vec![];
@@ -100,13 +276,14 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
                             v.replace('@', &(rn + r + 1).to_string()),
                         );
                     }
-                    rn += b.rows.len();
+                    rn += b.rows.len() + usize::from(!b.footer.is_empty());
                     Json::obj()
                         .with("title", &b.title)
                         .with("heads", b.heads.as_slice())
                         .with("rows", matrix(&b.rows))
                         .with("fills", matrix(&b.fills))
                         .with("formulas", formulas)
+                        .with("footer", &b.footer)
                 })
                 .collect::<Vec<_>>();
             Json::obj()
@@ -126,6 +303,7 @@ pub(super) fn block(sh: &JSheet, meta: &str) -> XBlock {
     }
     XBlock {
         title,
+        footer: sh.footer.clone(),
         heads: sh.heads.clone(),
         rows: sh.rows.clone(),
         fills: sh.fills.clone(),
@@ -178,7 +356,7 @@ pub(super) fn word(all: &[&JSheet], meta: &str, teacher: &str) -> (Json, Vec<Blo
                     .unwrap_or(1)
                     .max(1)
             };
-            let budget = 24usize.saturating_sub(lines(&heads)).max(4);
+            let budget = 24usize.saturating_sub(lines(&heads) + usize::from(!sh.footer.is_empty())).max(4);
             let mut at = 0;
             loop {
                 let mut rows = vec![];
@@ -220,6 +398,7 @@ pub(super) fn word(all: &[&JSheet], meta: &str, teacher: &str) -> (Json, Vec<Blo
                 if !sh.stats.is_empty() {
                     blocks.push(Block::Para(sh.stats.clone()));
                 }
+                if !sh.footer.is_empty() { blocks.push(Block::SubBold(sh.footer.clone())); }
                 blocks.push(Block::Para(signature.clone()));
                 pages.push(
                     Json::obj()
@@ -231,7 +410,8 @@ pub(super) fn word(all: &[&JSheet], meta: &str, teacher: &str) -> (Json, Vec<Blo
                         .with("rows", matrix(&rows))
                         .with("fills", matrix(&fills))
                         .with("stats", &sh.stats)
-                        .with("signature", &signature),
+                        .with("signature", &signature)
+                        .with("footer", &sh.footer),
                 );
                 if at == sh.rows.len() {
                     break;
@@ -276,6 +456,121 @@ mod tests {
         ));
         let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
         (dir, core)
+    }
+
+    #[test]
+    fn attestation_results_follow_period_subject_and_group_in_both_layouts() {
+        let term = |name: &str, n: i64, result: Json| Json::obj()
+            .with("semester", name).with("number", n).with("result", result);
+        let policy = |subject: &str, kind: &str, mark: Json, end: Json| Json::obj()
+            .with("subject", subject)
+            .with("kind", kind)
+            .with("academic_year", "2026/2027")
+            .with("semesters", vec![
+                term("Осень", 1, mark),
+                term("Весна", 2, end.clone()),
+            ])
+            .with("result", end);
+        let group = |name: &str, policies: Vec<Json>| Json::obj().with("name", name)
+            .with("students", vec![Json::obj().with("name","Тестов Лев").with("attestations", policies)]);
+        let view = Json::obj().with("groups", vec![
+            group("А", vec![
+                policy("Данные", "credit", "+".into(), "+".into()),
+                policy("Сети", "exam", 4.into(), 5.into()),
+                policy("Алгоритмы", "graded_credit", 3.into(), Json::Null),
+            ]),
+            group("Б", vec![policy("Данные", "credit", Json::Null, Json::Null)]),
+        ]);
+        let build = || JSheet {
+            heads: vec!["Студент".into(), "Группа".into()],
+            rows: vec![vec!["Тестов Лев".into(), "А".into()],vec!["Тестов Лев".into(), "Б".into()]],
+            fills: vec![vec![String::new(); 2]; 2],
+            wx: vec![32,12], wd: vec![3400,1100], frozen:2,
+            ..Default::default()
+        };
+        let single = Json::obj().with("f_subject","Данные");
+        let mut sh = build();
+        Attestations::from_view(&view,&single).append(&mut sh,&single,&["Осень".into()],false);
+        assert_eq!(sh.heads, ["Студент", "Группа", "Зачёт за семестр (+/-)"]);
+        assert_eq!(sh.rows[0][2], "+");
+        assert_eq!(sh.rows[1][2], "");
+        assert_eq!(sh.footer, "1 семестр 2026/2027");
+        let mut all = build();
+        let p = Json::obj();
+        Attestations::from_view(&view,&p).append(&mut all,&p,&[],false);
+        let cell = |prefix: &str, subject: &str| {
+            let at = all.heads.iter().position(|v| v.starts_with(prefix) && v.ends_with(subject)).unwrap();
+            all.rows[0][at].as_str()
+        };
+        assert_eq!(cell("Итог по предмету", "Данные"), "+");
+        assert_eq!(cell("Итог по предмету", "Сети"), "5");
+        assert_eq!(cell("Итог по предмету", "Алгоритмы"), "");
+        assert_eq!(cell("Экзамен за семестр", "Сети"), "4");
+        assert_eq!(cell("Зачёт с оценкой за семестр", "Алгоритмы"), "3");
+        assert!(all.footer.is_empty());
+        for rows in [&all.rows,&all.fills] {
+            assert!(rows.iter().all(|r| r.len() == all.heads.len()));
+        }
+        let output = report::xlsx_pages(&[XPage {
+            name: "Журнал".into(), widths: all.wx.clone(), frozen:2, blocks:vec![block(&all,"")],
+        }]);
+        let xml = ZipArchive::open(&output).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("<v>4</v>") && xml.contains("<v>5</v>") && xml.contains(">+</t>"));
+        let (pages, blocks) = word(&[&sh, &all], "", "");
+        assert_eq!(pages.idx(0).get("footer").as_str(),Some("1 семестр 2026/2027"));
+        let doc = report::docx_blocks("Тест", &blocks, true);
+        let xml = ZipArchive::open(&doc).unwrap().read_string("word/document.xml").unwrap();
+        for caption in ["Зачёт за семестр (+/-)", "1 семестр 2026/2027", "Итог по предмету", ">+</w:t>"] {
+            assert!(xml.contains(caption), "{caption}");
+        }
+    }
+
+    #[test]
+    fn semester_footer_is_below_attendance_and_keeps_following_formula_references() {
+        let (dir, core) = fixture("period-caption");
+        let term = "1 семестр 2026/27";
+        let p = Json::obj().with("group","Тест").with("f_semester",term)
+            .with("parts",vec!["grades".to_string(),"twos".into(),"attendance".into()])
+            .with("layout","one");
+        assert_eq!(semester_footer(&core, &p), "1 семестр 2026/2027");
+        let records = [Json::obj().with("semester", term), Json::obj().with("semester","2 семестр 2026/27")];
+        let no_filter = Json::obj();
+        assert_eq!(block_footer(&core, &no_filter, records[..1].iter()), "1 семестр 2026/2027");
+        assert!(block_footer(&core, &no_filter, records.iter()).is_empty());
+        {
+            let mut j = core.journal.lock().unwrap();
+            j.rosters.insert("Тест".into(), vec!["Тестов Лев".into()]);
+            j.set_lesson("Тест", "", crate::engine::journal::Lesson {
+                date:"2026-09-10".into(), ..Default::default()
+            });
+            j.set_mark("Тест", "Тестов Лев", "2026-09-10", "у");
+        }
+        handle(&core,"journal_topic",&p.clone().with("code","ПР1")
+            .with("topic",Json::obj().with("kind","work").with("semester",term))).unwrap();
+        handle(&core,"journal_set",&p.clone().with("student","Тестов Лев")
+            .with("code","ПР1").with("grade",4)).unwrap();
+        for fmt in ["xlsx","docx"] {
+            let path = dir.join(format!("period.{fmt}"));
+            let options = p.clone().with("format",fmt).with("path",path.to_string_lossy().to_string());
+            let preview = handle(&core,"journal_preview",&options).unwrap();
+            let pages = preview.get("pages");
+            let tables = if fmt == "xlsx" { pages.idx(0).get("blocks") } else { pages };
+            assert!(tables.as_arr().len() >= 3);
+            assert!(tables.as_arr().iter().all(|table| table.get("footer").str_or("") == "1 семестр 2026/2027"));
+            handle(&core,"journal_export",&options.with("snapshot",preview.get("snapshot").clone())).unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let xml = ZipArchive::open(&bytes).unwrap().read_string(if fmt == "xlsx" {
+                "xl/worksheets/sheet1.xml"
+            } else { "word/document.xml" }).unwrap();
+            assert!(xml.rfind("1 семестр 2026/2027").unwrap() > xml.rfind("Было на занятии").unwrap());
+            if fmt == "xlsx" {
+                assert!(tables.idx(1).get("formulas").to_string().contains("AVERAGE(C8)"));
+                assert!(xml.contains("<f>ROUND(AVERAGE(C8),2)</f><v>4</v>"));
+                assert!(xml.contains("mergeCell ref=\"A4:"));
+            }
+        }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -25,6 +25,7 @@ const KEYS: &[&str] = &[
     "caps",
     "half_grades",
     "journal_opts",
+    "attestation_rules",
 ];
 pub(super) fn digest(b: &[u8]) -> String {
     vault::hex(&crypto::sha256(b))
@@ -54,7 +55,7 @@ fn name(method: &str, p: &Json) -> Result<&'static str, String> {
                     .iter()
                     .all(|(k, _)| KEYS.contains(&k.as_str())) =>
         {
-            if p.get("settings").get("journal_opts").is_null() {
+            if p.get("settings").get("journal_opts").is_null() && p.get("settings").get("attestation_rules").is_null() {
                 "Пересчёт по правилам"
             } else {
                 "Пересчёт журнала"
@@ -187,6 +188,7 @@ fn comparisons(c: &Arc<Core>) -> Result<BTreeMap<(String, String), Json>, String
         for row in g.get("students").as_arr() {
             let mut values = Json::obj();
             for k in [
+                "attestations",
                 "avg",
                 "att_percent",
                 "att_present",
@@ -301,7 +303,7 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             }
         }
         if method == "journal_calcs"
-            || (method == "set_settings" && !p.get("settings").get("journal_opts").is_null())
+            || (method == "set_settings" && (!p.get("settings").get("journal_opts").is_null() || !p.get("settings").get("attestation_rules").is_null()))
         {
             let orig = comparisons(c)?;
             let next = comparisons(&sim)?;
@@ -346,6 +348,7 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         if method == "set_settings"
             && a.is_empty()
             && p.get("settings").get("journal_opts").is_null()
+            && p.get("settings").get("attestation_rules").is_null()
         {
             return Ok(Json::obj().with("no_grades", true).with("revision", stamp));
         }

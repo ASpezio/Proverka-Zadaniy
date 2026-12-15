@@ -71,6 +71,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     // Во время прогона ws содержит промежуточные разборы, а исходники
     // могут смениться до заключительной сверки. Их нельзя публиковать.
     "journal_add",
+    "journal_attestation_fix",
     "journal_export",
     "journal_preview",
     "journal_student_report",
@@ -175,6 +176,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "clear" => Some(if p.get("kind").str_or("") == "tasks" { "очистка заданий" } else { "очистка работ" }),
         "merge_works" => Some("объединение работ"),
         "group_delete" => Some("удаление группы"),
+        "journal_attestation_fix" => Some("изменение статуса должника"),
         "journal_clear" => Some("очистка оценок группы"),
         "journal_student" => Some(if p.get("action").str_or("") == "delete" { "удаление студента" } else { "переименование студента" }),
         "journal_roster" if p.get("names").as_arr().is_empty() => Some("удаление списка группы"),
@@ -207,6 +209,24 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
 }
 
 pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
+    let mut result = dispatch_inner(core, method, p)?;
+    let affects_marks = match method {
+        "journal_import_xlsx" => !p.get("dry").bool_or(true),
+        "journal_set" | "journal_add" | "journal_topic" | "journal_fill" | "journal_semesters"
+        | "moodle_import_grades" | "journal_retry" => !p.get("dry").bool_or(false),
+        "set_settings" => !p.get("settings").get("attestation_rules").is_null(),
+        _ => false,
+    };
+    if affects_marks && !core.settings().get("attestation_rules").as_obj().is_empty() {
+        let view = journal_view(core, &Json::obj());
+        if super::attestation::remember(core, &view, None)? && !result.get("groups").is_null() && !result.get("filter").is_null() {
+            result.set("groups", journal_view(core, p).get("groups").clone());
+        }
+    }
+    Ok(result)
+}
+
+fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     match method {
         "state" => Ok(core.state_json()),
         "operation_preview" | "operation_apply" | "operation_history" | "operation_restore" | "intake_plan" => super::operations::handle(core,method,p),
@@ -790,6 +810,16 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next = settings::merge(&st, &new);
+                if new.as_obj().iter().any(|(k, _)| k == "attestation_rules") {
+                    let rules = new.get("attestation_rules");
+                    if !matches!(rules, Json::Obj(_)) { return Err("Нужны правила по предметам".into()); }
+                    for (name, rule) in rules.as_obj() {
+                        if name.trim().is_empty() { return Err("Выберите предмет".into()); }
+                        super::attestation::validate(rule)?;
+                    }
+                    // Карта целиком: поддерживает явное отключение аттестации одного предмета.
+                    next.set("attestation_rules", rules.clone());
+                }
                 if !new.get("free_rubric").is_null() {
                     super::free_rubric::validate(next.get("free_rubric"))?;
                 }
@@ -3912,12 +3942,17 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             Ok(Json::obj().with("items", Json::Arr(list)).with("notified", to_send.len()))
         }
 
+        "journal_attestation_fix" => {
+            let view = journal_view(core, &Json::obj());
+            super::attestation::remember(core, &view, Some(p))?;
+            Ok(journal_view(core, p))
+        }
         "journal_clear" => {
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 match p.get("group").as_str() {
-                    Some(g) => j.entries.retain(|e| e.group != g),
-                    None => j.entries.clear(),
+                    Some(g) => { j.entries.retain(|e| e.group != g); j.attestation_history.remove(g); }
+                    None => { j.entries.clear(); j.attestation_history.clear(); }
                 }
                 j.save()?;
             }
@@ -3955,7 +3990,10 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     if old != date && j.lessons.get(&g).is_some_and(|ls| ls.iter().any(|l| l.date == date)) {
                         return Err("На эту дату уже есть занятие. Выберите другую дату или откройте имеющееся занятие.".into());
                     }
-                    j.set_lesson(&g, &old, super::journal::Lesson { date: date.clone(), note: p.get("note").str_or("").trim().to_string(), makeup: p.get("makeup").bool_or(false), for_date: if p.get("makeup").bool_or(false) { p.get("for").str_or("") } else { String::new() }, no_credit: p.get("makeup").bool_or(false) && p.get("no_credit").bool_or(false) });
+                    let subject = p.get("subject").as_str().map(|s| s.trim().to_owned())
+                        .or_else(|| j.lessons.get(&g)?.iter().find(|l| l.date == old).map(|l| l.subject.clone()))
+                        .unwrap_or_default();
+                    j.set_lesson(&g, &old, super::journal::Lesson { subject, date: date.clone(), note: p.get("note").str_or("").trim().to_string(), makeup: p.get("makeup").bool_or(false), for_date: if p.get("makeup").bool_or(false) { p.get("for").str_or("") } else { String::new() }, no_credit: p.get("makeup").bool_or(false) && p.get("no_credit").bool_or(false) });
                     // «выдать в этот день»: отмеченным темам — дата выдачи этого занятия
                     if !p.get("issue").is_null() {
                         let want = p.get("issue").str_list();
@@ -4188,6 +4226,7 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             let n = {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 let all: Vec<String> = if codes.is_empty() {
+                    j.attestation_history.remove(&g);
                     let mut c: Vec<String> = j.entries.iter().filter(|e| e.group == g).map(|e| e.code.clone()).collect();
                     c.extend(j.topics.get(&g).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default());
                     c.sort();
@@ -4284,6 +4323,8 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
             let grades = parts.is_empty() || want("grades");
             let twos = want("twos");
             let one_sheet = p.get("layout").str_or("sheets") == "one";
+            let attestation = layout::Attestations::read(core, &p);
+            let include_in_attendance = p.get("attendance_result").bool_or(grades || twos);
             let make_grades = |filter: &Json| match mode.as_str() {
                 "joined" => joined_sheet(core, filter, &sems),
                 "summary" => semester_summary(core, filter, &sems).0,
@@ -4295,11 +4336,13 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                 sh
             };
             let summary = if mode == "each" && sems.len() > 1 && p.get("summary").bool_or(true) && (grades || twos) {
-                Some(if grades {
+                let mut sh = if grades {
                     semester_summary(core, &p, &sems).0
                 } else {
                     label_twos(semester_summary(core, &p.clone().with("missing_two", true), &sems).0)
-                })
+                };
+                attestation.append(&mut sh, &p, &sems, false);
+                Some(sh)
             } else { None };
             let units = if mode == "each" { sems.clone() } else { vec![String::new()] };
             let mut sheets = Vec::new();
@@ -4309,18 +4352,34 @@ pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
                     filter.set("f_semester", sem.as_str());
                 }
                 let mut list = Vec::new();
+                let selected = if matches!(mode.as_str(), "joined" | "summary") {
+                    sems.clone()
+                } else {
+                    filter.get("f_semester").as_str().filter(|s| !s.is_empty()).map(String::from).into_iter().collect()
+                };
+                let footer = if selected.len() == 1 {
+                    layout::semester_footer(core, &filter.clone().with("f_semester", &selected[0]))
+                } else { String::new() };
                 if grades { list.push(make_grades(&filter)); }
                 if twos { list.push(label_twos(make_grades(&filter.clone().with("missing_two", true)))); }
+                for sh in &mut list {
+                    if !footer.is_empty() { sh.footer = footer.clone(); }
+                    attestation.append(sh, &filter, &selected, false);
+                }
                 let mut has_attendance = false;
                 let mut add = |filter: &Json| {
                     let before = list.len();
                     if want("attendance") {
-                        list.extend(attendance_sheets(core, filter));
+                        list.extend(attendance_sheets(core, filter, include_in_attendance.then_some(&attestation)));
                         has_attendance |= list.len() != before;
                     }
                     if p.get("competencies").bool_or(false) { list.extend(layout::competencies(core, filter)); }
                     if let Some(s) = filter.get("f_semester").as_str().filter(|s| !s.is_empty()) {
-                        for sh in &mut list[before..] { sh.title.push_str(&format!(" · {s}")); }
+                        let footer = layout::semester_footer(core, filter);
+                        for sh in &mut list[before..] {
+                            sh.title.push_str(&format!(" · {s}"));
+                            if sh.footer.is_empty() { sh.footer = footer.clone(); }
+                        }
                     }
                 };
                 if matches!(mode.as_str(), "joined" | "summary") {
@@ -4870,6 +4929,7 @@ mod layout;
 /// Одна таблица журнала для выгрузки (Excel/Word): темы — по фильтру семестра/предмета в `p`.
 #[derive(Default)]
 struct JSheet {
+    footer: String,
     stats: String,
     formulas: super::report::Formulas,
     title: String,
@@ -5436,11 +5496,12 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     wx.extend(codes.iter().map(|c| (c.chars().count() as u32 + 2).clamp(8, 22)));
     wd.extend(extra.iter().map(|_| 1100u32));
     wx.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 4).clamp(11, 24)));
-    JSheet { title, legend, heads, rows, fills, wd, wx, frozen:first_grade, formulas, stats: layout::summary(&avgs, n, rounded) }
+    let footer = layout::block_footer(core, p, groups.iter().flat_map(|g| g.get("topics").as_arr().iter()));
+    JSheet { title, legend, heads, rows, fills, wd, wx, frozen:first_grade, formulas, stats: layout::summary(&avgs, n, rounded), footer }
 }
 
 /// Посещаемость для выгрузки: по листу на группу — даты занятий, отметки, итоги по студенту и по дню.
-fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
+fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::Attestations>) -> Vec<JSheet> {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let v = journal_view(core, p);
     // свои подписи отметок в выгрузке («у» → «Уваж»): из запроса или из настроек
@@ -5500,8 +5561,10 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             wx.push((h.chars().count() as u32 + 4).clamp(8, 18));
             wd.push(800);
         }
-        out.push(JSheet {
+        let filter = p.clone().with("group", &gname);
+        let mut sh = JSheet {
             title: format!("Посещаемость группы {}", gname),
+            footer: layout::block_footer(core, &filter, lessons.iter()),
             legend: format!(
                 "Всего занятий {}, проведено на момент выгрузки {}. «{}» — был, «{}» — опоздал или ушёл раньше, «{}» — не был, «{}» — по уважительной причине ({}){}",
                 lessons.iter().filter(|l| !l.get("makeup").bool_or(false)).count(),
@@ -5524,7 +5587,12 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json) -> Vec<JSheet> {
             wx,
             frozen: 2,
             ..Default::default()
-        });
+        };
+        if let Some(table) = attestation {
+            let selected: Vec<_> = p.get("f_semester").as_str().filter(|s| !s.is_empty()).map(String::from).into_iter().collect();
+            table.append(&mut sh, &filter, &selected, true);
+        }
+        out.push(sh);
     }
     out
 }
@@ -5684,9 +5752,23 @@ pub fn excused_mode(opts: &Json) -> &'static str {
 }
 
 pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
-    use super::journal::parse_local;
     let j = core.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let st = core.settings();
+    let mut view = journal_base(core, p, &j, &st);
+    let rules = st.get("attestation_rules");
+    view.set("attestation_rules", rules.clone());
+    if !rules.as_obj().is_empty() {
+        // Отображение «2» и фильтр не меняют факты аттестации.
+        let filter = view.get("filter").clone();
+        let full = (!p.get("f_semester").str_or("").is_empty() || !p.get("f_subject").str_or("").is_empty() || p.get("missing_two").bool_or(false))
+            .then(|| journal_base(core, &Json::obj(), &j, &st));
+        super::attestation::attach(&mut view, full.as_ref(), &j, rules, &filter);
+    }
+    view
+}
+
+fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Json) -> Json {
+    use super::journal::parse_local;
     let opts = st.get("journal_opts").clone();
     let tests_min2 = opts.get("tests_min2").bool_or(false);
     // уважительная причина «у»: missed — пропуск (как раньше), skip — занятие не считается, present — как «был»
@@ -5737,6 +5819,9 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
     groups.sort_by_key(|g| natural_key(g));
     let mut semesters: Vec<String> = Vec::new();
     let mut subjects: Vec<String> = st.get("subjects").str_list();
+    for (name, _) in st.get("attestation_rules").as_obj() {
+        if !subjects.contains(name) { subjects.push(name.clone()); }
+    }
     let mut all_codes: Vec<String> = Vec::new();
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
     let mut out = Json::arr();
@@ -5816,7 +5901,9 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         let mut calc_err: Vec<String> = parsed.iter().map(|r| r.as_ref().err().cloned().unwrap_or_default()).collect();
         // занятия группы (посещаемость) — по фильтру семестра; проведённые — по сегодня включительно
         let today = super::core::ymd(now + tz);
-        let all_lessons = j.lessons_of(g);
+        let all_lessons: Vec<_> = j.lessons_of(g).into_iter()
+            .filter(|l| f_sub.is_empty() || l.subject.is_empty() || l.subject == f_sub)
+            .collect();
         let lessons: Vec<_> = all_lessons.iter().filter(|l| {
             let term = j.semester_for(g, &l.date);
             if !term.is_empty() && !semesters.contains(&term) {
@@ -6162,13 +6249,19 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
         let has_works = kinds.values().any(|k| k == "work");
         let has_exam = kinds.values().any(|k| k == "exam");
         // занятия: дата, пометка, проведено ли, какие темы выданы в этот день, сколько было
+        let group_subjects: std::collections::BTreeSet<_> = topics.as_arr().iter().filter_map(|t| t.get("subject").as_str()).filter(|s| !s.is_empty()).collect();
         let lessons_json = Json::Arr(
             lessons
                 .iter()
                 .map(|l| {
                     let issued: Vec<String> = codes.iter().filter(|c| topics.as_arr().iter().any(|t| t.get("code").str_or("") == **c && t.get("issued").str_or("") == l.date)).cloned().collect();
+                    let recorded = students.iter().any(|s| !j.mark(g, s, &l.date).is_empty());
                     let came = students.iter().filter(|s| { let m = j.mark(g, s, &l.date); m == "+" || m == "+-" || (m == "у" && exc == "present") }).count();
-                    let mut lj = Json::obj().with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came);
+                    let mut assigned: Vec<String> = group_subjects.iter().filter(|name| group_subjects.len() == 1 || topics.as_arr().iter().any(|t|
+                        t.get("issued").as_str() == Some(l.date.as_str()) && t.get("subject").as_str() == Some(**name))).map(|s| s.to_string()).collect();
+                    if !l.subject.is_empty() { assigned = vec![l.subject.clone()]; }
+                    let mut lj = Json::obj().with("semester", j.semester_for(g, &l.date)).with("subject", l.subject.as_str())
+                        .with("subjects", assigned).with("recorded", recorded).with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came);
                     if l.makeup {
                         lj.set("makeup", true);
                         lj.set("for", l.for_date.as_str());

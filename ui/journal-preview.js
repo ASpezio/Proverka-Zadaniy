@@ -53,14 +53,15 @@ function journalPreview(form, readOptions, closeForm) {
         const label = doc ? "" : `${column(j)}${row+1} · ${b.heads[j]}: ${v}${formula?" ="+formula:""}`;
         return `<td${pin(b,j,style)} ${doc?"":`tabindex="0" data-cell="${esc(label)}" title="${esc(label)}"`}>${esc(v)}</td>`;
       }).join(""))).join("");
-      return blank+title+heads+rows;
+      const footer = !doc && b.footer ? line(`<td class="jp-title" style="height:22pt" colspan="${p.widths.length}">${esc(b.footer)}</td>`) : "";
+      return blank+title+heads+rows+footer;
     };
     const total = p.widths.reduce((sum,n)=>sum+n,0);
     const cols = p.widths.map(w=>`<col style="width:${doc?w*100/total+"%":w*7+6+"px"}">`).join("");
     area.innerHTML = doc ?
       `<article class="jp-a4"><strong>${esc(p.title)}</strong><b>${esc(p.meta)}</b><div>${esc(p.legend)}</div>
        <table><colgroup>${cols}</colgroup><tbody>${table(p,0)}</tbody></table>
-       ${p.stats?`<p>${esc(p.stats)}</p>`:""}<p>${esc(p.signature)}</p></article>` :
+       ${p.stats?`<p>${esc(p.stats)}</p>`:""}${p.footer?`<p style="text-align:center"><b>${esc(p.footer)}</b></p>`:""}<p>${esc(p.signature)}</p></article>` :
       `<table class="jp-grid" style="width:${total*7+p.widths.length*6+54}px"><colgroup><col style="width:54px">${cols}</colgroup>
        <thead><tr><th scope="row"></th>${p.widths.map((_,i)=>`<th${pin(p.blocks[0],i)}>${column(i)}</th>`).join("")}</tr></thead>
        ${p.blocks.map((b,i)=>`<tbody>${table(b,i)}</tbody>`).join("")}</table>`;

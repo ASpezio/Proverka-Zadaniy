@@ -4,7 +4,7 @@ const Batch = (() => {
   const CANCEL = "Изменения не применены";
   const methods = new Set(["moodle_import", "moodle_ws_fetch", "moodle_import_grades", "moodle_ws_grades",
     "journal_calcs", "journal_fill", "rubric_set"]);
-  const gradingKeys = ["penalties", "rules", "caps", "half_grades", "journal_opts"];
+  const gradingKeys = ["penalties", "rules", "caps", "half_grades", "journal_opts", "attestation_rules"];
   function reviews(method, p) {
     if (method === "journal_import_xlsx") return p.dry === false;
     if (method === "journal_roster") return p.names?.length > 0;

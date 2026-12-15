@@ -45,16 +45,37 @@ async function checkLookAndMotion(browser) {
       ctx.drawImage(img, 0, 0);
       return ctx.getImageData(0, 0, 1, 1).data[3];
     }, "data:image/png;base64," + png.toString("base64"));
-    if (Math.abs(alpha - expected) > 3) throw Error(mode + ": альфа листа " + alpha + ", ожидалось " + expected);
+    if (Math.abs(alpha - expected) > 2) throw Error(mode + ": альфа листа " + alpha + ", ожидалось " + expected);
   }
   await checkAlpha("Классическая тема", 255);
   await page.click("#lookBtn");
+  const matte = page.locator('[data-cs="blur"]');
+  await page.click("#lkNewStyle");
+  for (const n of [0, 1, 50, 100]) {
+    const radius = await matte.evaluate((el, value) => {
+      el.value = value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      if (Number($("#csGv").textContent) !== value) throw Error("Нет шага в 1 % у матового стекла");
+      return Number(getComputedStyle($("#sheet")).backdropFilter.match(/blur\(([\d.]+)px\)/)?.[1]);
+    }, n);
+    if (radius !== n * .24) throw Error("Радиус матового стекла при " + n + " %: " + radius);
+  }
+  await page.click("#csNo");
+  await page.locator("#csNo").waitFor({ state: "detached" });
   await page.click('[data-st="liquid"]');
   await page.waitForFunction(() => settings().look_style === "liquid");
   const glass = page.locator("#lkGlassValue");
   await glass.waitFor();
   if (!await page.locator(".look-modal").evaluate(el => getComputedStyle(el).backdropFilter.includes("blur")))
     throw Error("Окно оформления не размывает находящиеся под ним элементы");
+  for (const n of [0, 1, 15, 30]) {
+    const radius = await glass.evaluate((el, value) => {
+      el.value = value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return Number(getComputedStyle($(".look-modal")).backdropFilter.match(/blur\(([\d.]+)px\)/)?.[1]);
+    }, n);
+    if (radius !== n * .8) throw Error("Размытие диалога при " + n + " %: " + radius);
+  }
   await glass.press("Home");
   await page.waitForFunction(() => settings().ui?.glass_percent === 0 && !document.documentElement.hasAttribute("data-glass"));
   await glass.press("End");
@@ -62,6 +83,10 @@ async function checkLookAndMotion(browser) {
   await page.reload();
   await page.locator('#app[data-style="liquid"] .page-head').waitFor();
   await checkAlpha("Liquid Glass после перезапуска, 30 %", 179);
+  for (const n of [0, 1, 15, 24, 30]) {
+    await page.evaluate(value => syncGlass(value), n);
+    await checkAlpha("Liquid Glass " + n + " %", Math.round(255 * (100 - n) / 100));
+  }
   await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
   await page.waitForFunction(() => !document.documentElement.hasAttribute("data-glass"));
   await checkAlpha("Контрастная тема Windows", 255);
@@ -85,6 +110,18 @@ async function checkLookAndMotion(browser) {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.waitForFunction(() => !reducedMotion());
   await page.evaluate(() => {
+    const readGlass = () => parseFloat(getComputedStyle(document.body).getPropertyValue("--glass-clear"));
+    for (const n of [0, 1, 0, 30]) {
+      const was = readGlass();
+      syncGlass(n);
+      const anim = document.body.getAnimations().find(x => x.transitionProperty === "--glass-clear");
+      if (!anim) throw Error("Нет плавного перехода " + was + " → " + n);
+      anim.pause();
+      anim.currentTime = anim.effect.getTiming().duration / 2;
+      const middle = readGlass();
+      if (!(middle > Math.min(was, n) && middle < Math.max(was, n))) throw Error("Нет промежуточного кадра при смене прозрачности");
+      anim.finish();
+    }
     applyPerfUi({ animations: false, perf: { effects: false } });
     if (!reducedMotion() || getComputedStyle($(".page-head")).backdropFilter !== "none")
       throw Error("Не отключились эффекты и анимации в настройках приложения");
@@ -513,7 +550,7 @@ async function checkSubjectLaunch(browser) {
   // Отдельные чистые профили: запуск моделей и восстановление копии не изменяют основную сессию.
   const {execFileSync} = require("node:child_process");
   const path = require("node:path");
-  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js"]) {
+  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js", "attestation_smoke.js"]) {
     execFileSync(process.execPath,[path.join(__dirname,test)],{stdio:"inherit",timeout:180000});
   }
   console.log("Интерфейс: всё открылось без ошибок");

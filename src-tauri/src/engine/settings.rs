@@ -106,6 +106,7 @@ pub fn defaults() -> Json {
         .with("journal_manual", true)
         // журнал: тесты 0–1,9 → «2», какие столбцы выгружать
         .with("journal_opts", Json::obj().with("tests_min2", false))
+        .with("attestation_rules", Json::obj())
         // предметы (дисциплины) и предмет каждого набора заданий
         .with("subjects", Json::arr())
         .with("set_subjects", Json::obj())

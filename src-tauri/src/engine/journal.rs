@@ -192,6 +192,7 @@ pub fn att_norm(m: &str) -> String {
 /// Занятие группы: дата «2026-10-23» и пометка («Д» — дистанционно).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lesson {
+    pub subject: String,
     pub date: String,
     pub note: String,
     /// отработка: отсутствие на ней — не пропуск, а приход закрывает пропуск основного занятия
@@ -204,10 +205,11 @@ pub struct Lesson {
 
 impl Lesson {
     pub fn from_json(l: &Json) -> Lesson {
-        Lesson { date: l.get("date").str_or(""), note: l.get("note").str_or(""), makeup: l.get("makeup").bool_or(false), for_date: l.get("for").str_or(""), no_credit: l.get("no_credit").bool_or(false) }
+        Lesson { subject: l.get("subject").str_or(""), date: l.get("date").str_or(""), note: l.get("note").str_or(""), makeup: l.get("makeup").bool_or(false), for_date: l.get("for").str_or(""), no_credit: l.get("no_credit").bool_or(false) }
     }
     pub fn to_json(&self) -> Json {
         let mut j = Json::obj().with("date", self.date.as_str()).with("note", self.note.as_str());
+        if !self.subject.is_empty() { j.set("subject", self.subject.as_str()); }
         if self.makeup {
             j.set("makeup", true);
             if !self.for_date.is_empty() {
@@ -408,6 +410,8 @@ pub struct GroupInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
+    /// Долги на момент аттестации и подтверждённое преподавателем списывание.
+    pub attestation_history: BTreeMap<String, Vec<Json>>,
     pub(super) preview_only: bool,
     /// Ошибка открытия запрещает запись. После ошибки записи изменения остаются в памяти.
     pub read_error: Option<String>,
@@ -524,6 +528,9 @@ impl Journal {
         }
         for (key, value) in doc.as_obj() {
             let valid = match key.as_str() {
+                "attestation_history" => matches!(value, Json::Obj(groups) if groups.iter().all(|(_, records)|
+                    matches!(records, Json::Arr(rows) if rows.iter().all(|r|
+                        ["student", "subject", "semester"].iter().all(|k| r.get(k).as_str().is_some_and(|s| !s.is_empty())))))),
                 "groups" | "semester_periods" => matches!(value, Json::Arr(_)),
                 "rosters" | "topics" | "lessons" | "attendance" | "averages" | "calcs" |
                 "assigned" | "teams" | "emails" | "aliases" | "profile_names" => matches!(value, Json::Obj(_)),
@@ -547,6 +554,9 @@ impl Journal {
         let doc = Self::parse_document(&text).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
         for (g, list) in doc.get("rosters").as_obj() {
             j.rosters.insert(g.clone(), list.str_list());
+        }
+        for (g, rows) in doc.get("attestation_history").as_obj() {
+            j.attestation_history.insert(g.clone(), rows.as_arr().to_vec());
         }
         j.entries = doc.get("entries").as_arr().iter().map(Entry::from_json).collect();
         j.variant_is_number = doc.get("variant_is_number").bool_or(true);
@@ -665,7 +675,7 @@ impl Journal {
             }
             attendance.set(g, o);
         }
-        let doc = Json::obj()
+        let mut doc = Json::obj()
             .with("version", 2)
             .with("lessons", lessons)
             .with("attendance", attendance)
@@ -685,6 +695,9 @@ impl Journal {
                 Json::Arr(self.groups.iter().map(|g| Json::obj().with("name", g.name.as_str()).with("program", g.program.as_str()).with("note", g.note.as_str())).collect()),
             )
             .with("entries", Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()));
+        let history: Vec<_> = self.attestation_history.iter().filter(|(_, v)| !v.is_empty())
+            .map(|(g, rows)| (g.clone(), Json::Arr(rows.clone()))).collect();
+        if !history.is_empty() { doc.set("attestation_history", Json::Obj(history)); }
         doc
     }
 
@@ -928,6 +941,7 @@ impl Journal {
         self.assigned.remove(name);
         self.teams.remove(name);
         if with_entries {
+            self.attestation_history.remove(name);
             self.profile_names.remove(name);
             self.aliases.remove(name);
             self.emails.remove(name);
@@ -989,6 +1003,9 @@ impl Journal {
 
     /// Убрать студента из группы: список, варианты, пары и все его оценки.
     pub fn delete_student(&mut self, group: &str, student: &str) -> usize {
+        if let Some(h) = self.attestation_history.get_mut(group) {
+            h.retain(|r| r.get("student").as_str() != Some(student));
+        }
         if let Some(l) = self.rosters.get_mut(group) {
             l.retain(|n| n != student);
         }
@@ -1012,6 +1029,9 @@ impl Journal {
     pub fn rename_student(&mut self, group: &str, from: &str, to: &str) {
         if from == to || to.trim().is_empty() {
             return;
+        }
+        for row in self.attestation_history.get_mut(group).into_iter().flatten() {
+            if row.get("student").as_str() == Some(from) { row.set("student", to); }
         }
         self.redirect_profile(group, from, to);
         let exists = self.rosters.get(group).map(|l| l.iter().any(|n| n == to)).unwrap_or(false);
@@ -1064,6 +1084,9 @@ impl Journal {
     pub fn rename_group(&mut self, old: &str, new: &str) {
         if old == new || old.is_empty() {
             return;
+        }
+        if let Some(rows) = self.attestation_history.remove(old) {
+            self.attestation_history.entry(new.to_string()).or_default().extend(rows);
         }
         for g in self.groups.iter_mut() {
             if g.name == old {
@@ -1410,7 +1433,7 @@ mod tests {
         assert_eq!(j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"], "+");
         j.set_makeup_target("Т-1", "Лесовиков Иван", "2026-11-20", "none");
         assert_eq!(split_mark(&j.attend["Т-1"]["Лесовиков Иван"]["2026-11-20"]).1, "none");
-        let back = Lesson::from_json(&Lesson { date: "2026-11-20".into(), makeup: true, no_credit: true, for_date: "2026-11-02".into(), note: String::new() }.to_json());
+        let back = Lesson::from_json(&Lesson { date: "2026-11-20".into(), makeup: true, no_credit: true, for_date: "2026-11-02".into(), ..Default::default() }.to_json());
         assert!(back.makeup && back.no_credit && back.for_date == "2026-11-02");
     }
     #[test]

@@ -41,6 +41,7 @@ pub mod vault;
 pub mod perf;
 pub mod http;
 pub mod journal;
+mod attestation;
 mod submission;
 pub mod json;
 pub mod links;

@@ -762,6 +762,7 @@ pub type Formulas = std::collections::BTreeMap<(usize, usize), String>;
 pub struct XBlock {
     pub formulas: Formulas,
     pub title: String,
+    pub footer: String,
     pub heads: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub fills: Vec<Vec<String>>,
@@ -833,6 +834,11 @@ fn page_xml(pg: &XPage) -> String {
                 }
             }
             x.push_str("</row>");
+        }
+        if !b.footer.is_empty() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{}\" ht=\"22\" customHeight=\"1\">{}</row>", rn, s(rn, 0, &b.footer, 1)));
+            if width > 1 { merges.push(format!("A{}:{}{}", rn, col(width - 1), rn)); }
         }
     }
     x.push_str("</sheetData>");

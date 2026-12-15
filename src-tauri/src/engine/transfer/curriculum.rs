@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 const LIST_KEYS: [&str; 2] = ["subjects", "programs"];
 const SET_KEYS: [&str; 3] = ["set_subjects", "learning_links", "rubrics"];
-const MAP_KEYS: [&str; 4] = [
+const MAP_KEYS: [&str; 5] = [
+    "attestation_rules",
     "set_subjects",
     "learning_links",
     "rubrics",
@@ -57,6 +58,7 @@ pub(super) fn validate(data: &Json) -> Result<(), String> {
         let mut keys = BTreeSet::new();
         for (name, value) in data.get(k).as_obj() {
             let valid = match k {
+                "attestation_rules" => super::super::attestation::validate(value).is_ok(),
                 "set_subjects" => value.as_str().is_some(),
                 "learning_catalogs" => matches!(value, Json::Arr(rows) if {
                     let mut codes = BTreeSet::new();
@@ -183,6 +185,7 @@ pub(super) fn export_section(core: &Core, settings: &Json, parts: &Parts) -> Jso
         restrict_map(&mut out, k, &ids);
     }
     restrict_map(&mut out, "learning_catalogs", &subjects);
+    restrict_map(&mut out, "attestation_rules", &subjects);
     out.set("subjects", subjects.into_iter().collect::<Vec<_>>());
     out.set("programs", programs.into_iter().collect::<Vec<_>>());
     out
@@ -240,6 +243,7 @@ pub(super) fn apply(settings: &mut Json, incoming: &Json, update: bool) -> usize
             .as_obj()
             .iter()
             .map(|(name, _)| name)
+            .chain(incoming.get("attestation_rules").as_obj().iter().map(|(name, _)| name))
             .chain(mapping.as_obj().iter().filter_map(|(_, name)| match name {
                 Json::Str(s) => Some(s),
                 _ => None,
@@ -249,10 +253,10 @@ pub(super) fn apply(settings: &mut Json, incoming: &Json, update: bool) -> usize
             subjects.push(name.clone());
         }
     }
-    for k in ["learning_links", "rubrics"] {
+    for k in ["learning_links", "rubrics", "attestation_rules"] {
         let mut dest = object(settings.get(k));
         for (id, value) in incoming.get(k).as_obj() {
-            if blocked.contains(id) {
+            if k != "attestation_rules" && blocked.contains(id) {
                 continue;
             }
             if k == "learning_links" && mapping.get(id).as_str() != value.get("subject").as_str() {

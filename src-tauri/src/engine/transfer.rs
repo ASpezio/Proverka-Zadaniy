@@ -209,7 +209,7 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
 }
 
 /// Части журнала, разложенные по группам (группа → …): переносятся и объединяются по группам.
-const JOURNAL_BY_GROUP: [&str; 11] = ["profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
+const JOURNAL_BY_GROUP: [&str; 12] = ["attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
 fn journal_merge(cur: &Json, inc: &Json) -> Json {
