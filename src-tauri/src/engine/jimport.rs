@@ -1,6 +1,6 @@
 //! Журнал из Excel: оценки и посещаемость из готовой таблицы (своей выгрузки или журнала
 //! преподавателя) — в журнал группы. Блоки на листе ищутся по шапке «Студент» / «ФИО»:
-//! первый блок оценок — оценки, блок под строкой «…несданные работы — это 2» пропускается,
+//! первый блок и явно названные семестровые блоки — оценки; условные двойки пропускаются,
 //! блок с датами в шапке — посещаемость.
 
 use super::journal::{att_norm, auto_kind, Entry, Journal};
@@ -70,15 +70,19 @@ pub fn head_date(h: &str, start_year: i64) -> Option<(String, String)> {
     super::schedule::parse_date(d, start_year).map(|x| (x, note))
 }
 
-/// Блоки всех листов книги.
+fn is_semester_grades(s: &str) -> bool {
+    s.split_once('·').is_some_and(|(label, sem)| norm(label) == "оценки" && !sem.trim().is_empty())
+}
+
 fn is_export_separator(s: &str) -> bool {
     let v = norm(s);
     // В выгрузке с выключенным «№» и ФИО, и объединённые строки
     // начинаются в A. Число заполненных клеток их не различает.
-    ["дисциплина:", "пояснение:", "компетенции ·", "посещаемость группы ",
+    is_semester_grades(s) || ["дисциплина:", "пояснение:", "компетенции ·", "посещаемость группы ",
         "с учетом того, что несданные работы"].iter().any(|label| v.starts_with(label))
 }
 
+/// Блоки всех листов книги.
 fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64) -> Vec<Block> {
     let mut out = Vec::new();
     for (sheet, rows) in sheets {
@@ -266,7 +270,8 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     // всё, что есть в файле, — для выбора тем и дат в окне: (тема, оценок, новая) и (дата, пометка, отметок)
     let mut all_codes: Vec<(String, i64, bool, String)> = Vec::new();
     let mut all_dates: Vec<(String, String, i64)> = Vec::new();
-    // первый блок оценок на листе — настоящие оценки; блок «…несданные — это 2» пропускаем
+    // Первый блок и явно озаглавленные семестры — настоящие оценки.
+    // Повторы без заголовка и блоки «…несданные — это 2» пропускаем.
     let mut used_sheets: Vec<String> = Vec::new();
     let mut per: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -283,7 +288,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     for b in &bl {
         let tl = norm(&b.title);
         if b.kind == "grades" {
-            if !o.grades || tl.contains("несданн") || tl.contains("не сданн") || used_sheets.contains(&b.sheet) {
+            if !o.grades || !is_semester_grades(&b.title)
+                && (tl.contains("несданн") || tl.contains("не сданн") || used_sheets.contains(&b.sheet))
+            {
                 skipped.push(format!("{}: {}", b.sheet, if b.title.is_empty() { "повтор оценок" } else { &b.title }));
                 continue;
             }

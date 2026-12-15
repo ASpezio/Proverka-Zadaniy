@@ -1,5 +1,5 @@
 //! Обновление приложения из релизов GitHub (ASpezio/Proverka-Zadaniy):
-//! проверить последнюю версию, скачать новый ProverkaZadaniy.exe и заменить им
+//! проверить последнюю версию, скачать exe своей сборки и заменить им
 //! установленный — после выхода из приложения его подменяет маленький скрипт PowerShell
 //! и снова запускает приложение.
 
@@ -7,8 +7,27 @@ use super::core::{now_s, Core};
 use super::json::{self, Json};
 
 pub const REPO: &str = "ASpezio/Proverka-Zadaniy";
-pub const EXE_ASSET: &str = "ProverkaZadaniy.exe";
-const SETUP_ASSET: &str = "Proverka-Setup.exe";
+// Рабочее место в полной версии не меняет канал обновления. У автономной
+// версии собственные файлы даже при установке под общим именем.
+pub const EXE_ASSET: &str = if cfg!(feature = "journal-only") {
+    "Proverka-Journal.exe"
+} else if cfg!(feature = "checking-only") {
+    "Proverka-Checking.exe"
+} else {
+    "ProverkaZadaniy.exe"
+};
+const SETUP_ASSET: &str = if cfg!(feature = "journal-only") {
+    "Proverka-Journal-Setup.exe"
+} else if cfg!(feature = "checking-only") {
+    "Proverka-Checking-Setup.exe"
+} else {
+    "Proverka-Setup.exe"
+};
+
+fn compatible(bytes: &[u8]) -> bool {
+    let marker = super::edition::MARKER.as_bytes();
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
 
 /// «1.10.2» > «1.9.9»; «v» в начале и хвосты вроде «-beta» не мешают.
 pub fn newer(remote: &str, local: &str) -> bool {
@@ -87,7 +106,7 @@ fn release_info(j: &Json, cur: &str) -> Result<Json, String> {
             .with("current", cur).with("version", version).with("page", j.get("html_url").str_or(""))
             .with("message", format!("Вышла версия {version}, но файл обновления пока недоступен. Повторите проверку позже.")));
     }
-    // Установщики с предвыбранными модулями не заменяют универсальный.
+    // Для ручной установки также предлагаем только свою сборку.
     let setup = assets.iter().find(|a| {
         a.get("name").str_or("") == SETUP_ASSET && a.get("state").str_or("uploaded") == "uploaded"
             && !a.get("browser_download_url").str_or("").is_empty()
@@ -116,6 +135,10 @@ pub fn download(core: &Core, url: &str, version: &str, expected_size: u64, diges
     if !url.starts_with("https://github.com/") && !url.starts_with("https://objects.githubusercontent.com/") {
         return Err("Обновление скачивается только с GitHub".into());
     }
+    if !super::edition::FULL && (!url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
+        || !url.ends_with(&format!("/{EXE_ASSET}"))) {
+        return Err("Для этой сборки нужен другой файл обновления.".into());
+    }
     let dir = core.data_dir.join("updates");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -132,8 +155,11 @@ pub fn download(core: &Core, url: &str, version: &str, expected_size: u64, diges
     if size < 500_000 || size != expected_size {
         return Err("Размер файла не совпадает с данными релиза. Повторите проверку обновлений.".into());
     }
+    let bytes = std::fs::read(&new_exe).map_err(|e| format!("Не удалось прочитать файл обновления: {e}"))?;
+    if !compatible(&bytes) {
+        return Err("Файл обновления не соответствует установленной сборке. Приложение не изменено.".into());
+    }
     if !digest.is_empty() {
-        let bytes = std::fs::read(&new_exe).map_err(|e| format!("Не удалось прочитать файл обновления: {e}"))?;
         let actual = format!("sha256:{}", super::vault::hex(&super::crypto::sha256(&bytes)));
         if !actual.eq_ignore_ascii_case(digest) {
             return Err("Контрольная сумма файла не совпадает с данными релиза. Обновление не установлено.".into());
@@ -168,7 +194,9 @@ pub fn download(core: &Core, url: &str, version: &str, expected_size: u64, diges
 
 /// Запустить скрипт замены и выйти из приложения.
 pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
-    if !std::path::Path::new(script).is_file() {
+    if std::path::Path::new(script) != core.data_dir.join("updates/apply.ps1")
+        || !std::path::Path::new(script).is_file()
+        || !std::fs::read(core.data_dir.join("updates").join(EXE_ASSET)).is_ok_and(|bytes| compatible(&bytes)) {
         return Err("Сначала скачайте обновление".into());
     }
     core.save_session();
@@ -211,6 +239,7 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        #[cfg(not(feature = "journal-only"))]
         super::llamacpp::stop_all();
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -224,12 +253,15 @@ pub fn apply_and_exit(core: &Core, script: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn edition_installers_never_replace_the_shared_exe_or_default_setup() {
+    fn release_uses_only_the_current_binary_and_setup() {
         let asset = |name: &str| Json::obj().with("name", name).with("state", "uploaded")
             .with("browser_download_url", format!("https://github.com/{name}")).with("size", 600_000);
         let info = |assets| release_info(&Json::obj().with("tag_name", "v2.2.5")
             .with("assets", Json::Arr(assets)), "2.2.4").unwrap();
-        let mut files = vec![asset("Proverka-Journal-Setup.exe"), asset("Proverka-Checking-Setup.exe")];
+        let mut files: Vec<_> = [
+            "Proverka-Setup.exe", "Proverka-Checking-Setup.exe", "Proverka-Journal-Setup.exe",
+            "ProverkaZadaniy.exe", "Proverka-Checking.exe", "Proverka-Journal.exe",
+        ].into_iter().filter(|n| ![SETUP_ASSET, EXE_ASSET].contains(n)).map(asset).collect();
         assert!(info(files.clone()).get("pending").bool_or(false));
         files.push(asset(EXE_ASSET));
         assert_eq!(info(files.clone()).get("setup_url").as_str(), Some(""));
@@ -239,8 +271,8 @@ mod tests {
         for _ in 0..files.len() {
             let result = info(files.clone());
             assert!(result.get("available").bool_or(false));
-            assert_eq!(result.get("url").as_str(), Some("https://github.com/ProverkaZadaniy.exe"));
-            assert_eq!(result.get("setup_url").as_str(), Some("https://github.com/Proverka-Setup.exe"));
+            assert_eq!(result.get("url").as_str(), Some(format!("https://github.com/{EXE_ASSET}").as_str()));
+            assert_eq!(result.get("setup_url").as_str(), Some(format!("https://github.com/{SETUP_ASSET}").as_str()));
             files.rotate_left(1);
         }
     }
@@ -262,13 +294,19 @@ mod tests {
     fn checks_download_before_preparing_replacement() {
         use super::super::{api, crypto, http::{HttpClient, HttpResponse}, vault};
         use std::{fs, sync::Arc};
+        fn fixture() -> Vec<u8> {
+            let mut data = super::super::edition::MARKER.as_bytes().to_vec();
+            data.resize(600_000, 0);
+            data
+        }
+        assert!(!compatible(&vec![0; 600_000]));
         struct Download;
         impl HttpClient for Download {
             fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
                 unreachable!()
             }
             fn download(&self, _: &str, dest: &std::path::Path, _: &dyn Fn(u64, u64)) -> Result<u64, String> {
-                fs::write(dest, vec![0; 600_000]).unwrap();
+                fs::write(dest, fixture()).unwrap();
                 Ok(600_000)
             }
         }
@@ -276,12 +314,12 @@ mod tests {
         let core = Core::new(dir.clone(), Arc::new(Download), Arc::new(|_, _| {}));
         let script = dir.join("updates/apply.ps1");
         let probe = |size: i64, hash: &str| api::dispatch(&core, "update_download", &Json::obj()
-            .with("url", "https://github.com/test.exe").with("version", "2.2.2").with("size", size).with("digest", hash).to_string());
+            .with("url", format!("https://github.com/{REPO}/releases/download/v2.2.2/{EXE_ASSET}")).with("version", "2.2.2").with("size", size).with("digest", hash).to_string());
         assert!(probe(610_000, "").is_err());
         assert!(!script.exists());
         assert!(probe(600_000, "sha256:bad").is_err());
         assert!(!script.exists());
-        let hash = format!("sha256:{}", vault::hex(&crypto::sha256(&vec![0; 600_000])));
+        let hash = format!("sha256:{}", vault::hex(&crypto::sha256(&fixture())));
         probe(600_000, &hash).unwrap();
         assert!(script.exists());
         drop(core);

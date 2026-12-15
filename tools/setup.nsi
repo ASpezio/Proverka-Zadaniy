@@ -1,5 +1,5 @@
 ﻿; Установщик «Проверки заданий» (NSIS, собирается в GitHub Actions).
-; Одна программа, три варианта первого запуска: full (с выбором), journal и checking.
+; Три разных EXE. Только full содержит оба модуля и даёт выбирать режим.
 ; Права установки не связаны с вариантом программы:
 ;   • только для меня — без прав администратора, по умолчанию в %LOCALAPPDATA%\Programs;
 ;   • для всех пользователей — в Program Files, установщик сам запрашивает права администратора.
@@ -21,28 +21,50 @@ Unicode true
 !endif
 !if "${EDITION}" == "full"
   OutFile "..\dist\Proverka-Setup.exe"
+  !define PAYLOAD "ProverkaZadaniy.exe"
+  !define MANUAL "..\ИНСТРУКЦИЯ.md"
+  !define BRAND_ICON "..\src-tauri\icons\icon.ico"
+  !define SHORTCUT_ICON "$INSTDIR\${EXE}"
+  !define TITLE "${APP}"
   !define INTRO "При первой установке выберите, с чем работать: журнал, проверка заданий или все возможности."
+  !define DETAILS "Режим можно изменить в настройках без переустановки. При обновлении сохраняются прежний режим и данные."
 !else if "${EDITION}" == "journal"
   OutFile "..\dist\Proverka-Journal-Setup.exe"
-  !define INTRO "Первый запуск: «Только журнал». Ведите группы, посещаемость и оценки без настройки нейросети."
+  !define PAYLOAD "Proverka-Journal.exe"
+  !define MANUAL "..\docs\editions\journal.md"
+  !define BRAND_ICON "..\src-tauri\icons\journal\icon.ico"
+  !define ICON_FILE "Proverka-Journal.ico"
+  !define SHORTCUT_ICON "$INSTDIR\${ICON_FILE}"
+  !define TITLE "${APP} · Журнал"
+  !define INTRO "Только журнал: группы, посещаемость, оценки и ведомости. Модуль проверки работ в этот файл не входит."
 !else if "${EDITION}" == "checking"
   OutFile "..\dist\Proverka-Checking-Setup.exe"
-  !define INTRO "Первый запуск: «Только проверка». Проверяйте работы студентов и готовьте отзывы без ведения журнала."
+  !define PAYLOAD "Proverka-Checking.exe"
+  !define MANUAL "..\docs\editions\checking.md"
+  !define BRAND_ICON "..\src-tauri\icons\checking\icon.ico"
+  !define ICON_FILE "Proverka-Checking.ico"
+  !define SHORTCUT_ICON "$INSTDIR\${ICON_FILE}"
+  !define TITLE "${APP} · Проверка"
+  !define INTRO "Только проверка: задания, работы студентов и отзывы. Журнал в этот файл не входит."
 !else
   !error "EDITION: full, journal, checking"
 !endif
 
-Name "${APP}"
+!ifndef DETAILS
+  !define DETAILS "Если приложение уже установлено, этот вариант заменит его. Ваши данные сохранятся. Для работы с обоими модулями установите полную версию поверх этой."
+!endif
+
+Name "${TITLE}"
 InstallDir "$LOCALAPPDATA\Programs\${APP}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 BrandingText "Spezio · Telegram @ASpezio"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "${APP}"
+VIAddVersionKey "ProductName" "${TITLE}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "Spezio"
-VIAddVersionKey "FileDescription" "Установка — ${APP}"
+VIAddVersionKey "FileDescription" "Установка — ${TITLE}"
 VIAddVersionKey "LegalCopyright" "Spezio"
 
 !include "MUI2.nsh"
@@ -50,7 +72,9 @@ VIAddVersionKey "LegalCopyright" "Spezio"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 !include "x64.nsh"
-!include "..\src-tauri\nsis\subject-runtime.nsh"
+!if "${EDITION}" != "journal"
+  !include "..\src-tauri\nsis\subject-runtime.nsh"
+!endif
 
 Var AllUsers        ; 1 — для всех пользователей
 Var IsAdmin         ; 1 — процесс уже с правами администратора
@@ -80,12 +104,12 @@ Var hDataNote
 Var UnAll
 Var BackupPath
 
-!define MUI_ICON "..\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\src-tauri\icons\icon.ico"
+!define MUI_ICON "${BRAND_ICON}"
+!define MUI_UNICON "${BRAND_ICON}"
 !define MUI_ABORTWARNING
 !define MUI_ABORTWARNING_TEXT "Прервать установку «${APP}»? Приложение не будет установлено."
-!define MUI_WELCOMEPAGE_TITLE "Установка «${APP}» ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "${INTRO}$\r$\n$\r$\nРежим можно изменить в настройках без переустановки. При обновлении сохраняются прежний режим и данные."
+!define MUI_WELCOMEPAGE_TITLE "Установка «${TITLE}» ${VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "${INTRO}$\r$\n$\r$\n${DETAILS}"
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Папка для самой программы (данные хранятся отдельно — их место выбирается на следующем шаге)."
 !define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "Готово"
@@ -111,7 +135,9 @@ Page custom DataPage DataLeave
 !endif
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPre
-!insertmacro NSIS_HOOK_PREFINISHPAGE
+!if "${EDITION}" != "journal"
+  !insertmacro NSIS_HOOK_PREFINISHPAGE
+!endif
 !insertmacro MUI_PAGE_FINISH
 
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "«${APP}» будет удалено с этого компьютера. На следующем шаге можно сохранить копию данных и выбрать, удалять ли сами данные."
@@ -461,8 +487,8 @@ Section "!Приложение" SecMain
   Call DetectExisting
   ${If} $Upgrade == 1
   ${OrIf} $HasProfile == 1
-    ; До появления режимов все возможности были включены. В дальнейшем
-    ; приоритет у профиля, даже если открыт установщик другого варианта.
+    ; Это только резервное значение на случай возврата к полной версии.
+    ; У отдельной сборки набор функций определяет сам EXE, не маркер.
     StrCpy $Edition "full"
   ${EndIf}
   ${If} $PreviousDir != ""
@@ -477,14 +503,26 @@ Section "!Приложение" SecMain
   Sleep 600
   SetOutPath "$INSTDIR"
   ClearErrors
-  File "/oname=${EXE}" "..\dist\ProverkaZadaniy.exe"
-  File "/oname=ИНСТРУКЦИЯ.md" "..\ИНСТРУКЦИЯ.md"
+  ; Состав задаётся на этапе компиляции NSIS, не при запуске установщика.
+  File "/oname=${EXE}" "..\dist\${PAYLOAD}"
+  File "/oname=ИНСТРУКЦИЯ.md" "${MANUAL}"
+  !ifdef ICON_FILE
+    File "/oname=${ICON_FILE}" "${BRAND_ICON}"
+  !endif
   ${If} ${Errors}
   ${OrIfNot} ${FileExists} "$INSTDIR\${EXE}"
     StrCpy $Failed 1
     DetailPrint "Не удалось записать файлы программы в $INSTDIR"
     Abort "Установка не завершена: не удалось записать файлы программы."
   ${EndIf}
+  ; У ярлыков разных выпусков разные пути к значкам: Проводник кэширует
+  ; иконку по пути, хотя имя установленной программы общее.
+  !if "${EDITION}" != "journal"
+    Delete "$INSTDIR\Proverka-Journal.ico"
+  !endif
+  !if "${EDITION}" != "checking"
+    Delete "$INSTDIR\Proverka-Checking.ico"
+  !endif
   ClearErrors
   WriteUninstaller "$INSTDIR\Удалить.exe"
   ${If} ${Errors}
@@ -553,11 +591,12 @@ Section "!Приложение" SecMain
   ${If} $AllUsers == 1
     FileOpen $0 "$INSTDIR\allusers.flag" w
     FileClose $0
-    WriteRegStr HKLM "${REGKEY}" "DisplayName" "${APP}"
+    WriteRegStr HKLM "${REGKEY}" "DisplayName" "${TITLE}"
+    WriteRegStr HKLM "${REGKEY}" "Edition" "${EDITION}"
     WriteRegStr HKLM "${REGKEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "${REGKEY}" "Publisher" "Spezio"
     WriteRegStr HKLM "${REGKEY}" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKLM "${REGKEY}" "DisplayIcon" "$INSTDIR\${EXE},0"
+    WriteRegStr HKLM "${REGKEY}" "DisplayIcon" "${SHORTCUT_ICON},0"
     WriteRegStr HKLM "${REGKEY}" "URLInfoAbout" "${SITE}"
     WriteRegStr HKLM "${REGKEY}" "HelpLink" "https://t.me/ASpezio"
     WriteRegStr HKLM "${REGKEY}" "UninstallString" '"$INSTDIR\Удалить.exe" /ALLUSERS'
@@ -568,11 +607,12 @@ Section "!Приложение" SecMain
     DeleteRegKey HKCU "${REGKEY}"
   ${Else}
     WriteRegStr HKCU "Software\Classes\AppUserModelId\${AUMID}" "DisplayName" "${APP}"
-    WriteRegStr HKCU "${REGKEY}" "DisplayName" "${APP}"
+    WriteRegStr HKCU "${REGKEY}" "DisplayName" "${TITLE}"
+    WriteRegStr HKCU "${REGKEY}" "Edition" "${EDITION}"
     WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${REGKEY}" "Publisher" "Spezio"
     WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${EXE},0"
+    WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "${SHORTCUT_ICON},0"
     WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "${SITE}"
     WriteRegStr HKCU "${REGKEY}" "HelpLink" "https://t.me/ASpezio"
     WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Удалить.exe"'
@@ -590,11 +630,11 @@ Section "!Приложение" SecMain
 SectionEnd
 
 Section "Ярлык на рабочем столе" SecDesktop
-  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}"
+  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "${SHORTCUT_ICON}" 0
 SectionEnd
 
 Section "Ярлык в меню «Пуск»" SecStart
-  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
+  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "${SHORTCUT_ICON}" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -708,6 +748,8 @@ Section "-un.Файлы программы"
   Delete "$INSTDIR\${EXE}.old"
   Delete "$INSTDIR\${EXE}.new"
   Delete "$INSTDIR\ИНСТРУКЦИЯ.md"
+  Delete "$INSTDIR\Proverka-Journal.ico"
+  Delete "$INSTDIR\Proverka-Checking.ico"
   Delete "$INSTDIR\data_location.txt"
   Delete "$INSTDIR\proverka-mode.txt"
   Delete "$INSTDIR\allusers.flag"

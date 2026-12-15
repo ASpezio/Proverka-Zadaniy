@@ -515,7 +515,7 @@ pub fn criterion_points(llm: &Json, row: &mut Json, original: f64, max: f64) -> 
     points.clamp(0.0, max)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "journal-only")))]
 mod tests {
     use super::super::{
         core::{Core, Rubric},

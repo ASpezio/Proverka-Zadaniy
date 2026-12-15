@@ -35,6 +35,7 @@ impl Mode {
     }
 
     pub(super) fn startup(data: &Path, install: Option<&Path>) -> Self {
+        if let Some(compiled) = super::edition::FIXED { return compiled; }
         let local = data.join(PROFILE);
         if local.exists() {
             return Self::read(&local).unwrap_or(Self::Full);
@@ -64,6 +65,15 @@ impl Mode {
 
     /// Проверяем и прямые команды, и вложенные вызовы предпросмотра массовых правок.
     pub(super) fn check(self, method: &str, p: &Json) -> Result<(), String> {
+        if !super::edition::FULL && (matches!(method, "finish_checkpoint" | "journal_add" | "set_app_mode")
+            || (self == Self::Journal && matches!(method, "import_planned" | "intake_plan" | "clear" | "remove" | "merge_works"))
+            || (self == Self::Checking && ((method.starts_with("journal_") && !matches!(method,
+                "journal_retry" | "journal_roster" | "journal_variants" | "journal_variants_export"))
+                || method.starts_with("schedule_") || method == "moodle_export_gradebook"))
+            || matches!(method, "moodle_ws_dates" | "moodle_ics_dates")
+            || (method == "group_delete" && self == Self::Journal && p.get("works").bool_or(false))) {
+            return Err(super::edition::NEED_FULL.into());
+        }
         if self == Self::Journal
             && (matches!(
                 method,
@@ -92,6 +102,7 @@ impl Mode {
                 || (method == "schedule_plan"
                     && (!p.get("images").as_arr().is_empty() || super::docx::is_image(&p.get("path").str_or("")))))
         {
+            if !super::edition::FULL { return Err(super::edition::NEED_FULL.into()); }
             return Err("Для проверки и нейросети включите модуль «Проверка заданий» в настройках.".into());
         }
         if self != Self::Full && matches!(method, "journal_add" | "finish_checkpoint") {
@@ -117,6 +128,7 @@ impl Mode {
                     | "moodle_ics_dates"
             ) || (method == "group_delete" && p.get("entries").bool_or(false)))
         {
+            if !super::edition::FULL { return Err(super::edition::NEED_FULL.into()); }
             return Err("Для изменения оценок включите «Журнал группы» в настройках.".into());
         }
         Ok(())
@@ -134,6 +146,7 @@ impl Core {
 
     /// Вызывается под run_transition (одновременно не меняем сессию и не запускаем проверку).
     pub(super) fn set_app_mode(&self, value: &str) -> Result<Json, String> {
+        if !super::edition::FULL { return Err(super::edition::NEED_FULL.into()); }
         let mode = Mode::parse(value).ok_or("Неизвестный набор модулей")?;
         if self.preview_only || vault::is_locked_in(&self.data_dir) {
             return Err("Откройте данные приложения перед сменой модулей.".into());
@@ -146,7 +159,7 @@ impl Core {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "journal-only", feature = "checking-only"))))]
 mod tests {
     use super::super::{api, http::StdHttp};
     use super::*;

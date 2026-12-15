@@ -121,7 +121,9 @@ const CheckSafety = (() => {
     const run_id = S.run.id;
     const first = paused[0];
     const label = first ? window.BlindReview?.label(first) || works().find(w=>w.id===first)?.name || "" : "";
+    /* @edition full */
     const finish = !paused.length && !ck?.missing && ck?.completed && settings().journal_auto && !settings().blind_review;
+    /* @end */
     const title = ck?.missing ? "Не все файлы очереди восстановлены." :
       !paused.length ? "Проверка прервалась при сохранении." :
       ({ network:"Потеряна связь с моделью.", storage:"Не удалось сохранить очередь.", worker:"Проверка прервана.",
@@ -129,12 +131,16 @@ const CheckSafety = (() => {
     const note = ck?.missing ? "Верните исходные файлы и перезапустите приложение или сбросьте очередь." :
       paused.length ? ("Уже готовы: " + (ck?.completed || 0) + ". Осталось: " + paused.length + ". Продолжить с " +
         (label ? "«" + label + "»" : "первой незавершённой работы") + ".") :
+      /* @edition full */
       finish ? "Все оценки сохранены. Завершите запись в журнал без повторной проверки." :
+      /* @end */
         "Сохранённые оценки доступны в ведомости. Очередь можно сбросить.";
     root.innerHTML = '<div class="paused-box"><b>' + esc(title) + '</b><div class="safety-message">' +
       esc(note) + '</div><div class="safety-actions">' +
       (!ck?.missing && paused.length ? '<button class="run-btn" id="runResume">Продолжить проверку</button>' : '') +
+      /* @edition full */
       (finish ? '<button class="btn primary" id="runFinish">Завершить запись в журнал</button>' : '') +
+      /* @end */
       '<button class="btn ghost" id="runDiscard">Сбросить очередь</button></div></div>';
     if ($("#runResume",root)) {
       $("#runResume",root).onclick = resumeCheck;
@@ -147,7 +153,9 @@ const CheckSafety = (() => {
         if (VIEWS[S.view]) VIEWS[S.view]($("#view"));
       } catch(e) { toast(String(e),"err"); }
     }
+    /* @edition full */
     $("#runFinish",root)?.addEventListener("click", () => clear("finish_checkpoint"));
+    /* @end */
     $("#runDiscard",root).onclick = async () => {
       if (await askConfirm("Забыть сохранённую очередь? Готовые оценки останутся в ведомости. Ничего не будет запущено автоматически.", {ok:"Сбросить"})) {
         await clear("pause_discard");

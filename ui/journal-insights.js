@@ -50,6 +50,7 @@ window.JournalInsights = (() => {
     } catch { return {}; }
   }
 
+  /* @edition journal */
   async function refreshGrade(options) {
     try { localStorage.setItem("jexpCols", JSON.stringify(options.cols)); } catch { /* нет хранилища */ }
     if (S.view !== "journal") return;
@@ -103,7 +104,9 @@ window.JournalInsights = (() => {
       <p class="small muted">Итог считается из среднего по выбранным темам, без пользовательских формул. Порог и учёт долгов берутся из параметров выгрузки журнала.${!filter.semester ? " Для итога за один семестр выберите его в фильтре журнала." : ""}</p>
     </section>`, {width:820});
   }
+  /* @end */
 
+  /* @edition checking */
   // Стандартные PDF-шрифты не кодируют кириллицу; как в редакторе PDF,
   // рисуем системным шрифтом в повышенном разрешении без сетевых шрифтов.
   async function renderPdf(recipient) {
@@ -265,5 +268,13 @@ window.JournalInsights = (() => {
       }
     };
   }
-  return { matrix, options, refreshGrade, gradeButton, calculation, feedback };
+  /* @end */
+  return { matrix, options,
+    /* @edition journal */
+    refreshGrade, gradeButton, calculation,
+    /* @end */
+    /* @edition checking */
+    feedback,
+    /* @end */
+  };
 })();

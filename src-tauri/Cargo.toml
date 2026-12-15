@@ -1,6 +1,6 @@
 [package]
 name = "proverka-zadaniy"
-version = "2.2.5"
+version = "2.2.6"
 description = "Проверка практических работ локальной нейросетью (MCP, защита от ИИ)"
 authors = ["Spezio"]
 edition = "2021"
@@ -20,6 +20,9 @@ tauri-plugin-single-instance = "2"
 ureq = "2"
 
 [features]
+# Независимые бинарники. Без этих флагов — полное приложение с выбором режима.
+journal-only = []
+checking-only = []
 default = ["custom-protocol"]
 # Встраивает интерфейс (папку ui) прямо в .exe
 custom-protocol = ["tauri/custom-protocol"]

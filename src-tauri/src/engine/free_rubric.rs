@@ -219,7 +219,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "journal-only")))]
 mod integration_tests {
     use super::super::{api, core::Core, http::StdHttp, json::parse, mcp::McpClient};
     use super::*;

@@ -6,5 +6,10 @@ description = "Тестовый стенд ядра без Tauri: HTTP-серв�
 
 [dependencies]
 
+[features]
+# Независимые бинарники. Без этих флагов — полное приложение с выбором режима.
+journal-only = []
+checking-only = []
+
 [profile.release]
 opt-level = 2

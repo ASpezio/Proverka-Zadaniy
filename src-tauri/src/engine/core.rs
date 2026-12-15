@@ -413,6 +413,7 @@ pub struct Core {
     /// текущая проверка идёт без кэша результатов («проверить заново»)
     pub no_cache: AtomicBool,
     /// очередь идущей проверки: в неё можно добавлять и убирать работы на ходу
+    #[cfg(not(feature = "journal-only"))]
     pub queue: Mutex<super::grader::RunQueue>,
     pub run_id: AtomicU64,
     pub event_seq: AtomicU64,
@@ -933,7 +934,7 @@ impl Core {
         core.migrate_backup_credentials();
         core.load_session();
         // где лежат данные сейчас — чтобы после переезда (другая буква флешки) поправить пути
-        if !core.restoring.load(Ordering::SeqCst) && std::fs::read_to_string(core.data_dir.join("data_dir.txt")).map(|t| t.trim() != core.data_dir.to_string_lossy()).unwrap_or(true) {
+        if !cfg!(feature = "journal-only") && !core.restoring.load(Ordering::SeqCst) && std::fs::read_to_string(core.data_dir.join("data_dir.txt")).map(|t| t.trim() != core.data_dir.to_string_lossy()).unwrap_or(true) {
             core.save_session();
             core.save_settings();
             let _ = std::fs::write(core.data_dir.join("data_dir.txt"), core.data_dir.to_string_lossy().as_bytes());
@@ -942,7 +943,9 @@ impl Core {
         // пересчитываем итог уже проверенных работ по сохранённому ответу модели
         // При первом открытии сессии список совпадений ещё не восстановлен.
         // Пересчёт без него снимал требование сверки одинаковых комплектов.
+        #[cfg(not(feature = "journal-only"))]
         core.compute_plagiarism();
+        #[cfg(not(feature = "journal-only"))]
         core.refinalize_all();
         if !core.restoring.load(Ordering::SeqCst) {
             core.backup_daily();
@@ -971,6 +974,7 @@ impl Core {
             running: AtomicBool::new(false),
             run_transition: Mutex::new(()),
             validation: Mutex::new(Json::obj()),
+            #[cfg(not(feature = "journal-only"))]
             queue: Mutex::new(super::grader::RunQueue::default()),
             run_id: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
@@ -1017,7 +1021,9 @@ impl Core {
         self.restoring.store(true, Ordering::SeqCst);
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         self.load_session();
+        #[cfg(not(feature = "journal-only"))]
         self.compute_plagiarism();
+        #[cfg(not(feature = "journal-only"))]
         self.refinalize_all();
         if !self.restoring.load(Ordering::SeqCst) {
             super::vault::migrate(&self.data_dir);
@@ -1096,6 +1102,13 @@ impl Core {
         fs::create_dir(&staging).map_err(err)?;
         let result = (|| -> Result<(), String> {
             for name in Self::SAVED_FILES {
+                // На чистом профиле журнала отсутствующей сессии соответствует
+                // пустая запись в копии, но не новый файл в основной папке.
+                if cfg!(feature = "journal-only") && name == "session.json"
+                    && !self.data_dir.join(name).try_exists().map_err(err)? {
+                    super::vault::write_sealed_atomic(&staging.join(name), br#"{"tasks":[],"works":[]}"#).map_err(err)?;
+                    continue;
+                }
                 super::vault::copy_snapshot_file(self.data_dir.join(name), staging.join(name))
                     .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
             }
@@ -1159,7 +1172,7 @@ impl Core {
         if dest.exists() && !force {
             return Ok(None);
         }
-        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, session: true, journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
+        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, session: !cfg!(feature = "journal-only") || self.data_dir.join("session.json").is_file(), journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
         super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -1201,8 +1214,35 @@ impl Core {
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
         *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
         self.load_session();
+        #[cfg(not(feature = "journal-only"))]
         self.compute_plagiarism();
+        #[cfg(not(feature = "journal-only"))]
         self.refinalize_all();
+    }
+
+    /// Не подменять данные недоступного модуля при восстановлении общей копии.
+    fn restore_component(&self, dir: &Path, name: &str) -> Result<(), String> {
+        let source = dir.join(name);
+        let target = self.data_dir.join(name);
+        if !source.try_exists().map_err(|e| format!("{name}: {e}"))? { return Ok(()); }
+        if !super::edition::FULL && name == "settings.json" {
+            let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
+            let mut next = settings::open_disk_settings(json::parse(&text)?);
+            super::edition::preserve_hidden(&mut next, &self.settings());
+            return self.write_settings_file(&next);
+        }
+        #[cfg(feature = "checking-only")]
+        if name == "journal.json" {
+            let saved = super::vault::read_to_string(source).map_err(|e| e.to_string())?;
+            let doc = Journal::parse_document(&saved)?;
+            if let Some(merged) = super::edition::roster_only(&target, &doc)? {
+                super::vault::write_sealed_atomic(&target, merged.pretty().as_bytes()).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        if cfg!(feature = "journal-only") && name == "session.json" { return Ok(()); }
+        super::vault::copy_snapshot_file(source, target)
+            .map_err(|e| format!("не удалось восстановить {}: {}", name, e))
     }
 
     /// Восстановить резервную копию дня `name`. Текущее состояние сначала запоминается для «Отменить».
@@ -1216,11 +1256,7 @@ impl Core {
         }
         Self::backup_counts(&dir)?;
         self.snapshot(&format!("восстановление копии от {}", name))?;
-        for f in Self::SAVED_FILES {
-            if dir.join(f).try_exists().map_err(|e| format!("{f}: {e}"))? {
-                super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f)).map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
-            }
-        }
+        for f in Self::SAVED_FILES { self.restore_component(&dir, f)?; }
         self.reload_from_disk();
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         if self.restoring.load(Ordering::SeqCst) {
@@ -1270,6 +1306,8 @@ impl Core {
     /// Moodle, фото и страницы сканов (с распознанным текстом), импортированные файлы,
     /// задания с фото — и опустевшие папки. Файлы состояния для «Отменить» сохраняются.
     pub fn cleanup_files(&self) {
+        // В журнале незагруженная сессия не означает, что исходники больше не нужны.
+        if cfg!(feature = "journal-only") { return; }
         if self.restoring.load(Ordering::SeqCst) || super::vault::is_locked_in(&self.data_dir) {
             return;
         }
@@ -1358,12 +1396,7 @@ impl Core {
         let dir = self.data_dir.join("undo");
         Journal::try_load(&dir)?;
         let what = std::fs::read_to_string(dir.join("what.txt")).map_err(|_| "Отменять нечего".to_string())?;
-        for f in Self::SAVED_FILES {
-            if dir.join(f).exists() {
-                super::vault::copy_snapshot_file(dir.join(f), self.data_dir.join(f))
-                    .map_err(|e| format!("не удалось восстановить {}: {}", f, e))?;
-            }
-        }
+        for f in Self::SAVED_FILES { self.restore_component(&dir, f)?; }
         self.reload_from_disk();
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         if self.restoring.load(Ordering::SeqCst) {
@@ -3073,6 +3106,7 @@ impl Core {
         if !ex.is_empty() {
             parts.push(format!("examples:{:x}", fnv(ex.as_bytes())));
         }
+        #[cfg(not(feature = "journal-only"))]
         if let Some(p) = super::grader::active_provider(self) {
             parts.push(format!("{}|{}|{}", p.kind, p.base_url, p.model));
         }
@@ -3205,7 +3239,9 @@ impl Core {
     pub fn public_settings(&self) -> Json {
         let mut st = settings::public(&self.settings());
         let profile = self.app_mode();
+        super::edition::filter_patch(&mut st);
         st.set("app_mode", profile.name());
+        st.set("app_edition", super::edition::FIXED.unwrap_or(super::app_mode::Mode::Full).name());
         if profile != super::app_mode::Mode::Full { st.set("journal_auto", false); }
         // В интерфейсе, предпросмотре и при отправке запроса должен быть один
         // признак локального адреса, в том числе для IPv6 и имён в локальной сети.
@@ -3268,6 +3304,7 @@ impl Core {
     }
 
     pub fn try_save_session(&self) -> Result<(), String> {
+        if cfg!(feature = "journal-only") { return Ok(()); }
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         self.write_session_locked(&ws)
     }
@@ -3275,6 +3312,7 @@ impl Core {
     /// Порядок блокировок: run_transition → queue → ws. Сохраняющая
     /// функция уже держит ws и не должна брать queue или run_transition.
     pub(super) fn write_session_locked(&self, ws: &Workspace) -> Result<(), String> {
+        if cfg!(feature = "journal-only") { return Err(super::edition::NEED_FULL.into()); }
         if self.restoring.load(Ordering::SeqCst) {
             return Err("Сохранение сессии приостановлено: восстановите доступ к данным.".into());
         }
@@ -3349,6 +3387,12 @@ impl Core {
     }
 
     fn load_session(&self) {
+        // Журнал читает оценки и списки, не открывая файлы сессии даже при снятии
+        // блокировки. В частности, отсутствие исходников не стирает кэш Проверки.
+        if cfg!(feature = "journal-only") {
+            self.restoring.store(super::vault::is_locked_in(&self.data_dir), Ordering::SeqCst);
+            return;
+        }
         match self.restore_session() {
             Ok(update) => {
                 self.restoring.store(false, Ordering::SeqCst);
@@ -3690,6 +3734,27 @@ impl Core {
         o
     }
 
+    #[cfg(feature = "journal-only")]
+    pub fn state_json(&self) -> Json {
+        let (read_error, save_error, semesters) = {
+            let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            let names = j.sem_periods.iter().map(|p| &p.name)
+                .chain(j.topics.values().flat_map(|m| m.values().map(|t| &t.semester)))
+                .filter(|s| !s.is_empty()).cloned().collect::<std::collections::BTreeSet<_>>();
+            (j.read_error.clone(), j.save_error.clone(), names.into_iter().collect::<Vec<_>>())
+        };
+        let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        Json::obj().with("semesters", semesters)
+            .with("journal_read_error", read_error).with("journal_save_error", save_error)
+            .with("vault_locked", super::vault::is_locked_in(&self.data_dir))
+            .with("vault_pw", super::vault::has_password()).with("vault_shown", super::vault::recovery_shown())
+            .with("tasks", Json::arr()).with("sets", Json::arr()).with("works", Json::arr())
+            .with("plag", Json::arr()).with("paused", Json::arr()).with("running", false)
+            .with("settings", self.public_settings()).with("groups", self.groups_json(&ws))
+            .with("data_dir", self.data_dir.to_string_lossy().to_string())
+    }
+
+    #[cfg(not(feature = "journal-only"))]
     pub fn state_json(&self) -> Json {
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -3997,6 +4062,7 @@ impl Core {
     }
 
     pub(super) fn journal_auto_allowed(&self) -> bool {
+        if !super::edition::FULL { return false; }
         let st = self.settings();
         self.app_mode() == super::app_mode::Mode::Full && st.get("journal_auto").bool_or(false) && !st.get("blind_review").bool_or(false)
     }
@@ -4007,6 +4073,7 @@ impl Core {
 
     pub(super) fn journal_add_resolved(&self, group: &str, set: &str, ids: Option<&HashSet<String>>, choices: Option<&Json>) -> Result<(usize, usize, Option<Json>), String> {
         use super::submission::{Origin, Placement};
+        if !super::edition::FULL { return Err(super::edition::NEED_FULL.into()); }
         self.app_mode().check("journal_add", &Json::Null)?;
         if self.settings().get("blind_review").bool_or(false) {
             return Err("Сначала верните ФИО в ведомости и сверьте студентов перед записью в журнал.".into());
@@ -4154,7 +4221,7 @@ impl Core {
     /// Сроки из Moodle или введённые вручную обновляются сразу. При переносе
     /// ведомости записываем их вместе с оценками одной атомарной операцией.
     pub fn deadlines_to_journal(&self, ws: &Workspace, ids: &[String]) -> Result<(), String> {
-        if self.app_mode() != super::app_mode::Mode::Full { return Ok(()); }
+        if !super::edition::FULL || self.app_mode() != super::app_mode::Mode::Full { return Ok(()); }
         let deadlines = self.journal_deadlines(ws, ids);
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         j.ensure_readable()?;

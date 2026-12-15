@@ -301,18 +301,20 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
 
 /// Макет как в ведомости: в A1 сразу шапка. Служебные сведения
 /// не занимают отдельную шапку перед каждой таблицей.
-pub(super) fn page(name: String, sheets: &[&JSheet]) -> XPage {
+pub(super) fn page(name: String, sheets: &[&JSheet], period_heads: &[(usize, &str)]) -> XPage {
     let count = sheets.iter().map(|s| s.wx.len()).max().unwrap_or(0);
     let widths = (0..count)
         .map(|i| sheets.iter().filter_map(|s| s.wx.get(i)).copied().max().unwrap_or(10))
         .collect();
-    let same_period = sheets.first().is_some_and(|first| !first.footer.is_empty()
-        && sheets.iter().all(|s| s.footer == first.footer));
     let blocks = sheets.iter().enumerate().map(|(i, sh)| {
-        let last = i + 1 == sheets.len();
+        // Подпись периода однажды после всех его соседних таблиц,
+        // перед новым периодом или годовой сводкой, а не после каждой таблицы.
+        let same_period_next = sheets.get(i + 1).is_some_and(|next| next.footer == sh.footer);
         let title = if sh.title.starts_with("С учётом") {
             // Начало этой надписи ещё и не даёт импорту принять условные двойки за реальные.
             "С учётом того, что несданные работы — это «2»".into()
+        } else if let Some((_, period)) = period_heads.iter().find(|(pos, _)| *pos == i) {
+            format!("Оценки · {period}")
         } else if i > 0 {
             sh.title.clone()
         } else {
@@ -350,7 +352,7 @@ pub(super) fn page(name: String, sheets: &[&JSheet]) -> XPage {
         }
         XBlock {
             title,
-            footer: if same_period && !last { String::new() } else { sh.footer.clone() },
+            footer: if same_period_next { String::new() } else { sh.footer.clone() },
             notes,
             lead: sh.frozen,
             heads: sh.heads.clone(),
@@ -562,7 +564,7 @@ mod tests {
         for rows in [&all.rows,&all.fills] {
             assert!(rows.iter().all(|r| r.len() == all.heads.len()));
         }
-        let output = report::xlsx_pages(&[page("Журнал".into(), &[&all])]);
+        let output = report::xlsx_pages(&[page("Журнал".into(), &[&all], &[])]);
         let xml = ZipArchive::open(&output).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
         assert!(xml.contains("<v>4</v>") && xml.contains("<v>5</v>") && xml.contains(">+</t>"));
         assert!(!xml.contains("результат аттестации") && !xml.contains("Дисциплина:"));
@@ -641,6 +643,84 @@ mod tests {
                 assert_eq!(imported.mark("Выгрузка", "Тестов Лев", "2026-09-10"), "у");
             }
         }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_worksheet_keeps_both_semesters_attendance_and_real_grades() {
+        let (dir, core) = fixture("one-journal-sheet");
+        let p = Json::obj().with("group", "Тест").with("f_subject", "Предмет")
+            .with("sem_mode", "each").with("layout", "sheets") // старые настройки
+            .with("parts", vec!["grades".to_owned(), "twos".into(), "attendance".into()])
+            .with("competencies", true);
+        let terms = ["1 семестр 2025/26", "2 семестр 2025/26"];
+        let dates = ["2025-10-10", "2026-03-10"];
+        let name = "Тестов Лев";
+        let p = p.with("semesters", terms.iter().map(|t| (*t).to_string()).collect::<Vec<_>>())
+            .with("cols", Json::obj().with("num", false));
+        handle(&core, "journal_roster", &p.clone().with("names", vec![name.to_owned()])).unwrap();
+        for (i, code) in ["ПР1", "ПР2"].iter().enumerate() {
+            handle(&core, "journal_topic", &p.clone().with("code", *code).with("topic", Json::obj()
+                .with("subject", "Предмет").with("kind", "work").with("semester", terms[i])
+                .with("issued", dates[i]))).unwrap();
+            handle(&core, "journal_set", &p.clone().with("student", name).with("code", *code)
+                .with("grade", if i == 0 { 4 } else { 5 })).unwrap();
+            handle(&core, "journal_lesson", &p.clone().with("date", dates[i]).with("subject", "Предмет")).unwrap();
+            handle(&core, "journal_marks", &p.clone().with("date", dates[i])
+                .with("all", if i == 0 { "у" } else { "+" })).unwrap();
+        }
+        handle(&core, "journal_topic", &p.clone().with("code", "Не сдана").with("topic", Json::obj()
+            .with("subject", "Предмет").with("kind", "work").with("semester", terms[0])
+            .with("issued", "2025-10-12").with("deadline", "2025-10-15T20:00"))).unwrap();
+        core.journal.lock().unwrap().entries.iter_mut().find(|e| e.code == "ПР1").unwrap().learning = Json::obj()
+            .with("scores", vec![Json::obj().with("code", "ПК-1").with("criterion", "Расчёт")
+                .with("points", 1).with("max", 2)]);
+        let path = dir.join("stacked.xlsx").to_string_lossy().to_string();
+        let req = p.clone().with("path", &path);
+        let preview = handle(&core, "journal_preview", &req).unwrap();
+        let pages = preview.get("pages").as_arr();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].get("name").as_str(), Some("Журнал"));
+        let tables = pages[0].get("blocks").as_arr();
+        assert_eq!(tables.len(), 8);
+        assert_eq!(tables[0].get("title").as_str(), Some(""));
+        assert!(tables[1].get("title").str_or("").contains("несданные"));
+        assert!(tables[2].get("title").str_or("").contains("Посещаемость"));
+        assert!(tables[3].get("title").str_or("").contains("Компетенции"));
+        assert_eq!(tables[3].get("footer").as_str(), Some("1 семестр 2025/2026"));
+        assert_eq!(tables[4].get("title").as_str(), Some("Оценки · 2 семестр 2025/26"));
+        assert_eq!(tables[6].get("footer").as_str(), Some("2 семестр 2025/2026"));
+        assert!(tables[7].get("title").str_or("").contains("итоги по семестрам"));
+        let year = preview.to_string();
+        assert!(!year.contains("Дисциплина:") && !year.contains("Занятий:"));
+        assert!(year.contains("«Уваж» —") && year.contains("«+» —") && !year.contains("«н» —"));
+        let f = tables[4].get("formulas").get("0:2").str_or("");
+        assert!(f.starts_with("ROUND(AVERAGE(B") && !f.contains("@") && !f.contains("B2)"));
+        handle(&core, "journal_export", &req.with("snapshot", preview.get("snapshot").clone())).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let zip = ZipArchive::open(&bytes).unwrap();
+        let book = zip.read_string("xl/workbook.xml").unwrap();
+        let xml = zip.read_string("xl/worksheets/sheet1.xml").unwrap();
+        assert_eq!(book.matches("<sheet name=").count(), 1);
+        assert!(zip.read_string("xl/worksheets/sheet2.xml").is_none());
+        assert!(xml.contains(&format!("<f>{f}</f><v>5</v>")));
+        assert_eq!(xml.matches("1 семестр 2025/2026").count(), 1);
+        assert_eq!(xml.matches("2 семестр 2025/2026").count(), 1);
+        handle(&core, "journal_import_xlsx", &Json::obj().with("group", "Копия").with("path", &path)
+            .with("add_students", true).with("dry", false).with("year", 2025)).unwrap();
+        {
+            let j = core.journal.lock().unwrap();
+            assert_eq!(j.rosters["Копия"], vec![name]);
+            let found: Vec<_> = j.entries.iter().filter(|e| e.group == "Копия").collect();
+            assert_eq!(found.len(), 2);
+            assert!(found.iter().any(|e| e.code == "ПР1" && e.grade == Some(4.)));
+            assert!(found.iter().any(|e| e.code == "ПР2" && e.grade == Some(5.)));
+            assert_eq!(j.mark("Копия", name, dates[0]), "у");
+            assert_eq!(j.mark("Копия", name, dates[1]), "+");
+        }
+        let doc = handle(&core, "journal_preview", &p.with("format", "docx")).unwrap();
+        assert!(doc.get("pages").as_arr().len() >= tables.len());
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

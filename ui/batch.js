@@ -2,14 +2,27 @@
 const Batch = (() => {
   const BACKUP = "Перед применением сохраним копию. Откат: Настройки → История массовых изменений.";
   const CANCEL = "Изменения не применены";
-  const methods = new Set(["moodle_import", "moodle_ws_fetch", "moodle_import_grades", "moodle_ws_grades",
-    "journal_calcs", "journal_fill", "rubric_set"]);
+  const methods = new Set([
+    /* @edition checking */
+    "moodle_import", "moodle_ws_fetch", "rubric_set",
+    /* @end */
+    /* @edition journal */
+    "journal_calcs", "journal_fill",
+    /* @end */
+    /* @edition full */
+    "moodle_import_grades", "moodle_ws_grades",
+    /* @end */
+  ]);
   const gradingKeys = ["penalties", "rules", "caps", "half_grades", "journal_opts", "attestation_rules"];
   function reviews(method, p) {
+    /* @edition journal */
     if (method === "journal_import_xlsx") return p.dry === false;
+    /* @end */
     if (method === "journal_roster") return p.names?.length > 0;
     if (method === "journal_variants") return p.merge === false || Object.keys(p.variants || {}).length > 1;
+    /* @edition checking */
     if (method === "set_deadline") return p.ids?.length > 1;
+    /* @end */
     if (method !== "set_settings") return methods.has(method);
     const patch = p.settings || {};
     const keys = Object.keys(patch);
@@ -69,6 +82,7 @@ const Batch = (() => {
     return commit(target, params, plan);
   }
 
+  /* @edition checking */
   async function intake(params, ready) {
     const plan = await api("intake_plan", {
       ...params, review_authors: !S.run.running && !window.BlindReview?.active()
@@ -210,5 +224,10 @@ const Batch = (() => {
       };
     });
   }
-  return {reviews, run, intake, history, CANCEL};
+  /* @end */
+  return { reviews, run, history, CANCEL,
+    /* @edition checking */
+    intake,
+    /* @end */
+  };
 })();

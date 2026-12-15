@@ -135,6 +135,13 @@ Write-Host ""
 # установленная копия (ярлык на рабочем столе) обновляется сразу
 $installed = Join-Path $env:LOCALAPPDATA "Programs\Проверка заданий\Проверка заданий.exe"
 $isInstalled = Test-Path $installed
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProverkaZadaniy'
+$installedEdition = (Get-ItemProperty $key -ErrorAction SilentlyContinue).Edition
+if ($isInstalled -and $installedEdition -in 'journal','checking') {
+    Say "Локальная полная сборка не заменяет отдельный модуль. Для его обновления используйте соответствующий установщик." Yellow
+    if ($Run) { Start-Process $exe }
+    exit 0
+}
 if ($isInstalled) {
     & (Join-Path $PSScriptRoot "install.ps1") -Source $root -Quiet
     Say "Установленное приложение обновлено: $installed" Green

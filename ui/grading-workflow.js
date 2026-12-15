@@ -1,5 +1,6 @@
 "use strict";
 
+/* @edition journal */
 // Только данные выбранной группы с действующими фильтрами журнала.
 // Каждая работа студента попадает ровно в один сегмент, без изменения оценки.
 function practiceStatus(cell) {
@@ -67,7 +68,9 @@ function openPracticeChart(group) {
   for (const b of buttons) b.onclick = () => select(+b.dataset.practice,b.dataset.status);
   select(0,"all");
 }
+/* @end */
 
+/* @edition checking */
 // Источник документа — только состав открытой работы. Текст замечания не может
 // задать путь, команду или селектор. По книге из нескольких файлов не гадаем.
 function workRemarks(w, workspace) {
@@ -179,3 +182,4 @@ function showErrorCell(td) {
   td.scrollIntoView({block:"center",inline:"center",behavior:still ? "instant" : "smooth"});
   td.classList.add("error-location");
 }
+/* @end */

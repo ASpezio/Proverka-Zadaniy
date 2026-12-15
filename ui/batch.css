@@ -1,3 +1,4 @@
+/* @edition checking */
 .batch-veil .modal { min-width:0; }
 .batch-veil .modal-body { display:flex;flex-direction:column;min-height:0; }
 .batch-info { color:var(--ink-2);line-height:1.45; }
@@ -21,10 +22,13 @@
 #batchCount { align-self:center;font-variant-numeric:tabular-nums; }
 #batchEmpty { padding:18px; }
 #batchRosters { display:none; }
+/* @end */
 #batchHistory .bk-row { gap:12px; }
 #batchHistory .bk-row div { flex:1; }
+/* @edition checking */
 @media(max-height:620px) {
   .batch-veil .modal-head,.batch-veil .modal-foot,.batch-veil .modal-body { padding:10px; }
   .batch-info { font-size:12px; }
   .batch-veil .modal-body { gap:8px; }
 }
+/* @end */

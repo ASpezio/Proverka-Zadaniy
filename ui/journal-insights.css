@@ -23,6 +23,7 @@
 .ji-calc .ji-scroll td:nth-child(3), .ji-support td:last-child { white-space: nowrap; }
 .ji-calc h3, .ji-support h3 { margin: 12px 0 6px; font-size: 18px; }
 .ji-calc code { display: block; margin: 5px 0; }
+/* @edition checking */
 .ji-packet { display: flex; padding: 12px 0; gap: 12px; border-top: 1px solid var(--line); }
 .ji-packet details { flex: 1; }
 .ji-packet summary { cursor: pointer; }
@@ -32,3 +33,4 @@
 .ji-review li + li { margin-top: 6px; }
 .ji-verify { flex-basis: 100%; }
 #jiStatus { flex: 1; min-width: 145px; overflow-wrap: anywhere; align-self: center; }
+/* @end */

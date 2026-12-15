@@ -337,5 +337,5 @@ impl Work {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "journal-only")))]
 mod tests;

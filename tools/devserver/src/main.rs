@@ -38,7 +38,11 @@ fn main() {
     let data_dir = std::env::var("PROVERKA_DATA").map(std::path::PathBuf::from).unwrap_or_else(|_| engine::core::default_data_dir());
     let core = Core::new(data_dir, Arc::new(engine::http::StdHttp), emitter);
     match mode {
+        #[cfg(not(feature = "journal-only"))]
         "check" => check(&core, &args[2], &args[3]),
+        #[cfg(feature = "journal-only")]
+        "check" | "mcp" => std::process::exit(2),
+        #[cfg(not(feature = "journal-only"))]
         "mcp" => engine::mcp::run_stdio(core),
         _ => {
             let port = args.get(2).cloned().unwrap_or_else(|| "8765".into());
@@ -48,6 +52,7 @@ fn main() {
     }
 }
 
+#[cfg(not(feature = "journal-only"))]
 fn check(core: &Arc<Core>, tasks: &str, works: &str) {
     core.add_tasks(&[tasks.to_string()], None, "");
     core.add_works(&[works.to_string()], None, "");

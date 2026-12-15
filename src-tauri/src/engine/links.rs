@@ -3,7 +3,9 @@
 //! Студенты часто сдают не файл, а ссылку: Google Документ, Таблицу или
 //! Презентацию, файл на Google Диске или Яндекс Диске, репозиторий GitHub,
 //! сайт. Если преподаватель включил «Открывать ссылки из работ», содержимое
-//! скачивается и передаётся нейросети вместе с работой.
+//! открытых страниц и файлов читается отдельными HTTP-запросами без запуска
+//! JavaScript, входа в аккаунт и доступа к сессии браузера. Недоступные
+//! материалы остаются для ручной проверки.
 //!
 //! Безопасность: адреса в локальной сети и на этом компьютере не открываются
 //! (студент мог бы указать адрес LM Studio или роутера); переадресации
@@ -18,6 +20,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 
 const MAX_BYTES: usize = 15_000_000;
 const MAX_TEXT: usize = 30_000;
+const MANUAL: &str = "проверьте ссылку вручную в карточке работы или добавьте скачанный документ к работе";
 
 /// Прочитанная ссылка.
 #[derive(Clone, Debug, Default)]
@@ -340,15 +343,16 @@ fn get(http: &dyn HttpClient, url: &str, headers: &[(String, String)]) -> Result
 }
 
 /// Страница-заглушка защиты от роботов вместо содержимого.
-pub fn looks_blocked(title: &str, text: &str) -> bool {
+fn looks_blocked(title: &str, text: &str) -> bool {
     let l = format!("{} {}", title, text.chars().take(3000).collect::<String>()).to_lowercase();
-    let short = text.split_whitespace().count() < 25;
     let marks = [
         "captcha", "капча", "qrator", "ddos-guard", "доступ ограничен", "доступ запрещ", "access denied", "just a moment", "checking your browser", "проверка браузера",
         "вы не робот", "не робот", "подтвердите, что вы человек", "antibot", "anti-bot", "enable javascript", "включите javascript", "please wait", "подождите",
         "подозрительн", "too many requests", "forbidden", "smartcaptcha", "showcaptcha",
+        "sign in to continue", "log in to continue", "для доступа войдите",
     ];
-    short || (text.split_whitespace().count() < 400 && marks.iter().any(|m| l.contains(m)))
+    text.trim().is_empty() || text.trim() == title
+        || (text.split_whitespace().count() < 400 && marks.iter().any(|m| l.contains(m)))
 }
 
 /// Начало текста страницы обычно — меню сайта; начинаем с заголовка товара/статьи.
@@ -480,7 +484,11 @@ fn text_of(g: &Got, name_hint: &str) -> Result<(String, String), String> {
     let head = s.trim_start().chars().take(300).collect::<String>().to_lowercase();
     if g.ctype.contains("html") || head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<head") {
         let title = title_of(&s);
-        return Ok((docx::from_html(&s).visible(), title));
+        let body = docx::from_html(&s).visible();
+        if login_wall(g) || looks_blocked(&title, &body) {
+            return Err(format!("страница требует входа, JavaScript или проверки на робота, либо не содержит доступного текста; {MANUAL}"));
+        }
+        return Ok((body, title));
     }
     if b.starts_with(b"{\\rtf") {
         return Ok((docx::extract("x.rtf", b).visible(), name));
@@ -505,6 +513,7 @@ pub fn fetch(http: &dyn HttpClient, url: &str) -> LinkDoc {
 }
 
 fn fetch_inner(http: &dyn HttpClient, url: &str, d: &mut LinkDoc) -> Result<(), String> {
+    allowed(url)?;
     let l = url.to_lowercase();
     let host = host_of(url);
     let none: Vec<(String, String)> = Vec::new();
@@ -553,15 +562,15 @@ fn fetch_inner(http: &dyn HttpClient, url: &str, d: &mut LinkDoc) -> Result<(), 
         if g.status >= 400 {
             return Err(format!("Google Диск: сервер ответил {}", g.status));
         }
-        // большой файл: Google спрашивает «скачать без проверки на вирусы?»
-        let page = if g.ctype.contains("html") { text::decode_bytes(&g.body) } else { String::new() };
-        let g = if page.contains("download-form") || page.contains("confirm=") {
-            get(http, &format!("https://drive.usercontent.google.com/download?id={}&export=download&confirm=t", id), &none)?
-        } else {
-            g
-        };
-        if g.ctype.contains("html") && text::decode_bytes(&g.body).contains("accounts.google.com") {
-            return Err(closed("Google Диск"));
+        // Предупреждения и запросы подтверждения загрузки не обходим.
+        if g.ctype.contains("html") {
+            let page = text::decode_bytes(&g.body);
+            if page.contains("accounts.google.com") {
+                return Err(closed("Google Диск"));
+            }
+            if page.contains("download-form") || page.contains("confirm=") {
+                return Err(format!("Google Диск просит подтвердить загрузку; {MANUAL}"));
+            }
         }
         let (t, title) = text_of(&g, "")?;
         d.title = title;
@@ -640,45 +649,20 @@ fn fetch_inner(http: &dyn HttpClient, url: &str, d: &mut LinkDoc) -> Result<(), 
 
     // остальное: сайт, файл по прямой ссылке
     d.kind = "сайт".into();
-    let direct: Result<(String, String, bool), String> = (|| {
-        let g = get(http, url, &none)?;
-        if g.status == 404 || g.status == 410 {
-            return Err("страница не найдена (404)".into());
-        }
-        if g.status >= 400 {
-            return Err(format!("сайт не пустил программу (код {})", g.status));
-        }
-        let html = g.ctype.contains("html") || g.ctype.is_empty();
-        let (t, title) = text_of(&g, "")?;
-        Ok((t, title, html))
-    })();
-    let reason = match direct {
-        Ok((t, title, false)) => {
-            d.kind = "файл".into();
-            d.title = title;
-            d.text = t;
-            return Ok(());
-        }
-        Ok((t, title, true)) if !looks_blocked(&title, &t) => {
-            d.text = focus_text(&title, &t);
-            d.title = title;
-            return Ok(());
-        }
-        Ok(_) => "сайт показал проверку на робота".to_string(),
-        Err(e) if e.contains("404") || e.contains("PDF") || e.contains("картинка") || e.contains("15 МБ") || e.contains("локальн") => return Err(e),
-        Err(e) => e,
-    };
-    // магазины и сайты с защитой от роботов, страницы на JavaScript — во встроенном браузере
-    match http.render_page(url, 30) {
-        Ok(p) if !looks_blocked(&p.title, &p.text) => {
-            d.kind = "сайт (открыт браузером)".into();
-            d.text = focus_text(&p.title, &p.text);
-            d.title = p.title;
-            Ok(())
-        }
-        Ok(_) => Err(format!("{}; во встроенном браузере сайт тоже показал проверку на робота — откройте ссылку сами", reason)),
-        Err(e) => Err(format!("{}; встроенный браузер: {}", reason, e)),
+    let g = get(http, url, &none)?;
+    match g.status {
+        404 | 410 => return Err("страница не найдена или удалена".into()),
+        400..=599 => return Err(format!("сайт не предоставил текст (код {}); {MANUAL}", g.status)),
+        _ => {}
     }
+    let html = g.ctype.contains("html") || g.ctype.is_empty();
+    let (body, title) = text_of(&g, "")?;
+    d.text = if html { focus_text(&title, &body) } else { body };
+    d.title = title;
+    if !html {
+        d.kind = "файл".into();
+    }
+    Ok(())
 }
 
 /// Открытые ссылки на время работы приложения: у многих студентов одни и те же
@@ -757,6 +741,54 @@ mod net_tests {
             let mut headers: Vec<_> = step.headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             headers.push(("content-type".into(), "text/plain; charset=utf-8".into()));
             Ok(RawResponse { status: step.status, headers, body: "Технические характеристики процессора. Цена 9 999.".as_bytes().to_vec() })
+        }
+    }
+
+    /// Сетевой транспорт подменён одним заранее данным ответом, без браузера
+    /// и без настоящих запросов. Вторая попытка считается ошибкой теста.
+    struct PublicPage(Mutex<Option<(&'static str, u16, &'static str)>>);
+    impl HttpClient for PublicPage {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+            panic!("для чтения страницы разрешён только ограниченный GET");
+        }
+        fn get_raw(&self, url: &str, headers: &[(String, String)], max: usize, _: u64) -> Result<RawResponse, String> {
+            let (expected, status, html) = self.0.lock().unwrap().take().expect("лишний сетевой запрос");
+            assert_eq!(url, expected);
+            assert!(headers.is_empty(), "для публичной страницы не передаём учётные данные");
+            assert_eq!(max, MAX_BYTES);
+            Ok(RawResponse {
+                status,
+                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                body: html.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn public_html_reads_text_without_running_scripts() {
+        let url = "https://192.0.2.2/report";
+        let html = "<html><head><title>Практическая работа</title></head><body><p>Сумма: 7 + 6 = 13.</p><script>НЕ ВИДИМЫЙ ТЕКСТ</script></body></html>";
+        let server = PublicPage(Mutex::new(Some((url, 200, html))));
+        let doc = fetch(&server, url);
+        assert!(doc.ok(), "{}", doc.error);
+        assert_eq!(doc.title, "Практическая работа");
+        assert!(doc.text.contains("7 + 6 = 13") && !doc.text.contains("НЕ ВИДИМЫЙ ТЕКСТ"));
+        assert!(server.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn login_challenge_and_script_shell_require_manual_review() {
+        for (url, status, html) in [
+            ("https://192.0.2.3/login", 200, "<title>Login</title><p>Sign in to continue</p>"),
+            ("https://192.0.2.4/report", 200, "<title>Проверка браузера</title><p>Подтвердите, что вы человек</p>"),
+            ("https://192.0.2.5/report", 200, "<title>Проект</title><main></main><script src='/dynamic.js'></script>"),
+            ("https://192.0.2.6/report", 403, "<title>Закрытый документ</title><p>Аутентификация обязательна</p>"),
+        ] {
+            let server = PublicPage(Mutex::new(Some((url, status, html))));
+            let doc = fetch(&server, url);
+            assert!(!doc.ok() && doc.error.contains(MANUAL), "{url}: {}", doc.error);
+            assert!(doc.text.is_empty(), "{url}: страницу входа не передаём модели");
+            assert!(server.0.lock().unwrap().is_none());
         }
     }
 

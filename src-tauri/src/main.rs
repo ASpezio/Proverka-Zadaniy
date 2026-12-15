@@ -9,7 +9,9 @@
 mod engine;
 
 use engine::core::Core;
-use engine::http::{HttpClient, HttpResponse, RawResponse, RenderedPage};
+use engine::http::{HttpClient, HttpResponse};
+#[cfg(not(feature = "journal-only"))]
+use engine::http::RawResponse;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
@@ -17,31 +19,8 @@ use tauri::Emitter;
 /// HTTP(S)-клиент на ureq: локальные модели и облачные API.
 struct UreqClient;
 
-/// Приложение — для встроенного браузера, которым открываются ссылки из работ.
-static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
-
-/// Скрипт в окне чтения ссылки: через несколько секунд после загрузки отдаёт
-/// видимый текст страницы переходом на служебный адрес (переход отменяется,
-/// а текст забирает приложение). Окнам со страницами сайтов доступа к
-/// командам приложения нет.
-const CAPTURE_JS: &str = r#"(function () {
-  if (window.top !== window) return;
-  try { window.alert = function () {}; window.confirm = function () { return false; }; window.prompt = function () { return null; }; window.open = function () { return null; }; } catch (e) {}
-  function mute() { try { document.querySelectorAll("video,audio").forEach(function (m) { m.muted = true; m.pause && m.pause(); }); } catch (e) {} }
-  setInterval(mute, 700);
-  function send() {
-    try {
-      var b = document.body;
-      var t = b ? (b.innerText || "") : "";
-      var d = JSON.stringify({ u: location.href, t: document.title || "", x: t.slice(0, 60000) });
-      location.href = "https://proverka-capture.invalid/?d=" + encodeURIComponent(d);
-    } catch (e) {}
-  }
-  function start() { setTimeout(send, 2500); setTimeout(send, 7000); }
-  if (document.readyState === "complete") start(); else window.addEventListener("load", start);
-})();"#;
-
 impl HttpClient for UreqClient {
+    #[cfg(not(feature = "journal-only"))]
     fn request_cancellable(
         &self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64,
         cancel: &std::sync::atomic::AtomicBool,
@@ -62,72 +41,9 @@ impl HttpClient for UreqClient {
         if cancel.load(Ordering::Acquire) { Err(engine::http::CANCELLED.into()) } else { response }
     }
 
-    /// Страница с защитой от роботов или на JavaScript: открываем в отдельном
-    /// невидимом для преподавателя окне WebView2 (за пределами экрана, без значка
-    /// на панели задач) и забираем текст, как его видит человек.
-    fn render_page(&self, url: &str, timeout_s: u64) -> Result<RenderedPage, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Mutex;
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        static N: AtomicU64 = AtomicU64::new(1);
-        let app = APP.get().ok_or("окно приложения ещё не готово")?;
-        engine::links::allowed(url)?;
-        let parsed: tauri::Url = url.parse().map_err(|_| "неверная ссылка".to_string())?;
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let got: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = got.clone();
-        let label = format!("linkreader{}", N.fetch_add(1, Ordering::SeqCst));
-        let win = tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(parsed))
-            .title("Проверка заданий — чтение ссылки")
-            .inner_size(1280.0, 900.0)
-            .position(-32000.0, -32000.0)
-            .skip_taskbar(true)
-            .focused(false)
-            .decorations(false)
-            .visible(true)
-            .initialization_script(CAPTURE_JS)
-            .on_navigation(move |u: &tauri::Url| {
-                if u.host_str() == Some("proverka-capture.invalid") {
-                    let d = u.query_pairs().find(|(k, _)| k == "d").map(|(_, v)| v.into_owned()).unwrap_or_default();
-                    if let Ok(j) = engine::json::parse(&d) {
-                        sink.lock().unwrap_or_else(|e| e.into_inner()).push((j.get("u").str_or(""), j.get("t").str_or(""), j.get("x").str_or("")));
-                    }
-                    return false;
-                }
-                // переход в локальную сеть со страницы студента не пускаем
-                engine::links::allowed(u.as_str()).is_ok()
-            })
-            .build()
-            .map_err(|e| format!("не удалось открыть окно браузера: {}", e))?;
-        let t0 = std::time::Instant::now();
-        let limit = Duration::from_secs(timeout_s.clamp(10, 60));
-        let mut good_since: Option<std::time::Instant> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let snaps = got.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let good = snaps.iter().any(|(_, t, x)| !engine::links::looks_blocked(t, x));
-            if good && good_since.is_none() {
-                good_since = Some(std::time::Instant::now());
-            }
-            // после первого нормального снимка ждём второй (страница дорисовывается)
-            if good_since.map(|g| g.elapsed() > Duration::from_secs(5)).unwrap_or(false) || t0.elapsed() > limit {
-                break;
-            }
-        }
-        let _ = win.destroy();
-        let snaps = got.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let best = snaps
-            .iter()
-            .filter(|(_, t, x)| !engine::links::looks_blocked(t, x))
-            .max_by_key(|(_, _, x)| x.chars().count())
-            .or(snaps.last())
-            .cloned()
-            .ok_or("страница не загрузилась за отведённое время")?;
-        Ok(RenderedPage { title: best.1, text: best.2 })
-    }
-
     /// Ссылки из работ студентов: без автоматических переадресаций (каждую
     /// проверяет ядро — чтобы ссылка не увела в локальную сеть), с пределом размера.
+    #[cfg(not(feature = "journal-only"))]
     fn get_raw(&self, url: &str, headers: &[(String, String)], max_bytes: usize, timeout_s: u64) -> Result<RawResponse, String> {
         use std::io::Read;
         let agent = ureq::AgentBuilder::new()
@@ -139,13 +55,9 @@ impl HttpClient for UreqClient {
             .build();
         let mut req = agent
             .get(url)
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .set("User-Agent", "proverka-zadaniy")
             .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.6")
-            .set("Upgrade-Insecure-Requests", "1")
-            .set("Sec-Fetch-Dest", "document")
-            .set("Sec-Fetch-Mode", "navigate")
-            .set("Sec-Fetch-Site", "none");
+            .set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.6");
         for (k, v) in headers {
             req = req.set(k, v);
         }
@@ -253,8 +165,10 @@ fn friendly(e: &str) -> String {
 
 // Запрос установщика переживает создание WebView. Событие лишь будит уже
 // открытый интерфейс, а прочитать запрос можно только один раз.
+#[cfg(not(feature = "journal-only"))]
 static SUBJECT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(not(feature = "journal-only"))]
 fn request_subject_install(args: &[String]) -> bool {
     let requested = args.iter().skip(1).any(|arg| arg == "--install-subject-runtime");
     if requested {
@@ -265,11 +179,13 @@ fn request_subject_install(args: &[String]) -> bool {
 
 #[tauri::command]
 async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
+    #[cfg(not(feature = "journal-only"))]
     if method == "take_subject_install_request" {
         let requested = SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel);
         return Ok((requested && state.checking_enabled()).to_string());
     }
     // Мастер может сменить папку данных до того, как WebView заберёт запрос.
+    #[cfg(not(feature = "journal-only"))]
     let payload = if method == "app_restart" && state.checking_enabled() && SUBJECT_REQUEST.load(std::sync::atomic::Ordering::Acquire) {
         engine::json::Json::obj().with("install_subject", true).to_string()
     } else {
@@ -300,20 +216,29 @@ fn main() {
     let data_dir = engine::core::default_data_dir();
 
     // MCP-сервер для внешних клиентов (LM Studio, Claude Desktop, Cursor…)
+    #[cfg(not(feature = "journal-only"))]
     if args.iter().any(|a| a == "--mcp") {
         let core = Core::new(data_dir, Arc::new(UreqClient), Arc::new(|_: &str, _: String| {}));
         engine::mcp::run_stdio(core);
         return;
     }
 
+    #[cfg(feature = "journal-only")]
+    if args.iter().any(|a| a == "--mcp") {
+        std::process::exit(2);
+    }
+    #[cfg(feature = "journal-only")]
+    let start_hidden = args.iter().any(|a| a == "--tray");
+    #[cfg(not(feature = "journal-only"))]
     let start_hidden = !request_subject_install(&args) && args.iter().any(|a| a == "--tray");
 
     tauri::Builder::default()
         // второй запуск не открывает второе окно (иначе две копии спорят за сессию),
         // а просто выводит уже открытое на передний план (в том числе из трея)
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
-            if request_subject_install(&args) {
+            #[cfg(not(feature = "journal-only"))]
+            if request_subject_install(&_args) {
                 let _ = app.emit_to("main", "subject_install_request", "{}");
             }
         }))
@@ -322,9 +247,9 @@ fn main() {
         .setup(move |app| {
             use tauri::Manager;
             let handle = app.handle().clone();
-            let _ = APP.set(handle.clone());
             let emitter: engine::core::Emitter = Arc::new(move |event: &str, payload: String| {
                 // значок в трее: сколько проверено, сколько осталось, кнопка «Остановить»
+                #[cfg(not(feature = "journal-only"))]
                 if event == "run_state" {
                     if let Ok(j) = engine::json::parse(&payload) {
                         tray_progress(&j);
@@ -352,6 +277,8 @@ fn main() {
             build_tray(app)?;
             // окно создаётся скрытым: при автозапуске «свёрнутым в трей» оно так и остаётся
             if let Some(w) = app.get_webview_window("main") {
+                #[cfg(feature = "journal-only")]
+                let _ = w.set_title("Журнал группы");
                 if !start_hidden {
                     let _ = w.show();
                     let _ = w.set_focus();
@@ -388,6 +315,7 @@ fn main() {
         .run(|_app, ev| {
             // серверы llama.cpp, запущенные приложением, не должны остаться висеть
             if let tauri::RunEvent::Exit = ev {
+                #[cfg(not(feature = "journal-only"))]
                 engine::llamacpp::stop_all();
                 // расшифрованные копии файлов, открытые в Word, не должны оставаться на диске
                 engine::vault::clean_temp();
@@ -415,7 +343,8 @@ fn show_notification<R: tauri::Runtime>(app: &tauri::AppHandle<R>, payload: &str
             return;
         }
     }
-    let _ = app.notification().builder().title(j.get("title").str_or("Проверка заданий")).body(j.get("body").str_or("")).show();
+    let fallback = if cfg!(feature = "journal-only") { "Журнал группы" } else { "Проверка заданий" };
+    let _ = app.notification().builder().title(j.get("title").str_or(fallback)).body(j.get("body").str_or("")).show();
 }
 
 /// Windows показывает всплывающие уведомления только от «известного» приложения:
@@ -428,11 +357,17 @@ fn register_toast_id(data_dir: &std::path::Path, id: &str) {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
     let id = id.to_string();
-    let icon = data_dir.join("app-icon.png");
+    #[cfg(feature = "journal-only")]
+    let (file, bytes) = ("journal-icon.png", include_bytes!("../icons/journal/icon.png"));
+    #[cfg(feature = "checking-only")]
+    let (file, bytes) = ("checking-icon.png", include_bytes!("../icons/checking/icon.png"));
+    #[cfg(not(any(feature = "checking-only", feature = "journal-only")))]
+    let (file, bytes) = ("app-icon.png", include_bytes!("../icons/128x128.png"));
+    let icon = data_dir.join(file);
     std::thread::spawn(move || {
         let _ = std::fs::create_dir_all(icon.parent().unwrap_or(std::path::Path::new(".")));
         if !icon.exists() {
-            let _ = std::fs::write(&icon, include_bytes!("../icons/128x128.png"));
+            let _ = std::fs::write(&icon, bytes);
         }
         let key = format!("HKCU\\Software\\Classes\\AppUserModelId\\{id}");
         let set = |name: &str, value: &str| {
@@ -441,7 +376,7 @@ fn register_toast_id(data_dir: &std::path::Path, id: &str) {
                 .creation_flags(NO_WINDOW)
                 .status();
         };
-        set("DisplayName", "Проверка заданий");
+        set("DisplayName", if cfg!(feature = "journal-only") { "Журнал группы" } else { "Проверка заданий" });
         set("IconUri", &icon.to_string_lossy());
         set("IconBackgroundColor", "FF1B2140");
     });
@@ -463,6 +398,7 @@ fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// Что показывает значок в трее о текущей проверке.
+#[cfg(not(feature = "journal-only"))]
 struct TrayInfo {
     run_id: i64,
     running: bool,
@@ -472,9 +408,11 @@ struct TrayInfo {
     last: String,
 }
 
+#[cfg(not(feature = "journal-only"))]
 static TRAY: std::sync::Mutex<TrayInfo> = std::sync::Mutex::new(TrayInfo { run_id: 0, running: false, done: 0, total: 0, started: None, last: String::new() });
 
 /// Запомнить ход проверки из события `run_state`.
+#[cfg(not(feature = "journal-only"))]
 fn tray_progress(j: &engine::json::Json) {
     let mut t = TRAY.lock().unwrap_or_else(|e| e.into_inner());
     t.run_id = j.get("run_id").i64_or(t.run_id);
@@ -501,6 +439,7 @@ fn tray_progress(j: &engine::json::Json) {
 }
 
 /// Строка о ходе проверки: количеством, процентами или сколько осталось.
+#[cfg(not(feature = "journal-only"))]
 fn tray_status(mode: &str, full: bool) -> String {
     let t = TRAY.lock().unwrap_or_else(|e| e.into_inner());
     if !t.running {
@@ -528,6 +467,7 @@ fn tray_status(mode: &str, full: bool) -> String {
 }
 
 /// Обновить подсказку, меню трея и полоску прогресса на кнопке в панели задач.
+#[cfg(not(feature = "journal-only"))]
 fn refresh_tray(app: &tauri::AppHandle) {
     use tauri::Manager;
     let (sound, mode) = match app.try_state::<Arc<Core>>() {
@@ -559,14 +499,38 @@ fn refresh_tray(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(feature = "journal-only")]
+fn refresh_tray(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(tray) = app.tray_by_id("main") {
+        let sound = app.state::<Arc<Core>>().settings().get("sound").bool_or(true);
+        if let Ok(menu) = tray_menu(app, sound, "", false) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+#[cfg(not(feature = "checking-only"))]
+fn journal_menu<R: tauri::Runtime, M: tauri::Manager<R>>(app: &M, sound: bool) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{CheckMenuItem, Menu, MenuItem};
+    let show = MenuItem::with_id(app, "show", "Открыть журнал", true, None::<&str>)?;
+    let sound = CheckMenuItem::with_id(app, "sound", "Звуки", true, sound, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    Menu::with_items(app, &[&show, &sound, &quit])
+}
+
+#[cfg(feature = "journal-only")]
+fn tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(app: &M, sound: bool, _: &str, _: bool) -> tauri::Result<tauri::menu::Menu<R>> {
+    journal_menu(app, sound)
+}
+
+#[cfg(not(feature = "journal-only"))]
 /// Меню значка: ход проверки, «Остановить», звук, как показывать прогресс, выход.
 fn tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(app: &M, sound: bool, mode: &str, running: bool) -> tauri::Result<tauri::menu::Menu<R>> {
     use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+    #[cfg(not(feature = "checking-only"))]
     if app.try_state::<Arc<Core>>().is_some_and(|core| !core.checking_enabled()) {
-        let show = MenuItem::with_id(app, "show", "Открыть журнал", true, None::<&str>)?;
-        let sound = CheckMenuItem::with_id(app, "sound", "Звуки", true, sound, None::<&str>)?;
-        let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-        return Menu::with_items(app, &[&show, &sound, &quit]);
+        return journal_menu(app, sound);
     }
     let show = MenuItem::with_id(app, "show", "Открыть «Проверку заданий»", true, None::<&str>)?;
     let status = MenuItem::with_id(app, "status", tray_status(mode, true), false, None::<&str>)?;
@@ -607,12 +571,14 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         None => (true, "count".to_string()),
     };
     let menu = tray_menu(app, sound, &mode, false)?;
-    let mut b = TrayIconBuilder::with_id("main").tooltip("Проверка заданий").menu(&menu).show_menu_on_left_click(false);
+    let title = if cfg!(feature = "journal-only") { "Журнал группы" } else { "Проверка заданий" };
+    let mut b = TrayIconBuilder::with_id("main").tooltip(title).menu(&menu).show_menu_on_left_click(false);
     if let Some(icon) = app.default_window_icon() {
         b = b.icon(icon.clone());
     }
     b.on_menu_event(|app, ev| match ev.id().as_ref() {
         "show" => show_main(app),
+        #[cfg(not(feature = "journal-only"))]
         "stop" => {
             if let Some(core) = app.try_state::<Arc<Core>>() {
                 let core = core.inner().clone();
@@ -625,12 +591,14 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             let on = app.try_state::<Arc<Core>>().map(|c| c.settings().get("sound").bool_or(true)).unwrap_or(true);
             tray_setting(app, engine::json::Json::obj().with("sound", !on));
         }
+        #[cfg(not(feature = "journal-only"))]
         "pm_count" | "pm_percent" | "pm_left" => {
             let m = ev.id().as_ref().trim_start_matches("pm_").to_string();
             tray_setting(app, engine::json::Json::obj().with("tray", engine::json::Json::obj().with("progress", m)));
         }
         "quit" => {
             QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(feature = "journal-only"))]
             engine::llamacpp::stop_all();
             app.exit(0);
         }

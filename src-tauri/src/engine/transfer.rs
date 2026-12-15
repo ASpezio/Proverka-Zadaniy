@@ -42,6 +42,20 @@ pub struct Parts {
 }
 
 impl Parts {
+    /// Выбор пользователя в интерфейсе. В отличие от него полная резервная
+    /// копия перед удалением сохраняет и данные недоступного модуля.
+    pub fn user_selection(j: &Json) -> Parts {
+        let mut parts = Self::from_json(j);
+        if cfg!(feature = "journal-only") {
+            parts.session = false;
+            parts.results = false;
+            parts.files = false;
+            parts.keys = false;
+        }
+        if cfg!(feature = "checking-only") { parts.journal = false; }
+        parts
+    }
+
     pub fn from_json(j: &Json) -> Parts {
         let b = |k: &str, d: bool| j.get(k).bool_or(d);
         let list = |k: &str| if j.get(k).is_null() { None } else { Some(j.get(k).str_list()) };
@@ -417,7 +431,11 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     };
     let mut files: Vec<Json> = Vec::new();
     let mut counts = Json::obj();
-    let settings = (parts.curriculum || parts.settings || parts.looks).then(|| core.settings());
+    let settings = (parts.curriculum || parts.settings || parts.looks).then(|| {
+        let mut st = core.settings();
+        if !automatic && !super::edition::FULL { super::edition::filter_patch(&mut st); }
+        st
+    });
     if parts.curriculum {
         let data = curriculum::export_section(core, settings.as_ref().unwrap(), parts);
         curriculum::validate(&data)?;
@@ -501,6 +519,8 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
         }
         z.add("journal.json", journal.pretty().as_bytes())?;
         counts.set("journal", journal.get("entries").as_arr().len());
+    }
+    if parts.journal && (automatic || !cfg!(feature = "journal-only")) {
         // Сверка с оценками преподавателя и архив прошлых лет — часть истории журнала.
         let calibration = dd.join("calibration.json");
         if !originals.contains(&calibration) && calibration.try_exists().map_err(|e| format!("calibration.json: {e}"))? {
@@ -937,7 +957,7 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         }
         Ok(n)
     };
-    if want.journal && has.journal {
+    if !cfg!(feature = "journal-only") && want.journal && has.journal {
         if let Some(t) = z.read_string("data/calibration.json") {
             write_import(&dd, Path::new("calibration.json"), t.as_bytes(), false)?;
         }
@@ -1008,7 +1028,8 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         conflicts = curriculum::apply(cur, &data, want.update_curriculum);
         done.push("предметы, компетенции и рубрики");
     }
-    if let Some(cur) = &settings_next {
+    if let Some(cur) = &mut settings_next {
+        super::edition::preserve_hidden(cur, &core.settings());
         core.write_settings_file(cur)?;
     }
     core.reload_from_disk_with_settings(settings_next);

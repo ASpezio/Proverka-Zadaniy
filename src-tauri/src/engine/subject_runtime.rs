@@ -327,6 +327,7 @@ mod windows {
     }
 }
 #[cfg(windows)]
+#[cfg(not(feature = "journal-only"))]
 pub use windows::install;
 #[cfg(windows)]
 pub fn execute(core: &Core, job: &Json, files: &[(&str, &[u8])]) -> Result<Json, String> {

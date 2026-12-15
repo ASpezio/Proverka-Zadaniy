@@ -508,6 +508,7 @@ pub fn from_vision_text(t: &str) -> Schedule {
 }
 
 /// График с фотографий.
+#[cfg(not(feature = "journal-only"))]
 pub fn read_photos(core: &std::sync::Arc<super::core::Core>, images: &[(String, String)]) -> Result<Schedule, String> {
     if images.is_empty() {
         return Err("Выберите фото графика".into());

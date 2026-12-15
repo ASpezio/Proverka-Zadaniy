@@ -51,6 +51,37 @@ module.exports = async function journalInsights(browser, base) {
       S.filters.rGroup=group;
     },{names,group,paths});
     await page.click('[data-view="journal"]');
+    // Скрытие итога выборки не должно менять итог семестра, другие ячейки или расчёты.
+    const allTotal = '.jt [data-j-total="selection_result"]';
+    const widths = () => page.locator(".jt tr").evaluateAll(rows=>rows.map(row=>row.cells.length));
+    const showSelection = async show => {
+      await page.click("#jCols");
+      const checkbox=page.locator('[data-jh="selection_result"]');
+      assert.equal(await checkbox.isChecked(), !show);
+      assert.equal(await checkbox.locator("..").innerText(), "Итог по выборке");
+      assert(await page.isChecked('[data-jh="semester_result"]'));
+      await checkbox.setChecked(show);
+      await page.click(".modal-veil.on [data-close2]");
+    };
+    await page.locator('.jt th[data-j-total="selection_result"]').waitFor();
+    assert.equal(await page.locator(allTotal).count(),names.length+1);
+    const before = await widths();
+    await showSelection(false);
+    assert.equal(await page.locator(allTotal).count(),0);
+    assert.deepEqual(await widths(),before.map(n=>n-1));
+    await page.reload();
+    await page.locator("#app .page-head").waitFor();
+    await page.evaluate(group=>{ S.jGroup=group; S.repGroups=[group]; S.filters.rGroup=group; S.sel.clear(); },group);
+    await page.click('[data-view="journal"]');
+    await page.locator(".jt td.cell").first().waitFor();
+    assert.equal(await page.locator(allTotal).count(),0);
+    assert.deepEqual(await widths(),before.map(n=>n-1));
+    await page.selectOption("#jfSem","I");
+    await page.locator('.jt th[data-j-total="semester_result"]').waitFor();
+    await page.selectOption("#jfSem","");
+    await page.locator('.jt th[data-j-total="semester_result"]').waitFor({state:"detached"});
+    await showSelection(true);
+    assert.deepEqual(await widths(),before);
     await page.selectOption("#jfSem","I");
     await page.locator('.jt th.sum').filter({hasText:"Итог за семестр"}).waitFor();
     const grade=page.locator('[data-jr-final="Ирисов Константин"]');

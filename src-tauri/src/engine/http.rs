@@ -21,20 +21,8 @@ pub struct RawResponse {
     pub body: Vec<u8>,
 }
 
-/// Страница, открытая во встроенном браузере (с JavaScript).
-pub struct RenderedPage {
-    pub title: String,
-    pub text: String,
-}
-
 pub trait HttpClient: Send + Sync {
     fn cancelled(&self) -> bool { false }
-    /// Открыть страницу в скрытом окне браузера (WebView2) и вернуть видимый текст.
-    /// Нужен для сайтов с защитой от роботов и страниц, которые рисует JavaScript.
-    fn render_page(&self, url: &str, timeout_s: u64) -> Result<RenderedPage, String> {
-        let _ = (url, timeout_s);
-        Err("встроенный браузер здесь недоступен".into())
-    }
     /// GET без переходов по переадресации (их проверяет вызывающий), тело — не больше `max_bytes`.
     fn get_raw(&self, url: &str, headers: &[(String, String)], max_bytes: usize, timeout_s: u64) -> Result<RawResponse, String> {
         let _ = (url, headers, max_bytes, timeout_s);
@@ -74,11 +62,6 @@ impl HttpClient for CancellableHttp<'_> {
         if self.cancelled() { Err(CANCELLED.into()) } else { response }
     }
 
-    fn render_page(&self, url: &str, timeout_s: u64) -> Result<RenderedPage, String> {
-        if self.cancelled() { return Err(CANCELLED.into()); }
-        let response = self.http.render_page(url, timeout_s);
-        if self.cancelled() { Err(CANCELLED.into()) } else { response }
-    }
 }
 
 /// Простейший клиент HTTP/1.1 без TLS.

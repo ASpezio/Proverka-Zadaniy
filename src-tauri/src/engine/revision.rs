@@ -149,6 +149,7 @@ impl Core {
     /// Обновляем только ячейки этой сдачи. Ручные оценки, другие попытки,
     /// семестры и записи без идентификатора не перепривязываем по имени.
     pub(super) fn retire_journal<'a>(&self, files: impl IntoIterator<Item = (&'a Work, bool)>) {
+        if !super::edition::FULL { return; }
         let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for (w, legacy_change) in files {

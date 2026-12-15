@@ -1,12 +1,19 @@
 //! Команды интерфейса: `dispatch(method, payload_json) -> json`.
 
-use super::core::{natural_key, Core, Outcome};
+use super::core::{natural_key, Core};
+#[cfg(not(feature = "journal-only"))]
+use super::core::Outcome;
+#[cfg(not(feature = "journal-only"))]
 use super::extras;
+#[cfg(not(feature = "checking-only"))]
 use super::journal::Entry;
 use super::report::Block;
+#[cfg(not(feature = "journal-only"))]
 use super::grader;
 use super::json::{self, Json};
+#[cfg(not(feature = "journal-only"))]
 use super::llm::{self, Provider};
+#[cfg(not(feature = "journal-only"))]
 use super::mcp::{self, McpClient};
 use super::report;
 use super::settings;
@@ -15,6 +22,34 @@ use std::sync::Arc;
 
 fn request_run_id(p: &Json) -> Option<u64> {
     p.get("run_id").as_f64().map(|n| n as u64)
+}
+
+// В Проверке нужны список группы и назначенные варианты, но не отметки,
+// расчёты, аттестация или выгрузка журнала.
+#[cfg(feature = "checking-only")]
+pub fn journal_view(core: &Arc<Core>, _: &Json) -> Json {
+    let groups = {
+        let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+        core.groups_json(&ws)
+    };
+    let j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows = Json::arr();
+    for group in groups.as_arr() {
+        let name = group.get("name").str_or("");
+        let roster = j.rosters.get(&name).cloned().unwrap_or_default();
+        let map = |data: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>| {
+            let mut obj = Json::obj();
+            if let Some(group) = data.get(&name) {
+                for (student, value) in group { obj.set(student, value); }
+            }
+            obj
+        };
+        let students = Json::Arr(roster.iter().map(|n| Json::obj().with("name", n).with("in_roster", true)).collect());
+        rows.push(Json::obj().with("name", name.as_str()).with("program", j.program_of(&name))
+            .with("roster", roster).with("students", students)
+            .with("variants", map(&j.assigned)).with("teams", map(&j.teams)).with("aliases", map(&j.aliases)));
+    }
+    Json::obj().with("groups", rows).with("variant_is_number", j.variant_is_number)
 }
 
 pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String, String> {
@@ -115,9 +150,11 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         (p.get("target").as_str().unwrap_or(""), p.get("params"))
     } else { (method, p) };
     core.app_mode().check(target, args)?;
+    #[cfg(not(feature = "journal-only"))]
     if matches!(method, "trial_start" | "start_check" | "resume_check" | "set_app_mode") && super::validation::busy(core) {
         return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
     }
+    #[cfg(not(feature = "journal-only"))]
     if core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst) {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
@@ -139,6 +176,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     }
     // Снимки для интерфейса не хешируют все работы на каждом обновлении.
     // Действия с оценкой проверяют содержимое, не только время и длину файлов.
+    #[cfg(not(feature = "journal-only"))]
     if !core.running.load(Ordering::SeqCst) && !grader::TRIAL.load(Ordering::SeqCst) {
         match method {
             "state" => { core.refresh_revisions(false, |_| true); }
@@ -163,6 +201,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             _ => {}
         }
     }
+    #[cfg(not(feature = "journal-only"))]
     if method == "remove" && p.get("kind").as_str() == Some("set") {
         let id = p.get("id").str_or("");
         let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,6 +209,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             return Err("Набор не найден. Обновите список заданий".into());
         }
     }
+    #[cfg(not(feature = "journal-only"))]
     if method=="remove" && !p.get("filter").is_null(){
         // Устаревший предпросмотр не должен затереть снимок прошлого удаления.
         let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
@@ -215,6 +255,14 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
 }
 
 pub(super) fn handle_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
+    #[cfg(feature = "checking-only")]
+    { dispatch_inner(core, method, p) }
+    #[cfg(not(feature = "checking-only"))]
+    { handle_with_attestation(core, method, p) }
+}
+
+#[cfg(not(feature = "checking-only"))]
+fn handle_with_attestation(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     let mut result = dispatch_inner(core, method, p)?;
     let affects_marks = match method {
         "journal_import_xlsx" => !p.get("dry").bool_or(true),
@@ -237,6 +285,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         "state" => Ok(core.state_json()),
         "set_app_mode" => core.set_app_mode(p.get("app_mode").as_str().unwrap_or("")),
         "operation_preview" | "operation_apply" | "operation_history" | "operation_restore" | "intake_plan" => super::operations::handle(core,method,p),
+        #[cfg(not(feature = "journal-only"))]
         name if name.starts_with("validation_") => super::validation::handle(core, name, p),
 
         "undo" => {
@@ -258,6 +307,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("list", core.backups()).with("external", match &ext { Ok(Some(p)) => Json::from(p.as_str()), _ => Json::Null }).with("external_error", match &ext { Err(e) => Json::from(e.as_str()), _ => Json::Null }))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "add_paths" => {
             let kind = p.get("kind").str_or("works");
             let paths = p.get("paths").str_list();
@@ -278,13 +328,18 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json().with("errors", errors).with("added_ids", added))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "ctt" => Ok(super::ctt::analyze(core,p)),
+        #[cfg(not(feature = "journal-only"))]
         "set_work_tag" => super::review::set_tag(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "review_preset" => super::review::edit_preset(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "filter_works" => {
             let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
             Ok(Json::obj().with("ids",core.filter_ids(&ws,p.get("filter"))?))
         }
+        #[cfg(not(feature = "journal-only"))]
         "remove" => {
             let id = p.get("id").str_or("");
             {
@@ -312,6 +367,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "clear" => {
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,6 +392,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_doc_kind" => {
             let id = p.get("id").str_or("");
             let kind = super::assign::DocKind::from_str(&p.get("kind").str_or("task"));
@@ -357,6 +414,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_work_assignment" | "set_work_group" => {
             let id = p.get("id").str_or("");
             let assign = method == "set_work_assignment";
@@ -389,7 +447,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         || prior != core.set_for_work(&ws, &next).map(|s| &s.id) {
                         reset.insert(w.id.clone());
                         if reviewed { count += 1; }
-                    } else if moving && core.app_mode() != super::app_mode::Mode::Checking {
+                    } else if moving && super::edition::FULL && core.app_mode() != super::app_mode::Mode::Checking {
                         let key = prior.cloned().unwrap_or_else(|| if w.free_check() { "__free".into() } else { "__none".into() });
                         transferable.insert(w.id.clone(), key);
                     }
@@ -461,6 +519,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json().with("reset_count", count))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_task_semester" => {
             let set = p.get("set").str_or("");
             let semester = p.get("semester").as_str().ok_or("Укажите семестр")?.trim();
@@ -473,6 +532,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_task_scope" => {
             // для кого задания: по id набора (все его файлы) или по id файлов
             let scope = p.get("scope").str_or("").trim().to_string();
@@ -502,6 +562,23 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 if !old.is_empty() && old != name {
+                    if cfg!(feature = "checking-only") && (j.entries.iter().any(|e| e.group == old)
+                        || j.topics.contains_key(&old) || j.lessons.contains_key(&old) || j.attend.contains_key(&old)
+                        || j.averages.contains_key(&old) || j.calcs.contains_key(&old) || j.attestation_history.contains_key(&old)
+                        || j.sem_periods.iter().any(|period| period.groups.contains(&old))) {
+                        return Err("У этой группы есть данные журнала. Переименуйте её в полной версии.".into());
+                    }
+                    if cfg!(feature = "journal-only") {
+                        let path = core.data_dir.join("session.json");
+                        if path.try_exists().map_err(|e| e.to_string())? {
+                            let saved = super::vault::read_to_string(path).map_err(|e| e.to_string())?;
+                            let session = json::parse(&saved)?;
+                            if session.get("works").as_arr().iter().any(|w| w.get("group").str_or("") == old)
+                                || session.get("tasks").as_arr().iter().any(|t| t.get("scope").str_or("") == old) {
+                                return Err("У этой группы есть работы или задания. Переименуйте её в полной версии.".into());
+                            }
+                        }
+                    }
                     if j.has_group(&name) {
                         return Err(format!("Группа «{}» уже есть", name));
                     }
@@ -544,6 +621,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 }
                 j.save()?;
             }
+            #[cfg(not(feature = "journal-only"))]
             if !old.is_empty() && old != name {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 for w in ws.works.iter_mut() {
@@ -571,6 +649,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 j.save()?;
             }
             // работы этой группы в текущей проверке — иначе группа тут же вернётся в списки
+            #[cfg(not(feature = "journal-only"))]
             if p.get("works").bool_or(false) {
                 {
                     let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,6 +676,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_pdf_text" => {
             let id = p.get("id").str_or("");
             let text = p.get("text").str_or("");
@@ -634,6 +714,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // страницы скана PDF, отрисованные интерфейсом в JPEG
+        #[cfg(not(feature = "journal-only"))]
         "set_pages" => {
             let id = p.get("id").str_or("");
             let images: Vec<Vec<u8>> = p.get("images").str_list().iter().map(|x| b64_decode(x)).filter(|b| !b.is_empty()).collect();
@@ -653,6 +734,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // рисунки из PDF с текстом
+        #[cfg(not(feature = "journal-only"))]
         "set_pdf_images" => {
             let id = p.get("id").str_or("");
             let images: Vec<Vec<u8>> = p.get("images").str_list().iter().map(|x| b64_decode(x)).filter(|b| !b.is_empty()).collect();
@@ -667,6 +749,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // текст (и страницы скана) PDF, присоединённого к работе вторым файлом
+        #[cfg(not(feature = "journal-only"))]
         "set_source_text" => {
             let id = p.get("id").str_or("");
             let idx = p.get("i").i64_or(0).max(0) as usize;
@@ -682,6 +765,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // уменьшенное интерфейсом большое фото (или failed — отправим как есть)
+        #[cfg(not(feature = "journal-only"))]
         "set_page_image" => {
             let id = p.get("id").str_or("");
             let idx = p.get("i").i64_or(0).max(0) as usize;
@@ -693,6 +777,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // несколько файлов (страницы-фото, второй документ) — одна работа
+        #[cfg(not(feature = "journal-only"))]
         "merge_works" => {
             let ids = p.get("ids").str_list();
             if ids.len() < 2 {
@@ -765,12 +850,14 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "work_image" => {
             let index = p.get("page").as_f64().filter(|n| *n >= 0. && n.fract() == 0.)
                 .ok_or("Неверный номер изображения")?;
             core.work_image(&p.get("id").str_or(""), index as usize, p.get("preview").bool_or(false))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "read_file_b64" => {
             let id = p.get("id").str_or("");
             let page = p.get("page").as_f64().map(|x| x as i64);
@@ -795,6 +882,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("b64", b64(&b)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "work" => {
             let id = p.get("id").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -803,6 +891,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("review_token", super::feedback::card_token(core, &ws, w)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "assignment" => {
             let code = p.get("code").str_or("");
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -811,10 +900,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(s.to_json(true))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "sound_generate" | "sound_store" | "sound_read" => super::sounds::handle(core, method, p),
         "set_settings" => {
             let mut new = p.get("settings").clone();
-            new.remove("app_mode"); // только локальный выбор через set_app_mode
+            super::edition::filter_patch(&mut new);
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next = settings::merge(&st, &new);
@@ -828,9 +918,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     // Карта целиком: поддерживает явное отключение аттестации одного предмета.
                     next.set("attestation_rules", rules.clone());
                 }
+                #[cfg(not(feature = "journal-only"))]
                 if !new.get("free_rubric").is_null() {
                     super::free_rubric::validate(next.get("free_rubric"))?;
                 }
+                #[cfg(not(feature = "journal-only"))]
                 if !new.get("blind_review").is_null() && new.get("blind_review").as_bool().is_none() {
                     return Err("Неизвестный режим показа имён.".into());
                 }
@@ -838,6 +930,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if let Some(opaque) = st.get("protected_service_credentials").as_str() {
                     next.set("protected_service_credentials", opaque);
                 }
+                #[cfg(not(feature = "journal-only"))]
                 if !new.get("providers").is_null() {
                     let saved = st.get("providers").as_arr();
                     let providers = new.get("providers").as_arr().iter()
@@ -849,6 +942,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         next.set(k, new.get(k).clone());
                     }
                 }
+                #[cfg(not(feature = "journal-only"))]
                 if !new.get("moodle_ws").is_null() {
                     let mut moodle = next.get("moodle_ws").clone();
                     if moodle.get("url") != st.get("moodle_ws").get("url")
@@ -864,15 +958,18 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             // оболочка обновляет меню трея (звук, вид прогресса)
             (core.emit)("settings_saved", "{}".to_string());
             // Маркеры влияют на наборы заданий, но не меняют их привязку.
+            #[cfg(not(feature = "journal-only"))]
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 core.rebuild_sets_preserving_results(&mut ws);
             }
             // порог совпадения и «сколько одинаковых можно зачесть» — пересчитываем итоги
+            #[cfg(not(feature = "journal-only"))]
             if !new.get("penalties").is_null() || !new.get("archive").is_null() {
                 core.compute_plagiarism();
             }
             // ограничения оценки применяются и к уже проверенным работам
+            #[cfg(not(feature = "journal-only"))]
             if !new.get("penalties").is_null() || !new.get("rules").is_null() || !new.get("caps").is_null() || !new.get("half_grades").is_null() {
                 core.refinalize_all();
                 core.save_session();
@@ -881,18 +978,21 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         "reset_settings" => {
-            let defaults = settings::defaults();
+            let mut defaults = settings::defaults();
+            super::edition::preserve_hidden(&mut defaults, &core.settings());
             core.write_settings_file(&defaults)?;
             *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = defaults;
             Ok(core.public_settings())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "list_models" => {
             let prov = request_provider(core, p.get("provider"));
             let models = llm::list_models(core.http.as_ref(), &prov)?;
             Ok(Json::obj().with("models", models))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "provider_info" => {
             // контекст: загруженный и максимальный (для LM Studio — по всем моделям)
             let prov = request_provider(core, p.get("provider"));
@@ -901,6 +1001,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("models", info).with("current_ctx", current).with("kind", prov.kind.as_str()))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "lmstudio_reload" => {
             let prov = request_provider(core, p.get("provider"));
             let ctx = p.get("ctx").i64_or(16384).clamp(1024, 1_048_576);
@@ -912,11 +1013,13 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("output", out.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>()).with("current_ctx", now))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "test_provider" => {
             let prov = request_provider(core, p.get("provider"));
             Ok(grader::test_provider(core, &prov))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "detect_local" => {
             let mut out = Json::arr();
             for (kind, url) in [("lmstudio", "http://localhost:1234/v1"), ("ollama", "http://localhost:11434"), ("llamacpp", "http://localhost:8080/v1")] {
@@ -936,11 +1039,13 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(out)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "check_privacy" => {
             let action = p.get("action").str_or("start_check");
             let ids = super::privacy::select(core, &action, p)?;
             super::privacy::preview(core, &action, &ids)
         }
+        #[cfg(not(feature = "journal-only"))]
         "start_check" => {
             if core.running.load(Ordering::SeqCst) {
                 return Err("Проверка уже идёт".into());
@@ -952,11 +1057,15 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             grader::start(core, ids, p.get("fresh").bool_or(false), false)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "dequeue" => grader::dequeue(core, &p.get("ids").str_list(), request_run_id(&p)),
+        #[cfg(not(feature = "journal-only"))]
         "enqueue" => grader::enqueue(core, super::privacy::verify(core, method, p)?, request_run_id(&p)),
+        #[cfg(not(feature = "journal-only"))]
         "cancel_check" => grader::stop(core, request_run_id(&p), false),
 
         // пробный прогон: 3–5 уже оценённых работ заново текущей моделью, без сохранения
+        #[cfg(not(feature = "journal-only"))]
         "trial_start" => {
             let _queue = core.queue.lock().unwrap_or_else(|e| e.into_inner());
             if core.running.load(Ordering::SeqCst) {
@@ -976,6 +1085,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("started", true).with("count", n))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "trial_stop" => {
             let _queue = core.queue.lock().unwrap_or_else(|e| e.into_inner());
             if grader::TRIAL.load(Ordering::SeqCst) {
@@ -984,9 +1094,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("ok", true))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "pause_check" => grader::stop(core, request_run_id(&p), true),
 
         // видеопамять и обычная скорость модели (для карточки скорости)
+        #[cfg(not(feature = "journal-only"))]
         "perf_info" => {
             let mut o = Json::obj();
             if let Some(g) = super::perf::gpu() {
@@ -1001,6 +1113,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(o)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "resume_check" => {
             if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
                 return Err("Очередь на паузе уже изменилась".into());
@@ -1011,10 +1124,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
 
         // Если приложение закрылось между сохранением последней оценки и
         // автозаписью, завершаем только запись в журнал, без повторного запуска.
+        #[cfg(not(feature = "journal-only"))]
         "finish_checkpoint" | "pause_discard" => {
             if request_run_id(p).is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
                 return Err("Очередь на паузе уже изменилась".into());
             }
+            #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
             if method == "finish_checkpoint" {
                 let ids = {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -1044,6 +1159,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_override" => {
             let id = p.get("id").str_or("");
             let grade = match p.get("grade") {
@@ -1098,6 +1214,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // чему проверка научилась у преподавателя: сводка, очистка
+        #[cfg(not(feature = "journal-only"))]
         "lessons" => {
             if p.get("action").str_or("") == "clear" {
                 let n = super::lessons::lessons_clear(&core.data_dir, &p.get("code").str_or(""));
@@ -1114,6 +1231,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 "delete" => super::lessons::remark_delete(dir, &p.get("text").str_or("")),
                 _ => {}
             }
+            #[cfg(feature = "journal-only")]
+            let code = p.get("code").str_or("");
+            #[cfg(not(feature = "journal-only"))]
             let code = match p.get("id").as_str() {
                 Some(id) => {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -1126,6 +1246,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("remarks", Json::Arr(list.iter().map(super::lessons::remark_json).collect())))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "ai_decide" => {
             // решение преподавателя по подозрению на ИИ: keep — по содержанию, two — «2», "" — отменить
             let decision = p.get("decision").str_or("");
@@ -1159,8 +1280,10 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json().with("journal_added", added).with("journal_error", error))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "export_research" => super::research::export(core, p),
 
+        #[cfg(not(feature = "journal-only"))]
         "report_preview" => {
             if let Some(tz) = p.get("tz").as_f64() {
                 report::TZ_MIN.store(tz as i64, Ordering::Relaxed);
@@ -1184,6 +1307,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("rows", list).with("stats", stats))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "export" => {
             if let Some(tz) = p.get("tz").as_f64() {
                 report::TZ_MIN.store(tz as i64, Ordering::Relaxed);
@@ -1202,6 +1326,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "mcp_info" => {
             let client = McpClient::new(core.clone(), "инспектор");
             let init = client.initialize()?;
@@ -1215,11 +1340,13 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("config", mcp::client_config(&exe)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "mcp_call" => {
             let client = McpClient::new(core.clone(), "инспектор");
             client.raw(&p.get("method").str_or("tools/list"), p.get("params").clone())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "prompt_preview" => {
             let id = p.get("id").str_or("");
             let client = McpClient::new(core.clone(), "предпросмотр");
@@ -1231,6 +1358,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // ---------------------------------------------------------- защита и отзывы
+        #[cfg(not(feature = "journal-only"))]
         "oral" => {
             let id = p.get("id").str_or("");
             let token = {
@@ -1252,6 +1380,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             extras::oral_questions(core, &id, &token)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "feedback" => super::feedback::edit(core, p),
 
         "autostart" => {
@@ -1291,12 +1420,14 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         "app_info" => Ok(Json::obj()
+            .with("edition_marker", super::edition::MARKER)
             .with("version", env!("CARGO_PKG_VERSION"))
             // номер и дата сборки — их записывает tools/build.ps1 в src-tauri/build_info.txt
             .with("build", option_env!("PROVERKA_BUILD").unwrap_or(""))
             .with("data_dir", core.data_dir.to_string_lossy().to_string())
             .with("exe", std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default())),
 
+        #[cfg(not(feature = "journal-only"))]
         "llama_status" => {
             let mut s = super::llamacpp::status(core);
             if p.get("devices").bool_or(false) {
@@ -1305,6 +1436,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(s)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "subject_excel" => {
             let r = super::subject::run(core, &p.get("id").str_or(""), false);
             if r.get("excel").is_null() {
@@ -1312,10 +1444,15 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(Json::obj().with("excel", r.get("excel").clone()))
         }
+        #[cfg(not(feature = "journal-only"))]
         "subject_status" => Ok(super::subject_runtime::status(core)),
+        #[cfg(not(feature = "journal-only"))]
         "subject_install" => super::subject_runtime::install(core),
+        #[cfg(not(feature = "journal-only"))]
         "subject_read_tests" => super::subject::read_tests(p),
+        #[cfg(not(feature = "journal-only"))]
         "subject_save" => super::subject::save(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "llama_install" => {
             let v = p.get("variant").str_or("cuda");
             let bin = super::llamacpp::install(core, &v)?;
@@ -1325,6 +1462,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(s)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "llama_set_bin" => {
             let dir = p.get("dir").str_or("");
             let exe = std::path::Path::new(&dir).join(super::llamacpp::EXE);
@@ -1346,6 +1484,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(s)
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "llama_scan" => {
             let dir = p.get("dir").str_or("");
             if !std::path::Path::new(&dir).is_dir() {
@@ -1364,6 +1503,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("models", Json::Arr(super::llamacpp::scan_models(&dir))))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "llama_start" => {
             let models = p.get("models").str_list();
             let opts = super::llamacpp::StartOpts {
@@ -1397,30 +1537,37 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // LM Studio и Ollama в один клик
+        #[cfg(not(feature = "journal-only"))]
         "local_status" => Ok(super::localsrv::status(core)),
+        #[cfg(not(feature = "journal-only"))]
         "local_install" => {
             let kind = p.get("kind").str_or("");
             let msg = super::localsrv::install(core, &kind)?;
             Ok(super::localsrv::status(core).with("message", msg))
         }
+        #[cfg(not(feature = "journal-only"))]
         "local_start" => {
             let kind = p.get("kind").str_or("");
             let msg = super::localsrv::start(core, &kind)?;
             super::localsrv::ensure_provider(core, &kind, None, false)?;
             Ok(super::localsrv::status(core).with("message", msg))
         }
+        #[cfg(not(feature = "journal-only"))]
         "local_stop" => {
             let kind = p.get("kind").str_or("");
             let msg = super::localsrv::stop(core, &kind)?;
             Ok(super::localsrv::status(core).with("message", msg))
         }
+        #[cfg(not(feature = "journal-only"))]
         "local_pull" => {
             let kind = p.get("kind").str_or("");
             let model = p.get("model").str_or("");
             let msg = super::localsrv::pull(core, &kind, &model)?;
             Ok(super::localsrv::status(core).with("message", msg))
         }
+        #[cfg(not(feature = "journal-only"))]
         "local_cancel" => Ok(Json::obj().with("cancelled", super::localsrv::cancel())),
+        #[cfg(not(feature = "journal-only"))]
         "local_use" => {
             // выбрать модель сервера основной нейросетью
             let kind = p.get("kind").str_or("");
@@ -1429,12 +1576,14 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("id", id).with("settings", core.public_settings()))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "llama_stop" => {
             core.llama_cancel.store(true, Ordering::SeqCst);
             let n = super::llamacpp::stop_all();
             Ok(Json::obj().with("stopped", n))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_import" => {
             let semester = p.get("semester").str_or("").trim().to_owned();
             let selection = Json::obj().with("semester", semester.as_str()).with("code", p.get("code").str_or(""))
@@ -1606,6 +1755,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(st)
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "moodle_import_grades" => {
             // оценки из Moodle → журнал группы
             let path = p.get("path").str_or("");
@@ -1747,6 +1897,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // ------------------------------------------------ Moodle напрямую (веб-службы)
+        #[cfg(not(feature = "journal-only"))]
         "moodle_ws_connect" => {
             // адрес + ключ, или адрес + логин/пароль (ключ службы мобильного приложения)
             let url = super::moodle_ws::normalize_base(&p.get("url").str_or(""));
@@ -1781,6 +1932,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_ws_disconnect" => {
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -1793,6 +1945,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_ws_courses" => {
             let (ws, uid) = moodle_ws_of(core)?;
             let list = ws.courses(&*core.http, uid)?;
@@ -1800,6 +1953,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("courses", Json::Arr(courses)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_ws_course" => {
             // задания и группы курса
             let (ws, _) = moodle_ws_of(core)?;
@@ -1813,6 +1967,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("assignments", Json::Arr(assigns)).with("groups", Json::Arr(groups)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_ws_fetch" => {
             // ответы задания → папка как у архива «Скачать все ответы» → обычная загрузка из Moodle
             let (ws, _) = moodle_ws_of(core)?;
@@ -1878,6 +2033,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(st)
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "moodle_ws_grades" => {
             // оценки и отзывы курса из Moodle → тот же разбор, что у файла экспорта
             let (ws, _) = moodle_ws_of(core)?;
@@ -1903,6 +2059,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             handle_inner(core, "moodle_import_grades", &p2)
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "moodle_ws_dates" | "moodle_ics_dates" => {
             // даты открытия и сроки сдачи заданий и тестов курса → темы журнала групп.
             // moodle_ics_dates — то же из экспорта календаря Moodle (.ics), без ключа веб-служб
@@ -2026,6 +2183,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(r)
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "moodle_ws_push" => {
             // оценки и отзывы журнала группы → задания Moodle. dry — план: что стоит в Moodle сейчас,
             // что отправится (по каждому студенту); иначе — отправка и проверка, что оценки встали
@@ -2238,6 +2396,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("assignments", Json::Arr(assigns.iter().map(|a| Json::obj().with("id", a.get("id").f64_or(0.0)).with("name", a.get("name").str_or("").as_str())).collect())))
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "moodle_export_gradebook" => {
             // журнал группы → CSV для «Оценки → Импорт» в Moodle
             let path = p.get("path").str_or("");
@@ -2282,6 +2441,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path).with("codes", codes).with("no_email", no_mail))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "moodle_grades" => {
             // заполнить таблицу оценок Moodle: «Оценка» и «Отзыв в виде комментария»
             let path = p.get("path").str_or("");
@@ -2301,12 +2461,17 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             // оценки по студентам: из текущей проверки или из журнала группы (по коду работы)
             let mut graded: Vec<(String, f64, String)> = Vec::new();
             if p.get("source").str_or("") == "journal" {
+                #[cfg(feature = "checking-only")]
+                return Err(super::edition::NEED_FULL.into());
+                #[cfg(not(feature = "checking-only"))]
+                {
                 let code = p.get("code").str_or("");
                 let j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 for e in j.entries.iter().filter(|e| (only.is_empty() || e.group == only) && e.code == code) {
                     if let Some(g) = e.grade {
                         graded.push((e.student.clone(), g, e.comment.clone()));
                     }
+                }
                 }
             } else {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -2355,8 +2520,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", out.to_string_lossy().to_string()).with("filled", hit).with("not_found", miss))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "feedback_packet" => super::feedback::packet(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "feedback_pdf" => super::feedback::save(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "export_feedback" => {
             let path = p.get("path").str_or("");
             let only = p.get("ids").str_list();
@@ -2396,6 +2564,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path).with("count", ids.len()))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "export_oral" => {
             let id = p.get("id").str_or("");
             let path = p.get("path").str_or("");
@@ -2426,10 +2595,18 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         "journal" => Ok(journal_view(core, &p)),
         "learning" | "learning_export" => {
             let matrix = if p.get("ids").is_null() {
+                #[cfg(feature = "checking-only")]
+                return Err(super::edition::NEED_FULL.into());
+                #[cfg(not(feature = "checking-only"))]
+                {
                 core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
                 let filters = Json::obj().with("learning", true).with("f_semester", p.get("f_semester").clone()).with("f_subject", p.get("f_subject").clone());
                 super::pedagogy::from_journal(&journal_view(core, &filters), &p)?
+                }
             } else {
+                #[cfg(feature = "journal-only")]
+                return Err(super::edition::NEED_FULL.into());
+                #[cfg(not(feature = "journal-only"))]
                 super::pedagogy::from_works(core, &p)
             };
             if method == "learning_export" {
@@ -2454,6 +2631,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "journal_add" => {
             // only_group / only_set — записать только выбранную в ведомости группу и задание
             let choices = matches!(p.get("choices"), Json::Obj(_)).then(|| p.get("choices"));
@@ -2515,6 +2693,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 }
                 j.save()?;
             }
+            #[cfg(not(feature = "journal-only"))]
             core.refinalize_all();
             Ok(journal_view(core, &p))
         }
@@ -2556,6 +2735,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 j.save()?;
                 n
             };
+            #[cfg(not(feature = "journal-only"))]
             core.refinalize_all();
             let mut v = journal_view(core, &p);
             v.set("changed", n);
@@ -2634,6 +2814,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path.as_str()).with("students", list.len()).with("given", given))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "analytics" => {
             // сводка по заданию: какие пункты решают неверно, варианты, частые ошибки, ИИ
             use std::collections::BTreeMap;
@@ -2769,6 +2950,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("sets", out))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_deadline" => {
             // срок сдачи для выбранных работ (0 — убрать); правило «позже срока» пересчитывается
             let ids = p.get("ids").str_list();
@@ -2779,6 +2961,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     w.deadline = at;
                 }
                 // и в календарь журнала группы: срок темы «группа + задание»
+                #[cfg(not(feature = "checking-only"))]
                 if at > 0 {
                     core.deadlines_to_journal(&ws, &ids)?;
                 }
@@ -2791,6 +2974,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // ---- задания с фото, эталоны нейросетью, вопросы перед генерацией
+        #[cfg(not(feature = "journal-only"))]
         "read_path_b64" => {
             let path = p.get("path").str_or("");
             if !super::docx::is_image(&path) {
@@ -2799,6 +2983,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let b = super::vault::read_document(&path).map_err(|e| e.to_string())?;
             Ok(Json::obj().with("b64", b64(&b)).with("mime", super::docx::image_mime(&path)).with("name", super::core::file_name(&path).as_str()))
         }
+        #[cfg(not(feature = "checking-only"))]
         "schedule_plan" => {
             // график занятий: файл, фото или уже прочитанные строки → что поменяется в журнале
             use super::schedule::{self as sc, Schedule};
@@ -2809,7 +2994,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let sch: Schedule = if !p.get("sched").is_null() {
                 sched_of(p.get("sched"))
             } else if !p.get("images").as_arr().is_empty() {
+                #[cfg(feature = "journal-only")]
+                return Err(super::edition::NEED_FULL.into());
+                #[cfg(not(feature = "journal-only"))]
                 let images: Vec<(String, String)> = p.get("images").as_arr().iter().map(|i| (i.get("mime").str_or("image/jpeg"), i.get("b64").str_or(""))).filter(|(_, b)| !b.is_empty()).collect();
+                #[cfg(not(feature = "journal-only"))]
                 sc::read_photos(core, &images)?
             } else {
                 let path = p.get("path").str_or("");
@@ -2833,6 +3022,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             };
             Ok(plan.with("sched", sched_json(&sch)))
         }
+        #[cfg(not(feature = "checking-only"))]
         "schedule_apply" => {
             let group = p.get("group").str_or("");
             if group.is_empty() {
@@ -2850,6 +3040,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             };
             Ok(journal_view(core, &p).with("updated", u).with("created", c))
         }
+        #[cfg(not(feature = "checking-only"))]
         "schedule_from_journal" => {
             // график по датам выдачи тем журнала — для выбранных групп (по таблице на группу)
             let groups = p.get("groups").str_list();
@@ -2862,6 +3053,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             };
             Ok(sched_json(&sch))
         }
+        #[cfg(not(feature = "checking-only"))]
         "schedule_export" => {
             // график (из приложения или из журнала) → один файл или по файлу на таблицу в папку
             let fmt = p.get("format").str_or("docx");
@@ -2898,6 +3090,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             save(&sch, &path)?;
             Ok(Json::obj().with("path", path).with("files", 1))
         }
+        #[cfg(not(feature = "checking-only"))]
         "schedule_template" => {
             let path = p.get("path").str_or("");
             if path.is_empty() {
@@ -2914,16 +3107,20 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             std::fs::write(&path, b).map_err(|e| format!("не удалось сохранить: {}", e))?;
             Ok(Json::obj().with("path", path))
         }
+        #[cfg(not(feature = "journal-only"))]
         "photo_text" => {
             let images: Vec<(String, String)> = p.get("images").as_arr().iter().map(|i| (i.get("mime").str_or("image/jpeg"), i.get("b64").str_or(""))).filter(|(_, b)| !b.is_empty()).collect();
             let (task, key) = super::taskphoto::photo_text(core, &images, &p.get("purpose").str_or("task"), &p.get("subject").str_or(""))?;
             Ok(Json::obj().with("task", task).with("key", key))
         }
+        #[cfg(not(feature = "journal-only"))]
         "solve_task" => {
             let t = super::taskphoto::solve(core, &p.get("task").str_or(""), &p.get("subject").str_or(""), &p.get("level").str_or(""))?;
             Ok(Json::obj().with("key", t))
         }
+        #[cfg(not(feature = "journal-only"))]
         "trap_plan" => super::variants::plan_trap(core,p),
+        #[cfg(not(feature = "journal-only"))]
         "trap_apply" => {
             let (path,id,bytes)=super::variants::trap_source(core,p)?;
             if p.get("hash").str_or("")!=super::core::fnv(&bytes).to_string(){return Err("Документ изменился. Сформируйте ловушку заново".into())}
@@ -2938,10 +3135,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             core.refresh_file(&path);
             Ok(core.state_json().with("path",path).with("backup",backup.to_string_lossy().to_string()))
         }
+        #[cfg(not(feature = "journal-only"))]
         "save_task_text" => {
             let (tp, kp) = super::taskphoto::save(core, &p.get("code").str_or(""), &p.get("title").str_or(""), &p.get("scope").str_or(""), &p.get("semester").str_or(""), &p.get("task").str_or(""), &p.get("key").str_or(""),p.get("trap"))?;
             Ok(core.state_json().with("task_path", tp).with("key_path", kp))
         }
+        #[cfg(not(feature = "journal-only"))]
         "work_task" => {
             // условие варианта, который решал студент, и ответы к нему — для карточки работы
             let id = p.get("id").str_or("");
@@ -2993,6 +3192,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("task_files", files(super::assign::DocKind::Task))
                 .with("key_files", files(super::assign::DocKind::Key)))
         }
+        #[cfg(not(feature = "journal-only"))]
         "set_text" => {
             // условие и ответы набора одним текстом (для «Нет ответов» и генератора)
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
@@ -3016,6 +3216,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(Json::obj().with("task", task.trim()).with("key", key.trim()).with("code", set.code.as_str()).with("title", set.title.as_str()).with("scope", set.scope.as_str()).with("semester", set.semester.as_str()))
         }
+        #[cfg(not(feature = "journal-only"))]
         "gen_plan" => {
             let (sample, key) = if !p.get("sample").str_or("").trim().is_empty() {
                 (p.get("sample").str_or(""), p.get("key").str_or(""))
@@ -3037,11 +3238,17 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
         "learning_save" => super::curriculum::save(core,p),
         "learning_parse" => super::curriculum::parse(core,p),
+        #[cfg(not(feature = "journal-only"))]
         "mcp_local_save" => super::hub::servers(core,Some(p.get("servers"))),
+        #[cfg(not(feature = "journal-only"))]
         "mcp_local" => super::hub::servers(core,None),
+        #[cfg(not(feature = "journal-only"))]
         "mcp_probe" => super::hub::probe(core, p.get("server")),
+        #[cfg(not(feature = "journal-only"))]
         "mcp_tools" => super::hub::call(core,&p.get("name").str_or(""),None),
+        #[cfg(not(feature = "journal-only"))]
         "gen_equivalence" => super::variants::equivalence(core, p.get("variants")),
+        #[cfg(not(feature = "journal-only"))]
         "gen_variants" => {
             // новые варианты задания нейросетью: файл заданий со скрытыми ловушками + файл ответов
             let own = !p.get("sample").str_or("").trim().is_empty();
@@ -3091,6 +3298,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("preview", Json::Arr(vars.iter().map(|v| Json::obj().with("n", v.n).with("condition", v.condition.as_str()).with("tasks", Json::Arr(v.tasks.iter().map(|(n, t)| Json::Str(format!("{}. {}", n, t))).collect())).with("traps", Json::Arr(v.traps.iter().map(|(a, h)| Json::Str(format!("после задания {}: {}", a, h))).collect()))).collect())))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "compare_works" => {
             // две работы рядом: совпадающие куски подсвечены, текст условия — отдельно
             let (a, b) = (p.get("a").str_or(""), p.get("b").str_or(""));
@@ -3116,6 +3324,17 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
 
         "roster_import" => {
             // список студентов из файла (Excel, Word, текст) или с фото / из буфера обмена
+            #[cfg(feature = "journal-only")]
+            let (text, from) = {
+                let path = p.get("path").str_or("");
+                if path.is_empty() || super::docx::is_image(&path) || !p.get("image").is_null() {
+                    return Err("Для списка выберите текстовый файл, Word или Excel.".into());
+                }
+                let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+                let ex = super::docx::extract(&path, &bytes);
+                (ex.visible(), super::core::file_name(&path))
+            };
+            #[cfg(not(feature = "journal-only"))]
             let (text, from) = if let Some(img) = p.get("image").as_str().filter(|x| !x.is_empty()) {
                 let mime = p.get("mime").str_or("image/png");
                 (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, img.to_string())], true)?, "фото".to_string())
@@ -3158,6 +3377,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("rows", Json::Arr(rows.iter().map(|r| Json::obj().with("name", r.name.as_str()).with("variant", r.variant.clone().unwrap_or_default())).collect())))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "add_photo_work" => {
             // одна работа из нескольких фото (страницы тетради), студент выбран вручную
             let paths = p.get("paths").str_list();
@@ -3195,6 +3415,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json().with("added_ids", vec![id]))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_student" => {
             // убрать студента из группы (список, варианты, пары, оценки) или переименовать / объединить
             let group = p.get("group").str_or("");
@@ -3230,10 +3451,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 }
                 j.save()?;
             }
+            #[cfg(not(feature = "journal-only"))]
             core.compute_plagiarism();
             Ok(journal_view(core, &p))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_set" => {
             // ручная правка ячейки: grade = null — удалить
             let (group, student, code) = (p.get("group").str_or(""), p.get("student").str_or(""), p.get("code").str_or(""));
@@ -3278,6 +3501,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_topic" => {
             // тема журнала: задать вид/предмет/семестр/даты, переименовать, удалить целиком
             let group = p.get("group").str_or("");
@@ -3343,6 +3567,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p).with("removed", n))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_fill" => {
             // «2» всем, у кого нет оценки по теме (или по всем работам и тестам)
             let group = p.get("group").str_or("");
@@ -3357,6 +3582,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p).with("filled", n))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_averages" => {
             // свои средние группы: [{name, codes}]
             let group = p.get("group").str_or("");
@@ -3373,6 +3599,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_calendar" => {
             // все темы всех групп с датами — для календаря
             let j = core.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3395,6 +3622,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("items", items))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "set_subject" => {
             // предмет набора заданий
             let set = p.get("set").str_or("");
@@ -3417,6 +3645,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(core.state_json())
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "rubric_set" => {
             // рубрика набора заданий: критерии с баллами и пороги оценок; проверенные работы пересчитываются
             let set = p.get("set").str_or("");
@@ -3456,14 +3685,17 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // ------------------------------------------------ архив работ прошлых лет
+        #[cfg(not(feature = "journal-only"))]
         "archive_summary" => Ok(super::history::arc_summary(&core.data_dir).with("settings", core.settings().get("archive").clone())),
 
+        #[cfg(not(feature = "journal-only"))]
         "archive_list" => {
             let code = p.get("code").str_or("");
             let list: Vec<Json> = super::history::arc_load(&core.data_dir).iter().filter(|e| code.is_empty() || e.code == code).map(|e| e.meta().with("words", e.shingles.len())).collect();
             Ok(Json::obj().with("items", Json::Arr(list)))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "archive_add_paths" => {
             // работы прошлых лет из папки или файлов: только отпечатки текста, в текущую проверку не попадают
             let code = p.get("code").str_or("").trim().to_string();
@@ -3520,6 +3752,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(super::history::arc_summary(&core.data_dir).with("added", n).with("skipped", skipped))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "archive_delete" => {
             let n = super::history::arc_delete(&core.data_dir, &p.get("ids").str_list(), &p.get("code").str_or(""));
             core.compute_plagiarism();
@@ -3600,15 +3833,19 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             {
                 use std::os::windows::process::CommandExt;
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                #[cfg(not(feature = "journal-only"))]
                 let args = if p.get("install_subject").bool_or(false) {
                     " -ArgumentList '--install-subject-runtime'"
                 } else { "" };
+                #[cfg(feature = "journal-only")]
+                let args = "";
                 let cmd = format!("Start-Sleep -Milliseconds 1200; Start-Process -FilePath '{}'{args}", exe.to_string_lossy().replace('\'', "''"));
                 std::process::Command::new("powershell.exe")
                     .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &cmd])
                     .creation_flags(0x08000000)
                     .spawn()
                     .map_err(|e| format!("не удалось перезапустить: {}", e))?;
+                #[cfg(not(feature = "journal-only"))]
                 super::llamacpp::stop_all();
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -3670,9 +3907,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("dir", dest.to_string_lossy().to_string()).with("files", n))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "calibration" => Ok(super::history::cal_summary(&core.data_dir, &p.get("code").str_or(""))),
 
         // ------------------------------------------------ отчёты по журналу
+        #[cfg(not(feature = "checking-only"))]
         "journal_debtors" => {
             // кто что должен: по группам, для куратора
             let path = p.get("path").str_or("");
@@ -3758,6 +3997,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path).with("students", rows_all.len()))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_student_report" => {
             // всё о студенте на одной странице: оценки по темам, средние, долги, пропуски, нарушения
             let path = p.get("path").str_or("");
@@ -3811,6 +4051,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "defense_plan" => {
             // кого вызвать на устную защиту: признаки ИИ, списывание, совпадение с архивом — с вопросами
             let path = p.get("path").str_or("");
@@ -3869,6 +4110,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("path", path).with("students", items.len()).with("no_questions", no_q))
         }
 
+        #[cfg(not(feature = "journal-only"))]
         "defense_candidates" => {
             // работы для защиты без вопросов — интерфейс составит вопросы по очереди
             let only = p.get("group").str_or("");
@@ -3887,6 +4129,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("ids", ids))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "reminders_check" => {
             // сроки сдачи из календаря: скоро срок, а работу сдали не все
             let rem = core.settings().get("reminders").clone();
@@ -3950,11 +4193,13 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("items", Json::Arr(list)).with("notified", to_send.len()))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_attestation_fix" => {
             let view = journal_view(core, &Json::obj());
             super::attestation::remember(core, &view, Some(p))?;
             Ok(journal_view(core, p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_clear" => {
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -3967,6 +4212,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_attendance_clear" => {
             // удалить посещаемость групп целиком: отметки, а по желанию и сами занятия (с «Отменить»)
             let groups = p.get("groups").str_list();
@@ -3982,6 +4228,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             core.log(&format!("Удалена посещаемость групп {}: отметок {}{}", groups.join(", "), marks, if with_lessons { ", занятия тоже" } else { "" }));
             Ok(Json::obj().with("marks", marks))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_lesson" => {
             // занятие: добавить, изменить дату или пометку, удалить; темы, выданные в этот день
             let g = p.get("group").str_or("");
@@ -4027,6 +4274,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(journal_view(core, &p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_makeup" => {
             // отработка студента — за какой пропуск («» — за самый ранний незакрытый)
             let g = p.get("group").str_or("");
@@ -4037,6 +4285,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(journal_view(core, &p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_lessons_add" => {
             // занятия списком: из графика, по дням недели, по датам выдачи тем
             let g = p.get("group").str_or("");
@@ -4057,6 +4306,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             };
             Ok(journal_view(core, &p).with("added", n))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_marks" => {
             // отметки: [{student, date, mark}] или всем студентам на дату (`all`)
             let g = p.get("group").str_or("");
@@ -4087,6 +4337,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(journal_view(core, &p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_import_xlsx" => {
             // готовый журнал из Excel (оценки, посещаемость) — в журнал группы; dry — только сводка
             let path = p.get("path").str_or("");
@@ -4138,6 +4389,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 Ok(v)
             }
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_topics_move" => {
             // темы группы → в другие группы: копия (название, вид, даты, сроки) или перенос с оценками
             let from = p.get("group").str_or("");
@@ -4163,6 +4415,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p).with("moved_topics", codes.len()).with("moved_groups", to.len()).with("grades", grades))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_calcs" => {
             // расчётные столбцы группы (по порядку); `to` — те же столбцы ещё в эти группы
             let g = p.get("group").str_or("");
@@ -4194,6 +4447,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(journal_view(core, &p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_calc_test" => {
             // проверить формулу: значения для первых студентов группы или ошибка
             let g = p.get("group").str_or("");
@@ -4227,6 +4481,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let vals: Vec<Json> = grp.get("students").as_arr().iter().map(|st| Json::obj().with("name", st.get("name").str_or("")).with("value", st.get("calc").get(&c.name).clone())).collect();
             Ok(Json::obj().with("values", Json::Arr(vals)))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_topics_clear" => {
             // удалить темы группы (столбцы с оценками): список групп, варианты, пары и почта остаются
             let g = p.get("group").str_or("");
@@ -4249,6 +4504,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             };
             Ok(journal_view(core, &p).with("removed", n))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_semester_periods" => {
             // календарь семестров: [{name, start, end, groups}]
             let list: Vec<super::journal::SemPeriod> = p.get("periods").as_arr().iter().map(super::journal::SemPeriod::from_json).collect();
@@ -4279,6 +4535,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             Ok(journal_view(core, &p))
         }
+        #[cfg(not(feature = "checking-only"))]
         "journal_semesters" => {
             // семестр тем: { код: «1 семестр 2026/27» } («» — по дате выдачи)
             let g = p.get("group").str_or("");
@@ -4294,6 +4551,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(journal_view(core, &p))
         }
 
+        #[cfg(not(feature = "checking-only"))]
         "journal_export" | "journal_preview" => {
             let preview = method == "journal_preview";
             let teacher = core.settings().get("teacher").str_or("");
@@ -4309,8 +4567,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if subject.is_empty() { "все дисциплины" } else { &subject },
                 p.get("group").str_or("все группы"), teacher, super::report::today_str());
             // журнал в Excel или Word: столбцы — по галочкам (`cols`), темы — по фильтру семестра и предмета.
-            // `semesters` — выгрузить по семестрам: каждый своим листом (Word — своей таблицей)
-            // со своими средними, и при нескольких — сводка «средний по семестрам и за все»
+            // В Excel все выбранные блоки идут на одном листе, Word сохраняет разбиение на страницы.
+            // `semesters` задаёт периоды, для которых нужны отдельные блоки и общая сводка.
             let path = p.get("path").str_or("");
             let fmt = p.get("format").str_or("xlsx");
             // режимы семестров: filter — как фильтр журнала (один или все вместе), each — каждый
@@ -4330,7 +4588,6 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let want = |k: &str| parts.iter().any(|x| x == k);
             let grades = parts.is_empty() || want("grades");
             let twos = want("twos");
-            let one_sheet = p.get("layout").str_or("sheets") == "one";
             let attestation = layout::Attestations::read(core, &p);
             let include_in_attendance = p.get("attendance_result").bool_or(grades || twos);
             let make_grades = |filter: &Json| match mode.as_str() {
@@ -4417,27 +4674,19 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if preview { return Ok(view); }
                 super::report::docx_blocks(&doc_title, &blocks, true)
             } else {
-                let mut pages = Vec::new();
+                let mut all = Vec::new();
+                let mut period_heads = Vec::new();
                 for (sem, sh, extra) in &sheets {
-                    let base = if sem.is_empty() {
-                        if sh.title.starts_with("Посещаемость") { "Посещаемость" } else { "Журнал" }.into()
-                    } else { sem.clone() };
-                    if one_sheet {
-                        let mut all: Vec<&JSheet> = vec![sh];
-                        all.extend(extra.iter());
-                        pages.push(layout::page(base, &all));
-                    } else {
-                        pages.push(layout::page(base, &[sh]));
-                        for x in extra {
-                            let nm = if x.title.starts_with("С учётом") { "С «2» за несданные".to_string() } else { x.title.replace("Посещаемость группы ", "Посещаемость ") };
-                            let name = if sem.is_empty() || nm.contains(sem) { nm } else { format!("{} {}", nm, sem) };
-                            pages.push(layout::page(name, &[x]));
-                        }
+                    if grades && !sem.is_empty() && !all.is_empty() {
+                        period_heads.push((all.len(), sem.as_str()));
                     }
+                    all.push(sh);
+                    all.extend(extra.iter());
                 }
-                if let Some(sh) = &summary {
-                    pages.push(layout::page("Итоги по семестрам".into(), &[sh]));
-                }
+                all.extend(summary.iter());
+                // Старый параметр layout (в том числе sheets) игнорируем:
+                // это же правило для предпросмотра, кнопки «Сохранить» и API.
+                let pages = [layout::page("Журнал".into(), &all, &period_heads)];
                 let view = layout::snapshot(layout::excel(&pages), p)?;
                 if preview { return Ok(view); }
                 super::report::xlsx_pages(&pages)
@@ -4463,6 +4712,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // как будет выглядеть текст после обезличивания
+        #[cfg(not(feature = "journal-only"))]
         "anon_preview" => {
             let names: Vec<String> = p.get("names").str_list();
             let a = if names.is_empty() {
@@ -4511,10 +4761,10 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // ---- перенос всего приложения одним файлом
-        "export_all" => super::transfer::export(core, &p.get("path").str_or(""), &super::transfer::Parts::from_json(p.get("parts"))),
+        "export_all" => super::transfer::export(core, &p.get("path").str_or(""), &super::transfer::Parts::user_selection(p.get("parts"))),
         "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), || pack_code(core, &p)),
         "import_all" => {
-            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::from_json(p.get("parts")), || pack_code(core, &p))?;
+            let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::user_selection(p.get("parts")), || pack_code(core, &p))?;
             Ok(core.state_json().with("imported", r.get("imported").clone())
                 .with("curriculum_conflicts", r.get("curriculum_conflicts").clone()))
         }
@@ -4578,6 +4828,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         // сохранить текст в файл, выбранный в окне «Сохранить как»
+        #[cfg(not(any(feature = "journal-only", feature = "checking-only")))]
         "comments_classify" => {
             // разбор комментариев к оценкам нейросетью: что каждый значит для журнала
             let list: Vec<String> = p.get("comments").as_arr().iter().map(|x| x.str_or("")).filter(|x| !x.trim().is_empty()).take(80).collect();
@@ -4778,6 +5029,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     journal.save()?;
                 }
             }
+            #[cfg(not(feature = "journal-only"))]
             super::validation::stop(core);
             super::vault::lock()?;
             core.forget_data();
@@ -4795,6 +5047,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let found = super::vault::key_file_present();
             let locked = super::vault::is_locked();
             if found.is_empty() && !locked {
+                #[cfg(not(feature = "journal-only"))]
                 if core.running.load(Ordering::SeqCst) {
                     let _ = grader::stop(core, None, false);
                 }
@@ -4804,6 +5057,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if let Err(e) = &save {
                     core.log(e);
                 }
+                #[cfg(not(feature = "journal-only"))]
                 super::validation::stop(core);
                 super::vault::lock_absent()?;
                 core.forget_data();
@@ -4833,6 +5087,18 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("encrypted", n))
         }
 
+        // РПД в PDF читается локально. Редактор работ и просмотр Access
+        // не нужны для импорта компетенций.
+        #[cfg(feature = "journal-only")]
+        "doc_view" => {
+            let path = p.get("path").str_or("");
+            if super::core::ext_of(&path) != "pdf" { return Err(super::edition::NEED_FULL.into()); }
+            let bytes = super::vault::read_document(&path).map_err(|e| e.to_string())?;
+            if !bytes.starts_with(b"%PDF-") { return Err("Неверный формат PDF.".into()); }
+            Ok(Json::obj().with("kind", "pdf").with("b64", b64(&bytes))
+                .with("name", super::core::file_name(&path)).with("path", path).with("editable", false))
+        }
+        #[cfg(not(feature = "journal-only"))]
         "doc_view" => {
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
@@ -4852,6 +5118,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             m.set("task", ws.tasks.iter().any(|t| t.path == path));
             Ok(m)
         }
+        #[cfg(not(feature = "journal-only"))]
         "doc_save" => {
             // правки из окна просмотра → файл (или «Сохранить как»); исходник — в резервную копию
             let path = p.get("path").str_or("");
@@ -4885,6 +5152,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             core.log(&format!("Документ изменён в приложении: {}", super::core::file_name(&path)));
             Ok(Json::obj().with("path", path.as_str()).with("backup", backup.to_string_lossy().to_string()).with("refreshed", n))
         }
+        #[cfg(not(feature = "journal-only"))]
         "doc_restore" => {
             let path = p.get("path").str_or("");
             let backup = p.get("backup").str_or("");
@@ -4903,6 +5171,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             Ok(Json::obj().with("ok", true).with("copy", real != path))
         }
 
+        _ if !super::edition::FULL => Err(super::edition::NEED_FULL.into()),
         _ => Err(format!("неизвестная команда: {}", method)),
     }
 }
@@ -4927,11 +5196,13 @@ fn write_like(path: &str, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[cfg(not(feature = "checking-only"))]
 #[path = "journal_layout.rs"]
 mod layout;
 
 /// Одна таблица журнала для выгрузки (Excel/Word): темы — по фильтру семестра/предмета в `p`.
 #[derive(Default)]
+#[cfg(not(feature = "checking-only"))]
 struct JSheet {
     footer: String,
     stats: String,
@@ -4948,6 +5219,7 @@ struct JSheet {
 
 /// Итоговая оценка по среднему: округление с порога `thr` (0,5 — как в математике, 0,6 —
 /// «4,6 → 5»), 2–5; при долгах и `na` — «н/а». Порог 0 — итог не ставится.
+#[cfg(not(feature = "checking-only"))]
 fn final_grade(avg: Option<f64>, thr: f64, debts: i64, na: bool) -> String {
     if thr <= 0.0 {
         return String::new();
@@ -4965,6 +5237,7 @@ fn final_grade(avg: Option<f64>, thr: f64, debts: i64, na: bool) -> String {
     }
 }
 
+#[cfg(not(feature = "checking-only"))]
 fn final_thr(p: &Json) -> f64 {
     match p.get("final_round").str_or("0.5").as_str() {
         "none" | "" => 0.0,
@@ -4972,11 +5245,13 @@ fn final_thr(p: &Json) -> f64 {
     }
 }
 
+#[cfg(not(feature = "checking-only"))]
 fn journal_average(sum: f64, n: usize) -> Option<f64> {
     (n > 0).then(|| (sum / n as f64 * 100.0).round() / 100.0)
 }
 
 /// Итоги студента за семестр.
+#[cfg(not(feature = "checking-only"))]
 #[derive(Clone, Default)]
 struct SemStat {
     sum: f64,
@@ -4993,6 +5268,7 @@ struct SemStat {
 /// Итоги по семестрам: лист «студенты × семестры» (средний, оценок, долги, нарушения,
 /// посещаемость, итог; за всё время — средний, итог за год, долги, посещаемость)
 /// и сами числа — для общей таблицы.
+#[cfg(not(feature = "checking-only"))]
 fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec<(String, String)>, std::collections::HashMap<(String, String), Vec<SemStat>>) {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let thr = final_thr(p);
@@ -5151,10 +5427,12 @@ fn semester_summary(core: &Arc<Core>, p: &Json, sems: &[String]) -> (JSheet, Vec
 }
 
 /// Короткое имя семестра для заголовков: «1 семестр 2026/27» → «1 сем. 2026/27».
+#[cfg(not(feature = "checking-only"))]
 fn semester_short(s: &str) -> String {
     s.replace("семестр", "сем.").replace("Семестр", "Сем.")
 }
 
+#[cfg(not(feature = "checking-only"))]
 fn grade_fill(x: &str) -> &'static str {
     match x.trim_end_matches(['*', '•']).replace(',', ".").parse::<f64>().ok().map(|g| super::report::grade_bucket(g) as i64) {
         Some(5) => "C6EFCE",
@@ -5167,6 +5445,7 @@ fn grade_fill(x: &str) -> &'static str {
 
 /// Все семестры одной таблицей: столбцы каждого семестра (темы и его итоги) подряд,
 /// в конце — итог за всё время.
+#[cfg(not(feature = "checking-only"))]
 fn joined_sheet(core: &Arc<Core>, p: &Json, sems: &[String]) -> JSheet {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let with_group = only.is_none();
@@ -5253,6 +5532,7 @@ fn joined_sheet(core: &Arc<Core>, p: &Json, sems: &[String]) -> JSheet {
     JSheet { title: format!("Журнал группы{} — {} (у каждого семестра свои итоги)", gtitle, sems.join(", ")), legend: leg, heads, rows, fills, wd, wx, frozen: lead, stats: sum_sheet.stats, ..Default::default() }
 }
 
+#[cfg(not(feature = "checking-only"))]
 fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let cols = p.get("cols").clone();
@@ -5505,6 +5785,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
 }
 
 /// Посещаемость для выгрузки: по листу на группу — даты занятий, отметки, итоги по студенту и по дню.
+#[cfg(not(feature = "checking-only"))]
 fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::Attestations>) -> Vec<JSheet> {
     let only = p.get("group").as_str().map(|s| s.to_string());
     let v = journal_view(core, p);
@@ -5612,6 +5893,7 @@ fn attendance_sheets(core: &Arc<Core>, p: &Json, attestation: Option<&layout::At
     out
 }
 
+#[cfg(not(feature = "journal-only"))]
 fn request_provider(core: &Core, provider: &Json) -> Provider {
     let settings = core.settings();
     Provider::from_json(&settings::provider_with_saved_key(provider, settings.get("providers").as_arr()))
@@ -5717,6 +5999,7 @@ pub fn b64(data: &[u8]) -> String {
 }
 
 /// График занятий для предварительного просмотра.
+#[cfg(not(feature = "checking-only"))]
 fn sched_json(sch: &super::schedule::Schedule) -> Json {
     let rows = Json::Arr(sch.rows.iter().map(|r| Json::obj().with("date", r.date.as_str()).with("kind", r.kind.as_str()).with("nums", r.nums.as_str()).with("topic", r.topic.as_str()).with("hours", r.hours.as_str()).with("part", r.part)).collect());
     Json::obj()
@@ -5729,6 +6012,7 @@ fn sched_json(sch: &super::schedule::Schedule) -> Json {
 }
 
 /// График занятий из интерфейса: {title, head, parts, rows: [{date, kind, nums, topic, hours, part}]}.
+#[cfg(not(feature = "checking-only"))]
 fn sched_of(s: &Json) -> super::schedule::Schedule {
     let head = s.get("head").str_list();
     let (sem, _) = super::schedule::semester_of_head(&head);
@@ -5766,6 +6050,7 @@ pub fn excused_mode(opts: &Json) -> &'static str {
     }
 }
 
+#[cfg(not(feature = "checking-only"))]
 pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
     let j = core.journal.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let st = core.settings();
@@ -5782,6 +6067,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
     view
 }
 
+#[cfg(not(feature = "checking-only"))]
 fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Json) -> Json {
     use super::journal::parse_local;
     let opts = st.get("journal_opts").clone();
@@ -6331,6 +6617,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
         .with("entries", j.entries.len())
 }
 
+#[cfg(not(feature = "journal-only"))]
 fn ctx_info_json(core: &Arc<Core>, prov: &Provider) -> Json {
     Json::Arr(
         grader::lmstudio_models_info(core, &prov.base_url)
@@ -6360,6 +6647,7 @@ fn save_font(core: &Core, name: &str, data: &[u8]) -> Result<String, String> {
 }
 
 /// Настроенное подключение к Moodle: (клиент веб-служб, id пользователя).
+#[cfg(not(feature = "journal-only"))]
 fn moodle_ws_of(core: &Arc<Core>) -> Result<(super::moodle_ws::Ws, i64), String> {
     let c = core.settings().get("moodle_ws").clone();
     let ws = super::moodle_ws::Ws::new(&c.get("url").str_or(""), &c.get("token").str_or(""));

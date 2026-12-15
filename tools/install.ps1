@@ -41,6 +41,13 @@ if ($Uninstall) {
     exit 0
 }
 
+# Локальная полная сборка не должна подменять однокомпонентную или
+# ломать её ярлыки и удаление. Самообновление приложения использует GitHub.
+if ((Get-ItemProperty $regKey -ErrorAction SilentlyContinue).Edition -in 'journal','checking') {
+    Msg "Используйте установщик своего модуля или Proverka-Setup.exe для перехода на полную версию." "Warning" | Out-Null
+    exit 1
+}
+
 # откуда ставить: папка проекта (tools\..) или распакованный установщик
 if ($FromSetup) { $Source = $PSScriptRoot }
 if (-not $Source) { $Source = Split-Path -Parent $PSScriptRoot }

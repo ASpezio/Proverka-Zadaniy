@@ -1,9 +1,11 @@
 //! Предпросмотр массовых операций. Снимок относится к одной команде и не
 //! заменяет дневной бэкап или одноразовое «Отменить» после удаления.
+#[cfg(not(feature = "journal-only"))]
+use super::intake;
 use super::{
     api,
     core::{self, Core},
-    crypto, intake,
+    crypto,
     journal::Journal,
     json::{self, Json},
     vault,
@@ -66,6 +68,9 @@ fn name(method: &str, p: &Json) -> Result<&'static str, String> {
 }
 
 fn snapshot(c: &Core) -> Result<Json, String> {
+    #[cfg(feature = "journal-only")]
+    let session = Json::Null;
+    #[cfg(not(feature = "journal-only"))]
     let session = {
         let ws = c.ws.lock().unwrap_or_else(|e| e.into_inner());
         c.session_document(&ws)
@@ -83,6 +88,7 @@ fn snapshot(c: &Core) -> Result<Json, String> {
     let mut rules = Json::obj();
     let settings = c.settings();
     for key in KEYS {
+        if super::edition::hidden_setting(key) { continue; }
         rules.set(key, settings.get(key).clone());
     }
     Ok(Json::obj()
@@ -394,7 +400,7 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
     let mut next = c.settings();
     let restore_settings = !state.get("rules").as_obj().is_empty();
     for (k, v) in state.get("rules").as_obj() {
-        if !KEYS.contains(&k.as_str()) {
+        if !KEYS.contains(&k.as_str()) || super::edition::hidden_setting(k) {
             return Err("Неизвестное правило в копии.".into());
         }
         if v.is_null() {
@@ -405,12 +411,19 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
     }
     let session = state.get("session");
     let journal = state.get("journal");
+    if cfg!(feature = "journal-only") && !session.is_null() { return Err(super::edition::NEED_FULL.into()); }
     if !journal.is_null() {
         Journal::parse_document(&journal.to_string())?;
     }
     if restore_settings {
         c.write_settings_file(&next)?;
     }
+    #[cfg(feature = "checking-only")]
+    let merged = if journal.is_null() { None } else {
+        super::edition::roster_only(&c.data_dir.join("journal.json"), journal)?
+    };
+    #[cfg(feature = "checking-only")]
+    let journal = merged.as_ref().unwrap_or(&Json::Null);
     if !journal.is_null() {
         vault::write_sealed_atomic(
             &c.data_dir.join("journal.json"),
@@ -517,6 +530,7 @@ fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, 
     let path = dir.join(&id);
     let mut record = Json::obj()
         .with("id", &id)
+        .with("edition", super::edition::MARKER)
         .with("title", title)
         .with("at", core::now_s())
         .with("before", before.clone());
@@ -524,6 +538,9 @@ fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, 
     // Изменяем данные только после успешной записи снимка.
     let run = || -> Result<Json, String> {
         let mut result = if method == "import_planned" {
+            #[cfg(feature = "journal-only")]
+            return Err(super::edition::NEED_FULL.into());
+            #[cfg(not(feature = "journal-only"))]
             intake::apply(c, p)?
         } else {
             api::handle_inner(c, method, p)?
@@ -578,6 +595,7 @@ pub(super) fn handle(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
     let command = p.get("target").str_or("");
     let params = p.get("params");
     match method {
+        #[cfg(not(feature = "journal-only"))]
         "intake_plan" => intake::plan(c, p),
         "operation_preview" => preview(c, &command, params),
         "operation_apply" => apply(c, &command, params, &p.get("revision").str_or("")),
@@ -588,6 +606,7 @@ pub(super) fn handle(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 let Ok(doc) = load(&file) else {
                     continue;
                 };
+                if !super::edition::FULL && doc.get("edition").as_str() != Some(super::edition::MARKER) { continue; }
                 let guards = doc.get("after").as_obj();
                 let ok = !guards.is_empty() && guards.iter().all(|(k, v)| current.get(k) == v);
                 items.push(
@@ -619,6 +638,9 @@ pub(super) fn handle(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let doc = load(&path)?;
             if doc.get("id").as_str() != Some(&id) {
                 return Err("Повреждена копия этой операции.".into());
+            }
+            if !super::edition::FULL && doc.get("edition").as_str() != Some(super::edition::MARKER) {
+                return Err(super::edition::NEED_FULL.into());
             }
             rollback(c, &doc, &marks(&snapshot(c)?))?;
             let _ = fs::remove_file(path);

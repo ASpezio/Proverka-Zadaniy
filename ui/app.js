@@ -67,12 +67,17 @@ async function api(method, payload = {}) {
   if (undoable) setTimeout(() => toast(`${undoable}.`, "ok", { label: "Отменить", run: undoLast }), 350);
   normalizeTaskState(j);
   normalizeTaskState(j?.state);
+  /* @edition checking */
   if (j?.works && j.run_seq != null) j = syncRunSnapshot(j);
   if (j?.state?.works && j.state.run_seq != null) j.state = syncRunSnapshot(j.state);
+  /* @end */
   if (j?.works && j.run_seq != null) journalWarning(j);
   else if (j?.state?.works && j.state.run_seq != null) journalWarning(j.state);
   else if ($("#journalWarning") && method.startsWith("journal_")) await refresh();
-  return BlindReview.present(method,j,payload);
+  /* @edition checking */
+  j = BlindReview.present(method,j,payload);
+  /* @end */
+  return j;
 }
 
 function journalWarning(st) {
@@ -98,7 +103,9 @@ function journalWarning(st) {
       S.state = await api("journal_retry");
       S.journal = null;
       updateRail();
+      /* @edition journal */
       if (S.view === "journal") await VIEWS.journal($("#view"));
+      /* @end */
       toast(st.journal_read_error ? "Журнал открыт" : "Журнал сохранён");
     } catch (err) { toast(String(err), "err"); }
     finally { button.disabled = false; }
@@ -150,7 +157,9 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
       directory,
       title: title || (directory ? "Выберите папку" : "Выберите файлы"),
       filters: directory || !filters ? undefined : only || [
+        /* @edition checking */
         { name: "Работы: документы, таблицы, презентации, фото, Access, Python", extensions: ["accdb","mdb","sql","py", "docx", "doc", "odt", "rtf", "pdf", "txt", "md", "html", "xlsx", "xlsm", "xls", "pptx", "ppsx", "ppt", "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"] },
+        /* @end */
         { name: "Все файлы", extensions: ["*"] },
       ],
     });
@@ -244,6 +253,7 @@ function askConfirm(text, { ok = "Да", cancel = "Отмена", title = "По�
   });
 }
 
+/* @edition checking */
 /** Сколько исправлений преподавателя запомнено (в настройках модели). */
 async function renderLearnInfo() {
   const el = $("#learnInfo");
@@ -303,6 +313,7 @@ function renderTrial() {
     </tbody></table>`;
   $$("[data-open-work]", box).forEach((a) => (a.onclick = (e) => { e.preventDefault(); openWork(a.dataset.openWork); }));
 }
+/* @end */
 
 /** Простое окно поверх всего: возвращает { el, close }. */
 function simpleModal(title, body, { width = 640, foot = "" } = {}) {
@@ -403,6 +414,7 @@ function askText(title, value = "", placeholder = "") {
   });
 }
 
+/* @edition checking */
 /** Окно выбора срока сдачи: секунды от 1970, 0 — убрать срок, null — отмена. */
 function askDeadline(cur) {
   return new Promise((resolve) => {
@@ -422,6 +434,7 @@ function askDeadline(cur) {
     m.querySelector("#dlClear")?.addEventListener("click", () => done(0));
   });
 }
+/* @end */
 
 async function pickSave(defaultName, ext) {
   if (TAURI && TAURI.dialog) {
@@ -437,13 +450,16 @@ const S = {
   state: null,
   run: { id: 0, seq: -1, snapshotSeq: -1, running: false, done: 0, total: 0, started: 0,
     progress: new Map(), workTokens: new Map(), tokenSeq: -1, terminalId: 0 },
+  /* @edition checking */
   mcpLog: [],
   detect: null,
   models: {},
   reportFilter: "all",
   writtenGrades: new Set(), // какие оценки уже «нарисованы» (анимация один раз)
+  /* @end */
 };
 
+/* @edition checking */
 const PRESETS = [
   { name: "OpenAI", kind: "openai", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { name: "OpenRouter", kind: "openai", base_url: "https://openrouter.ai/api/v1", model: "" },
@@ -456,9 +472,12 @@ const PRESETS = [
   { name: "Свой (OpenAI-совместимый)", kind: "openai", base_url: "https://", model: "" },
 ];
 const KIND_LABEL = { lmstudio: "LM Studio", ollama: "Ollama", llamacpp: "llama.cpp", openai: "OpenAI-совместимый API", anthropic: "Anthropic API" };
+/* @end */
 
 const settings = () => S.state?.settings || {};
+/* @edition checking */
 const works = () => BlindReview.list();
+/* @end */
 const sets = () => S.state?.sets || [];
 const activeProvider = () => (settings().providers || []).find((p) => p.id === settings().active_provider);
 
@@ -467,6 +486,7 @@ async function refresh() {
   updateRail();
 }
 
+/* @edition checking */
 function updateRunState(r) {
   const run = S.run;
   if (r.run_id < run.id || r.run_seq <= run.seq) return false;
@@ -516,6 +536,7 @@ function syncRunSnapshot(st) {
   return st;
 }
 
+/* @end */
 /** Копирование в буфер: если WebView не дал доступ — запасной способ через выделение текста */
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; } catch (_) {}
@@ -532,8 +553,10 @@ async function saveSettings(patch, quiet = true) {
   try {
     const st = await api("set_settings", { settings: patch });
     S.state.settings = st;
+    /* @edition checking */
     if (S.view === "model" && ["providers", "active_provider", "double_check"].some(k => k in patch)) renderCtxPrivacy();
     if (S.view === "check" && !S.run.running && ["links","media","privacy","providers","active_provider","double_check","mode","subject_checks"].some(k => k in patch)) renderRunBtn();
+    /* @end */
     updateRail();
     if (!quiet) toast("Настройки сохранены");
     return true;
@@ -554,7 +577,9 @@ function stopChartMotion() {
 motionMq?.addEventListener?.("change", stopChartMotion);
 
 function toast(text, kind = "ok", action) {
+  /* @edition checking */
   text = BlindReview.redact(text);
+  /* @end */
   const t = document.createElement("div");
   t.className = "toast " + kind;
   t.innerHTML = `<span class="t-dot"></span><div>${esc(text)}${action ? ` <a>${esc(action.label)}</a>` : ""}</div>`;
@@ -802,17 +827,19 @@ const SND = {
   /** Какие события звучат (настройка «Звук» → «Когда звучать»). */
   groups: { click: "ui", toggle: "ui", page: "ui", drawer: "ui", pop: "ui", add: "files", delete: "files", grade: "check", checked: "check", batch: "finish", warning: "warning", start: "check", stamp: "finish", success: "finish", error: "errors", notify: "notify", uv: "ui" },
   play(name, arg) {
-    if (!this.enabled() || this.volume() <= 0 || SoundStudio.scheme() === "silent") return;
+    if (!this.enabled() || this.volume() <= 0 || settings().sound_scheme === "silent") return;
     const ev = settings().sound_events || {};
     if (ev[this.groups[name]] === false) return;
     const now = performance.now();
     const gap = { warning: 500, error: 500, click: 40, grade: 140, pop: 120, toggle: 60, page: 80, checked: 250, drawer: 150 }[name] || 0;
     if (gap && now - (this.last[name] ?? -Infinity) < gap) return;
     this.last[name] = now;
+    /* @edition checking */
     if (["checked", "batch", "warning", "error"].includes(name)) {
       SoundStudio.play(name).catch(() => { /* не прерывать проверку из-за звука */ });
       return;
     }
+    /* @end */
     this.jit = 1 + (Math.random() - 0.5) * 0.035;
     try {
       const pack = this.packs[settings().sound_pack || ""];
@@ -868,6 +895,7 @@ function applyLock() {
   } else if (!lock && old) old.remove();
 }
 
+/* @edition checking */
 // Оценка «красной ручкой»: от руки обведённая цифра
 const DIGIT = {
   5: "M27 14 H18.5 L17.5 22 C 22 19.5, 28.5 21, 28.5 26 C 28.5 31.5, 21 33.5, 16 30",
@@ -876,6 +904,7 @@ const DIGIT = {
   2: "M16 18 C 16.5 12.5, 27.5 12, 27.5 18 C 27.5 23, 19.5 26, 15.5 32 H29.5",
 };
 const RING = "M34 9 C 25 3, 9 5.5, 5.5 19 C 2.5 33, 15 42, 27 39.5 C 38.5 37, 42.5 24.5, 37.5 13.5";
+/* @end */
 /** «4», «4,5» */
 const fmtG = (g) => (g == null || g === "" ? "—" : Number.isInteger(+g) ? String(+g) : String(+g).replace(".", ","));
 /** К какой целой оценке относится дробная (цвет, распределение) — одинаково везде, как в ведомости:
@@ -883,6 +912,7 @@ const fmtG = (g) => (g == null || g === "" ? "—" : Number.isInteger(+g) ? Stri
 const gradeTone = (g) => { g = +g; const w = Math.floor(g); return Math.min(5, Math.max(2, Math.abs(g - w - 0.5) < 1e-9 ? w : Math.round(g))); };
 /** шкала для кнопок: 5, 4,5, 4 … 2 (половинки — по настройке) */
 const gradeScale = () => (settings().half_grades !== false ? [5, 4.5, 4, 3.5, 3, 2.5, 2] : [5, 4, 3, 2]);
+/* @edition checking */
 /** «· сохранён 12.11.2026 14:05 · 34 КБ» у файла работы; у одноимённых — какой новее. */
 function fileTimeNote(w, p) {
   const ft = (w.file_times || []).find((x) => x.path === p);
@@ -914,6 +944,7 @@ function fileIco(name) {
   return `<span class="file-ico ${ext}">${esc(ext.slice(0, 4).toUpperCase())}</span>`;
 }
 
+/* @end */
 function emptyArt(title, text) {
   return `<div class="empty"><div class="empty-art"><i></i><i></i><i></i></div><b>${esc(title)}</b><div>${esc(text)}</div></div>`;
 }
@@ -947,11 +978,14 @@ $$(".step").forEach((b) => {
   b.onclick = () => go(b.dataset.view);
   stepSizes.observe(b);
 });
+/* @edition checking */
 $("#modelPill").onclick = () => go("model");
+/* @end */
 
 function updateRail() {
   const st = S.state;
   if (!st) return;
+  /* @edition checking */
   const sc = st.sets.length, vc = st.sets.reduce((a, s) => a + s.variant_count, 0);
   $("#bTasks").textContent = sc ? `${vc} вар.` : "";
   $("#bWorks").textContent = st.works.length || "";
@@ -970,15 +1004,19 @@ function updateRail() {
   pill.classList.toggle("on", !!p?.model && (det ? det.online : true));
   pill.classList.toggle("off", !!det && !det.online);
   $("#bModel").textContent = p?.model ? "✓" : "";
+  /* @end */
   AppModules.rail();
 }
 
+/* @edition checking */
 // ---------------------------------------------------------------- загрузка файлов
 const FREE_HINT = "Краткое пожелание к проверке (необязательно)";
 const freeOption = (selected = false) => `<option value="__free" ${selected ? "selected" : ""}>Без задания (свободная проверка)</option>`;
 const workAssignment = (code) => code === "__free" ? { free_check: true } : { code };
 const setsInSemester = semester => sets().filter(s => (s.semester || "") === semester);
+/* @end */
 const termCaption = s => s.semester ? `${s.code} · ${s.semester}` : s.code;
+/* @edition checking */
 function termOptions(current = "", create = false) {
   const names = semesterChoices([...(S.state?.semesters || []), ...sets().map(s => s.semester), ...works().map(w => w.semester), current]);
   return `<option value="" ${current === "" ? "selected" : ""}>Без семестра</option>` +
@@ -1095,6 +1133,7 @@ async function extractPdfs() {
   PREP = prepareFiles().finally(() => { PREP = null; });
   return PREP;
 }
+/* @end */
 
 /** Текст страницы PDF по расположению: куски pdf.js идут в порядке рисования
  *  (Word и LibreOffice рисуют цифры и знаки отдельно), поэтому собираем строки по высоте
@@ -1148,6 +1187,7 @@ function pdfPageText(tc) {
 }
 
 const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+/* @edition checking */
 const jpegB64 = (canvas) => canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
 
 async function renderPdfPage(doc, n) {
@@ -1430,6 +1470,7 @@ function setupDragDrop() {
   });
 }
 
+/* @end */
 // ---------------------------------------------------------------- группы и направления
 const groupsList = () => S.state?.groups || [];
 const programs = () => settings().programs || ["СПО-9", "СПО-11", "Специалитет", "Бакалавриат", "Магистратура"];
@@ -1439,6 +1480,7 @@ S.taskSemester = S.workSemester = "";
 S.addGroup = null; // группа для новых работ: пока не выбрана
 S.sel = new Set();
 
+/* @edition checking */
 /** <option> для выбора «для кого»: все / направления / группы */
 function scopeOptions(selected, { allLabel = "Для всех групп", withPrograms = true } = {}) {
   const gs = groupsList().map((g) => g.name);
@@ -1461,9 +1503,12 @@ function reportScopeOptions() {
 function scopeTag(scope) {
   return scope ? `<span class="scope-tag" title="Для кого">${esc(scope)}</span>` : `<span class="scope-tag all">для всех</span>`;
 }
+/* @end */
 
 function openGroups() {
+  /* @edition checking */
   if (BlindReview.active()) return toast("Сначала верните ФИО в разделе «Работы студентов».");
+  /* @end */
   const gs = groupsList();
   openDrawer(`<h2>Группы и направления</h2>
     <p class="muted small" style="margin-top:0">Направление объединяет группы: СПО-9, СПО-11, Специалитет, Бакалавриат… ${AppModules.checking() ? "Задания можно выдать направлению целиком или отдельной группе." : "Для загрузки списка из файла откройте «Список и варианты» в журнале."}</p>
@@ -1535,6 +1580,7 @@ async function editGroup(name) {
 
 function rerender() { if (VIEWS[S.view]) { const r = VIEWS[S.view]($("#view")); if (r && r.then) r.then(applyLock); else applyLock(); } }
 
+/* @edition checking */
 // ---------------------------------------------------------------- 1. Задания
 VIEWS.tasks = (v, opts = {}) => {
   const st = S.state;
@@ -1646,6 +1692,7 @@ VIEWS.tasks = (v, opts = {}) => {
     rerender();
   }));
 };
+/* @end */
 
 /** Список предметов для выбора (+ «новый предмет…»). */
 function subjectOptions(cur) {
@@ -1653,6 +1700,7 @@ function subjectOptions(cur) {
   return `<option value="">не указан</option>${list.map((x) => `<option ${x === cur ? "selected" : ""}>${esc(x)}</option>`).join("")}<option value="__new">новый предмет…</option>`;
 }
 
+/* @edition journal */
 /** Сроки из календаря журнала: скоро срок, а сдали не все. Уведомление присылает ядро (один раз на срок). */
 async function checkReminders() {
   if (!AppModules.journal() || (settings().reminders || {}).enabled === false) { S.reminders = []; return; }
@@ -1675,6 +1723,8 @@ async function exportDebtors(group) {
   } catch (e) { toast(String(e), "err"); }
 }
 
+/* @end */
+/* @edition checking */
 /** План устной защиты: недостающие вопросы составит нейросеть, затем — документ Word. */
 async function exportDefensePlan(group, set = S.filters.rSet || "") {
   let ids = [];
@@ -1694,10 +1744,12 @@ async function exportDefensePlan(group, set = S.filters.rSet || "") {
     toast(r.students ? `План защиты: студентов ${r.students}` : "Защита не нужна — работ с признаками нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
   } catch (e) { toast(String(e), "err"); }
 }
+/* @end */
 
 /** Переключатель с подписью. */
 const swHtml = (id, on, title, small, dis = false) => `<label class="switch ${dis ? "dis" : ""}"><input type="checkbox" id="${id}" ${on ? "checked" : ""} ${dis ? "disabled" : ""}><span class="track"></span><span class="lbl"><b>${title}</b>${small ? `<small>${small}</small>` : ""}</span></label>`;
 
+/* @edition checking */
 /** Архив работ прошлых лет: отпечатки текста уже проверенных работ для поиска списывания. */
 async function openArchive() {
   let r;
@@ -2046,6 +2098,7 @@ function subjectReport(data, remarks) {
       ${(code.signals||[]).map(s=>row({message:"Статический анализ · "+s})).join("")}` : ""}`;
 }
 
+/* @end */
 
 async function readSyllabus(path) {
   if(!/\.pdf$/i.test(path))return (await api("learning_text",{path})).text;
@@ -2149,7 +2202,9 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
       if(id)rerender();
       else {
         $("#catalogSubjects")?.append(new Option(subject,subject));
+        /* @edition journal */
         if (S.view === "journal") { await loadJournal(); renderJournal(); }
+        /* @end */
       }
       toast("Результаты обучения сохранены");
     }catch(e){toast(String(e),"err");}
@@ -2157,6 +2212,7 @@ function openLearning(id,subject=settings().set_subjects?.[id]) {
   draw();
 }
 
+/* @edition checking */
 function openRubric(setId, enable = false) {
   const set = sets().find((x) => x.id === setId);
   const all = settings().rubrics || {};
@@ -2968,6 +3024,7 @@ function openGenerator(setId, many = false, focus = "") {
 }
 onEvent("gen", (g) => { const el = S.genOut && S.genOut.querySelector("#gnMsg"); if (el) el.textContent = `${g.msg}…`; });
 
+/* @edition full */
 /** Сверка: как часто и в какую сторону преподаватель меняет оценку модели (по всем записям в журнал). */
 function calHtml(c) {
   if (!c || !c.total?.n) return "";
@@ -2983,13 +3040,18 @@ function calHtml(c) {
     <p class="small muted">«Сдвиг» — насколько в среднем ваша итоговая оценка отличается от оценки приложения: минус — модель завышает, плюс — занижает.</p>
   </section>`;
 }
+/* @end */
 
 /** Аналитика по заданию: пункты, которые решают неверно; варианты; частые ошибки; ИИ. */
 async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup) ? S.filters.rGroup : "", assignment = "") {
   let r, cal = null;
+  let calBlock = "";
   try { r = await api("analytics", { group, assignment }); } catch (e) { toast(String(e), "err"); return; }
+  /* @edition full */
   const selected = sets().find(x => x.id === assignment);
   try { if (AppModules.journal() && (!assignment || selected)) cal = await api("calibration", { code: selected ? termCaption(selected) : "" }); } catch (e) { /* сверки нет */ }
+  calBlock = calHtml(cal);
+  /* @end */
   const groups = groupsInWorks();
   const pct = (x, n) => (n ? Math.round((x / n) * 100) : 0);
   const bar = (parts) => `<div class="an-bar">${parts.map(([v, c, t]) => (v > 0 ? `<i class="${c}" style="flex:${v}" title="${esc(t)}"></i>` : "")).join("")}</div>`;
@@ -3018,7 +3080,7 @@ async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup)
       ${groups.length > 1 ? `<select class="select input" id="anGroup"><option value="">все группы</option>${groups.map((g) => `<option ${g === group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>` : ""}
       ${sets().length > 1 || assignment ? `<select class="select input" id="anSet"><option value="">все работы</option>${checkScopes(works()).filter(x => x !== "__none").map(x => `<option value="${esc(x)}" ${x === assignment ? "selected" : ""}>${esc(setShort(x))}</option>`).join("")}</select>` : ""}
       <button class="btn ghost sm" id="anClose">Закрыть</button></div></div>
-    <div class="modal-body">${calHtml(cal)}${r.sets.length ? r.sets.map(setHtml).join("") : emptyArt("Пока нечего считать", "Аналитика появится, когда нейросеть проверит работы.")}</div></div>`;
+    <div class="modal-body">${calBlock}${r.sets.length ? r.sets.map(setHtml).join("") : emptyArt("Пока нечего считать", "Аналитика появится, когда нейросеть проверит работы.")}</div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); document.removeEventListener("keydown", onKey); };
@@ -3579,11 +3641,14 @@ async function showFeedback(id, w, box) {
   word.title = "Сохранить отзыв в карточке и выгрузить в Word";
   word.onclick = () => persist(true);
 }
+/* @end */
 
 function openDrawer(html) {
+  /* @edition checking */
   ++drawerRevision;
   ReviewWorkspace.close();
   stopThumbnails();
+  /* @end */
   $("#drawer").setAttribute("aria-hidden","false");
   $("#drawer").inert = false;
   if (!$("#drawer").classList.contains("on")) SND.play("drawer");
@@ -3593,9 +3658,11 @@ function openDrawer(html) {
   $("#drawerBackdrop").classList.add("on");
 }
 function closeDrawer() {
+  /* @edition checking */
   ++drawerRevision;
   stopThumbnails();
   ReviewWorkspace.close();
+  /* @end */
   $("#drawer").inert = true;
   $("#drawer").setAttribute("aria-hidden","true");
   $("#drawer").classList.remove("on");
@@ -3605,15 +3672,20 @@ $("#drawerClose").onclick = closeDrawer;
 $("#drawerBackdrop").onclick = closeDrawer;
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !e.defaultPrevented && !$(".modal-veil.on, .dv-veil")) closeDrawer();
+  /* @edition checking */
   if (e.key !== "Enter" || !e.ctrlKey || e.shiftKey || e.altKey || e.isComposing || e.repeat || e.defaultPrevented) return;
   const next = $("#drawer.on #ovrNext");
   if (next && !$(".modal-veil.on, .dv-veil")) { e.preventDefault(); next.click(); }
+  /* @end */
 });
 
+/* @edition checking */
 // ---------------------------------------------------------------- 3. Нейросеть и MCP
 // ---- Проверка качества моделей. Результаты экспериментов отделены от журнала.
 const labNum = (n, digits = 2) => n == null ? "—" : Number(n).toLocaleString("ru-RU", { maximumFractionDigits: digits });
+/* @end */
 const labOption = (v, label, selected) => `<option value="${esc(v)}" ${selected === v ? "selected" : ""}>${esc(label)}</option>`;
+/* @edition checking */
 const examChecks = { exact: "Точный · нормализация текста", algebra: "Алгебраический · SymPy", judge: "Семантический арбитр · LLM" };
 const labModes = { passport: "Паспорт модели", exam: "Экзамен для модели", ab: "A/B-тест" };
 function labTable(head, body) {
@@ -3979,6 +4051,7 @@ VIEWS.model = async (v) => {
   if (!S.detect) detectLocal(false);
 };
 
+/* @end */
 const isLocal = (p) => ["lmstudio", "ollama", "llamacpp"].includes(p?.kind);
 // Адрес определяет ядро. Проверяющая модель может быть облачной даже
 // при локальном адресе (например, Ollama с именем модели «…-cloud»).
@@ -3986,6 +4059,7 @@ function isPrivate(p, model = p?.model) {
   return p?.private_endpoint === true && !/cloud/i.test(model || "");
 }
 
+/* @edition checking */
 // ---- сворачиваемые разделы (что открыто — запоминается)
 const FOLD_DEFAULT = { validation: false, trial: false, dc: true, mode: false, mcp: false, ctxz: false };
 function foldOpen(id) { try { const v = localStorage.getItem("fold:" + id); return v == null ? FOLD_DEFAULT[id] ?? true : v === "1"; } catch (e) { return FOLD_DEFAULT[id] ?? true; } }
@@ -4329,6 +4403,7 @@ function checkersList() {
 }
 const CTX_STEPS = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
+/* @end */
 /** Окно выбора одного из вариантов: [значение, подпись]. */
 function askChoice(title, items) {
   return new Promise((resolve) => {
@@ -4343,6 +4418,7 @@ function askChoice(title, items) {
   });
 }
 
+/* @edition checking */
 /** Все настройки одной проверяющей модели (поверх настроек её сервера). */
 function openCheckerOpts(i, list, save) {
   const c = list[i];
@@ -4850,7 +4926,7 @@ VIEWS.check = (v) => {
 
         <h3 class="sec">Ссылки в работах студентов <span class="count">${ws.filter((w) => w.links?.length).length ? `работ со ссылками: ${ws.filter((w) => w.links?.length).length}` : ""}</span></h3>
         <div class="card pad">
-          <label class="switch"><input type="checkbox" id="linksOn" ${st.links?.enabled ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Открывать ссылки из работ</b><small>Если студент сдал работу ссылкой или вставил ссылки в документ, приложение откроет их и передаст нейросети содержимое: Google Документы, Таблицы и Презентации, файлы на Google Диске и Яндекс Диске, репозитории GitHub, сайты. Доступ должен быть открыт «всем, у кого есть ссылка». Сайты с защитой от роботов (DNS, Ozon, Avito…) открываются во встроенном браузере — это дольше, около 5–15 секунд на ссылку; одинаковые ссылки у разных студентов скачиваются один раз. Адреса в локальной сети не открываются.</small></span></label>
+          <label class="switch"><input type="checkbox" id="linksOn" ${st.links?.enabled ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Открывать ссылки из работ</b><small>Если студент сдал работу ссылкой или вставил ссылки в документ, приложение откроет их и передаст нейросети содержимое: Google Документы, Таблицы и Презентации, файлы на Google Диске и Яндекс Диске, репозитории GitHub, сайты. Доступ должен быть открыт «всем, у кого есть ссылка». Приложение читает доступный текст без запуска JavaScript и входа в аккаунт. Если сайт не отдаёт текст или просит пройти проверку, откройте ссылку вручную из карточки. Одинаковые ссылки у разных студентов скачиваются один раз. Адреса в локальной сети не открываются.</small></span></label>
           <div class="rule-row" style="margin:8px 0 0 54px"><span class="muted small">не больше ссылок на работу</span><select class="select input" id="linksMax">${[3, 5, 10, 15, 20, 30, 50, 100].map((n) => `<option ${+(st.links?.max ?? 15) === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>
         </div>
 
@@ -5086,7 +5162,9 @@ function renderRunBtn() {
 /** «12 345» → «12,3 тыс.» */
 const fmtTok = (n) => (!n ? "0" : n < 1000 ? String(n) : n < 1e6 ? (n / 1000).toFixed(1).replace(".", ",") + " тыс." : (n / 1e6).toFixed(2).replace(".", ",") + " млн");
 /** Дата и время окончания проверки: «23.11.2026, 14:05» */
+/* @end */
 const fmtWhen = (sec) => (sec ? new Date(sec * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
+/* @edition checking */
 function renderTokens() {
   const el = $("#tokText");
   if (!el) return;
@@ -5624,9 +5702,11 @@ function scheduleRefresh() {
   }, 250);
 }
 
+/* @end */
 // настройку поменяли из меню трея (звук, вид прогресса)
 onEvent("settings_changed", async () => { try { await refresh(); } catch (e) { /* не страшно */ } renderSetState(); });
 
+/* @edition checking */
 onEvent("tokens", (t) => {
   const run = S.run;
   if (t.run_id < run.id || t.run_seq <= run.snapshotSeq) return;
@@ -5843,7 +5923,9 @@ VIEWS.report = async (v) => {
       <button class="btn" data-exp="csv">${ICON.down}CSV</button>
       <button class="btn" id="fbAll">${ICON.down}Отзывы всем</button>
       <button class="btn" id="fbPdf" disabled title="По одному PDF на студента · выбранные или видимые работы">Персональные PDF…</button>
+      <!-- @edition full -->
       ${AppModules.full() ? `<button class="btn" id="toJournal" title="Записать оценки в журнал группы — только работы, выбранные в «Ведомость для»">${(() => { const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup; const k = S.filters.rSet || ""; return g || k ? `В журнал: ${esc([g, k ? setShort(k) : ""].filter(Boolean).join(", "))}` : "В журнал группы"; })()}</button>` : ""}
+      <!-- @end -->
       <button class="btn" id="toMoodle" title="Заполнить таблицу оценок Moodle">Оценки в Moodle</button>
       <button class="btn" id="anBtn" title="Какие задания решают неверно, где больше ИИ, частые ошибки">Аналитика</button>
       <button class="btn" id="defBtn" title="Кого вызвать на устную защиту: признаки ИИ, списывание, совпадения с архивом — с вопросами">План защиты</button>
@@ -5891,8 +5973,10 @@ VIEWS.report = async (v) => {
     await saveSettings({ group_name: trimText(g) });
     VIEWS.report(v);
   };
+  /* @edition full */
   // группы из журнала (списки студентов) — для выбора в шапке
   if (AppModules.journal() && !S.repGroups) api("journal").then((j) => { S.repGroups = (j.groups || []).map((x) => x.name); if (S.view === "report") VIEWS.report(v); }).catch(() => { S.repGroups = []; });
+  /* @end */
   $("#fbAll").onclick = async () => {
     const path = await pickSave(`Отзывы_${sets().map((s) => s.code).join("_") || "работы"}.docx`, "docx");
     if (!path) return;
@@ -5906,6 +5990,7 @@ VIEWS.report = async (v) => {
   $("#toMoodle").onclick = moodleGrades;
   $("#anBtn").onclick = () => openAnalytics(undefined, S.filters.rSet || "");
   $("#defBtn").onclick = () => exportDefensePlan(S.filters.rGroup === "all" ? "" : S.filters.rGroup);
+  /* @edition full */
   if ($("#toJournal")) $("#toJournal").onclick = async () => {
     // только то, что выбрано в «Ведомость для»: группа (или направление) и задание
     const g = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
@@ -5917,6 +6002,7 @@ VIEWS.report = async (v) => {
     if (works().some(w => w.semester)) S.jFilter.semester = terms.size === 1 ? [...terms][0] : "";
     toast(`Записано в журнал${what ? ` (${what})` : ""}: ${r.added}${skippedGrades(r)}`, "ok", { label: "Открыть журнал", run: () => { if (g && groupsList().some((x) => x.name === g)) S.jGroup = g; go("journal"); } });
   };
+  /* @end */
   const rg = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
   BlindReview.report(v);
   const rep = await api("report_preview", { group: rg, set: S.filters.rSet || "" });
@@ -6218,12 +6304,14 @@ function openMoodleImport() {
   }
 }
 
+/* @edition full */
 /** Итог загрузки оценок из Moodle (из файла или напрямую). */
 function importedHtml(x) {
   const works = x.codes.filter((c) => !x.tests.includes(c));
   return `<div class="ev"><span class="w ok"></span><div>${works.length ? `Работы: ${works.map(esc).join(", ")}. ` : ""}${x.tests.length ? `Тесты: ${x.tests.map(esc).join(", ")}. ` : ""}Добавлено оценок: <b>${x.added}</b>${x.updated ? `, заменено: ${x.updated}` : ""}${x.skipped ? `, пропущено (уже были в журнале): ${x.skipped}` : ""}${x.students ? `. Новых студентов в списке: ${x.students}` : ""}.${x.comments ? ` Отзывов перенесено в комментарии: ${x.comments}.` : ""}${x.flagged ? `<br><b>В отзывах упоминается ИИ: ${x.flagged}</b> — такие оценки помечены в журнале.` : ""}${x.copied ? `<br><b>В отзывах говорится о списывании: ${x.copied}</b> («списано», «чужая работа»…) — такие оценки обведены оранжевым.` : ""}${x.no_variant ? `<br><b>Не указан вариант: ${x.no_variant}</b> (в отзыве «Вариант?») — у таких оценок значок «в?».` : ""}</div></div>${x.dup_rows ? `<div class="ev"><span class="w bad"></span><div>В файле повторяются одни и те же ФИО (${x.dup_names} чел., лишних строк: ${x.dup_rows}) — оценки этих строк слились в одну. Если ФИО в файле заменены для обезличивания, загрузите файл с настоящими ФИО.</div></div>` : ""}${!x.added && !x.updated && !x.comments ? `<div class="ev"><span class="w bad"></span><div>Ни одной оценки не загружено. ${x.skipped ? "Все оценки уже есть в журнале — включите «Заменять оценки», чтобы обновить их." : "В файле не нашлось оценок: проверьте, что это экспорт журнала оценок (Оценки → Экспорт) или таблица оценок задания."}</div></div>` : ""}`;
 }
 
+/* @end */
 // ---------------------------------------------------------------- Moodle напрямую (веб-службы)
 const mwsConf = () => settings().moodle_ws || {};
 const mwsOn = () => !!mwsConf().has_token;
@@ -6315,6 +6403,8 @@ async function moodleGrades() {
   } catch (e) { toast(String(e), "err"); }
 }
 
+/* @end */
+/* @edition full */
 /** Сроки из Moodle → темы журнала: план (что совпало, что обновится) и запись. method — moodle_ws_dates (ключ) или moodle_ics_dates (файл календаря). */
 function datesPlanUi(out, method, base, groups, g0) {
   const sel = new Set([g0]);
@@ -6647,11 +6737,15 @@ function openMoodleJournal() {
   };
 }
 
+/* @end */
+/* @edition journal */
 // ---------------------------------------------------------------- 6. Журнал группы
 /** Порядок строк журнала (только показ: список группы и раздача вариантов не меняются). */
 const JSORT = [["list", "как в списке группы"], ["az", "по алфавиту А–Я"], ["za", "по алфавиту Я–А"], ["avg", "по среднему: лучшие сверху"], ["avg_up", "по среднему: слабые сверху"], ["debts", "по долгам: больше сверху"]];
 function jSort() { if (S.jSortV) return S.jSortV; try { return localStorage.getItem("jSort") || "list"; } catch (e) { return "list"; } }
+/* @end */
 const ruCmp = (a, b) => a.localeCompare(b, "ru", { sensitivity: "base" });
+/* @edition journal */
 function sortStudents(list, g) {
   const v = jSort(), a = [...list];
   const avg = (s) => (s.avg == null ? -1 : +s.avg);
@@ -6662,6 +6756,8 @@ function sortStudents(list, g) {
   else if (v === "debts") a.sort((x, y) => (y.missing || 0) - (x.missing || 0) || ruCmp(x.name, y.name));
   return a;
 }
+/* @end */
+/* @edition full */
 const skippedGrades = r => r.skipped_review ? ` · Ждут ручной проверки: ${r.skipped_review}` : "";
 async function transferGrades(group, set) {
   const choices = {};
@@ -6681,6 +6777,7 @@ async function transferGrades(group, set) {
     }
   } catch (e) { toast(String(e), "err"); return null; }
 }
+/* @end */
 
 S.jFilter = { semester: "", subject: "" };
 try { Object.assign(S.jFilter, JSON.parse(localStorage.getItem("jFilter") || "{}")); } catch (e) { /* нет хранилища */ }
@@ -6694,6 +6791,7 @@ const KIND_NAME = { work: "работа", test: "тест", exam: "итогов�
 const fmtDay = (d) => (d ? d.slice(8, 10) + "." + d.slice(5, 7) : "");
 const fmtNum = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
 
+/* @edition journal */
 // ---------------------------------------------------------------- расчётные столбцы журнала
 /** Значение расчётного столбца: оценкой (цветом) или числом с нужной точностью. */
 function calcCell(v, c) {
@@ -6703,12 +6801,16 @@ function calcCell(v, c) {
 }
 /** Встроенные столбцы, скрытые преподавателем (на этом компьютере). */
 function jHidden() {
-  try { return JSON.parse(localStorage.getItem("jHide") || "{}"); } catch (_) { return {}; }
+  try {
+    const h = JSON.parse(localStorage.getItem("jHide") || "{}");
+    // У старых настроек один флаг управлял обоими итогами.
+    return { selection_result: !!h.semester_result, ...h };
+  } catch (_) { return {}; }
 }
-const J_COLS = [["avg", "Средний"], ["semester_result", "Итог из среднего"], ["avg_works", "По работам"], ["avg_tests", "По тестам"], ["own", "Свои средние"], ["violations", "Нарушения"], ["missing", "Долги"]];
+const J_COLS = [["avg", "Средний"], ["selection_result", "Итог по выборке"], ["semester_result", "Итог за семестр"], ["avg_works", "По работам"], ["avg_tests", "По тестам"], ["own", "Свои средние"], ["violations", "Нарушения"], ["missing", "Долги"]];
 function openJournalCols() {
   const hid = jHidden();
-  const md = simpleModal("Столбцы журнала", `<p class="small muted" style="margin-top:0">Что показывать в журнале на этом компьютере. На расчёты и выгрузку не влияет — в выгрузке столбцы выбираются в её окне.</p>
+  const md = simpleModal("Столбцы журнала", `<p class="small muted" style="margin-top:0">Итог по выборке виден без фильтра семестра, итог за семестр — при выборе семестра. Эти настройки не влияют на аттестацию, расчёты и выгрузку.</p>
     <div class="snd-ev">${J_COLS.map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-jh="${k}" ${hid[k] ? "" : "checked"}><span>${t}</span></label>`).join("")}</div>`, { width: 440, foot: `<span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
   $$("[data-jh]", md.el).forEach((c) => (c.onchange = () => {
     const h = jHidden(); h[c.dataset.jh] = !c.checked;
@@ -6850,7 +6952,9 @@ async function openCalcs(group, focus) {
 }
 
 VIEWS.journal = async (v) => {
+  /* @edition full */
   if (BlindReview.guard(v,"Журнал группы")) return;
+  /* @end */
   if (S.state?.journal_read_error && !S.state.vault_locked) {
     v.innerHTML = emptyArt("Журнал недоступен", "Повторите чтение файла или восстановите журнал из резервной копии в настройках.");
     journalWarning(S.state);
@@ -6860,12 +6964,18 @@ VIEWS.journal = async (v) => {
       <h1 class="page-title">Журнал группы</h1>
       <p class="page-lead">Оценки за семестр по работам и тестам, свои столбцы (пропуски, посещения), календарь заданий. ${AppModules.full() ? "Оценки проверки попадают сюда кнопкой «Записать текущую проверку»." : "Вносите оценки вручную или загружайте из Excel и Moodle."}</p>
     </div><div class="head-actions">
+      <!-- @edition full -->
       ${AppModules.full() ? `<button class="btn primary" id="jAdd">Записать текущую проверку</button>` : ""}
+      <!-- @end -->
       <button class="btn" id="jAttestation">Аттестация</button>
       <button class="btn" id="jCal">${ICON.cal || ""}Календарь</button>
+      <!-- @edition full -->
       <button class="btn" id="jMoodle" title="Загрузить оценки из Moodle в журнал или выгрузить журнал в Moodle">Moodle ⇄ журнал</button>
+      <!-- @end -->
       <button class="btn" id="jSched" title="Даты выдачи и сроки сдачи — по графику занятий из Word, Excel${AppModules.checking() ? " или с фото" : ""}; создать график; выгрузить график групп">График занятий</button>
+      <!-- @edition full -->
       <button class="btn" id="jDates" title="Даты открытия и сроки сдачи заданий и тестов из Moodle — с сайта или из экспорта календаря (.ics)">Сроки из Moodle</button>
+      <!-- @end -->
       <button class="btn" id="jAn" title="Средние, успеваемость, качество, СОУ, графики по темам и студентам, группа риска — с выгрузкой в Word, Excel и HTML">Статистика</button>
       <button class="btn" id="jGroups">Группы и направления</button>
       <button class="btn" id="jImp" title="Готовый журнал из Excel — оценки и посещаемость сразу в журнал группы">${ICON.plus}Из Excel…</button>
@@ -6875,13 +6985,18 @@ VIEWS.journal = async (v) => {
     </div></div>
     <div id="jBody"><div class="spinner"></div></div>`;
   $("#jGroups").onclick = openGroups;
+  /* @edition full */
   $("#jMoodle").onclick = () => openMoodleJournal();
+  /* @end */
   $("#jAttestation").onclick = () => Attestation.open();
   $("#jCal").onclick = () => openCalendar();
   $("#jAn").onclick = () => openJournalStats();
   $("#jSched").onclick = () => openSchedule();
+  /* @edition full */
   $("#jDates").onclick = () => openMoodleDates();
+  /* @end */
   $("#jImp").onclick = () => importJournalXlsx();
+  /* @edition full */
   if ($("#jAdd")) $("#jAdd").onclick = async () => {
     // проверенные работы нескольких групп — спросить, писать ли только открытую
     const term = S.jFilter.semester;
@@ -6913,6 +7028,7 @@ VIEWS.journal = async (v) => {
     S.journal = r;
     toast(`Записано оценок${only ? ` (${only})` : ""}: ${r.added}${skippedGrades(r)}`); SND.play("add"); renderJournal();
   };
+  /* @end */
   $$("[data-jexp]", v).forEach((b) => (b.onclick = () => exportJournal(b.dataset.jexp)));
   await loadJournal();
   renderJournal();
@@ -6930,7 +7046,7 @@ function renderJournal() {
   if (!body || !j) return;
   const filt = j.filter || {};
   const filterBar = `<div class="j-filter">
-      <label>Семестр <select class="select input sm" id="jfSem"><option value="">все</option>${[...new Set([...(j.semesters || []), ...works().map(w => w.semester), filt.semester].filter(Boolean))].map((x) => `<option ${x === filt.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
+      <label>Семестр <select class="select input sm" id="jfSem"><option value="">все</option>${[...new Set([...(j.semesters || []), ...(S.state?.works || []).map(w => w.semester), filt.semester].filter(Boolean))].map((x) => `<option ${x === filt.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
       <button class="btn sm ghost" id="jfSemCal" title="Когда начинается и заканчивается каждый семестр — общий календарь или свой для группы">Даты семестров…</button>
       <label>Предмет <select class="select input sm" id="jfSub"><option value="">все</option>${(j.subjects || []).map((x) => `<option ${x === filt.subject ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
       <label>Порядок <select class="select input sm" id="jfSort">${JSORT.map(([v, t]) => `<option value="${v}" ${v === jSort() ? "selected" : ""}>${t}</option>`).join("")}</select></label>
@@ -6949,6 +7065,7 @@ function renderJournal() {
   const calcs = g.calcs || [];
   // какие встроенные столбцы скрыты (кнопка «Столбцы»)
   const hid = jHidden();
+  const resultKey = filt.semester ? "semester_result" : "selection_result";
   const showW = g.has_works && g.has_tests && !hid.avg_works;
   const showT = g.has_tests && !hid.avg_tests;
   const head = (t) => {
@@ -6987,7 +7104,7 @@ function renderJournal() {
     </div>
     ${g.students.length ? `<div class="journal-wrap"><table class="jt">
       <thead><tr><th class="num">№</th><th class="name">Студент</th>${g.roster.length ? `<th class="jvar" title="Вариант студента. Щёлкните по клетке, чтобы поставить одному, или «Варианты…» — раздать всем">Вар.</th>` : ""}${topics.map(head).join("")}${Attestation.head(g, filt)}
-        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid.semester_result ? "" : `<th class="sum" title="Нажмите на итог, чтобы увидеть расчёт">${g.students[0]?.attestations?.length ? "По среднему" : "Итог"}${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
+        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid[resultKey] ? "" : `<th class="sum" data-j-total="${resultKey}" title="Нажмите на итог, чтобы увидеть расчёт">${g.students[0]?.attestations?.length ? "По среднему" : "Итог"}${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
         ${calcs.map((c, k) => `<th class="sum calc ${c.error ? "bad" : ""}" data-calc="${k}" title="${esc(c.error ? `Ошибка в формуле: ${c.error}` : `= ${c.expr}`)}. Щёлкните, чтобы изменить">${esc(c.name)}</th>`).join("")}
         ${hid.violations ? "" : `<th class="sum">Нарушения</th>`}${hid.missing ? "" : `<th class="sum">Долги</th>`}</tr></thead>
       <tbody>${sortStudents(g.students, g).map((s, i) => `<tr style="animation:fadeIn .4s ${Math.min(i, 30) * 18}ms both">
@@ -6995,13 +7112,13 @@ function renderJournal() {
         <td class="name ${s.in_roster || !g.roster.length ? "" : "notroster"}" data-stud="${esc(s.name)}" title="${s.in_roster || !g.roster.length ? "Щёлкните: история студента, переименовать, удалить" : "Нет в списке группы — щёлкните: история, переименовать, объединить или удалить"}">${esc(s.name)}${g.teams?.[s.name] ? ` <span class="j-var" title="Работает в паре">пара ${esc(g.teams[s.name])}</span>` : ""}${!g.roster.length && g.variants?.[s.name] ? ` <span class="j-var" title="Вариант по списку группы">в. ${esc(g.variants[s.name])}</span>` : ""}</td>
         ${g.roster.length ? `<td class="jvar ${s.in_roster ? "" : "off"}" ${s.in_roster ? `data-var="${esc(s.name)}" title="Щёлкните, чтобы поставить или сменить вариант"` : `title="Студента нет в списке группы — вариант не ставится"`}>${g.variants?.[s.name] ? esc(g.variants[s.name]) : `<span class="miss">·</span>`}</td>` : ""}
         ${topics.map((t) => cell(s, t)).join("")}${Attestation.cells(s, filt)}
-        ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${hid.semester_result ? "" : `<td class="avg">${JournalInsights.gradeButton(s)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
+        ${hid.avg ? "" : `<td class="avg">${fmtNum(s.avg)}</td>`}${hid[resultKey] ? "" : `<td class="avg" data-j-total="${resultKey}">${JournalInsights.gradeButton(s)}</td>`}${showW ? `<td class="avg sub">${fmtNum(s.avg_works)}</td>` : ""}${showT ? `<td class="avg sub">${fmtNum(s.avg_tests)}</td>` : ""}${hid.own ? "" : own.map((a) => `<td class="avg sub">${fmtNum(s.avg_own?.[a.name])}</td>`).join("")}
         ${calcs.map((c) => `<td class="avg calc">${calcCell(s.calc?.[c.name], c)}</td>`).join("")}
         ${hid.violations ? "" : `<td>${s.violations ? `<span class="chip solid-bad" title="ИИ: ${s.viol_ai || 0}, списано: ${s.viol_copy || 0}">${s.violations}</span>` : `<span class="muted">0</span>`}</td>`}
         ${hid.missing ? "" : `<td>${s.missing ? `<span class="chip warn">${s.missing}</span>` : `<span class="muted">0</span>`}</td>`}
       </tr>`).join("")}</tbody></table></div>
       <p class="small muted j-legend"><span class="gm g2 v mini">2</span> «2» за ИИ или списывание · <span class="gm g4 f mini">4</span> в отзыве (например, из Moodle) упоминается ИИ · <span class="gm g4 cp mini">4</span> в отзыве говорится о списывании или чужой работе · «2» без заливки — работа оценена на «2» или не сдана · <span class="nv-l">в?</span> по отзыву не указан вариант · <i class="cm-l"></i> есть комментарий (наведите на оценку) · <span class="miss due">—</span> долг: работа уже оценивалась у других или срок прошёл${j.opts?.tests_min2 ? " · тесты на 0–1,9 показаны как «2»" : ""}${vdLegend()}. Щёлкните по заголовку темы, чтобы задать даты, вид, удалить её или поставить «2» несдавшим.</p>`
-      : emptyArt("В группе пока никого", "Добавьте список группы, запишите проверку или загрузите оценки из Moodle.")}`}`;
+      : emptyArt("В группе пока никого", AppModules.checking() ? "Добавьте список группы, запишите проверку или загрузите оценки из Moodle." : "Добавьте список группы или загрузите журнал из Excel.")}`}`;
   const refilter = async () => {
     S.jFilter = { semester: $("#jfSem").value, subject: $("#jfSub").value };
     try { localStorage.setItem("jFilter", JSON.stringify(S.jFilter)); } catch (e) { /* нет хранилища */ }
@@ -7406,6 +7523,7 @@ function editTopic(group, code, kindNew = "") {
 }
 
 /** Все темы группы сразу: вид, предмет, удаление; свои средние по выбранным темам. */
+/* @end */
 /** Семестр по дате (как `semester_of_date` в ядре): сентябрь–январь — 1-й, февраль–август — 2-й. */
 function semesterOf(d) {
   const y = d.getFullYear(), m = d.getMonth() + 1;
@@ -7421,6 +7539,7 @@ function semesterChoices(extra = []) {
   });
 }
 
+/* @edition journal */
 async function editTopics(group) {
   // все темы группы — без фильтра семестра и предмета: здесь их и раскладывают по семестрам
   let full;
@@ -7655,7 +7774,9 @@ function openSchedule(tab = "load") {
     body.innerHTML = `
       <div class="sc-src">
         <button class="btn" id="scFile">${ICON.plus}Из файла (Word, Excel)…</button>
+        <!-- @edition full -->
         ${AppModules.checking() ? `<button class="btn" id="scPhoto" title="Фото или скан графика — прочитает нейросеть с поддержкой изображений">${ICON.plus}С фото…</button>` : ""}
+        <!-- @end -->
         <span class="small muted">Шаблон для заполнения:</span><button class="btn sm ghost" data-tpl="docx">${ICON.down}Word</button><button class="btn sm ghost" data-tpl="xlsx">${ICON.down}Excel</button>
       </div>
       <div id="scBusy"></div>
@@ -7687,10 +7808,12 @@ function openSchedule(tab = "load") {
       const picked = await pickFiles({ multiple: false, title: "График занятий", only: [{ name: "График: Word, Excel, CSV", extensions: ["docx", "xlsx", "csv", "txt"] }] });
       if (picked[0]) readSource({ path: picked[0] }, picked[0].split(/[\\/]/).pop());
     };
+    /* @edition full */
     if ($("#scPhoto", el)) $("#scPhoto", el).onclick = async () => {
       const imgs = await pickPhotos("Фото графика занятий");
       if (imgs.length) readSource({ images: imgs.map(({ b64, mime }) => ({ b64, mime })) }, `фото: ${imgs.length}`);
     };
+    /* @end */
     $$("[data-tpl]", el).forEach((b) => (b.onclick = async () => {
       const path = await pickSave(`Шаблон графика занятий.${b.dataset.tpl}`, b.dataset.tpl);
       if (!path) return;
@@ -9154,6 +9277,7 @@ function openVariants(group) {
   compute();
 }
 
+/* @end */
 async function exportVariants(group, ext, order) {
   const path = await pickSave(`Варианты_${group.replace(/[\\/:*?"<>|]/g, "")}.${ext}`, ext);
   if (!path) return;
@@ -9163,6 +9287,7 @@ async function exportVariants(group, ext, order) {
   } catch (e) { toast(String(e), "err"); }
 }
 
+/* @edition journal */
 /** Вариант одному студенту: вписать, случайный, наименее занятый, убрать. */
 function openVariantOne(group, name) {
   const g = S.journal.groups.find((x) => x.name === group);
@@ -9212,6 +9337,7 @@ function openVariantOne(group, name) {
   setTimeout(() => q("#v1Val").focus(), 50);
 }
 
+/* @end */
 function dealVariants(n, mode, from, to) {
   from = Math.max(1, Math.round(from)); to = Math.max(from, Math.round(to));
   const span = to - from + 1;
@@ -9239,7 +9365,9 @@ function editRoster(group) {
     <label class="field"><span>Группа</span><input class="input" id="rgName" value="${esc(group)}" ${group ? "readonly" : ""} placeholder="например, 1гр"></label>
     <div class="rg-import">
       <button class="btn sm" id="rgFile">${ICON.plus}Из файла: Excel, Word${AppModules.checking() ? ", фото" : ""}</button>
+      <!-- @edition checking -->
       ${AppModules.checking() ? `<button class="btn sm" id="rgClip" title="Скопируйте снимок списка (Win+Shift+S) и нажмите сюда или Ctrl+V">Фото из буфера (Ctrl+V)</button>` : ""}
+      <!-- @end -->
       <button class="btn sm ghost" id="rgTextBtn">Вставить текстом</button>
     </div>
     <div id="rgPasteBox" class="rg-paste" hidden>
@@ -9277,7 +9405,7 @@ function editRoster(group) {
   const render = () => {
     body.innerHTML = rows.length
       ? rows.map((r, i) => `<tr><td class="rg-i">${i + 1}</td><td><input class="input sm" data-i="${i}" data-f="name" value="${esc(r.name)}" placeholder="Фамилия Имя"></td><td><input class="input sm rg-v rg-t" data-i="${i}" data-f="team" value="${esc(r.team)}" placeholder="—" inputmode="numeric" title="Номер пары"></td><td><input class="input sm rg-v" data-i="${i}" data-f="variant" value="${esc(r.variant)}" placeholder="—" inputmode="numeric"></td><td><button class="icon-btn" data-del="${i}" title="Убрать из списка">✕</button></td></tr>`).join("")
-      : `<tr><td colspan="5" class="muted small" style="padding:14px">Список пуст — загрузите его из файла или с фото, вставьте текстом или добавьте студентов вручную.</td></tr>`;
+      : `<tr><td colspan="5" class="muted small" style="padding:14px">Список пуст — загрузите его из файла, вставьте текстом или добавьте студентов вручную.</td></tr>`;
   };
   render();
   body.oninput = (e) => { const t = e.target; if (t.dataset.i != null) rows[+t.dataset.i][t.dataset.f] = t.value; };
@@ -9328,6 +9456,7 @@ function editRoster(group) {
     busy(img ? "Нейросеть читает фото списка…" : "Читаю файл…");
     try { const r = await api("roster_import", { path: picked[0] }); merge(r.rows, r.from === "фото" ? "фото" : `файла «${r.from}»`); } catch (e) { fail(e); }
   };
+  /* @edition checking */
   const fromImage = async (blob) => {
     busy("Нейросеть читает фото списка…");
     try {
@@ -9349,6 +9478,7 @@ function editRoster(group) {
     if (f) { e.preventDefault(); fromImage(f.getAsFile()); }
   };
   if (AppModules.checking()) document.addEventListener("paste", onPaste);
+  /* @end */
   $("#rgTextBtn").onclick = () => { $("#rgPasteBox").hidden = false; $("#rgPasteText").focus(); };
   $("#rgPasteNo").onclick = () => ($("#rgPasteBox").hidden = true);
   $("#rgPasteOk").onclick = async () => {
@@ -9373,9 +9503,13 @@ function editRoster(group) {
     Object.keys(teams).forEach((k) => { if (cnt[teams[k]] < 2) delete teams[k]; });
     await loadJournal("journal_roster", { group: name, names: clean.map((r) => r.name), variants, teams, variant_is_number: $("#rgNum").checked });
     S.jGroup = name;
+    /* @edition checking */
     document.removeEventListener("paste", onPaste);
+    /* @end */
     closeDrawer();
+    /* @edition journal */
     if (S.view === "journal") renderJournal();
+    /* @end */
     await refresh();
     if (S.view === "works") {
       S.addGroup = name;
@@ -9430,6 +9564,7 @@ function openCompetencies(group, rows = null) {
   draw();
 }
 
+/* @edition journal */
 async function studentGaps(group, student, root) {
   try {
     const data = await api("learning", learningScope(group));
@@ -9442,6 +9577,7 @@ async function studentGaps(group, student, root) {
       root.innerHTML = gaps.map(g => `<p><b>${esc(g.topic)}</b> · ${esc(g.kinds.join(", "))}<br><small>${esc(g.works.join(", "))}</small></p>`).join("");
       return;
     }
+    /* @edition full */
     const repeats = gaps.some(g=>g.works.length>=2);
     root.innerHTML=`<p class="small muted">Повтором считается ошибка по теме в двух и более работах. Выберите темы для индивидуального варианта.</p>
       ${gaps.map((g,i)=>`<label class="gn-set"><input type="checkbox" class="cbx" data-gap="${i}" ${!repeats || g.works.length>=2 ? "checked" : ""}>
@@ -9455,6 +9591,7 @@ async function studentGaps(group, student, root) {
       const focus=selected.map(g=>`${g.topic} (${g.kinds.join(", ")})`).join("; ");
       openGenerator(sample?.id,true,focus);
     };
+    /* @end */
   } catch(e) {root.textContent=String(e);}
 }
 
@@ -9751,6 +9888,7 @@ async function openCommentReview() {
   $$("#cmView button", md.el).forEach((b) => (b.onclick = () => { view = b.dataset.v; draw(); }));
   $("#cmFind", md.el).oninput = draw;
   $("#cmTake", md.el).onclick = () => { items.forEach((x) => { if (x.hint && x.status !== "ignored" && (x.status === "none" ? x.hint.as !== "none" : x.status === "auto" && x.hint.as === "none")) choice.set(x.key, { as: x.hint.as === "none" ? "ignore" : x.hint.as, phrase: x.hint.phrase || x.text }); }); draw(); };
+  /* @edition full */
   if ($("#cmAi", md.el)) $("#cmAi", md.el).onclick = async () => {
     const todo = items.filter((x) => x.status === "none" && !x.hint).slice(0, 80);
     if (!todo.length) { toast("Все комментарии уже с подсказками"); return; }
@@ -9771,6 +9909,7 @@ async function openCommentReview() {
       draw();
     } catch (e) { toast(String(e), "err"); } finally { b.disabled = false; b.textContent = "Спросить нейросеть"; }
   };
+  /* @end */
   $("[data-close2]", md.el).onclick = md.close;
   $("#cmSave", md.el).onclick = async () => {
     const o = settings().journal_opts || {};
@@ -9916,7 +10055,7 @@ async function exportJournal(fmt) {
         ].map(([v, t]) => `<option value="${v}" ${v === (cols.__sem || (S.jFilter.semester ? "one" : "all")) ? "selected" : ""}>${t}</option>`).join("")}</select>
         <select class="select input sm" id="jeOne" style="margin-top:6px">${(S.journal?.semesters || []).map((x) => `<option ${x === S.jFilter.semester ? "selected" : ""}>${esc(x)}</option>`).join("") || `<option value="">семестров нет</option>`}</select>
         <div class="snd-ev" id="jeSems" style="margin-top:6px">${(S.journal?.semesters || []).map((x) => `<label class="idea"><input type="checkbox" class="cbx" data-jsem="${esc(x)}" checked><span>${esc(x)}</span></label>`).join("")}</div>
-        <label class="idea" id="jeSumL"><input type="checkbox" class="cbx" id="jeSum" ${cols.__sum !== false ? "checked" : ""}><span>И ${fmt === "docx" ? "раздел" : "лист"} «Итоги по семестрам»: средний, долги, посещаемость и итог за каждый семестр и за год</span></label>
+        <label class="idea" id="jeSumL"><input type="checkbox" class="cbx" id="jeSum" ${cols.__sum !== false ? "checked" : ""}><span>И раздел «Итоги по семестрам»: средний, долги, посещаемость и итог за каждый семестр и за год</span></label>
         <div class="grid2" id="jeFinal" style="margin-top:6px">
           <label class="field"><span>Итоговая оценка (из среднего)</span><select class="select input sm" id="jeRound">${[["0.5", "округлять с ,5 (4,5 → 5)"], ["0.6", "округлять с ,6 (4,6 → 5)"], ["0.7", "округлять с ,7 (4,7 → 5)"], ["none", "не ставить"]].map(([v, t]) => `<option value="${v}" ${v === (cols.__round || "0.5") ? "selected" : ""}>${t}</option>`).join("")}</select></label>
           <label class="field"><span>Средний за год</span><select class="select input sm" id="jeYear"><option value="grades" ${cols.__year !== "finals" ? "selected" : ""}>по оценкам с учётом правил журнала</option><option value="finals" ${cols.__year === "finals" ? "selected" : ""}>среднее семестровых итогов</option></select></label>
@@ -9929,7 +10068,7 @@ async function exportJournal(fmt) {
         <label class="idea"><input type="checkbox" class="cbx" data-jp="attendance" ${(cols.__parts || []).includes("attendance") ? "checked" : ""}><span>Посещаемость — отметки по датам, «был / пропустил» и итог по дням</span></label></div>
         <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${k === "у" ? "Уваж" : esc(k)}" style="width:72px"></label>`).join("")}</div>
         <label id="jeAttendanceResultLabel" class="idea"><input class="cbx" type="checkbox" id="jeAttendanceResult">Итог аттестации в посещаемости</label>
-        ${fmt === "xlsx" ? `<select class="select input sm" id="jeLayout" style="margin-top:6px"><option value="one" ${cols.__layout !== "sheets" ? "selected" : ""}>всё на одном листе, блоками друг под другом</option><option value="sheets" ${cols.__layout === "sheets" ? "selected" : ""}>каждый блок — своим листом</option></select>` : `<small class="muted">В Word — каждый блок своей таблицей.</small>`}</div>
+        <small class="muted">${fmt === "xlsx" ? "В Excel все выбранные разделы будут на одном листе, друг под другом." : "В Word — каждый блок своей таблицей."}</small></div>
       <label class="idea"><input class="cbx" type="checkbox" id="jeSkills" checked>Включить аналитику компетенций</label>
       <label class="idea"><input class="cbx" type="checkbox" id="jeRoundAvg">Округлять средний балл (только отображение)</label>
       <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${(cols[k] ?? d !== false) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div></div>
@@ -9971,7 +10110,7 @@ async function exportJournal(fmt) {
     $("#jeSemNote", m).textContent = {
       one: "Темы и занятия только выбранного семестра, средние и долги — за него.",
       all: "Все темы всех семестров подряд, средние и долги — за всё время.",
-      each: fmt === "docx" ? "Каждый семестр — своя таблица с новой страницы." : "Каждый семестр — свой лист книги.",
+      each: fmt === "docx" ? "Каждый семестр — своя таблица с новой страницы." : "Каждый семестр — отдельный блок на общем листе.",
       joined: "Столбцы семестров идут подряд: темы семестра, его средние и долги, потом следующий семестр; в конце — итог за всё время.",
       summary: "Одна строка на студента: по каждому семестру средний, число оценок, долги, нарушения, итоговая аттестация, посещаемость и итог; в конце — за год.",
     }[v];
@@ -9985,8 +10124,7 @@ async function exportJournal(fmt) {
     cols = Object.fromEntries($$("[data-jc]", m).map((c) => [c.dataset.jc, c.checked]));
     const parts = $$("[data-jp]", m).filter((c) => c.checked).map((c) => c.dataset.jp);
     if (!parts.length) throw new Error("Отметьте, что выгрузить");
-    const layout = $("#jeLayout", m)?.value || "sheets";
-    cols.__parts = parts; cols.__layout = layout;
+    cols.__parts = parts;
     cols.__sem = $("#jeSemMode", m).value; cols.__sum = $("#jeSum", m).checked; cols.__round = $("#jeRound", m).value; cols.__year = $("#jeYear", m).value; cols.__na = $("#jeNa", m).checked;
     marks = Object.fromEntries($$("[data-jm]", m).map((c) => [c.dataset.jm, c.checked]));
     const grp = $("#jeGroup", m).value;
@@ -9995,7 +10133,7 @@ async function exportJournal(fmt) {
     const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
     if (multi && !semesters.length) throw new Error("Отметьте хотя бы один семестр");
     const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
-    return { attendance_result: $("#jeAttendanceResult",m).checked, competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, layout, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+    return { attendance_result: $("#jeAttendanceResult",m).checked, competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
   };
   $("#jePreview",m).onclick = () => journalPreview(m,readOptions,close);
   if (showPreview) {
@@ -10020,6 +10158,7 @@ async function exportJournal(fmt) {
   };
 }
 
+/* @end */
 // ---------------------------------------------------------------- оформление: темы и шрифты
 // Тема задаётся несколькими опорными цветами, остальные оттенки выводятся из них.
 const THEMES = [
@@ -10945,6 +11084,7 @@ async function checkUpdates(auto) {
 }
 onEvent("update_progress", (e) => { const b = $("#updBar"); if (b && e.total) b.style.width = Math.round((e.got / e.total) * 100) + "%"; const l = $("#updLine"); if (l && e.total) l.textContent = `Скачиваю: ${(e.got / 1048576).toFixed(1).replace(".", ",")} из ${(e.total / 1048576).toFixed(1).replace(".", ",")} МБ`; });
 
+/* @edition full */
 const EXPORT_PARTS = [
   ["curriculum", "Предметы и компетенции", "дисциплины, результаты обучения, связи с заданиями и рубрики"],
   ["settings", "Настройки", "нейросети, правила проверки, критерии, группы"],
@@ -10975,14 +11115,18 @@ function partsModal(title, lead, avail, okText) {
     }));
   });
 }
+/* @end */
 /** Экспорт: что выгрузить — по разделам и по пунктам (какие работы, журнал каких групп). */
 async function openExport() {
   let encrypt;
   try { encrypt = (await api("vault_status")).on; }
   catch (e) { toast(String(e), "err"); return; }
+  /* @edition checking */
   const ws = works();
   // работы: группа → задание
+  /* @end */
   const combos = [];
+  /* @edition checking */
   for (const w of ws) {
     const g = w.group || "Без группы", k = setKey(w);
     let c = combos.find((x) => x.g === g && x.k === k);
@@ -10991,7 +11135,10 @@ async function openExport() {
     if (w.outcome?.status === "done") c.done++;
   }
   combos.sort((a, b) => a.g.localeCompare(b.g, "ru") || setShort(a.k).localeCompare(setShort(b.k), "ru"));
+  /* @end */
+  /* @edition journal */
   const jgroups = [...new Set([...groupsList().map((g) => g.name), ...(S.journal?.groups || []).map((g) => g.name)])].sort((a, b) => a.localeCompare(b, "ru"));
+  /* @end */
   const m = document.createElement("div");
   m.className = "modal-veil";
   const part = (k, t, d, on) => `<label class="cmp"><input type="checkbox" class="cbx" data-part="${k}" ${on ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`;
@@ -11000,41 +11147,57 @@ async function openExport() {
     <div class="modal-body" style="display:grid;gap:8px;max-height:70vh;overflow:auto">
       <p class="small muted" style="margin:0 0 6px">Отметьте разделы и пункты. Файл откроется кнопкой «Импорт» на этом или другом компьютере. Без шифрования любой, у кого есть файл, сможет прочитать его содержимое.</p>
       ${part("encrypt", "Зашифровать файл переноса (показать код пакета)", "сохраните код отдельно от файла. При переносе ключей API шифрование обязательно", encrypt)}
+      <!-- @edition checking -->
       ${part("session", "Работы и результаты проверки", "оценки, отзывы, признаки ИИ, решения «ИИ?» и «нужен взгляд» — чтобы продолжить проверку на другом устройстве", true)}
       <div class="exp-items" data-for="session">${combos.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllW" checked><span><b>все работы</b> (${ws.length})</span></label></div>
         ${combos.map((c, i) => `<label class="idea"><input type="checkbox" class="cbx" data-combo="${i}" checked><span>${esc(c.g)} — ${esc(setShort(c.k))}: работ ${c.paths.length}${c.done < c.paths.length ? `, не проверено ${c.paths.length - c.done}` : ""}</span></label>`).join("")}` : `<span class="small muted">Работ нет</span>`}</div>
       ${part("files", "Файлы работ и заданий", "все исходники и вложения, включая копии из Moodle. Нужны для восстановления на другом компьютере", true)}
       <p class="small muted" id="exNoFiles" hidden style="margin:0">Без исходников: в пакете не будет и внутренних копий файлов. Для восстановления работ нужны уже загруженные в приложение оригиналы по тем же путям. Это не обезличивание: в данных могут остаться ФИО, пути, отзывы и фрагменты работ.</p>
+      <!-- @end -->
+      <!-- @edition journal -->
       ${part("journal", "Журнал групп", "оценки, списки групп, варианты, пары, календарь, архив прошлых лет", true)}
       <div class="exp-items" data-for="journal">${jgroups.length ? `<div class="exp-head"><label class="idea"><input type="checkbox" class="cbx" id="exAllG" checked><span><b>все группы</b> (${jgroups.length})</span></label></div>
         ${jgroups.map((g) => `<label class="idea"><input type="checkbox" class="cbx" data-jg="${esc(g)}" checked><span>${esc(g)}</span></label>`).join("")}` : `<span class="small muted">Групп нет</span>`}</div>
+      <!-- @end -->
+      <!-- @edition checking -->
       ${part("results", "Кэш результатов", "повторная проверка без изменений не тратит время (только при выгрузке всех работ)", true)}
+      <!-- @end -->
       ${part("curriculum", "Предметы и компетенции", "предметы, направления, справочники РПД, привязки и рубрики; можно перенести без общих настроек", true)}
-      ${part("settings", "Настройки", "нейросети, правила проверки, критерии, группы", true)}
+      ${part("settings", "Настройки", AppModules.checking() ? "нейросети, правила проверки, критерии, группы" : "правила журнала, группы", true)}
+      <!-- @edition checking -->
       ${part("keys", "Ключи API облачных нейросетей и Moodle", "не включайте, если файл увидят другие", false)}
+      <!-- @end -->
       ${part("looks", "Оформление", "стиль, цвета, свои темы и шрифты", true)}
     </div>
     <div class="modal-foot"><span class="small muted" id="exSum"></span><span style="flex:1"></span><button class="btn ghost" data-r="0">Отмена</button><button class="btn primary" data-r="1">Сохранить файл…</button></div></div>`;
   document.body.appendChild(m);
   requestAnimationFrame(() => m.classList.add("on"));
   const protection = $('[data-part="encrypt"]', m);
+  /* @edition checking */
   const keys = $('[data-part="keys"]', m);
+  /* @end */
   const sync = (event) => {
-    const on = (k) => $(`[data-part="${k}"]`, m).checked;
+    const on = (k) => $(`[data-part="${k}"]`, m)?.checked;
     if (event?.target === protection) encrypt = protection.checked;
+    /* @edition checking */
     $('[data-part="files"]', m).disabled = !on("session");
     $("#exNoFiles", m).hidden = !on("session") || on("files");
     keys.disabled = !on("settings");
     if (keys.disabled) keys.checked = false;
     protection.disabled = keys.checked;
     protection.checked = encrypt || keys.checked;
+    /* @end */
     $$(".exp-items", m).forEach((x) => (x.style.display = on(x.dataset.for) ? "" : "none"));
     const wsOn = $$("[data-combo]", m).filter((c) => c.checked);
     const allW = $("#exAllW", m); if (allW) allW.checked = wsOn.length === combos.length;
     const gOn = $$("[data-jg]", m).filter((c) => c.checked);
+    /* @edition journal */
     const allG = $("#exAllG", m); if (allG) allG.checked = gOn.length === jgroups.length;
+    /* @end */
+    /* @edition checking */
     const partialW = wsOn.length < combos.length;
     const r = $(`[data-part="results"]`, m); r.disabled = partialW; if (partialW) r.checked = false;
+    /* @end */
     const nW = wsOn.reduce((a, c) => a + combos[+c.dataset.combo].paths.length, 0);
     $("#exSum", m).textContent = [on("session") ? `работ: ${nW}` : "", on("journal") ? `групп в журнале: ${gOn.length}` : ""].filter(Boolean).join(" • ");
   };
@@ -11044,12 +11207,14 @@ async function openExport() {
   sync();
   const parts = await new Promise((resolve) => {
     $$("[data-r]", m).forEach((b) => (b.onclick = () => {
-      const p = Object.fromEntries($$("[data-part]", m).map((c) => [c.dataset.part, c.checked]));
+      const p = { session:false, files:false, keys:false, journal:false, results:false, ...Object.fromEntries($$("[data-part]", m).map((c) => [c.dataset.part, c.checked])) };
       const wsOn = $$("[data-combo]", m).filter((c) => c.checked);
       p.files = p.session && p.files;
       if (p.session && wsOn.length < combos.length) p.works = wsOn.flatMap((c) => combos[+c.dataset.combo].paths);
+      /* @edition journal */
       const gOn = $$("[data-jg]", m).filter((c) => c.checked).map((c) => c.dataset.jg);
       if (p.journal && gOn.length < jgroups.length) p.groups = gOn;
+      /* @end */
       m.classList.remove("on"); setTimeout(() => m.remove(), 250);
       resolve(b.dataset.r === "1" ? p : null);
     }));
@@ -11091,7 +11256,9 @@ async function openFirstRun() {
   firstRunActive = true;
   const resume = () => {
     firstRunActive = false;
+    /* @edition checking */
     takeSubjectRequest();
+    /* @end */
   };
   let info = {};
   try { info = await api("portable_info"); } catch (e) { /* в браузере без папки */ }
@@ -11113,10 +11280,12 @@ async function openFirstRun() {
       <section class="fr-sec"><h4>Обновления</h4>
         <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>${AppModules.checking() ? "Проверка закончилась, " : ""}${AppModules.journal() ? "сроки сдачи, " : ""}обновления</small></span></label></section>
+      <!-- @edition checking -->
       ${AppModules.checking() ? `<section class="fr-sec"><h4>Производительность</h4>
         <p class="small muted" style="margin:0 0 6px">Анимации, картинки для модели, сколько работ проверять сразу. Каждую настройку можно поменять потом — «Настройки → Производительность».</p>
         ${Object.entries(PERF_PRESETS).map(([k, p]) => `<label class="radio-row"><input type="radio" name="frP" value="${k}" ${(perfProfile() === "custom" ? "normal" : perfProfile()) === k ? "checked" : ""}> <span><b>${esc(p.name)}</b> — ${esc(p.hint)}</span></label>`).join("")}
         <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>` : ""}
+      <!-- @end -->
     </div>
     <section class="fr-sec fr-wide"><h4>Оформление</h4>
       <p class="small muted" style="margin:0 0 8px">Меняется сразу — выбирайте, глядя на это окно.</p>
@@ -11153,6 +11322,7 @@ async function openFirstRun() {
     syncLook();
   }));
   syncLook();
+  /* @edition checking */
   const perfHint = () => {
     const k = $('input[name="frP"]:checked', md.el)?.value || "normal", p = PERF_PRESETS[k];
     $("#frPerfHint", md.el).textContent = `${p.concurrency === 1 ? "Одна работа за раз" : `${p.concurrency} работы сразу`}, картинок модели — до ${p.max_images}, анимации ${p.animations ? "включены" : "выключены"}.`;
@@ -11160,6 +11330,7 @@ async function openFirstRun() {
   };
   $$('input[name="frP"]', md.el).forEach((x) => (x.onchange = perfHint));
   if (AppModules.checking()) perfHint();
+  /* @end */
   $("#frDir", md.el).onclick = async () => {
     const d = await pickFiles({ directory: true, multiple: false, title: "Папка для данных приложения" });
     if (!d.length) return;
@@ -11191,8 +11362,10 @@ async function openFirstRun() {
     finished = true;
     let patch = { onboarded: true };
     if (save) {
+      /* @edition checking */
       const pk = $('input[name="frP"]:checked', md.el)?.value;
       if (pk && pk !== perfProfile()) patch = { ...patch, ...perfPatch(PERF_PRESETS[pk]) };
+      /* @end */
       patch.updates = { mode: $("#frUpd", md.el).value };
       patch.notify = { ...(settings().notify || {}), enabled: $("#frNtf", md.el).checked };
       Object.assign(patch, { theme: look.theme, look_style: look.style, font_ui: look.font_ui, font_head: look.font_head });
@@ -11223,13 +11396,19 @@ async function openFirstRun() {
 function importPartsModal(lead, has, noOriginals) {
   return new Promise((resolve) => {
     const rows = [
+      /* @edition checking */
       ["session", "Работы и результаты проверки", noOriginals
         ? "Без исходников. Выберите этот раздел только если все работы, задания и вложения уже есть в текущей сессии по тем же путям. Журнал и настройки можно загрузить отдельно."
         : "оценки, отзывы, признаки ИИ; файлы работ — если они есть в пакете", true],
+      /* @end */
+      /* @edition journal */
       ["journal", "Журнал групп", "оценки, посещаемость, списки групп, варианты, пары, календарь семестров", true],
+      /* @end */
       ["curriculum", "Предметы и компетенции", "предметы, направления, справочники РПД, привязки и рубрики; без замены общих настроек", "append"],
-      ["settings", "Настройки", "нейросети, правила проверки, критерии, группы", false],
+      ["settings", "Настройки", AppModules.checking() ? "нейросети, правила проверки, критерии, группы" : "правила журнала, группы", false],
+      /* @edition checking */
       ["results", "Кэш результатов", "повторная проверка без изменений не тратит время", false],
+      /* @end */
       ["looks", "Оформление", "стиль, цвета, свои темы и шрифты", false],
     ].filter(([k]) => has[k]);
     const opts = (key, mode) => [
@@ -11247,14 +11426,16 @@ function importPartsModal(lead, has, noOriginals) {
       <p class="small muted" id="impHint" style="margin:8px 0 0"></p>
       <label class="switch" style="margin-top:10px"><input type="checkbox" id="impWipe"><span class="track"></span><span class="lbl"><b>Заменённое удалить с концами</b><small>Без кнопки «Отменить»: прежние работы, их файлы и страницы-картинки, прежний журнал и кэш удаляются сразу. Без галочки «Отменить» вернёт как было.</small></span></label>`,
       { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" data-close2>Отмена</button><button class="btn primary" id="impGo">Загрузить</button>` });
-    if (noOriginals && rows.length > 1) $('[data-imp="session"]', md.el).value = "skip";
+    if (noOriginals && rows.length > 1 && rows.some(([key])=>key==="session")) $('[data-imp="session"]', md.el).value = "skip";
     const hint = () => {
       const v = Object.fromEntries($$("[data-imp]", md.el).map((x) => [x.dataset.imp, x.value]));
       const t = [];
       if (v.session === "merge") t.push("работы из файла добавятся к вашим (та же работа заменится)");
       if (v.session === "replace") t.push("ваши работы заменятся работами из файла");
+      /* @edition journal */
       if (v.journal === "merge") t.push("группы из файла заменят такие же группы журнала, остальные ваши группы останутся");
       if (v.journal === "replace") t.push("весь ваш журнал заменится журналом из файла");
+      /* @end */
       if (v.curriculum === "merge") t.push("новые учебные записи добавятся, совпадающие останутся без изменений");
       if (v.curriculum === "replace") t.push("совпадающие учебные записи обновятся из файла, остальные сохранятся");
       $("#impHint", md.el).textContent = t.length ? `Итог: ${t.join("; ")}.` : "";
@@ -11310,6 +11491,7 @@ async function openImport() {
   } catch (e) { toast(String(e), "err"); }
 }
 
+/* @edition checking */
 // ---------------------------------------------------------------- производительность
 /** Наборы настроек под компьютер: что включено и сколько всего делается сразу. */
 const PERF_PRESETS = {
@@ -11352,6 +11534,7 @@ function perfPatch(v, st = settings()) {
     learn: { ...(st.learn || {}), examples: v.examples },
   };
 }
+/* @end */
 /** Применить к окну то, что видно сразу: анимации и эффекты. */
 function applyPerfUi(st = settings()) {
   document.body.classList.toggle("no-anim", st.animations === false);
@@ -11359,6 +11542,7 @@ function applyPerfUi(st = settings()) {
   document.body.classList.toggle("no-fx", st.perf?.effects === false);
   syncGlass();
 }
+/* @edition checking */
 function perfHtml2() {
   const v = perfNow();
   const prof = perfProfile();
@@ -11410,6 +11594,7 @@ function bindPerf(box) {
   }));
   $$("#pfMore input, #pfMore select", box).forEach((x) => (x.onchange = () => save(read())));
 }
+/* @end */
 
 /** Окно «Шифрование включено»: код восстановления, копирование, сохранение файла ключа. */
 function vaultEnabledModal(code, after) {
@@ -11627,7 +11812,9 @@ async function showLockScreen() {
     el.classList.remove("on"); setTimeout(() => el.remove(), 250);
     applyVaultUi(); updateRail(); go(S.view);
     lockIdleReset();
+    /* @edition checking */
     takeSubjectRequest();
+    /* @end */
   };
   setTimeout(() => $("#lkPw", el)?.focus(), 80);
   $("#lkFileGo", el)?.addEventListener("click", async () => {
@@ -11717,7 +11904,9 @@ setInterval(async () => {
       S.state = r.state; S.journal = null;
       const ls = $("#lockScreen"); if (ls) { ls.classList.remove("on"); setTimeout(() => ls.remove(), 250); }
       updateRail(); go(S.view); toast("Файл ключа на месте — данные открыты", "ok");
+      /* @edition checking */
       takeSubjectRequest();
+      /* @end */
     } else if ($("#lockScreen") && r.present && $("#lkKf")) $("#lkKf").textContent = "Файл ключа найден";
   } catch (e) { /* следующая попытка через пару секунд */ }
   presenceBusy = false;
@@ -11735,7 +11924,9 @@ function openVaultUnlock() {
       S.state = await api("vault_unlock", payload);
       S.journal = null;
       md.close(); updateRail(); go(S.view); toast("Данные открыты", "ok");
+      /* @edition checking */
       takeSubjectRequest();
+      /* @end */
     } catch (e) { toast(String(e), "err"); }
   };
   $("#vuFile", md.el).onclick = async () => {
@@ -11755,6 +11946,7 @@ async function vaultFirstHint() {
 }
 
 // ---------------------------------------------------------------- настройки приложения
+/* @edition checking */
 // WebView сначала подписывается на повторный запуск, затем забирает
 // запрос установщика. При блокировке запрос ждёт открытия данных.
 async function takeSubjectRequest() {
@@ -11768,6 +11960,7 @@ async function takeSubjectRequest() {
     return false;
   }
 }
+/* @end */
 
 async function openSettings({ installSubject = false } = {}) {
   const st = settings();
@@ -11780,8 +11973,10 @@ async function openSettings({ installSubject = false } = {}) {
   openDrawer(`
     <h2>Настройки</h2>
     ${AppModules.section()}
+    <!-- @edition checking -->
     ${AppModules.checking() ? `<div class="set-sec" id="sPerf">${perfHtml2()}</div>
     <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>` : ""}
+    <!-- @end -->
     <div class="set-sec" id="sCurriculum"><h3>Настройки дисциплины</h3>
       <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
       <datalist id="catalogSubjects">${(st.subjects||[]).map(s=>labOption(s,s)).join("")}</datalist>
@@ -11797,7 +11992,9 @@ async function openSettings({ installSubject = false } = {}) {
       <div class="set-vol"><span class="small muted">Громкость</span><input type="range" class="snd-vol" id="sVol" min="0" max="1" step="0.05" value="${SND.volume()}" ${SND.enabled() ? "" : "disabled"}><button class="btn sm ghost" id="sTest">Проверить</button></div>
       <div class="set-sub"><span class="small muted">Когда звучать</span><div class="snd-ev">${[["ui", "щелчки и переключатели"], ["files", "добавление и удаление"], ["check", "каждая проверенная работа"], ["finish", "конец проверки"], ["warning", "признаки нарушений"], ["errors", "ошибки"], ["notify", "уведомления"]].filter(([k]) => AppModules.checking() || ["ui", "errors", "notify"].includes(k)).map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-sev="${k}" ${(settings().sound_events || {})[k] === false ? "" : "checked"}><span>${t}</span></label>`).join("")}</div></div>
       <div class="set-vol"><span class="small muted">Звуки интерфейса</span><select class="select input" id="sPack" style="min-width:0">${[["", "Тетрадь — колокольчики и шелест"], ["soft", "Мягкий — тихие колокольчики"], ["crystal", "Стекло — хрустальный звон"], ["retro", "8 бит — как в старых играх"], ["typewriter", "Печатная машинка"], ["kalimba", "Калимба — звонкие щипки"], ["piano", "Пианино — аккорды"], ["drops", "Капли — вода и пузырьки"], ["space", "Космос — синтезатор и эхо"]].map(([v, t]) => `<option value="${v}" ${(settings().sound_pack || "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+      <!-- @edition checking -->
       <div id="soundStudio"></div>
+      <!-- @end -->
     </div>
     <div class="set-sec"><h3>Окно и трей</h3>
       ${!desk ? `<p class="small muted">Эти настройки работают в приложении для Windows.</p>` : ""}
@@ -11805,26 +12002,34 @@ async function openSettings({ installSubject = false } = {}) {
       ${sw("sMinTray", tray.minimize_to_tray, "Сворачивание — в трей", "Кнопка «Свернуть» тоже убирает окно с панели задач в трей.", !desk)}
       ${sw("sAuto", auto.enabled, "Запускать вместе с Windows", "Приложение откроется само после входа в систему.", !auto.supported)}
       ${sw("sAutoMin", auto.enabled ? auto.minimized : true, "…и сразу свёрнутым в трей", "", !auto.supported || !auto.enabled)}
+      <!-- @edition checking -->
       ${AppModules.checking() ? `<label class="field" style="margin-left:54px"><span>Ход проверки в подсказке у значка</span><select class="select input" id="sTrayProg" style="width:auto">${[["count", "количеством: «проверено 5 из 12»"], ["percent", "процентами: «проверено 42 %»"], ["left", "сколько осталось: «осталось 7 из 12»"]].map(([v, t]) => `<option value="${v}" ${(tray.progress || "count") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
       ${AppModules.checking() ? `<p class="small muted" style="margin:8px 0 0">Открыть окно — щелчок по значку в трее. Правой кнопкой по значку — меню: сколько проверено и сколько осталось (с примерным временем), «Остановить проверку», звуки вкл/выкл, как показывать ход проверки, «Выход». Во время проверки ход виден и полоской на кнопке приложения в панели задач.</p>` : ""}
+      <!-- @end -->
     </div>
     <div class="set-sec"><h3>Уведомления</h3>
       ${sw("sNtf", (st.notify || {}).enabled !== false, "Уведомления Windows", "Сообщения в углу экрана, когда приложение занято своим делом.", !desk)}
+      <!-- @edition checking -->
       ${AppModules.checking() ? sw("sPerfWarn", st.perf?.warn !== false, "Предупреждать о падении скорости модели", "Подсказка в окне приложения, если модель вдруг стала отвечать в разы медленнее обычного (обычно — не поместилась в видеопамять или LM Studio сменил движок).", false) : ""}
+      <!-- @end -->
       ${sw("sNtfBg", (st.notify || {}).only_background !== false, "Только когда окно свёрнуто или в фоне", "Если вы смотрите на приложение, оно не отвлекает уведомлениями.", !desk)}
       <div class="snd-ev" id="sNtfKinds">${NOTIFY_KINDS.filter(([k]) => k === "deadline" ? AppModules.journal() : k === "update" || AppModules.checking()).map(([k, t]) => `<label class="idea"><input type="checkbox" class="cbx" data-ntf="${k}" ${((st.notify || {}).kinds || {})[k] === false ? "" : "checked"} ${desk ? "" : "disabled"}><span>${t}</span></label>`).join("")}</div>
       ${desk ? `<button class="btn sm ghost" id="sNtfTest" style="justify-self:start">Показать пример</button>` : `<p class="small muted" style="margin:0">Уведомления работают в приложении для Windows.</p>`}
+      <!-- @edition journal -->
       ${AppModules.journal() ? `<label class="field"><span>Напоминать о сроках сдачи из календаря журнала</span><select class="select input" id="sRemDays" style="width:auto">${[[0, "не напоминать"], [1, "за 1 день"], [2, "за 2 дня"], [3, "за 3 дня"], [7, "за неделю"]].map(([v, t]) => `<option value="${v}" ${((st.reminders || {}).enabled === false ? 0 : (st.reminders || {}).days ?? 2) === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
       ${AppModules.journal() ? `<p class="small muted" style="margin:0">Напоминание приходит, если срок близко, а работу сдали не все: «Скоро срок ПР5 у ИС-21 — не сдали 7 из 25». В журнале такие темы видны над таблицей.</p>` : ""}
+      <!-- @end -->
     </div>
+    <!-- @edition checking -->
     <div class="set-sec" id="sMws">${mwsSettingsHtml()}</div>
+    <!-- @end -->
     <div class="set-sec"><h3>Обновления</h3>
       <label class="field"><span>Проверять новую версию</span><select class="select input" id="sUpd" style="width:auto">${[["start", "при каждом запуске"], ["weekly", "раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${((st.updates || {}).mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
       <div class="section-actions"><button class="btn sm" id="sUpdNow">Проверить обновления</button><span class="small muted" id="sUpdState">${info.version ? `сейчас установлена ${esc(info.version)}` : ""}${(st.updates || {}).last_check ? ` • последняя проверка ${esc(new Date(st.updates.last_check * 1000).toLocaleString("ru-RU"))}` : ""}</span></div>
       <p class="small muted" style="margin:0">Новые версии публикуются на GitHub. Приложение скачает новую версию само, закроется на пару секунд и откроется уже обновлённым — работы, журнал и настройки сохранятся.</p>
     </div>
     <div class="set-sec"><h3>Перенос: экспорт и импорт</h3>
-      <p class="small muted" style="margin:0">Всё приложение одним файлом: настройки, работы с результатами, журнал групп, кэш, оформление — например, чтобы перенести на другой компьютер. Можно выбрать, что сохранить и что загрузить.</p>
+      <p class="small muted" style="margin:0">Перенесите данные и настройки приложения одним файлом на другой компьютер. Можно выбрать, что сохранить и что загрузить.</p>
       <div class="section-actions"><button class="btn sm" id="sExp">${ICON.down}Экспорт…</button><button class="btn sm" id="sImp">Импорт…</button></div>
       <div id="sPortable"></div>
     </div>
@@ -11839,13 +12044,18 @@ async function openSettings({ installSubject = false } = {}) {
       <label class="field"><span>Ещё одна копия — в свою папку (Яндекс.Диск, OneDrive, флешка)</span>
         <div class="bk-ext"><input class="input" id="bkExt" readonly value="${esc((st.backup || {}).dir || "")}" placeholder="не выбрана — копии только на этом компьютере"><button class="btn sm" id="bkExtPick">Выбрать папку…</button>${(st.backup || {}).dir ? `<button class="btn sm ghost" id="bkExtOff">Не копировать</button>` : ""}</div></label>
       <div class="grid2"><label class="field"><span>Хранить там копий</span><select class="select input" id="bkKeep" style="width:auto">${[5, 10, 20, 30].map((n) => `<option ${((st.backup || {}).keep || 10) === n ? "selected" : ""}>${n}</option>`).join("")}</select></label>
-        ${swHtml("bkFiles", !!(st.backup || {}).files, "С файлами работ и заданий", "Включает все вложения. Без этой опции исходники, даже из Moodle, не копируются. Данные не обезличиваются.")}</div>
-      <p class="small muted" style="margin:0">Раз в день там появляется файл «Проверка заданий ГГГГ-ММ-ДД.proverka»: настройки (без ключей API), работы с результатами, журнал, архив прошлых лет. Восстановить — «Перенос → Импорт». Если компьютер сломается, журнал останется в облаке или на флешке.</p>
+        <!-- @edition checking -->
+        ${swHtml("bkFiles", !!(st.backup || {}).files, "С файлами работ и заданий", "Включает все вложения. Без этой опции исходники, даже из Moodle, не копируются. Данные не обезличиваются.")}
+        <!-- @end -->
+      </div>
+      <p class="small muted" style="margin:0">Раз в день там появляется файл «Проверка заданий ГГГГ-ММ-ДД.proverka»: данные приложения и настройки без ключей API. Восстановить — «Перенос → Импорт». Если компьютер сломается, журнал останется в облаке или на флешке.</p>
     </div>
     <div class="set-sec"><h3>О программе</h3>
       <div class="small">Проверка заданий${info.build ? ` <b>${esc(info.build)}</b>` : info.version ? `, версия ${esc(info.version)}` : ""}</div>
       <div class="small">Автор — <b>Spezio</b>. Вопросы, ошибки и идеи: <a href="#" id="sTg">Telegram @ASpezio</a></div>
+      <!-- @edition checking -->
       ${AppModules.checking() ? `<div class="small muted">Оценки, отзывы и признаки ИИ предлагает нейросеть — она может ошибаться. Окончательное решение остаётся за преподавателем.</div>` : ""}
+      <!-- @end -->
       ${info.data_dir ? `<div class="small muted" style="margin-top:4px">Настройки, сессия и журнал: ${esc(info.data_dir)}</div>` : ""}
       <div class="section-actions" style="margin-top:10px">
         ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
@@ -11855,10 +12065,12 @@ async function openSettings({ installSubject = false } = {}) {
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
   AppModules.bind();
   $("#catalogOpen").onclick=()=>openLearning("",trimText($("#catalogSubject").value));
+  /* @edition checking */
   if (AppModules.checking()) {
     bindPerf($("#sPerf"));
     subjectStatus($("#sSubjects"), installSubject);
   }
+  /* @end */
   renderVault($("#sVault"));
   $("#sAnim").onchange = async (e) => { applyPerfUi({ ...settings(), animations: e.target.checked }); await saveSettings({ animations: e.target.checked }); };
   $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
@@ -11870,8 +12082,10 @@ async function openSettings({ installSubject = false } = {}) {
     ["add", "toggle", "notify"].forEach((n, i) => setTimeout(() => SND.play(n, 5), i * 450));
   };
   $$("[data-sev]").forEach((c) => (c.onchange = () => saveSettings({ sound_events: { ...(settings().sound_events || {}), [c.dataset.sev]: c.checked } })));
+  /* @edition checking */
   if (AppModules.checking()) SoundStudio.mount($("#soundStudio"));
-  $("#sTest").onclick = () => SND.play("checked");
+  /* @end */
+  $("#sTest").onclick = () => SND.play(AppModules.checking() ? "checked" : "notify");
   const saveTray = () => saveSettings({ tray: { close_to_tray: $("#sCloseTray").checked, minimize_to_tray: $("#sMinTray").checked, progress: $("#sTrayProg")?.value || settings().tray?.progress || "count" } });
   if ($("#sTrayProg")) $("#sTrayProg").onchange = saveTray;
   $("#sCloseTray").onchange = saveTray;
@@ -11886,15 +12100,21 @@ async function openSettings({ installSubject = false } = {}) {
   };
   $("#sAuto").onchange = setAuto;
   $("#sAutoMin").onchange = setAuto;
+  /* @edition checking */
   $("#sPerfWarn")?.addEventListener("change", (e) => saveSettings({ perf: { ...(settings().perf || {}), warn: e.target.checked } }));
+  /* @end */
   const saveNtf = () => saveSettings({ notify: { ...(settings().notify || {}), enabled: $("#sNtf").checked, only_background: $("#sNtfBg").checked, kinds: { ...(settings().notify?.kinds || {}), ...Object.fromEntries($$("[data-ntf]").map((c) => [c.dataset.ntf, c.checked])) } } });
   $("#sNtf").onchange = saveNtf; $("#sNtfBg").onchange = saveNtf;
   $$("[data-ntf]").forEach((c) => (c.onchange = saveNtf));
+  /* @edition journal */
   if ($("#sRemDays")) $("#sRemDays").onchange = async (e) => { const d = +e.target.value; await saveSettings({ reminders: { ...(settings().reminders || {}), enabled: d > 0, days: d || 2 } }); checkReminders(); };
+  /* @end */
   $("#sNtfTest")?.addEventListener("click", () => api("notify_test").then(() => toast("Пример отправлен — если окно в фокусе и стоит «только в фоне», уведомление не покажется")).catch((e) => toast(String(e), "err")));
   $("#sUpd").onchange = (e) => saveSettings({ updates: { mode: e.target.value } });
   $("#sUpdNow").onclick = () => checkUpdates(false);
+  /* @edition checking */
   bindMwsSettings();
+  /* @end */
   $("#sExp").onclick = () => { closeDrawer(); openExport(); };
   $("#sImp").onclick = () => { closeDrawer(); openImport(); };
   $("#sTg").onclick = (e) => { e.preventDefault(); $("#creditBtn").click(); };
@@ -11956,7 +12176,9 @@ async function openSettings({ installSubject = false } = {}) {
   };
   $("#bkExtOff")?.addEventListener("click", async () => { await bkSet({ dir: "" }); $("#bkExt").value = ""; toast("Копии в свою папку выключены"); });
   $("#bkKeep").onchange = (e) => bkSet({ keep: +e.target.value });
+  /* @edition checking */
   $("#bkFiles").onchange = (e) => bkSet({ files: e.target.checked });
+  /* @end */
   $("#bkDir").onclick = () => bkDir && api("open_path", { path: bkDir });
   $("#sData")?.addEventListener("click", () => api("open_path", { path: info.data_dir }));
   $("#sHelp")?.addEventListener("click", () => api("open_path", { path: info.exe.replace(/[\\/][^\\/]+$/, "") + "\\ИНСТРУКЦИЯ.md" }).catch((e) => toast(String(e), "err")));
@@ -11965,6 +12187,7 @@ $("#setBtn").onclick = () => { SND.play("pop"); openSettings(); };
 window.addEventListener("resize", moveRibbon);
 
 // ---------------------------------------------------------------- старт
+/* @edition checking */
 // ---------------------------------------------------------------- просмотр и правка документов
 // Word, Excel и PowerPoint открываются прямо в приложении: оформление, таблицы, картинки,
 // скрытый текст; правка текста абзацев и ячеек. В файл вписываются только изменённые
@@ -13439,6 +13662,7 @@ document.addEventListener("click", (e) => {
   e.stopPropagation();
   openDocView(a.dataset.viewDoc);
 }, true);
+/* @end */
 
 (async function init() {
   splash("Запускаю ядро…", 0.15);
@@ -13463,16 +13687,22 @@ document.addEventListener("click", (e) => {
   splash("Открываю раздел…", 0.9);
   // новая версия на GitHub (по настройке: при запуске или раз в неделю)
   if (TAURI) setTimeout(() => checkUpdates(true), 4000);
+  /* @edition journal */
   setTimeout(checkReminders, 6000);
   setInterval(checkReminders, 60 * 60 * 1000);
+  /* @end */
   // встроенные шрифты могли ещё не загрузиться — проверим наличие системных после загрузки
   document.fonts?.ready?.then(() => applyFonts());
   applyPerfUi();
+  /* @edition checking */
   setupDragDrop();
+  /* @end */
   const st = S.state;
   go(AppModules.home());
   splashDone();
+  /* @edition checking */
   if (AppModules.checking()) extractPdfs();
+  /* @end */
   // данные зашифрованы, а ключ не открылся (другой компьютер, нет флешки с ключом)
   $("#lockBtn")?.addEventListener("click", () => lockNow());
   document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && (e.key === "l" || e.key === "д" || e.code === "KeyL") && (S.state?.vault_pw || S.vault?.mode === "file")) { e.preventDefault(); lockNow(); } });
@@ -13483,8 +13713,10 @@ document.addEventListener("click", (e) => {
   // Пока открыт мастер, одноразовый запрос остаётся в приложении, включая
   // повторный запуск установщика. Заберём его после выбора папки и шифрования.
   if (firstRun) openFirstRun();
+  /* @edition checking */
   if (TAURI) await onEvent("subject_install_request", takeSubjectRequest);
   if (!firstRun) await takeSubjectRequest();
+  /* @end */
   if (st.vault_locked) api("vault_status").then((v) => (st.vault_pw || v.mode === "file" ? showLockScreen() : openVaultUnlock())).catch(() => openVaultUnlock());
   else if (!st.session_recovery_failed && !st.vault_shown && TAURI && !firstRun) setTimeout(() => vaultFirstHint(), 3000);
   // новая сборка: сообщить версию один раз

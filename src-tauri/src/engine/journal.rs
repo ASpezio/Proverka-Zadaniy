@@ -705,6 +705,12 @@ impl Journal {
         self.ensure_readable()?;
         if self.preview_only { return Ok(()); }
         let doc = self.document();
+        #[cfg(feature = "checking-only")]
+        let doc = match super::edition::roster_only(&self.path, &doc) {
+            Ok(Some(merged)) => merged,
+            Ok(None) => { self.save_error = None; return Ok(()); }
+            Err(e) => { self.save_error = Some(e.clone()); return Err(e); }
+        };
         let result = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes())
             .map_err(|e| format!("Не удалось сохранить журнал: {}. Изменения остались в памяти. Повторите запись до выхода из программы.", e));
         self.save_error = result.as_ref().err().cloned();
