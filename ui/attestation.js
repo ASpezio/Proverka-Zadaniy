@@ -237,7 +237,7 @@ const Attestation = (() => {
       q("#atCourse").disabled=count===1;
       q("#atTerms").innerHTML=draft.slice(0,count).map((t,i)=>{
         const tests=(group?.topics || []).filter(x=>x.subject===subject() && x.semester===t.semester && ["test","exam"].includes(x.kind));
-        const values=[["","Единственная итоговая аттестация"],...tests.map(x=>[x.code,[x.code,x.title].filter(Boolean).join(" · ")])];
+        const values=[["","Единственная итоговая аттестация"],...tests.map(x=>[x.code,[x.code_label||x.code,x.title].filter(Boolean).join(" · ")])];
         if (t.test_code && !tests.some(x=>x.code===t.test_code)) values.push([t.test_code,t.test_code+" (нет в группе)"]);
         return `<div class="at-period">
           <label class="field"><span>Период ${i+1}</span><select id="atSem${i}" class="input select">${opts(semesters.map(s=>[s,s]),t.semester)}</select></label>

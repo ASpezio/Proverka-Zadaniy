@@ -541,6 +541,8 @@ async function checkSubjectLaunch(browser) {
   await checkSubjectLaunch(browser);
   await require("./journal_insights_smoke")(browser,base);
   await require("./submission_smoke")(browser,base);
+  await require("./moodle_drop_smoke")(browser,base);
+  await require("./pdf_viewer_smoke")(browser,base);
   await require("./review_card_smoke")(browser,base);
   await browser.close();
   if (errors.length) {
@@ -550,7 +552,7 @@ async function checkSubjectLaunch(browser) {
   // Отдельные чистые профили: запуск моделей и восстановление копии не изменяют основную сессию.
   const {execFileSync} = require("node:child_process");
   const path = require("node:path");
-  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js", "attestation_smoke.js", "editions_smoke.js"]) {
+  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js", "attestation_smoke.js", "editions_smoke.js", "check_safety_smoke.js", "scoped_topics_smoke.js"]) {
     execFileSync(process.execPath,[path.join(__dirname,test)],{stdio:"inherit",timeout:180000});
   }
   console.log("Интерфейс: всё открылось без ошибок");

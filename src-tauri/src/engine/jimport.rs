@@ -278,6 +278,8 @@ pub struct Opts {
     /// что значат пометки у оценок: «•» и «*» → ai | plagiarism | mixed | none
     /// (пусто — как сказано в пояснении под таблицей, без пояснения — mixed)
     pub marks: std::collections::BTreeMap<String, String>,
+    pub subject: String,
+    pub semester: String,
     pub group: String,
     pub add_students: bool,
     pub overwrite: bool,
@@ -370,6 +372,7 @@ fn mark_of(s: &str) -> &'static str {
 /// Разобрать (и при `apply` — записать) книгу. Возвращает сводку по группам.
 pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64, now: u64) -> Result<Json, String> {
     let mut sources = std::collections::BTreeMap::new();
+    let mut topic_plan = j.clone();
     let sheets = super::docview::xlsx_table_rows_with_formulas(bytes, |sheet, row, col, formula, value| {
         let (kind, raw, shown) = source_grade(formula, value)?;
         sources.entry(sheet.to_owned()).or_insert_with(std::collections::BTreeMap::new)
@@ -394,6 +397,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     let mut counted: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // всё, что есть в файле, — для выбора тем и дат в окне: (тема, оценок, новая) и (дата, пометка, отметок)
     let mut all_codes: Vec<(String, i64, bool, String)> = Vec::new();
+    let mut code_scopes = std::collections::BTreeMap::new();
     let mut all_dates: Vec<(String, String, i64)> = Vec::new();
     // Первый блок и явно озаглавленные семестры — настоящие оценки.
     // Повторы без заголовка и блоки «…несданные — это 2» пропускаем.
@@ -550,12 +554,36 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     if c == b.name_col || Some(c) == b.group_col || computed[c] || c >= r.len() || bad_cols.contains(&c) {
                         continue;
                     }
-                    let code = h.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let heading = h.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let (label, subject, semester) = super::journal::split_topic_heading(&heading, &o.subject, &o.semester);
+                    let codes = topic_plan.topic_keys_named(&g, label);
+                    let qualified = label != heading;
+                    let explicit = qualified || !subject.is_empty() || !semester.is_empty();
+                    if computed.iter().enumerate().any(|(i, skip)| i != c && !*skip
+                        && i != b.name_col && Some(i) != b.group_col && b.heads[i].trim() == h.trim()) {
+                        let note = format!("«{heading}» повторяется в одном блоке. Разделите столбцы по предмету и семестру.");
+                        if !skipped.contains(&note) { skipped.push(note); }
+                        continue;
+                    }
+                    let tz = super::report::TZ_MIN.load(std::sync::atomic::Ordering::Relaxed) * 60;
+                    let options: Vec<_> = codes.iter().filter(|key| {
+                        let t = topic_plan.topic(&g, key);
+                        ((!qualified && subject.is_empty()) || t.subject == subject)
+                            && ((!qualified && semester.is_empty()) || topic_plan.topic_dates(&g, key, &t, tz).1 == semester)
+                    }).collect();
+                    if options.len() > 1 {
+                        let note = format!("«{heading}» в группе «{g}» неоднозначна. Выберите предмет и семестр перед импортом.");
+                        if !skipped.contains(&note) { skipped.push(note); }
+                        continue;
+                    }
+                    let code = if let Some(key) = options.first() { (*key).clone() }
+                        else if explicit { topic_plan.fresh_topic_key(&g, label, subject, semester) }
+                        else { label.to_owned() };
                     // расчётные столбцы журнала этой группы не загружаем
                     if j.calcs.get(&g).map(|l| l.iter().any(|x| norm(&x.name) == norm(&code))).unwrap_or(false) {
                         continue;
                     }
-                    let kind = hints.get(&c).copied().unwrap_or_else(|| auto_kind(&code, ""));
+                    let kind = hints.get(&c).copied().unwrap_or_else(|| auto_kind(label, ""));
                     let source = sheet.and_then(|m| m.get(&(b.first_row + row, c)));
                     let original = source.filter(|(k, _)| !j.codes_of(&g).contains(&code) || j.kind_of(&g, &code) == *k);
                     let v = match original.map(|(_, raw)| *raw).or_else(|| cell_grade(&r[c])) {
@@ -574,6 +602,16 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                             }
                         }
                     };
+                    if options.is_empty() {
+                        topic_plan.set_topic(&g, &code, super::journal::Topic {
+                            kind: kind.to_owned(), subject: subject.to_owned(), semester: semester.to_owned(), ..Default::default()
+                        });
+                    }
+                    code_scopes.entry(code.clone()).or_insert_with(|| {
+                        let t = topic_plan.topic(&g, &code);
+                        let term = topic_plan.topic_dates(&g, &code, &t, tz).1;
+                        [t.subject, term].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+                    });
                     match all_codes.iter_mut().find(|x| x.0 == code) {
                         Some(x) => x.1 += 1,
                         None => all_codes.push((code.clone(), 1, !j.codes_of(&g).contains(&code), kind.to_string())),
@@ -611,7 +649,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     if apply {
                         j.ensure_group(&g);
                         if !exists {
-                            j.touch_topic(&g, &code, kind, "", "");
+                            j.set_topic(&g, &code, super::journal::Topic {
+                                kind: kind.to_owned(), subject: subject.to_owned(), semester: semester.to_owned(), ..Default::default()
+                            });
                         }
                         let mut e = old.unwrap_or(Entry { group: g.clone(), student: student.clone(), code: code.clone(), date: now, ..Default::default() });
                         e.grade = Some(v);
@@ -679,7 +719,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
         marks.set(sym, Json::obj().with("count", *n).with("legend", legend.get(sym).cloned().unwrap_or_default()).with("meaning", { let m = meaning(sym); if m.is_empty() { "none".to_string() } else { m } }));
     }
     all_dates.sort();
-    let codes_j = Json::Arr(all_codes.iter().map(|(c, n, new, k)| Json::obj().with("code", c.as_str()).with("n", *n).with("new", *new).with("kind", k.as_str())).collect());
+    let codes_j = Json::Arr(all_codes.iter().map(|(c, n, new, k)| Json::obj().with("code", c.as_str()).with("code_label", super::journal::topic_label(c)).with("scope_label", code_scopes.get(c).map_or("", String::as_str)).with("n", *n).with("new", *new).with("kind", k.as_str())).collect());
     let dates_j = Json::Arr(all_dates.iter().map(|(d, note, n)| Json::obj().with("date", d.as_str()).with("note", note.as_str()).with("n", *n)).collect());
     Ok(Json::obj()
         .with("codes", codes_j)

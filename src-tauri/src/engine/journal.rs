@@ -15,6 +15,29 @@ pub fn returned_work(kind: &str, raw: Option<f64>) -> bool {
     kind == "work" && raw == Some(0.0)
 }
 
+// A legacy code remains its own key. Only colliding displays need an
+// opaque key; metadata, grades and references still use the same key on disk.
+const TOPIC_KEY_PREFIX: &str = "@pv-pr:";
+pub fn topic_label(code: &str) -> &str {
+    code.strip_prefix(TOPIC_KEY_PREFIX)
+        .and_then(|s| s.split_once(':'))
+        .filter(|(id, label)| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !label.is_empty())
+        .map_or(code, |(_, label)| label)
+}
+
+pub fn topic_heading(code: &str, subject: &str, semester: &str) -> String {
+    format!("{} [предмет: {subject}; семестр: {semester}]", topic_label(code))
+}
+
+pub fn split_topic_heading<'a>(head: &'a str, subject: &'a str, semester: &'a str) -> (&'a str, &'a str, &'a str) {
+    if let Some((label, scope)) = head.strip_suffix(']').and_then(|h| h.rsplit_once(" [предмет: ")) {
+        if let Some((s, t)) = scope.split_once("; семестр: ") {
+            return (label, s, t);
+        }
+    }
+    (head, subject, semester)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub group: String,
@@ -744,6 +767,47 @@ impl Journal {
         self.topics.get(group).and_then(|m| m.get(code)).cloned().unwrap_or_default()
     }
 
+    pub fn topic_dates(&self, group: &str, code: &str, t: &Topic, tz: i64) -> (String, String) {
+        let issued = if t.issued.is_empty() {
+            self.entries.iter().filter(|e| e.group == group && e.code == code && e.date > 0)
+                .map(|e| e.date).min().map(|date| super::core::ymd(date as i64 + tz)).unwrap_or_default()
+        } else {
+            t.issued.clone()
+        };
+        let term = self.topic_term(group, t, &issued);
+        (issued, term)
+    }
+
+    pub fn topic_term(&self, group: &str, t: &Topic, issued: &str) -> String {
+        if !t.semester.is_empty() { return t.semester.clone(); }
+        self.semester_for(group, if issued.is_empty() { t.deadline.get(..10).unwrap_or("") } else { issued })
+    }
+
+    pub fn topic_keys_named(&self, group: &str, label: &str) -> Vec<String> {
+        self.codes_of(group).into_iter().filter(|c| topic_label(c) == label).collect()
+    }
+
+    pub fn topic_key_in(&self, group: &str, label: &str, subject: &str, term: &str, except: &str) -> Option<String> {
+        let tz = super::report::TZ_MIN.load(std::sync::atomic::Ordering::Relaxed) * 60;
+        self.topic_keys_named(group, label).into_iter().find(|code| {
+            let topic = self.topic(group, code);
+            code != except && topic.subject == subject && self.topic_dates(group, code, &topic, tz).1 == term
+        })
+    }
+
+    pub fn fresh_topic_key(&self, group: &str, label: &str, subject: &str, term: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        let occupied = self.codes_of(group);
+        if !occupied.iter().any(|c| topic_label(c) == label) { return label.to_owned(); }
+        for salt in 0u64.. {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (label, subject, term, salt).hash(&mut h);
+            let key = format!("{TOPIC_KEY_PREFIX}{:016x}:{label}", h.finish());
+            if !occupied.contains(&key) { return key; }
+        }
+        unreachable!()
+    }
+
     /// В Moodle отдаём исходные баллы тестов, но не отправляем возврат как оценку.
     pub fn moodle_grade(&self, e: &Entry) -> Option<f64> {
         e.grade.filter(|&v| v != 0.0 || !returned_work(&self.kind_of(&e.group, &e.code), e.grade))
@@ -760,7 +824,7 @@ impl Journal {
         if !t.kind.is_empty() {
             return t.kind;
         }
-        auto_kind(code, &t.title).to_string()
+        auto_kind(topic_label(code), &t.title).to_string()
     }
 
     pub fn set_topic(&mut self, group: &str, code: &str, t: Topic) {
@@ -776,10 +840,10 @@ impl Journal {
     pub fn touch_topic(&mut self, group: &str, code: &str, kind: &str, title: &str, subject: &str) {
         let mut t = self.topic(group, code);
         let before = t.clone();
-        if t.kind.is_empty() && !kind.is_empty() && kind != auto_kind(code, title) {
+        if t.kind.is_empty() && !kind.is_empty() && kind != auto_kind(topic_label(code), title) {
             t.kind = kind.to_string();
         }
-        if t.title.is_empty() && !title.is_empty() && title != code {
+        if t.title.is_empty() && !title.is_empty() && title != topic_label(code) {
             t.title = title.to_string();
         }
         if t.subject.is_empty() && !subject.is_empty() {
@@ -802,7 +866,7 @@ impl Journal {
             t.mscale = super::core::fmt_grade(scale).replace(',', ".");
         }
         if t.short.is_empty() {
-            t.short = auto_short(code, &t.title);
+            t.short = auto_short(topic_label(code), &t.title);
         }
         if t != before {
             self.set_topic(group, code, t);
@@ -845,7 +909,11 @@ impl Journal {
         }
         self.ensure_group(to);
         let src = self.topic(from, code);
-        let mut dst = self.topic(to, code);
+        let tz = super::report::TZ_MIN.load(std::sync::atomic::Ordering::Relaxed) * 60;
+        let term = self.topic_dates(from, code, &src, tz).1;
+        let target = self.topic_key_in(to, topic_label(code), &src.subject, &term, "")
+            .unwrap_or_else(|| self.fresh_topic_key(to, topic_label(code), &src.subject, &term));
+        let mut dst = self.topic(to, &target);
         // у получателя заполняем всё, что задано у источника; заголовок Moodle — свой у каждой группы
         let fill = |d: &mut String, s: &String| {
             if !s.is_empty() {
@@ -868,22 +936,24 @@ impl Journal {
             fill(&mut dst.mscale, &src.mscale);
         }
         if dst.is_empty() {
-            dst.kind = auto_kind(code, &dst.title).to_string();
+            dst.kind = auto_kind(topic_label(code), &dst.title).to_string();
         }
-        self.set_topic(to, code, dst);
+        if dst.semester.is_empty() { dst.semester = term; }
+        self.set_topic(to, &target, dst);
         if !move_it {
             return 0;
         }
-        let taken: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == code).map(|e| e.student.clone()).collect();
+        let taken: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == target).map(|e| e.student.clone()).collect();
         let mut n = 0;
         for e in self.entries.iter_mut() {
             if e.group == from && e.code == code && !taken.contains(&e.student) {
                 e.group = to.to_string();
+                e.code = target.clone();
                 n += 1;
             }
         }
         // студентов с перенесёнными оценками — в список получателя, если список ведётся
-        let moved: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == code).map(|e| e.student.clone()).collect();
+        let moved: Vec<String> = self.entries.iter().filter(|e| e.group == to && e.code == target).map(|e| e.student.clone()).collect();
         if let Some(r) = self.rosters.get_mut(to) {
             if !r.is_empty() {
                 for s in moved {

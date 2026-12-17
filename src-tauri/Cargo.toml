@@ -1,6 +1,6 @@
 [package]
 name = "proverka-zadaniy"
-version = "2.2.8"
+version = "2.2.9"
 description = "Проверка практических работ локальной нейросетью (MCP, защита от ИИ)"
 authors = ["Spezio"]
 edition = "2021"

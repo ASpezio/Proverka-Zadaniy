@@ -811,7 +811,7 @@ pub fn plan(j: &Journal, group: &str, sch: &Schedule, o: &Opts) -> Json {
     let codes = j.codes_of(group);
     let keyed: Vec<(String, Vec<String>)> = codes.iter().map(|c| {
         let t = j.topic(group, c);
-        (c.clone(), keys_of(c, &t.title, &j.kind_of(group, c)))
+        (c.clone(), keys_of(super::journal::topic_label(c), &t.title, &j.kind_of(group, c)))
     }).collect();
     let mut dates: Vec<String> = sch.rows.iter().filter(|r| o.part.map(|p| p == r.part).unwrap_or(true)).map(|r| r.date.clone()).collect();
     dates.sort();
@@ -832,11 +832,23 @@ pub fn plan(j: &Journal, group: &str, sch: &Schedule, o: &Opts) -> Json {
         }
         let keys = item_keys(it);
         let mut found: Option<String> = None;
+        let mut ambiguous = false;
         for k in &keys {
-            if let Some((c, _)) = keyed.iter().find(|(c, ks)| ks.contains(k) && !used.contains(c)) {
-                found = Some(c.clone());
-                break;
+            let hits: Vec<_> = keyed.iter().filter(|(c, ks)| ks.contains(k) && !used.contains(c)).collect();
+            match hits.as_slice() {
+                [] => continue,
+                [(c, _)] => found = Some(c.clone()),
+                _ => {
+                    let term = j.semester_for(group, &it.date);
+                    let scoped: Vec<_> = hits.iter().filter(|(c, _)| {
+                        let t = j.topic(group, c);
+                        !term.is_empty() && j.topic_dates(group, c, &t, 0).1 == term
+                    }).collect();
+                    if let [(c, _)] = scoped.as_slice() { found = Some(c.clone()); }
+                    else { ambiguous = true; }
+                }
             }
+            break;
         }
         let code = found.clone().unwrap_or_else(|| new_code(it, &codes));
         if found.is_some() {
@@ -856,9 +868,11 @@ pub fn plan(j: &Journal, group: &str, sch: &Schedule, o: &Opts) -> Json {
             }
         };
         let old = j.topic(group, &code);
-        let action = if found.is_some() { "update" } else if o.create { "create" } else { "skip" };
+        let action = if ambiguous { "skip" } else if found.is_some() { "update" } else if o.create { "create" } else { "skip" };
         row = row
             .with("code", code.as_str())
+            .with("code_label", super::journal::topic_label(&code))
+            .with("ambiguous", ambiguous)
             .with("exists", found.is_some())
             .with("old_issued", old.issued.as_str())
             .with("old_deadline", old.deadline.as_str())
@@ -881,15 +895,25 @@ pub fn apply(j: &mut Journal, group: &str, items: &[Json], semester: &str) -> (u
     let (mut upd, mut created) = (0, 0);
     j.ensure_group(group);
     for it in items {
-        let code = it.get("code").str_or("").trim().to_string();
-        if code.is_empty() {
-            continue;
-        }
+        let requested = it.get("code").str_or("").trim().to_string();
+        if requested.is_empty() { continue; }
+        let issued = it.get("issued").str_or("");
+        let deadline = it.get("deadline").str_or("");
+        let label = super::journal::topic_label(&requested);
+        let explicit = it.get("topic_key").str_or("");
+        let code = if !explicit.is_empty() && j.codes_of(group).iter().any(|key| key == &explicit && super::journal::topic_label(key) == label) {
+            explicit
+        } else {
+            let keys = j.topic_keys_named(group, label);
+            match keys.as_slice() {
+                [] if requested == label => requested,
+                [key] => key.clone(),
+                _ => continue, // Нельзя изменять одну из одноимённых тем наугад.
+            }
+        };
         let exists = j.codes_of(group).contains(&code);
         let mut t: Topic = j.topic(group, &code);
         let before = t.clone();
-        let issued = it.get("issued").str_or("");
-        let deadline = it.get("deadline").str_or("");
         if !issued.is_empty() {
             t.issued = issued.clone();
         }
@@ -899,20 +923,20 @@ pub fn apply(j: &mut Journal, group: &str, items: &[Json], semester: &str) -> (u
         let kind = it.get("kind").str_or("");
         if !exists {
             if kind == "test" || kind == "work" {
-                if kind != super::journal::auto_kind(&code, "") {
+                if kind != super::journal::auto_kind(super::journal::topic_label(&code), "") {
                     t.kind = kind.clone();
                 }
             }
             let title = it.get("title").str_or("");
-            if !title.is_empty() && title != code {
+            if !title.is_empty() && title != super::journal::topic_label(&code) {
                 t.title = title;
             }
             if t.short.is_empty() {
-                t.short = super::journal::auto_short(&code, &t.title);
+                t.short = super::journal::auto_short(super::journal::topic_label(&code), &t.title);
             }
         } else if t.title.is_empty() {
             let title = it.get("title").str_or("");
-            if !title.is_empty() && title != code {
+            if !title.is_empty() && title != super::journal::topic_label(&code) {
                 t.title = title;
             }
         }
@@ -921,7 +945,7 @@ pub fn apply(j: &mut Journal, group: &str, items: &[Json], semester: &str) -> (u
         }
         if t != before || !exists {
             if t.is_empty() {
-                t.kind = super::journal::auto_kind(&code, "").to_string();
+                t.kind = super::journal::auto_kind(super::journal::topic_label(&code), "").to_string();
             }
             j.set_topic(group, &code, t);
             if exists { upd += 1 } else { created += 1 }
@@ -958,7 +982,7 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
             if !sems.contains(&sem) {
                 sems.push(sem);
             }
-            by_date.entry(date).or_default().push((code.clone(), t.title.clone(), kind));
+            by_date.entry(date).or_default().push((super::journal::topic_label(&code).to_owned(), t.title.clone(), kind));
         }
         for (date, list) in by_date {
             let mut kinds: Vec<&str> = Vec::new();

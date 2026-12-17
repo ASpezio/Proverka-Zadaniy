@@ -44,6 +44,21 @@ fn safe_component(s: &str) -> String {
     }
 }
 
+/// Выделяем отдельную папку каждому импорту. Две распаковки одного
+/// имени в ту же секунду не должны смешивать ответы и менять имена работ.
+pub fn new_unpack_dir(root: &Path, base: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    for n in 1..=1000 {
+        let path = root.join(if n == 1 { base.to_owned() } else { format!("{base}-{n}") });
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Не удалось создать отдельную папку для ответов Moodle".into())
+}
+
 /// Распаковывает zip в папку `dest`. Пути внутри архива проверяются:
 /// «..», абсолютные пути и диски не допускаются.
 pub fn unzip(zip_path: &str, dest: &Path) -> Result<usize, String> {
@@ -773,12 +788,12 @@ pub fn export_gradebook_named(students: &[(String, String)], items: &[(String, S
     let mut head = vec!["Адрес электронной почты".to_string(), "Полное имя".to_string()];
     for (c, h, _) in items {
         if h.is_empty() {
-            head.push(c.clone());
+            head.push(super::journal::topic_label(c).to_owned());
         } else {
             head.push(format!("{} (Значение)", h));
         }
         if feedback.is_some() {
-            head.push(if h.is_empty() { format!("{} (отзыв)", c) } else { format!("{} (Отзыв)", h) });
+            head.push(if h.is_empty() { format!("{} (отзыв)", super::journal::topic_label(c)) } else { format!("{} (Отзыв)", h) });
         }
     }
     let scale_of = |c: &str| items.iter().find(|x| x.0 == c).map(|x| if x.2 > 0.0 { x.2 } else { 5.0 }).unwrap_or(5.0);
@@ -950,6 +965,19 @@ pub fn ics_items(text: &str, tz_sec: i64) -> Vec<IcsItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_with_the_same_archive_name_use_distinct_directories() {
+        let root = std::env::temp_dir().join(format!("md-dest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let first = new_unpack_dir(&root, "Ответы-1000").unwrap();
+        std::fs::write(first.join("работа.txt"), b"one").unwrap();
+        let second = new_unpack_dir(&root, "Ответы-1000").unwrap();
+        assert_ne!(first, second);
+        assert!(second.is_dir());
+        assert!(!second.join("работа.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn archive_keeps_every_student() {

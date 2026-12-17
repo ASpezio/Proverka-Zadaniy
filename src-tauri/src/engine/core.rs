@@ -4185,8 +4185,12 @@ impl Core {
         journal.ensure_readable()?;
         let mut j = journal.clone();
         let mut cells = HashSet::new();
-        for (entry, title, subject, semester) in entries {
+        for (mut entry, title, subject, semester) in entries {
             let group = entry.group.clone();
+            if entry.origin.as_ref().is_some_and(|o| !matches!(o.assignment_id.as_str(), "__free" | "__none")) {
+                let base = Self::work_topic_label(&entry.code, &semester);
+                entry.code = Self::work_topic_key(&j, &group, base, &subject, &semester);
+            }
             let student = entry.student.clone();
             let code = match j.place_submission(entry, choices)? {
                 Placement::Conflict(info) => return Ok((0, skipped, Some(info))),
@@ -4231,27 +4235,52 @@ impl Core {
         Ok(())
     }
 
-    fn journal_deadlines(&self, ws: &Workspace, ids: &[String]) -> Vec<(String, String, String, String)> {
+    fn work_topic_label<'a>(legacy: &'a str, semester: &str) -> &'a str {
+        legacy.strip_suffix(&format!(" · {semester}")).unwrap_or(legacy)
+    }
+
+    fn work_topic_key(j: &Journal, group: &str, label: &str, subject: &str, semester: &str) -> String {
+        if let Some(key) = j.topic_key_in(group, label, subject, semester, "") { return key; }
+        let legacy = assign::semester_code(label, semester);
+        // Старые автозаписи уже могли содержать семестр прямо в шифре. Не
+        // создаём новую колонку вместо старой, пока их предмет совпадает.
+        if let Some(key) = j.topic_key_in(group, &legacy, subject, semester, "") { return key; }
+        if j.codes_of(group).contains(&legacy) {
+            let t = j.topic(group, &legacy);
+            if t.subject == subject && (semester.is_empty() || t.semester.is_empty() || t.semester == semester) {
+                return legacy;
+            }
+        }
+        // Сохраняем ключи старого формата для новых автостолбцов первой темы;
+        // одинаковые ручные шифры при этом могут принимать соответствующие оценки.
+        j.fresh_topic_key(group, &legacy, subject, semester)
+    }
+
+    fn journal_deadlines(&self, ws: &Workspace, ids: &[String]) -> Vec<(String, String, String, String, String)> {
         let tz = super::report::TZ_MIN.load(Ordering::Relaxed) * 60;
         // группа + задание → самый частый срок у её работ
-        let mut by: BTreeMap<(String, String, String), BTreeMap<u64, usize>> = BTreeMap::new();
+        let mut by: BTreeMap<(String, String, String, String), BTreeMap<u64, usize>> = BTreeMap::new();
+        let settings = self.settings();
         for w in ws.works.iter().filter(|w| w.deadline > 0 && (ids.is_empty() || ids.contains(&w.id))) {
             let Some(set) = self.set_for_work(ws, w) else { continue };
             let g = if w.group.trim().is_empty() { "Без группы".to_string() } else { w.group.clone() };
-            *by.entry((g, set.topic(), w.semester.clone())).or_default().entry(w.deadline).or_default() += 1;
+            let subject = settings.get("set_subjects").get(&set.id).str_or("");
+            *by.entry((g, set.code.clone(), w.semester.clone(), subject)).or_default().entry(w.deadline).or_default() += 1;
         }
-        by.into_iter().filter_map(|((g, code, semester), m)| {
+        by.into_iter().filter_map(|((g, code, semester, subject), m)| {
             let (&dl, _) = m.iter().max_by_key(|(_, c)| **c)?;
             let loc = dl as i64 + tz;
             let s = format!("{}T{:02}:{:02}", ymd(loc), loc.rem_euclid(86400) / 3600, loc.rem_euclid(3600) / 60);
-            Some((g, code, semester, s))
+            Some((g, code, semester, subject, s))
         }).collect()
     }
 
-    fn apply_deadlines(j: &mut Journal, deadlines: Vec<(String, String, String, String)>, overwrite: bool) -> bool {
+    fn apply_deadlines(j: &mut Journal, deadlines: Vec<(String, String, String, String, String)>, overwrite: bool) -> bool {
         let mut changed = false;
-        for (g, code, semester, s) in deadlines {
+        for (g, label, semester, subject, s) in deadlines {
+            let code = Self::work_topic_key(j, &g, &label, &subject, &semester);
             let mut t = j.topic(&g, &code);
+            if t.subject.is_empty() { t.subject = subject; }
             if !semester.is_empty() && !t.semester.is_empty() && t.semester != semester {
                 continue;
             }
@@ -4276,14 +4305,9 @@ impl Core {
         }
         let Some(set) = self.set_for_work(ws, w) else { return 0 };
         let j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = j.topic(&w.group, &set.topic());
-        if !w.semester.is_empty() {
-            if t.deadline.is_empty() {
-                // Срок мог быть введён в календаре ещё до загрузки файлов.
-                t = j.topic(&w.group, &set.code);
-            }
-            if t.semester != w.semester { return 0; }
-        }
+        let subject = self.settings().get("set_subjects").get(&set.id).str_or("");
+        let key = Self::work_topic_key(&j, &w.group, &set.code, &subject, &w.semester);
+        let t = j.topic(&w.group, &key);
         super::journal::parse_local(&t.deadline).map(|x| (x - super::report::TZ_MIN.load(Ordering::Relaxed) * 60).max(0) as u64).unwrap_or(0)
     }
 

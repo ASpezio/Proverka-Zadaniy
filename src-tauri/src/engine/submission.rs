@@ -193,7 +193,7 @@ impl Journal {
     fn additional_column(&mut self, group: &str, code: &str) -> String {
         let mut n = 2;
         loop {
-            let other = format!("{code} №{n}");
+            let other = format!("{} №{n}", super::journal::topic_label(code));
             if !self
                 .entries
                 .iter()
@@ -303,7 +303,7 @@ impl Journal {
                                 .with("key", key)
                                 .with("group", &e.group)
                                 .with("student", &e.student)
-                                .with("code", &e.code)
+                                .with("code", super::journal::topic_label(&e.code))
                                 .with("old_file", &old.file)
                                 .with("new_file", &e.file)
                                 .with("old_grade", old.grade)

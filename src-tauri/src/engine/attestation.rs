@@ -171,7 +171,7 @@ fn final_code<'a>(topics: &'a [Json], subject: &str, term: &Json) -> Option<&'a 
             && if requested.is_empty() {
                 key(t, "kind") == "exam"
             } else {
-                matches!(key(t, "kind"), "test" | "exam") && key(t, "code") == requested
+                matches!(key(t, "kind"), "test" | "exam") && (key(t, "code") == requested || key(t, "code_label") == requested)
             }
     });
     let code = key(codes.next()?, "code");

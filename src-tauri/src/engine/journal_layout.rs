@@ -579,7 +579,7 @@ pub(super) fn snapshot(layout: Json, p: &Json) -> Result<Json, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{api::handle, http::StdHttp, journal::Entry, zip::ZipArchive};
+    use crate::engine::{api::handle, http::StdHttp, jimport, journal::{Entry, Journal}, zip::ZipArchive};
 
     fn fixture(name: &str) -> (std::path::PathBuf, Arc<Core>) {
         let dir = std::env::temp_dir().join(format!(
@@ -592,6 +592,81 @@ mod tests {
         ));
         let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
         (dir, core)
+    }
+
+    #[test]
+    fn same_visible_pr_keeps_three_independent_columns_after_reload_and_round_trip() {
+        let (dir, core) = fixture("scoped-pr");
+        let open = || Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let p = Json::obj().with("group", "Т-1");
+        let student = "Тестов Лев";
+        let topic = |subject: &str, semester: &str| Json::obj().with("kind", "work")
+            .with("subject", subject).with("semester", semester);
+        let create = |subject: &str, semester: &str| p.clone().with("code", "ПР1").with("create_only", true)
+            .with("topic", topic(subject, semester));
+        let find = |state: &Json, subject: &str, term: &str| state.get("groups").idx(0).get("topics")
+            .as_arr().iter().find(|t| t.get("subject").as_str() == Some(subject) && t.get("semester").as_str() == Some(term))
+            .unwrap().get("code").str_or("");
+        let grade = |core: &Arc<Core>, code: &str, value: i32| {
+            handle(core, "journal_set", &p.clone().with("code", code).with("student", student).with("grade", value)).unwrap();
+        };
+        // This is the v2.2.8 representation: literal code used as the persisted key.
+        handle(&core, "journal_topic", &p.clone().with("code", "ПР1").with("topic", topic("Excel", "I"))).unwrap();
+        grade(&core, "ПР1", 5);
+        drop(core);
+        let core = open();
+        let view = handle(&core, "journal_topic", &create("Excel", "II")).unwrap();
+        let second = find(&view, "Excel", "II");
+        let view = handle(&core, "journal_topic", &create("Access", "I")).unwrap();
+        let third = find(&view, "Access", "I");
+        assert_ne!("ПР1", second);
+        assert_ne!(second, third);
+        assert!(handle(&core, "journal_topic", &create("Excel", "I")).is_err());
+        grade(&core, &second, 4);
+        grade(&core, &third, 3);
+
+        let edit = p.clone().with("code", &third).with("to", "ПР2").with("topic", topic("Access", "I"));
+        let renamed = handle(&core, "journal_topic", &edit).unwrap();
+        assert_eq!(find(&renamed, "Access", "I"), "ПР2");
+        assert!(handle(&core, "journal_topic", &p.clone().with("code", "ПР2").with("to", "ПР1")
+            .with("topic", topic("Excel", "I"))).is_err());
+        handle(&core, "journal_topic", &p.clone().with("code", "ПР2").with("to", "ПР1").with("topic", topic("Access", "I"))).unwrap();
+        drop(core);
+        let core = open();
+        let j = core.journal.lock().unwrap().clone();
+        assert_eq!(j.codes_of("Т-1").len(), 3);
+        assert_eq!(j.entries.iter().find(|e| e.code == "ПР1").unwrap().grade, Some(5.));
+        assert_eq!(j.entries.iter().find(|e| e.code == second).unwrap().grade, Some(4.));
+        assert_eq!(j.entries.iter().find(|e| j.topic("Т-1", &e.code).subject == "Access").unwrap().grade, Some(3.));
+        for format in ["xlsx", "docx"] {
+            let path = dir.join(format!("same-code.{format}"));
+            let options = p.clone().with("format", format).with("path", path.to_string_lossy().to_string()).with("parts", vec!["grades".to_string()]);
+            let preview = handle(&core, "journal_preview", &options).unwrap();
+            let contents = preview.get("pages").to_string();
+            assert!(contents.contains("ПР1") && !contents.contains("@pv-pr:"), "{contents}");
+            handle(&core, "journal_export", &options.with("snapshot", preview.get("snapshot").clone())).unwrap();
+            if format == "xlsx" {
+                let mut imported = Journal::default();
+                let bytes = std::fs::read(path).unwrap();
+                jimport::run(&mut imported, &bytes, &jimport::Opts { group: "Т-1".into(), grades: true, add_students: true, ..Default::default() }, true, 2026, 1).unwrap();
+                assert_eq!(imported.entries.len(), 3, "{:?}", imported.entries);
+                for (subject, sem, value) in [("Excel", "I", 5.), ("Excel", "II", 4.), ("Access", "I", 3.)] {
+                    let key = imported.topic_key_in("Т-1", "ПР1", subject, sem, "").unwrap();
+                    assert_eq!(imported.entries.iter().find(|e| e.code == key).unwrap().grade, Some(value));
+                }
+            }
+        }
+        let mut existing = j;
+        let ambiguous = report::xlsx_table_ex("Журнал", "", &["Студент".into(), "ПР1".into()],
+            &[vec![student.into(), "2".into()]], &[], &[], 0);
+        let opts = jimport::Opts { group: "Т-1".into(), grades: true, overwrite: true, ..Default::default() };
+        let report = jimport::run(&mut existing, &ambiguous, &opts, true, 2026, 1).unwrap();
+        assert!(report.get("skipped").to_string().contains("неоднозначна"));
+        assert_eq!(existing.entries.iter().find(|e| e.code == "ПР1").unwrap().grade, Some(5.));
+        jimport::run(&mut existing, &ambiguous, &jimport::Opts { subject: "Excel".into(), semester: "II".into(), ..opts }, true, 2026, 1).unwrap();
+        assert_eq!(existing.entries.iter().find(|e| e.code == second).unwrap().grade, Some(2.));
+        assert_eq!(existing.entries.iter().find(|e| e.code == "ПР1").unwrap().grade, Some(5.));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

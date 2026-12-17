@@ -96,10 +96,14 @@ const CheckSafety = (() => {
       panel.dataset.proof = p.proof;
       panel.classList.toggle("attention",p.confirm);
       panel.innerHTML = '<b>' + esc(hint(p)) + '</b><button type="button" class="btn sm ghost lock-ok">Файлы и конфиденциальность</button>';
-      $("button",panel).onclick = async () => {
-        try { await explain(await request(action,params), false); }
-        catch(e) { toast(String(e),"err"); }
-      };
+      $("button",panel).onclick = () => withPendingAction("check-privacy", "Загружаю сведения о конфиденциальности…", async () => {
+        try {
+          const details = await request(action,params);
+          if (!panel.isConnected) return;
+          pendingAction("check-privacy", "");
+          await explain(details, false);
+        } catch(e) { toast(String(e),"err"); }
+      });
     } catch (e) {
       panel.textContent = String(e);
     }
@@ -108,10 +112,14 @@ const CheckSafety = (() => {
   // Один щелчок для полностью локальной проверки с уже видимым планом.
   // Внешний адресат, добавление, выбор вне шага 4 и изменение плана
   // требуют просмотра до API запуска. Ничего не включаем в настройках.
-  async function launch(action, params) {
+  async function launch(action, params, showStage) {
     const p = await request(action,params);
     const shown = $("#runBtnWrap .safety-strip")?.dataset.proof === p.proof;
-    if ((p.confirm || !shown) && !await explain(p,true)) return null;
+    if (p.confirm || !shown) {
+      showStage?.(""); // теперь виден диалог, но повторный запуск ещё запрещён
+      if (!await explain(p,true)) return null;
+    }
+    showStage?.("Запускаю проверку…");
     return api(action, { ...params, privacy_proof:p.proof });
   }
 

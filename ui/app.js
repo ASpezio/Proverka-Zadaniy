@@ -172,7 +172,7 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
 
 // Общие модальные окна: фокус не уходит на закрытый фон, Escape закрывает только верхнее.
 let keyboardDialogId = 0;
-function mountKeyboardDialog(m, {initial, onEscape, shieldEnter = false} = {}) {
+function mountKeyboardDialog(m, {initial, onEscape, canEscape = () => true, shieldEnter = false} = {}) {
   const panel = m.querySelector('[aria-modal="true"]');
   const opener = document.activeElement;
   const title = panel.querySelector("h2");
@@ -196,7 +196,7 @@ function mountKeyboardDialog(m, {initial, onEscape, shieldEnter = false} = {}) {
     .sort((a,b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity));
   const key = e => {
     if (e.defaultPrevented || top() !== m) return;
-    if (e.key === "Escape" && onEscape && !e.isComposing && e.keyCode !== 229) {
+    if (e.key === "Escape" && onEscape && !e.isComposing && e.keyCode !== 229 && canEscape(e)) {
       e.preventDefault();
       e.stopImmediatePropagation();
       // Удержание Escape не должно закрыть ещё и окно под только что закрытым.
@@ -587,6 +587,23 @@ function toast(text, kind = "ok", action) {
   $("#toasts").appendChild(t);
   SND.play(kind === "err" ? "error" : "pop");
   setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 320); }, kind === "err" ? 7000 : 4200);
+}
+
+// Неблокирующий индикатор до появления окна или фактического запуска операции.
+const pendingActions = new Map();
+function pendingAction(key, message) {
+  if (message == null) pendingActions.delete(key);
+  else pendingActions.set(key, message);
+  const el = $("#actionStatus"), text = [...new Set(pendingActions.values())].filter(Boolean).join(" · ");
+  if (el) {
+    el.classList.toggle("show", !!text);
+    $(".action-status-text", el).textContent = text;
+  }
+}
+async function withPendingAction(key, message, task) {
+  if (pendingActions.has(key)) return;
+  pendingAction(key, message);
+  try { return await task(); } finally { pendingAction(key); }
 }
 
 document.addEventListener("pointerdown", (e) => {
@@ -1448,26 +1465,32 @@ function ensureAddGroup() {
 }
 
 // перетаскивание файлов в окно (Tauri отдаёт реальные пути)
-function setupDragDrop() {
-  if (!TAURI?.webview) return;
+function handleFileDragDrop(ev) {
+  if (!AppModules.checking()) return;
   const veil = $("#dropVeil");
-  TAURI.webview.getCurrentWebview().onDragDropEvent((ev) => {
-    if (!AppModules.checking()) return;
-    const t = ev.payload.type;
-    const kind = S.view === "tasks" ? "tasks" : "works";
-    if (t === "enter" || t === "over") {
-      $("#dropText").textContent = kind === "tasks" ? "Отпустите — добавлю задания и ответы" : "Отпустите — добавлю работы студентов";
-      veil.classList.add("on");
-      $$(".dropzone").forEach((d) => d.classList.add("hot"));
-    } else if (t === "drop") {
-      veil.classList.remove("on");
-      $$(".dropzone").forEach((d) => d.classList.remove("hot"));
-      addPaths(kind, ev.payload.paths || []);
-    } else {
-      veil.classList.remove("on");
-      $$(".dropzone").forEach((d) => d.classList.remove("hot"));
-    }
-  });
+  const t = ev.payload.type;
+  const kind = S.view === "tasks" ? "tasks" : "works";
+  if (t === "enter" || t === "over") {
+    $("#dropText").textContent = kind === "tasks" ? "Отпустите — добавлю задания и ответы" : "Отпустите — добавлю работы студентов";
+    veil.classList.add("on");
+    $$(".dropzone").forEach((d) => d.classList.add("hot"));
+    return;
+  }
+  veil.classList.remove("on");
+  $$(".dropzone").forEach((d) => d.classList.remove("hot"));
+  if (t !== "drop") return;
+  const paths = ev.payload.paths || [];
+  if (S.view === "works" && paths.some(path => /\.zip$/i.test(path))) {
+    // Один Moodle-архив = ответы на одно задание. Не отправляем его
+    // в обычный разбор папки и не смешиваем с другими файлами.
+    if (paths.length !== 1) return toast("Перетащите архив Moodle отдельно от других файлов", "err");
+    openMoodleImport({zipPath: paths[0]});
+    return;
+  }
+  return addPaths(kind, paths);
+}
+function setupDragDrop() {
+  TAURI?.webview?.getCurrentWebview().onDragDropEvent(handleFileDragDrop);
 }
 
 /* @end */
@@ -2372,7 +2395,7 @@ VIEWS.works = (v, opts = {}) => {
       <p class="page-lead">Выберите семестр один раз на всю партию. Задания подбираются только в этом семестре. Для прежних наборов выберите «Без семестра». Работы также можно проверить без задания.</p>
     </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button>${!AppModules.journal() && !BlindReview.active() ? `<button class="btn" id="wRoster">Список студентов и варианты</button>` : ""}<button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
     ${BlindReview.controls()}
-    ${dropzone("works", "Перетащите сюда работы или папку с работами", "Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать Word, Excel и Access в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
+    ${dropzone("works", "Перетащите сюда работы, папку или архив Moodle", "Перетащите один ZIP из Moodle, чтобы открыть окно импорта. Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать Word, Excel и Access в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
     <div class="toolbar" style="margin-top:18px">
       <input class="input search" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
@@ -2393,7 +2416,7 @@ VIEWS.works = (v, opts = {}) => {
   bindPick(v);
   $("#grpBtn").onclick = openGroups;
   $("#wRoster")?.addEventListener("click", AppModules.roster);
-  $("#moodleBtn").onclick = openMoodleImport;
+  $("#moodleBtn").onclick = () => openMoodleImport();
   $("#arcBtn").onclick = openArchive;
   $("#photoBtn").onclick = openPhotoWork;
   ReviewFilters.bind("works");
@@ -3043,7 +3066,10 @@ function calHtml(c) {
 /* @end */
 
 /** Аналитика по заданию: пункты, которые решают неверно; варианты; частые ошибки; ИИ. */
-async function openAnalytics(group = groupsInWorks().includes(S.filters?.rGroup) ? S.filters.rGroup : "", assignment = "") {
+function openAnalytics(...args) {
+  return withPendingAction("analytics", "Загружаю аналитику…", () => loadAnalytics(...args));
+}
+async function loadAnalytics(group = groupsInWorks().includes(S.filters?.rGroup) ? S.filters.rGroup : "", assignment = "") {
   let r, cal = null;
   let calBlock = "";
   try { r = await api("analytics", { group, assignment }); } catch (e) { toast(String(e), "err"); return; }
@@ -3314,8 +3340,11 @@ async function openWork(id, order = works().map((w) => w.id)) {
   const pos = order.indexOf(id);
   const next = pos < 0 ? null : order[pos + 1];
   let w;
+  const loading = Symbol("work");
+  pendingAction(loading, "Открываю работу…");
   try { w = await api("work", { id }); }
   catch (e) { if (request === drawerRevision && S.view === view) toast(String(e), "err"); return; }
+  finally { pendingAction(loading); }
   if (request !== drawerRevision || S.view !== view || w.id !== id) return;
   const o = w.outcome;
   o.ai_evidence = textItems(o.ai_evidence);
@@ -5140,7 +5169,7 @@ function renderRunBtn() {
     const what = g && k ? `«${esc(setShort(k))}» у ${esc(g)}` : k ? `«${esc(setShort(k))}»` : g ? `группу «${esc(g)}»` : "все работы";
     // проверка на паузе — сначала предлагаем продолжить
     const paused = (S.state?.paused || []).filter((id) => works().some((x) => x.id === id));
-    if (CheckSafety.recovery(w,paused)) return;
+    if (CheckSafety.recovery(w,paused)) { syncCheckLaunchButtons(); return; }
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       ${groups.length > 1 ? `<label class="run-group"><span class="small muted">Группа</span><select class="select input" id="runGroup"><option value="">все группы (${works().length})</option>${groups.map((x) => `<option value="${esc(x)}" ${x === g ? "selected" : ""}>${esc(x)} (${works().filter((y) => y.group === x).length})</option>`).join("")}</select></label>` : ""}
       ${setsHere.length > 1 || k ? `<label class="run-group"><span class="small muted">Задание</span><select class="select input" id="runSet" title="Проверять и показывать в очереди только работы по этому заданию"><option value="">все задания (${inG.length})</option>${setsHere.map((x) => `<option value="${esc(x)}" ${x === k ? "selected" : ""}>${esc(setShort(x))} (${inG.filter(y => scopeMatches(y, x)).length})</option>`).join("")}</select></label>` : ""}
@@ -5156,6 +5185,7 @@ function renderRunBtn() {
     $("#runAll")?.addEventListener("click", () => startCheck(scoped ? ws.map((x) => x.id) : null, false));
     $("#runFresh")?.addEventListener("click", async () => { if (await askConfirm(`Проверить ${what} нейросетью заново, не беря сохранённые результаты? Это займёт время и токены.`)) startCheck(scoped ? ws.map((x) => x.id) : null, false, true); });
     $("#runPick").onclick = () => openPickWorks();
+    syncCheckLaunchButtons();
   }
 }
 
@@ -5421,13 +5451,41 @@ function openPickWorks() {
   draw();
 }
 
+// Все кнопки запуска и продолжения используют один замок, в том числе из карточки работы.
+function syncCheckLaunchButtons() {
+  const selector = "#runBtn, #runAll, #runFresh, #runPick, #runReady, #runResume, #runFinish, #runDiscard";
+  $$('[data-launch-disabled]').forEach(b => {
+    b.disabled = false;
+    b.removeAttribute("data-launch-disabled");
+    b.removeAttribute("aria-busy");
+  });
+  if (!pendingActions.has("launch-check") || S.run.running) return;
+  $$(selector).filter(b => !b.disabled).forEach(b => {
+    b.disabled = true;
+    b.dataset.launchDisabled = "";
+    b.setAttribute("aria-busy", "true");
+  });
+}
+async function prepareCheck(action, params, after) {
+  if (pendingActions.has("launch-check") || S.run.running) return;
+  const showStage = message => pendingAction("launch-check", message);
+  showStage("Подготавливаю работы к проверке…");
+  syncCheckLaunchButtons();
+  try {
+    if (action === "start_check") await refresh();
+    await extractPdfs();
+    showStage("Проверяю настройки и конфиденциальность…");
+    const r = await CheckSafety.launch(action, params, showStage);
+    if (r) after(r);
+  } catch (e) { toast(String(e), "err"); }
+  finally {
+    pendingAction("launch-check");
+    syncCheckLaunchButtons();
+  }
+}
 async function startCheck(ids, onlyUnchecked = false, fresh = false) {
   if (ids && !ids.length) return;
-  try {
-    await refresh();
-    await extractPdfs();
-    const r = await CheckSafety.launch("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh });
-    if (!r) return;
+  return prepareCheck("start_check", { ids: ids || [], only_unchecked: onlyUnchecked, fresh }, r => {
     updateRunState(r);
     if (S.run.id !== r.run_id || !S.run.running) return;
     SND.play("start");
@@ -5439,17 +5497,11 @@ async function startCheck(ids, onlyUnchecked = false, fresh = false) {
     }
     if (S.view !== "check") go("check"); else { renderRunBtn(); renderSpeed(); }
     toast(`Проверяю работ: ${r.count}`);
-  } catch (e) { toast(String(e), "err"); }
+  });
 }
 
-async function resumeCheck() {
-  try {
-    const run_id = S.run.id;
-    await extractPdfs();
-    const r = await CheckSafety.launch("resume_check", { run_id });
-    if (r) updateRunState(r);
-  }
-  catch (e) { toast(String(e), "err"); }
+function resumeCheck() {
+  return prepareCheck("resume_check", { run_id: S.run.id }, updateRunState);
 }
 
 const PHASE = { second: "перепроверка", vision: "распознавание", links: "открытие ссылок", squeeze: "сокращение текста", queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
@@ -6226,60 +6278,72 @@ onEvent("llama", (e) => {
 });
 
 // ---------------------------------------------------------------- Moodle
-function openMoodleImport() {
+function openMoodleImport({zipPath = ""} = {}) {
   const groups = groupsList();
+  const currentGroup = zipPath && groups.find(g => g.name === S.addGroup)?.name;
+  const zipName = zipPath.split(/[\\/]/).pop();
   openDrawer(`
     <h2>Импорт из Moodle</h2>
+    ${zipPath ? `<p class="small" id="mdDropped">Архив: <b>${esc(zipName)}</b>. Проверьте группу, семестр и задание перед импортом.</p>` : ""}
     <p class="small muted">В задании Moodle откройте «Просмотр всех ответов» → «Действия с ответами» → <b>«Скачать все ответы»</b>. Получится .zip-архив, его и выберите здесь — распаковывать не нужно. Приложение само возьмёт ФИО из имён файлов («Лесовиков Иван_123456_assignsubmission_file_…»), выберет главный файл каждого студента и добавит работы в группу.</p>
     <div class="grid2"><label class="field"><span>Семестр для всей партии</span><select class="select input" id="mdSemester">${termOptions(S.workSemester)}</select></label>
     <label class="field"><span>Задание</span><select class="select input" id="mdAssignment">${assignmentOptions()}</select></label></div>
     <label class="field" style="margin-top:14px"><span>Группа</span>
-      <select class="select input ${groups.length ? "need" : ""}" id="mdGroup">
-        ${groups.length ? `<option value="" disabled selected>Выберите группу…</option>` : ""}
-        ${groups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}
+      <select class="select input ${groups.length && !currentGroup ? "need" : ""}" id="mdGroup">
+        ${groups.length ? `<option value="" disabled ${currentGroup ? "" : "selected"}>Выберите группу…</option>` : ""}
+        ${groups.map((g) => `<option value="${esc(g.name)}" ${currentGroup === g.name ? "selected" : ""}>${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""}</option>`).join("")}
         <option value="__new">+ новая группа…</option>
       </select></label>
     <input class="input" id="mdNew" placeholder="Название новой группы, например ИТ-21" style="margin-top:8px;${groups.length ? "display:none" : ""}">
     <label class="field" style="margin-top:12px"><span>Срок сдачи (необязательно) — время сдачи каждого ответа берётся из архива, сданные позже получат «позже срока»</span><input class="input" type="datetime-local" id="mdDeadline" style="width:auto"></label>
     <label class="switch" style="margin-top:12px"><input type="checkbox" id="mdRoster" checked><span class="track"></span><span class="lbl"><b>Добавить студентов в список группы</b><small>${AppModules.journal() ? "ФИО попадут в журнал группы, оценки будут записываться по фамилиям." : "ФИО помогут определить автора работы."}</small></span></label>
-    <details class="adv" style="margin-top:14px" ${mwsOn() ? "open" : ""}><summary>Напрямую из Moodle — без архива</summary><div class="adv-body" style="display:grid;gap:10px">
+    ${zipPath ? "" : `<details class="adv" style="margin-top:14px" ${mwsOn() ? "open" : ""}><summary>Напрямую из Moodle — без архива</summary><div class="adv-body" style="display:grid;gap:10px">
       ${mwsOn() ? `<div id="mdWs"></div><div class="section-actions"><button class="btn primary" id="mdWsGo">${ICON.down}Скачать ответы и добавить</button></div>
         <p class="small muted" style="margin:0">Срок сдачи берётся из задания Moodle, если выше он не указан. Время сдачи каждого ответа — как в Moodle.</p>`
       : `<p class="small muted" style="margin:0">Подключите Moodle в настройках («Moodle напрямую») — и ответы будут скачиваться сами: выбрали курс, задание и группу — готово.</p><div class="section-actions"><button class="btn sm" id="mdWsSet">Подключить Moodle…</button></div>`}
-    </div></details>
+    </div></details>`}
     <div class="section-actions" style="margin-top:16px">
-      <button class="btn primary" id="mdZip">${ICON.down}Выбрать архив .zip</button>
-      <button class="btn" id="mdDir">Выбрать распакованную папку</button>
+      <button class="btn primary" id="mdZip">${ICON.down}${zipPath ? "Импортировать архив" : "Выбрать архив .zip"}</button>
+      ${zipPath ? "" : '<button class="btn" id="mdDir">Выбрать распакованную папку</button>'}
     </div>
-    <div id="mdOut" style="margin-top:14px"></div>`);
+    <div id="mdOut" role="status" style="margin-top:14px"></div>`);
   const sel = $("#mdGroup"), mdTerm = $("#mdSemester"), mdAssignment = $("#mdAssignment");
   mdTerm.onchange = () => { mdAssignment.innerHTML = assignmentOptions(mdTerm.value, mdAssignment.value === "__free" ? "__free" : ""); };
   const selection = () => ({ semester: mdTerm.value, ...workAssignment(mdAssignment.value), free_note: S.addFreeNote || "" });
   if (!groups.length) sel.value = "__new";
   sel.onchange = () => { $("#mdNew").style.display = sel.value === "__new" ? "" : "none"; sel.classList.toggle("need", !sel.value); if (sel.value === "__new") $("#mdNew").focus(); };
+  const zipButton = $("#mdZip"), dirButton = $("#mdDir"), out = $("#mdOut");
   const go2 = async (directory) => {
+    if (zipButton.disabled) return;
     if (!sel.value) { toast("Выберите группу, в которую добавить работы", "err"); sel.focus(); return; }
     const group = sel.value === "__new" ? trimText($("#mdNew").value) : sel.value;
     if (!group) { toast("Впишите название новой группы", "err"); $("#mdNew").focus(); return; }
-    const picked = await pickFiles({ directory, multiple: false, title: directory ? "Папка с ответами Moodle" : "Архив Moodle (.zip)", only: [{ name: "Архив Moodle", extensions: ["zip"] }] });
-    if (!picked.length) return;
-    ($("#mdOut") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Распаковываю и читаю ответы…</span></div>`;
+    const picked = zipPath ? [zipPath] : await pickFiles({ directory, multiple: false, title: directory ? "Папка с ответами Moodle" : "Архив Moodle (.zip)", only: [{ name: "Архив Moodle", extensions: ["zip"] }] });
+    if (!picked.length || !out.isConnected || zipButton.disabled) return;
+    zipButton.disabled = true;
+    if (dirButton) dirButton.disabled = true;
+    const dlv = $("#mdDeadline").value;
+    const request = {path: picked[0], group, ...selection(), roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : 0};
+    out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Распаковываю и читаю ответы…</span></div>`;
     try {
       if (sel.value === "__new" && !groupsList().some((g) => g.name === group)) await api("group_save", { name: group, program: "" });
-      const dlv = $("#mdDeadline").value;
-      const st = await api("moodle_import", { path: picked[0], group, ...selection(), roster: $("#mdRoster").checked, deadline: dlv ? Math.floor(new Date(dlv).getTime() / 1000) : 0 });
-      S.state = st; batchScope(mdTerm.value, st.added_ids); updateRail(); SND.play("add");
+      const st = await api("moodle_import", request);
+      S.state = st; batchScope(request.semester, st.added_ids); updateRail(); SND.play("add");
       extractPdfs();
       const m = st.moodle;
-      ($("#mdOut") || {}).innerHTML = `<div class="ev"><span class="w ok"></span><div>${m.updated ? `Дополнено работ: <b>${m.updated}</b> — к ним присоединены недостающие файлы студентов (Excel, PowerPoint, PDF, фото); проверьте их заново. ` : ""}${m.students || !m.updated ? `Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».` : ""}${m.extra ? ` Ещё ${m.extra} файлов (Excel, PowerPoint, PDF, фото) присоединены к работам своих студентов и проверяются вместе с ними.` : ""}${m.no_files?.length ? `<div class="small" style="color:var(--pen)">Нет файлов, которые можно проверить (студенты добавлены в список группы): ${m.no_files.slice(0, 6).map((x) => `<b>${esc(x.student)}</b>${x.files.length ? ` — ${esc(x.files.slice(0, 3).join(", "))}` : ""}`).join("; ")}${m.no_files.length > 6 ? "…" : ""}. Откройте их ответы в Moodle или попросите прислать документ.</div>` : ""}${m.skipped_count ? `<small>Пропущено файлов (не документы или без ФИО): ${m.skipped_count}${m.skipped.length ? ` — ${m.skipped.slice(0, 5).map(esc).join(", ")}${m.skipped_count > 5 ? "…" : ""}` : ""}</small>` : ""}</div></div>${st.errors?.length ? `<div class="small" style="color:var(--pen)">Не удалось прочитать: ${st.errors.slice(0, 3).map(esc).join("; ")}</div>` : ""}`;
+      out.innerHTML = `<div class="ev"><span class="w ok"></span><div>${m.updated ? `Дополнено работ: <b>${m.updated}</b> — к ним присоединены недостающие файлы студентов (Excel, PowerPoint, PDF, фото); проверьте их заново. ` : ""}${m.students || !m.updated ? `Добавлено работ: <b>${m.students}</b> в группу «${esc(m.group)}».` : ""}${m.extra ? ` Ещё ${m.extra} файлов (Excel, PowerPoint, PDF, фото) присоединены к работам своих студентов и проверяются вместе с ними.` : ""}${m.no_files?.length ? `<div class="small" style="color:var(--pen)">Нет файлов, которые можно проверить (студенты добавлены в список группы): ${m.no_files.slice(0, 6).map((x) => `<b>${esc(x.student)}</b>${x.files.length ? ` — ${esc(x.files.slice(0, 3).join(", "))}` : ""}`).join("; ")}${m.no_files.length > 6 ? "…" : ""}. Откройте их ответы в Moodle или попросите прислать документ.</div>` : ""}${m.skipped_count ? `<small>Пропущено файлов (не документы или без ФИО): ${m.skipped_count}${m.skipped.length ? ` — ${m.skipped.slice(0, 5).map(esc).join(", ")}${m.skipped_count > 5 ? "…" : ""}` : ""}</small>` : ""}</div></div>${st.errors?.length ? `<div class="small" style="color:var(--pen)">Не удалось прочитать: ${st.errors.slice(0, 3).map(esc).join("; ")}</div>` : ""}`;
       S.filters.wGroup = m.group;
       if (S.view === "works") { VIEWS.works($("#view")); applyLock(); }
-    } catch (e) { ($("#mdOut") || {}).innerHTML = `<div class="small" style="color:var(--pen)">${esc(String(e))}</div>`; SND.play("error"); }
+    } catch (e) { out.innerHTML = `<div class="small" style="color:var(--pen)">${esc(String(e))}</div>`; SND.play("error"); }
+    finally {
+      zipButton.disabled = false;
+      if (dirButton) dirButton.disabled = false;
+    }
   };
-  $("#mdZip").onclick = () => go2(false);
-  $("#mdDir").onclick = () => go2(true);
+  zipButton.onclick = () => go2(false);
+  if (dirButton) dirButton.onclick = () => go2(true);
   $("#mdWsSet")?.addEventListener("click", () => { closeDrawer(); openSettings().then(() => $("#sMws")?.scrollIntoView({ block: "start" })); });
-  if (mwsOn()) {
+  if (!zipPath && mwsOn()) {
     let pick = null;
     mwsPicker($("#mdWs"), { assign: true, onGroup: (name) => { if ([...sel.options].some((o) => o.value === name)) { sel.value = name; sel.classList.remove("need"); $("#mdNew").style.display = "none"; } } }).then((f) => (pick = f));
     $("#mdWsGo").onclick = async () => {
@@ -6308,7 +6372,7 @@ function openMoodleImport() {
 /** Итог загрузки оценок из Moodle (из файла или напрямую). */
 function importedHtml(x) {
   const works = x.codes.filter((c) => !x.tests.includes(c));
-  return `<div class="ev"><span class="w ok"></span><div>${works.length ? `Работы: ${works.map(esc).join(", ")}. ` : ""}${x.tests.length ? `Тесты: ${x.tests.map(esc).join(", ")}. ` : ""}Добавлено оценок: <b>${x.added}</b>${x.updated ? `, заменено: ${x.updated}` : ""}${x.skipped ? `, пропущено (уже были в журнале): ${x.skipped}` : ""}${x.students ? `. Новых студентов в списке: ${x.students}` : ""}.${x.comments ? ` Отзывов перенесено в комментарии: ${x.comments}.` : ""}${x.flagged ? `<br><b>В отзывах упоминается ИИ: ${x.flagged}</b> — такие оценки помечены в журнале.` : ""}${x.copied ? `<br><b>В отзывах говорится о списывании: ${x.copied}</b> («списано», «чужая работа»…) — такие оценки обведены оранжевым.` : ""}${x.no_variant ? `<br><b>Не указан вариант: ${x.no_variant}</b> (в отзыве «Вариант?») — у таких оценок значок «в?».` : ""}</div></div>${x.dup_rows ? `<div class="ev"><span class="w bad"></span><div>В файле повторяются одни и те же ФИО (${x.dup_names} чел., лишних строк: ${x.dup_rows}) — оценки этих строк слились в одну. Если ФИО в файле заменены для обезличивания, загрузите файл с настоящими ФИО.</div></div>` : ""}${!x.added && !x.updated && !x.comments ? `<div class="ev"><span class="w bad"></span><div>Ни одной оценки не загружено. ${x.skipped ? "Все оценки уже есть в журнале — включите «Заменять оценки», чтобы обновить их." : "В файле не нашлось оценок: проверьте, что это экспорт журнала оценок (Оценки → Экспорт) или таблица оценок задания."}</div></div>` : ""}`;
+  return `<div class="ev"><span class="w ok"></span><div>${works.length ? `Работы: ${works.map(c => esc(journalCode(c))).join(", ")}. ` : ""}${x.tests.length ? `Тесты: ${x.tests.map(c => esc(journalCode(c))).join(", ")}. ` : ""}Добавлено оценок: <b>${x.added}</b>${x.updated ? `, заменено: ${x.updated}` : ""}${x.skipped ? `, пропущено (уже были в журнале): ${x.skipped}` : ""}${x.students ? `. Новых студентов в списке: ${x.students}` : ""}.${x.comments ? ` Отзывов перенесено в комментарии: ${x.comments}.` : ""}${x.flagged ? `<br><b>В отзывах упоминается ИИ: ${x.flagged}</b> — такие оценки помечены в журнале.` : ""}${x.copied ? `<br><b>В отзывах говорится о списывании: ${x.copied}</b> («списано», «чужая работа»…) — такие оценки обведены оранжевым.` : ""}${x.no_variant ? `<br><b>Не указан вариант: ${x.no_variant}</b> (в отзыве «Вариант?») — у таких оценок значок «в?».` : ""}</div></div>${x.dup_rows ? `<div class="ev"><span class="w bad"></span><div>В файле повторяются одни и те же ФИО (${x.dup_names} чел., лишних строк: ${x.dup_rows}) — оценки этих строк слились в одну. Если ФИО в файле заменены для обезличивания, загрузите файл с настоящими ФИО.</div></div>` : ""}${!x.added && !x.updated && !x.comments ? `<div class="ev"><span class="w bad"></span><div>Ни одной оценки не загружено. ${x.skipped ? "Все оценки уже есть в журнале — включите «Заменять оценки», чтобы обновить их." : "В файле не нашлось оценок: проверьте, что это экспорт журнала оценок (Оценки → Экспорт) или таблица оценок задания."}</div></div>` : ""}`;
 }
 
 /* @end */
@@ -6513,7 +6577,7 @@ async function moodlePush(out, course, g, fb0) {
           <td>${st.fb ? `<textarea class="input sm mp-cm" rows="1" data-mpc="${esc(k)}" placeholder="отзыв студенту">${esc(commentOf(p, r))}</textarea>` : `<span class="small muted">${esc((r.comment || "").slice(0, 50))}</span>`}</td></tr>`;
       }).join("");
       const sum = [["new", "новых"], ["change", "изменится"], ["same", "уже стоит"], ["no_user", "нет в курсе"]].filter(([s]) => cnt[s]).map(([s, t]) => `${t} ${cnt[s]}`).join(" · ");
-      return `<details class="mp-topic" data-mpt="${esc(p.code)}" ${st.open.has(p.code) ? "open" : ""}><summary><b>${esc(p.code)}</b>
+      return `<details class="mp-topic" data-mpt="${esc(p.code)}" ${st.open.has(p.code) ? "open" : ""}><summary><b>${esc([p.code_label || p.code, p.subject, p.semester].filter(Boolean).join(" · "))}</b>
           <select class="select input sm" data-map="${esc(p.code)}">${opts(on ? p.assign_id : -1)}</select>
           <span class="small muted">${on ? `${p.rows.length ? sum : "нет оценок в журнале"} · <b>уйдёт ${n}</b>` : p.assign_id ? "не отправлять" : "задание не найдено — выберите"}</span></summary>
         ${p.scale_note ? `<p class="small ${p.scale ? "bad-t" : "muted"}" style="margin:6px 0">${esc(p.scale_note)}${p.scale_items ? ` из ${p.scale_items} пунктов: ${p.scale_items === 4 ? "2 → 1-й … 5 → 4-й" : p.scale_items === 5 ? "оценка = номер пункта" : p.scale_items === 2 ? "3 и выше — «зачтено»" : "пропорционально"}` : ""}</p>` : ""}
@@ -6658,7 +6722,7 @@ function openMoodleJournal() {
       const g = await group(); if (!g) return;
       out.innerHTML = `<div class="thinking"><div class="spinner"></div><span>Загружаю оценки из Moodle…</span></div>`;
       try {
-        const r = await loadJournal("moodle_ws_grades", { ...pick(), group: g, replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, subject: trimText($("#mjSubj", m).value) });
+        const r = await loadJournal("moodle_ws_grades", { ...pick(), group: g, replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, subject: trimText($("#mjSubj", m).value), semester: S.jFilter?.semester || "" });
         S.jGroup = g; if (S.view === "journal") renderJournal();
         S.state = await api("state"); updateRail();
         out.innerHTML = importedHtml(r.imported); SND.play("add");
@@ -6690,7 +6754,7 @@ function openMoodleJournal() {
     if (!picked.length) return;
     if (!$("#mjCode", m).value) { const c = picked[0].match(/(?:ПР|PR|ЛР)\s*[-_№]?\s*(\d+)/i); if (c) $("#mjCode", m).value = c[0].toUpperCase().replace(/[^А-ЯA-Z0-9]/g, "").replace(/^PR/, "ПР"); }
     try {
-      const r = await loadJournal("moodle_import_grades", { path: picked[0], group: g, code: trimText($("#mjCode", m).value), replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, prefer: $("#mjPrefer", m).value, subject: trimText($("#mjSubj", m).value) });
+      const r = await loadJournal("moodle_import_grades", { path: picked[0], group: g, code: trimText($("#mjCode", m).value), replace: $("#mjReplace", m).checked, roster: $("#mjRoster", m).checked, prefer: $("#mjPrefer", m).value, subject: trimText($("#mjSubj", m).value), semester: S.jFilter?.semester || "" });
       S.jGroup = g; if (S.view === "journal") renderJournal();
       S.state = await api("state"); updateRail();
       const x = r.imported;
@@ -6855,7 +6919,7 @@ function calcPresets(g) {
     ["Нарушений всего", "нарушения()", 0, "ИИ и списывание вместе"],
     ["Итог: 3 нарушения и больше — «2»", "если(нарушения() >= 3; 2; оценка(все))", -1, "порог можно поменять"],
   ];
-  if (works.length > 1) list.push([`Средний за ${works[0]}–${works[works.length - 1]}`, `сред(${q(works[0])}:${q(works[works.length - 1])})`, 2, "диапазон тем — поменяйте границы в формуле"]);
+  if (works.length > 1) list.push([`Средний за ${journalCode(works[0])}–${journalCode(works[works.length - 1])}`, `сред(${q(works[0])}:${q(works[works.length - 1])})`, 2, "диапазон тем — поменяйте границы в формуле"]);
   return list;
 }
 
@@ -6863,11 +6927,27 @@ function calcPresets(g) {
 async function openCalcs(group, focus) {
   const g = S.journal.groups.find((x) => x.name === group);
   if (!g) return;
-  let list = (g.calcs || []).map((c) => ({ name: c.name, expr: c.expr, digits: c.digits, as_grade: !!c.as_grade }));
+  const topics = g.topics || [];
+  const q = (c) => (/^[\p{L}\p{N}_]+$/u.test(c) ? c : `[${c}]`);
+  const aliasByKey = new Map(), keyByAlias = new Map();
+  const taken = new Set([...(g.codes_all || []), ...(g.averages || []).map(x => x.name), ...(g.calcs || []).map(x => x.name)]);
+  const addAlias = (key, topic) => {
+    if (journalCode(key) === key || aliasByKey.has(key)) return;
+    const context = topic ? [topic.subject, topic.semester].filter(Boolean).join(" · ") : "вне выбранного фильтра";
+    const base = `${journalCode(key)} (${context || "без предмета и семестра"})`.replace(/[\[\]]/g, " ");
+    let name = base, n = 2;
+    while (taken.has(name)) name = `${base} №${n++}`;
+    taken.add(name);
+    aliasByKey.set(key, name);
+    keyByAlias.set(name, key);
+  };
+  topics.forEach(t => addAlias(t.code, t));
+  for (const c of g.calcs || []) for (const match of c.expr.matchAll(/\[([^\]]+)\]/g)) addAlias(match[1]);
+  const rewriteRefs = (expr, map) => expr.replace(/\[([^\]]+)\]/g, (all, key) => map.has(key) ? `[${map.get(key)}]` : all);
+  const formulaForStorage = (expr) => rewriteRefs(expr, keyByAlias);
+  let list = (g.calcs || []).map((c) => ({ name: c.name, expr: rewriteRefs(c.expr, aliasByKey), digits: c.digits, as_grade: !!c.as_grade }));
   if (focus === -1 && !list.length) list.push({ name: "", expr: "", digits: 2, as_grade: false, fresh: true });
   const others = S.journal.groups.map((x) => x.name).filter((x) => x !== group);
-  const topics = (g.topics || []).map((t) => t.code);
-  const q = (c) => (/^[\p{L}\p{N}_]+$/u.test(c) ? c : `[${c}]`);
   const m = document.createElement("div");
   m.className = "modal-veil";
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(860px,100%)"><div class="modal-head"><h2>Расчётные столбцы — ${esc(group)}</h2></div>
@@ -6875,10 +6955,10 @@ async function openCalcs(group, focus) {
       <p class="small muted" style="margin:0">Столбец, который приложение считает само по формуле — как в Excel, но по-русски. Пересчитывается при каждой новой оценке, учитывает фильтр семестра и уходит в выгрузку журнала. Формула видит темы, средние, свои средние и столбцы выше себя.</p>
       <div id="clList"></div>
       <div class="section-actions"><button class="btn sm" id="clAdd">${ICON.plus}Свой столбец с формулой</button></div>
-      <div><div class="small muted" style="margin-bottom:6px">Готовые — щёлкните, чтобы добавить:</div><div class="cl-presets">${calcPresets(g).map((p, i) => `<button class="chip-btn" data-pre="${i}" title="${esc(p[1] + (p[3] ? " — " + p[3] : ""))}">${esc(p[0])}</button>`).join("")}</div></div>
+      <div><div class="small muted" style="margin-bottom:6px">Готовые — щёлкните, чтобы добавить:</div><div class="cl-presets">${calcPresets(g).map((p, i) => `<button class="chip-btn" data-pre="${i}" title="${esc(rewriteRefs(p[1], aliasByKey) + (p[3] ? " — " + p[3] : ""))}">${esc(p[0])}</button>`).join("")}</div></div>
       <details class="cl-help"><summary>Что можно писать в формуле</summary>
         <div class="small" style="display:grid;gap:6px;margin-top:8px">
-          <div><b>Темы</b> (щёлкните, чтобы вставить): ${topics.map((c) => `<a href="#" data-ins="${esc(q(c))}">${esc(c)}</a>`).join(", ") || "—"}. Название с пробелами — в квадратных скобках: <code>[Тест 1]</code>. Диапазон тем по порядку журнала: <code>ПР1:ПР5</code>.</div>
+          <div><b>Темы</b> (щёлкните, чтобы вставить): ${topics.map((t) => `<a href="#" data-ins="${esc(q(aliasByKey.get(t.code) || t.code))}" title="${esc([t.subject, t.semester].filter(Boolean).join(" · "))}">${esc(journalCode(t))}</a>`).join(", ") || "—"}. Название с пробелами — в квадратных скобках: <code>[Тест 1]</code>. Диапазон тем по порядку журнала: <code>ПР1:ПР5</code>.</div>
           <div><b>Готовые значения:</b> ${["все", "работы", "тесты", "итоговая", "посещено", "пропущено", "посещаемость", "оценок", "сдано", "тем", "долги", "нарушения", "ии", "списано", "пятерки", "четверки", "тройки", "двойки", "все_оценки", "оценки_работ", "оценки_тестов"].map((x) => `<a href="#" data-ins="${x}">${x}</a>`).join(", ")}${(g.averages || []).length ? `; свои средние: ${g.averages.map((a) => `<a href="#" data-ins="[${esc(a.name)}]">[${esc(a.name)}]</a>`).join(", ")}` : ""}.</div>
           <div><b>Функции:</b> <code>сред(…)</code>, <code>сумма(…)</code>, <code>мин(…)</code>, <code>макс(…)</code>, <code>кол(…)</code> — сколько оценок, <code>пустых(…)</code> — сколько без оценки, <code>сколько(5; все_оценки)</code>, <code>медиана(…)</code>, <code>округл(x; 1)</code>, <code>вверх(x)</code>, <code>вниз(x)</code>, <code>оценка(x)</code> — в 2–5 (пороги: <code>оценка(x; 4,5; 3,5; 2,5)</code>), <code>процент(a; b)</code>, <code>если(условие; тогда; иначе)</code>, <code>и(…)</code>, <code>или(…)</code>, <code>пусто(x)</code>, <code>или0(x)</code> — пустое как 0, <code>ии(…)</code>, <code>списано(…)</code>, <code>нарушения(…)</code> — сколько нарушений по указанным темам (<code>ии(ПР1:ПР5)</code>) или по всем (<code>ии()</code>).</div>
           <div><b>Знаки:</b> <code>+ - * / ^ %</code>, сравнения <code>&gt; &lt; &gt;= &lt;= = &lt;&gt;</code>, скобки. Между значениями в функциях — «;», дробная часть — запятой: <code>0,6*работы</code>. Пустая оценка в функциях пропускается, в арифметике даёт пустую клетку.</div>
@@ -6895,7 +6975,7 @@ async function openCalcs(group, focus) {
     if (!out) return;
     if (!trimText(c.expr)) { out.innerHTML = `<span class="muted">Впишите формулу или выберите готовую ниже</span>`; return; }
     try {
-      const r = await api("journal_calc_test", { group, expr: c.expr, digits: c.digits, index: k, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
+      const r = await api("journal_calc_test", { group, expr: formulaForStorage(c.expr), digits: c.digits, index: k, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
       const vals = r.values || [];
       out.innerHTML = vals.length ? `<span class="ok-t">✓</span> ${vals.slice(0, 6).map((v) => `${esc(v.name.split(" ")[0])}: <b>${v.value == null ? "—" : calcCell(v.value, c)}</b>`).join(" · ")}${vals.length > 6 ? " …" : ""}` : `<span class="muted">Студентов нет — формула верная</span>`;
     } catch (e) { out.innerHTML = `<span class="bad-t">✕ ${esc(String(e))}</span>`; }
@@ -6931,7 +7011,7 @@ async function openCalcs(group, focus) {
     const p = calcPresets(g)[+b.dataset.pre];
     // пустую заготовку заменяет, иначе — новый столбец
     const empty = list.findIndex((c) => !trimText(c.expr) && !trimText(c.name));
-    const c = { name: p[0], expr: p[1], digits: p[2], as_grade: p[2] < 0 };
+    const c = { name: p[0], expr: rewriteRefs(p[1], aliasByKey), digits: p[2], as_grade: p[2] < 0 };
     if (empty >= 0) list[empty] = c; else list.push(c);
     draw();
   }));
@@ -6953,7 +7033,7 @@ async function openCalcs(group, focus) {
     if (new Set(names).size < names.length) { $("#clMsg", m).textContent = "Названия столбцов повторяются"; return; }
     const to = $$("[data-to]", m).filter((c) => c.checked).map((c) => c.dataset.to);
     try {
-      await loadJournal("journal_calcs", { group, calcs: clean.map(({ name, expr, digits, as_grade }) => ({ name: trimText(name), expr: trimText(expr), digits, as_grade })), to });
+      await loadJournal("journal_calcs", { group, calcs: clean.map(({ name, expr, digits, as_grade }) => ({ name: trimText(name), expr: formulaForStorage(trimText(expr)), digits, as_grade })), to });
       close(); renderJournal();
       toast(clean.length ? `Расчётных столбцов: ${clean.length}${to.length ? ` (и в группах: ${to.join(", ")})` : ""}` : "Расчётные столбцы убраны");
     } catch (e) { $("#clMsg", m).textContent = String(e); }
@@ -7103,6 +7183,8 @@ function renderJournal() {
       ${filt.semester || filt.subject ? `<button class="btn sm ghost" id="jfReset">Сбросить</button>` : ""}
     </div>`;
   const topics = orderedTopics(g);
+  const codeCounts = new Map();
+  for (const t of topics) codeCounts.set(journalCode(t), (codeCounts.get(journalCode(t)) || 0) + 1);
   const gradeColumns = Attestation.columns(g, filt, topics, j.semesters);
   const own = g.averages || [];
   const calcs = g.calcs || [];
@@ -7113,8 +7195,8 @@ function renderJournal() {
   const showT = g.has_tests && !hid.avg_tests;
   const head = (t) => {
     const dates = [t.issued ? `выдано ${fmtDay(t.issued)}` : "", t.deadline ? `до ${fmtDay(t.deadline)}` : ""].filter(Boolean).join(" · ");
-    return `<th class="th-topic k-${t.kind} ${t.overdue ? "overdue" : ""}" data-topic="${esc(t.code)}" title="${esc([t.title || t.code, KIND_NAME[t.kind], t.subject, t.semester, t.note].filter(Boolean).join(" • "))}. Щёлкните: вид, даты, «2» несдавшим, переименовать, удалить">
-      <span class="th-code${(t.short || t.code).length > 14 ? " long" : ""}">${esc(t.short || t.code)}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${t.no_debt ? `<span class="th-kind" title="Не считается долгом: за несдачу ни долга, ни «2»">не долг</span>` : t.no_two ? `<span class="th-kind" title="За несдачу «2» не ставится">без «2»</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
+    return `<th class="th-topic k-${t.kind} ${t.overdue ? "overdue" : ""}" data-topic="${esc(t.code)}" title="${esc([t.title || journalCode(t), KIND_NAME[t.kind], t.subject, t.semester, t.note].filter(Boolean).join(" • "))}. Щёлкните: вид, даты, «2» несдавшим, переименовать, удалить">
+      <span class="th-code${(t.short || journalCode(t)).length > 14 ? " long" : ""}">${esc(t.short || journalCode(t))}</span>${t.kind !== "work" ? `<span class="th-kind">${t.kind === "test" ? "тест" : t.kind === "exam" ? "итог." : esc(t.unit || "своё")}</span>` : ""}${t.no_debt ? `<span class="th-kind" title="Не считается долгом: за несдачу ни долга, ни «2»">не долг</span>` : t.no_two ? `<span class="th-kind" title="За несдачу «2» не ставится">без «2»</span>` : ""}${codeCounts.get(journalCode(t)) > 1 ? `<span class="th-date">${esc([t.subject, t.semester].filter(Boolean).join(" · "))}</span>` : ""}${dates ? `<span class="th-date">${esc(dates)}</span>` : ""}</th>`;
   };
   const cell = (s, t) => {
     const x = s.cells[t.code];
@@ -7147,7 +7229,7 @@ function renderJournal() {
     </div>
     ${g.students.length ? `<div class="journal-wrap"><table class="jt">
       <thead><tr><th class="num">№</th><th class="name">Студент</th>${g.roster.length ? `<th class="jvar" title="Вариант студента. Щёлкните по клетке, чтобы поставить одному, или «Варианты…» — раздать всем">Вар.</th>` : ""}${gradeColumns.head(head)}
-        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid[resultKey] ? "" : `<th class="sum" data-j-total="${resultKey}" title="Нажмите на итог, чтобы увидеть расчёт">${g.students[0]?.attestations?.length ? "По среднему" : "Итог"}${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.join(", "))}">${esc(a.name)}</th>`).join("")}
+        ${hid.avg ? "" : `<th class="sum">Средний</th>`}${hid[resultKey] ? "" : `<th class="sum" data-j-total="${resultKey}" title="Нажмите на итог, чтобы увидеть расчёт">${g.students[0]?.attestations?.length ? "По среднему" : "Итог"}${filt.semester ? " за семестр" : " по выборке"}</th>`}${showW ? `<th class="sum">По работам</th>` : ""}${showT ? `<th class="sum">По тестам</th>` : ""}${hid.own ? "" : own.map((a) => `<th class="sum own" title="${esc(a.codes.map(journalCode).join(", "))}">${esc(a.name)}</th>`).join("")}
         ${calcs.map((c, k) => `<th class="sum calc ${c.error ? "bad" : ""}" data-calc="${k}" title="${esc(c.error ? `Ошибка в формуле: ${c.error}` : `= ${c.expr}`)}. Щёлкните, чтобы изменить">${esc(c.name)}</th>`).join("")}
         ${hid.violations ? "" : `<th class="sum">Нарушения</th>`}${hid.missing ? "" : `<th class="sum">Долги</th>`}</tr></thead>
       <tbody>${sortStudents(g.students, g).map((s, i) => `<tr style="animation:fadeIn .4s ${Math.min(i, 30) * 18}ms both">
@@ -7403,7 +7485,7 @@ function editLesson(group, idx) {
       <label class="radio-row"><input type="radio" name="leCr" value="yes" ${l.no_credit ? "" : "checked"}> <span><b>Засчитывать за пару</b> — пропуск основного занятия закрывается</span></label>
       <label class="radio-row"><input type="radio" name="leCr" value="no" ${l.no_credit ? "checked" : ""}> <span><b>Не засчитывать</b> — только отметка, что студент был на отработке; пропуски остаются (у отдельного студента можно засчитать в клетке «не в счёт»)</span></label></div>
     <label class="field" id="leForF" ${l.makeup && !l.no_credit ? "" : "hidden"}><span>За какое занятие <span class="muted small">— для всех, кто пришёл; можно поменять у отдельного студента</span></span><select class="select input" id="leFor"><option value="">самый ранний незакрытый пропуск студента</option>${(g.lessons || []).filter((x) => !x.makeup && x.date !== l.date).map((x) => `<option value="${x.date}" ${l.for === x.date ? "selected" : ""}>${fmtDay(x.date)} (${wdShort(x.date)})${x.note ? ` · ${esc(x.note)}` : ""}</option>`).join("")}</select></label>
-    ${topics.length ? `<div class="field"><span>Выдано на этом занятии <span class="muted small">— дата выдачи темы станет датой занятия</span></span><div class="le-topics">${topics.map((t) => `<label class="idea"><input type="checkbox" class="cbx" data-lt="${esc(t.code)}" ${(t.issued_set || t.issued) === l.date ? "checked" : ""}><span><b>${esc(t.short || t.code)}</b>${t.title ? ` <span class="muted small">${esc(clip(t.title, 50))}</span>` : ""}${t.issued && t.issued !== l.date ? ` <span class="muted small">· выдано ${esc(fmtDay(t.issued))}</span>` : ""}</span></label>`).join("")}</div>
+    ${topics.length ? `<div class="field"><span>Выдано на этом занятии <span class="muted small">— дата выдачи темы станет датой занятия</span></span><div class="le-topics">${topics.map((t) => `<label class="idea"><input type="checkbox" class="cbx" data-lt="${esc(t.code)}" ${(t.issued_set || t.issued) === l.date ? "checked" : ""}><span><b>${esc(t.short || journalCode(t))}</b>${t.title ? ` <span class="muted small">${esc(clip(t.title, 50))}</span>` : ""}${t.issued && t.issued !== l.date ? ` <span class="muted small">· выдано ${esc(fmtDay(t.issued))}</span>` : ""}</span></label>`).join("")}</div>
       <label class="idea"><input type="checkbox" class="cbx" id="leDl" checked><span>срок сдачи отмеченных — до конца дня следующего занятия</span></label></div>` : ""}
     ${idx >= 0 ? `<div class="section-actions"><span class="small muted">Отметить всех:</span><button class="btn sm" data-all="+">все были «+»</button><button class="btn sm ghost" data-all-empty="н">пустым — «н»</button><button class="btn sm ghost" data-all="">снять все отметки</button></div>` : ""}`,
     { width: 640, foot: `${idx >= 0 ? `<button class="btn ghost danger" id="leDel">${ICON.trash}Удалить занятие</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="leNo">Отмена</button><button class="btn primary" id="leOk">Сохранить</button>` });
@@ -7496,18 +7578,26 @@ async function deleteGroup(name) {
   } catch (e) { toast(String(e), "err"); }
 }
 
+// Key for writes and cell lookup; plain code for people and exports.
+function journalCode(value) {
+  if (typeof value !== "string") return value?.code_label || journalCode(value?.code || "");
+  return value.replace(/^@pv-pr:[0-9a-f]{16}:(?=.)/i, "");
+}
+
 /** Тема журнала: вид, название, предмет, семестр, даты; «2» несдавшим; переименовать; удалить. */
 function editTopic(group, code, kindNew = "") {
   const g = S.journal.groups.find((x) => x.name === group);
   const t = (g?.topics || []).find((x) => x.code === code) || { code: "", kind: kindNew || "work", kind_set: kindNew, title: "", subject: "", semester: "", semester_set: "", issued: "", issued_set: "", deadline: "", note: "", unit: "", graded: 0 };
   const isNew = !code;
+  const displayCode = journalCode(t);
+  if (isNew) { t.subject = S.jFilter?.subject || ''; t.semester_set = S.jFilter?.semester || ''; }
   const subjects = S.journal.subjects || [];
   const missing = isNew ? 0 : g.students.filter(s => s.cells[code]?.raw == null && !s.cells[code]?.stale_grade).length;
-  openDrawer(`<h2>${isNew ? (kindNew === "custom" ? "Свой столбец" : "Новая тема") : esc(code)}</h2>
+  openDrawer(`<h2>${isNew ? (kindNew === "custom" ? "Свой столбец" : "Новая тема") : esc(displayCode)}</h2>
     <p class="muted" style="margin-top:0">${esc(group)}${!isNew ? ` • оценок: ${t.graded}` : ""}</p>
     ${kindNew === "custom" ? `<p class="small muted">Столбец не для оценок — например «Пропущено пар» или «Посещено». Числа вписываются щелчком по клетке. В средний балл и долги не входит.</p>` : ""}
     <div class="grid2">
-      <label class="field"><span>${kindNew === "custom" ? "Название столбца" : "Шифр (заголовок столбца)"}</span><input class="input" id="tpCode" value="${esc(code)}" placeholder="${kindNew === "custom" ? "Пропущено пар" : "ПР3"}"></label>
+      <label class="field"><span>${kindNew === "custom" ? "Название столбца" : "Шифр (заголовок столбца)"}</span><input class="input" id="tpCode" value="${esc(displayCode)}" placeholder="${kindNew === "custom" ? "Пропущено пар" : "ПР3"}"></label>
       <label class="field"><span>Вид</span><select class="select input" id="tpKind">
         <option value="" ${!t.kind_set ? "selected" : ""}>по названию (сейчас: ${KIND_NAME[t.kind] || "работа"})</option>
         <option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option>
@@ -7545,27 +7635,27 @@ function editTopic(group, code, kindNew = "") {
     const to = trimText($("#tpCode").value);
     if (!to) { toast("Укажите название", "err"); return; }
     try {
-      if (!isNew && to !== code) {
-        if (g.codes_all.includes(to)) {
-          if (!await askConfirm(`Тема «${to}» уже существует. Объединить с ней «${code}»? Сохранятся семестр и настройки «${to}». Если у студента есть обе оценки, останется только оценка из «${to}».`, {ok:"Объединить"})) return;
-          await loadJournal("journal_topic", { group, code, action: "rename", to, merge_existing: true });
-          closeDrawer(); renderJournal(); toast("Темы объединены", "ok", { label: "Отменить", run: undoLast });
-          return;
-        }
-        await api("journal_topic", { group, code, action: "rename", to });
+      const change = topic();
+      const scopedTarget = !isNew && to !== displayCode && g.topics.find(x => x.code !== code && journalCode(x) === to
+        && x.subject === change.subject && x.semester === (change.semester || t.semester));
+      if (scopedTarget && change.subject === t.subject && (change.semester || t.semester) === t.semester) {
+        if (!await askConfirm(`Тема «${to}» уже существует в этом предмете и семестре. Объединить с ней «${displayCode}»? Если у студента есть обе оценки, останется оценка из «${to}».`, {ok:"Объединить"})) return;
+        await loadJournal("journal_topic", { group, code, action: "rename", to, merge_existing: true });
+        closeDrawer(); renderJournal(); toast("Темы объединены", "ok", { label: "Отменить", run: undoLast });
+        return;
       }
-      await loadJournal("journal_topic", { group, code: to, action: "set", create_only: isNew, topic: topic() });
+      await loadJournal("journal_topic", { group, code: isNew ? to : code, to, action: "set", create_only: isNew, topic: change });
       closeDrawer(); renderJournal(); toast(isNew ? "Добавлено" : "Сохранено");
     } catch (e) { toast(String(e), "err"); }
   };
   $("#tpFill")?.addEventListener("click", async () => {
-    if (!(await askConfirm(`Поставить «2» по «${code}» всем, у кого нет оценки (${missing} чел.)?`))) return;
+    if (!(await askConfirm(`Поставить «2» по «${displayCode}» всем, у кого нет оценки (${missing} чел.)?`))) return;
     const r = await loadJournal("journal_fill", { group, codes: [code], grade: 2 }).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
     if (!r) return;
     closeDrawer(); renderJournal(); toast(`Поставлено «2»: ${r.filled}`);
   });
   $("#tpDel")?.addEventListener("click", async () => {
-    if (!(await askConfirm(`Удалить тему «${code}» в группе «${group}»${t.graded ? ` вместе с оценками (${t.graded})` : ""}? Она перестанет считаться долгом. Отменить можно сразу после.`))) return;
+    if (!(await askConfirm(`Удалить тему «${displayCode}» в группе «${group}»${t.graded ? ` вместе с оценками (${t.graded})` : ""}? Она перестанет считаться долгом. Отменить можно сразу после.`))) return;
     const r = await loadJournal("journal_topic", { group, code, action: "delete" });
     closeDrawer(); renderJournal(); SND.play("delete");
     toast(`Тема «${code}» удалена${r.removed ? `, оценок: ${r.removed}` : ""}`, "ok", { label: "Отменить", run: undoLast });
@@ -7604,7 +7694,7 @@ async function editTopics(group) {
       <span class="small muted">Отмеченным:</span><select class="select input sm" id="tpBulkSem" style="width:auto"><option value="">семестр по дате выдачи</option>${semOpts.map((x) => `<option>${esc(x)}</option>`).join("")}<option value="__other">другой…</option></select>
       <button class="btn sm" id="tpBulkGo">Назначить семестр</button>${S.journal.groups.length > 1 ? `<button class="btn sm" id="tpBulkMove" title="Скопировать отмеченные темы в другие группы или перенести с оценками">В другую группу…</button>` : ""}<button class="btn sm ghost danger" id="tpBulkDel">${ICON.trash}Удалить отмеченные темы</button></div>
     <div class="table-scroll" role="region" aria-label="Темы группы" tabindex="0"><table class="tp-table"><thead><tr><th></th><th>Тема</th><th>Вид</th><th>Предмет</th><th>Семестр</th><th>Выдано</th><th title="Не ставить «2» за несдачу — необязательная работа">Без «2»</th><th title="Не считать долгом: задание по желанию — за несдачу ни долга, ни «2»">Не долг</th><th></th></tr></thead><tbody>
-    ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(t.code)}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
+    ${topics.map((t) => `<tr><td><input type="checkbox" class="cbx" data-tsel="${esc(t.code)}"></td><td><b>${esc(journalCode(t))}</b>${t.title ? `<div class="small muted">${esc(t.title)}</div>` : ""}</td>
       <td><select class="select input sm" data-tk="${esc(t.code)}"><option value="" ${!t.kind_set ? "selected" : ""}>авто: ${KIND_NAME[t.kind]}</option><option value="work" ${t.kind_set === "work" ? "selected" : ""}>работа</option><option value="test" ${t.kind_set === "test" ? "selected" : ""}>тест</option><option value="exam" ${t.kind_set === "exam" ? "selected" : ""}>итоговая</option><option value="custom" ${t.kind_set === "custom" ? "selected" : ""}>свой столбец</option></select></td>
       <td><input class="input sm" data-ts="${esc(t.code)}" list="tpSubjs2" value="${esc(t.subject)}" placeholder="—"></td>
       <td><input class="input sm" data-tsem="${esc(t.code)}" list="tpSems2" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester ? `по дате: ${t.semester.replace(" семестр", " сем.")}` : "по дате выдачи")}"></td>
@@ -7621,7 +7711,7 @@ async function editTopics(group) {
   const codes = topics.filter((t) => t.kind !== "custom").map((t) => t.code);
   const drawAvg = () => {
     ($("#avgList") || {}).innerHTML = avgs.map((a, i) => `<div class="avg-def"><input class="input sm" data-an="${i}" value="${esc(a.name)}" placeholder="Название, например «Модуль 1»">
-      <div class="avg-codes">${codes.map((c) => `<label class="idea"><input type="checkbox" class="cbx" data-ac="${i}" value="${esc(c)}" ${a.codes.includes(c) ? "checked" : ""}><span>${esc(c)}</span></label>`).join("")}</div>
+      <div class="avg-codes">${codes.map((c) => `<label class="idea"><input type="checkbox" class="cbx" data-ac="${i}" value="${esc(c)}" ${a.codes.includes(c) ? "checked" : ""}><span>${esc(journalCode(c))}</span></label>`).join("")}</div>
       <button class="icon-btn" data-adel="${i}" title="Убрать">✕</button></div>`).join("") || `<p class="small muted">Своих средних нет.</p>`;
     $$("[data-an]").forEach((x) => (x.oninput = () => (avgs[+x.dataset.an].name = x.value)));
     $$("[data-ac]").forEach((x) => (x.onchange = () => { const a = avgs[+x.dataset.ac]; a.codes = x.checked ? [...new Set([...a.codes, x.value])] : a.codes.filter((c) => c !== x.value); }));
@@ -7808,14 +7898,14 @@ function openSchedule(tab = "load") {
   };
   const planRow = (g, it, i) => {
     const key = `${g}|${i}`;
-    const code = st.codes[key] ?? it.code;
+    const code = st.codes[key] ?? it.code_label ?? it.code;
     const chg = (a, b) => (a && a !== b ? `<s class="muted">${esc(a.length > 10 ? fmtWhen(Math.floor(new Date(a).getTime() / 1000)) : fmtDay(a))}</s> → ` : "");
     const dl = it.deadline ? `${chg(it.old_deadline, it.deadline)}${esc(fmtWhen(Math.floor(new Date(it.deadline).getTime() / 1000)))}` : `<span class="muted">—</span>`;
     return `<tr class="${it.action === "skip" ? "sc-skip" : ""}"><td><input type="checkbox" class="cbx" data-pick="${esc(key)}" ${it.action !== "skip" ? "checked" : ""}></td>
       <td>${esc(scDmy(it.date))}</td><td><span class="chip ${it.kind === "test" ? "warn" : ""}">${it.kind === "test" ? "тест" : "работа"}</span></td>
       <td><input class="input sm sc-code" data-code="${esc(key)}" value="${esc(code)}"></td><td class="small">${esc(it.title)}</td>
       <td class="small">${chg(it.old_issued, it.issued)}${esc(fmtDay(it.issued))}</td><td class="small">${dl}</td>
-      <td class="small">${it.exists ? "есть в журнале" : it.action === "create" ? `<b class="ok-t">новая тема</b>` : "нет в журнале"}</td></tr>`;
+      <td class="small">${it.ambiguous ? "Неоднозначный шифр: измените тему вручную" : it.exists ? "есть в журнале" : it.action === "create" ? `<b class="ok-t">новая тема</b>` : "нет в журнале"}</td></tr>`;
   };
   const renderLoad = () => {
     const sc = st.sched;
@@ -7884,7 +7974,7 @@ function openSchedule(tab = "load") {
       for (const g of Object.keys(st.map)) {
         const pl = st.plans[g];
         if (!pl || pl.error) continue;
-        const items = pl.items.map((it, i) => ({ it, i })).filter(({ it, i }) => it.kind !== "lecture" && $(`[data-pick="${CSS.escape(`${g}|${i}`)}"]`, el)?.checked).map(({ it, i }) => ({ code: (st.codes[`${g}|${i}`] ?? it.code) || it.code, kind: it.kind, title: it.title, issued: it.issued, deadline: it.deadline }));
+        const items = pl.items.map((it, i) => ({ it, i })).filter(({ it, i }) => it.kind !== "lecture" && $(`[data-pick="${CSS.escape(`${g}|${i}`)}"]`, el)?.checked).map(({ it, i }) => ({ code: (st.codes[`${g}|${i}`] ?? it.code_label ?? it.code) || it.code, topic_key: it.exists && (st.codes[`${g}|${i}`] == null || st.codes[`${g}|${i}`] === it.code_label) ? it.code : "", kind: it.kind, title: it.title, issued: it.issued, deadline: it.deadline }));
         if (!items.length) continue;
         const lessons = st.sched.rows.filter((x) => (x.part || 0) === st.map[g]).map((x) => ({ date: x.date, note: "" }));
         try { const r = await loadJournal("schedule_apply", { group: g, items, semester: pl.semester || st.sched.semester || "", lessons }); total += r.updated + r.created; created += r.created; groupsDone++; } catch (e) { toast(`${g}: ${e}`, "err"); }
@@ -8133,7 +8223,10 @@ function moveTopics(group, codes, after) {
 }
 
 /** Календарь заданий: какой группе что выдано и до какого срока. */
-async function openCalendar(start) {
+function openCalendar(start) {
+  return withPendingAction("calendar", "Загружаю календарь…", () => loadCalendar(start)).catch(e => toast(String(e), "err"));
+}
+async function loadCalendar(start) {
   let items = [];
   const load = async () => { items = (await api("journal_calendar")).items || []; };
   await load();
@@ -8166,27 +8259,27 @@ async function openCalendar(start) {
       const key = ymd(new Date(cur.getFullYear(), cur.getMonth(), d));
       const iss = its.filter((x) => x.issued === key), due = its.filter((x) => (x.deadline || "").slice(0, 10) === key);
       cells.push(`<button class="cal-d ${key === ymd(today) ? "today" : ""}" data-day="${key}"><span class="cal-n">${d}</span>
-        ${iss.map((x) => `<span class="cal-it k-${x.kind}" data-ci="${items.indexOf(x)}" title="${esc(`${x.group}: ${x.code}${x.title ? " — " + x.title : ""} (выдано)`)}">${esc(x.code)}<i>${esc(x.group)}</i></span>`).join("")}
-        ${due.map((x) => `<span class="cal-it due" data-ci="${items.indexOf(x)}" title="${esc(`${x.group}: ${x.code} — срок сдачи ${x.deadline.slice(11, 16)}`)}">⏰ ${esc(x.code)}<i>${esc(x.group)}</i></span>`).join("")}</button>`);
+        ${iss.map((x) => `<span class="cal-it k-${x.kind}" data-ci="${items.indexOf(x)}" title="${esc(`${x.group}: ${journalCode(x)}${x.title ? " — " + x.title : ""} (выдано)`)}">${esc(journalCode(x))}<i>${esc(x.group)}</i></span>`).join("")}
+        ${due.map((x) => `<span class="cal-it due" data-ci="${items.indexOf(x)}" title="${esc(`${x.group}: ${journalCode(x)} — срок сдачи ${x.deadline.slice(11, 16)}`)}">⏰ ${esc(journalCode(x))}<i>${esc(x.group)}</i></span>`).join("")}</button>`);
     }
     $("#calGrid", m).innerHTML = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"].map((d) => `<div class="cal-h">${d}</div>`).join("") + cells.join("");
     const mon = ymd(first).slice(0, 7);
     const list = its.filter((x) => (x.issued || "").startsWith(mon) || (x.deadline || "").startsWith(mon)).sort((a, b) => (a.issued || a.deadline).localeCompare(b.issued || b.deadline));
-    $("#calList", m).innerHTML = list.length ? `<h3 class="sec">В этом месяце <span class="count">${list.length}</span></h3><div class="cal-rows">${list.map((x) => `<button class="cal-row" data-ci="${items.indexOf(x)}"><b>${esc(x.code)}</b><span>${esc(x.group)}</span><span class="small muted">${esc(x.title || KIND_NAME[x.kind] || "")}${x.subject ? ` • ${esc(x.subject)}` : ""}</span><span class="small">${x.issued ? `выдано ${esc(fmtDay(x.issued))}` : ""}${x.deadline ? ` • до ${esc(fmtDay(x.deadline))} ${esc(x.deadline.slice(11, 16))}` : ""}${x.auto ? " • по первой оценке" : ""}</span></button>`).join("")}</div>` : `<p class="small muted" style="margin-top:12px">В этом месяце заданий нет.</p>`;
+    $("#calList", m).innerHTML = list.length ? `<h3 class="sec">В этом месяце <span class="count">${list.length}</span></h3><div class="cal-rows">${list.map((x) => `<button class="cal-row" data-ci="${items.indexOf(x)}"><b>${esc(journalCode(x))}</b><span>${esc(x.group)}</span><span class="small muted">${esc(x.title || KIND_NAME[x.kind] || "")}${x.subject ? ` • ${esc(x.subject)}` : ""}</span><span class="small">${x.issued ? `выдано ${esc(fmtDay(x.issued))}` : ""}${x.deadline ? ` • до ${esc(fmtDay(x.deadline))} ${esc(x.deadline.slice(11, 16))}` : ""}${x.auto ? " • по первой оценке" : ""}</span></button>`).join("")}</div>` : `<p class="small muted" style="margin-top:12px">В этом месяце заданий нет.</p>`;
     $$("[data-day]", m).forEach((b) => (b.onclick = (e) => { const it = e.target.closest("[data-ci]"); if (it) edit(items[+it.dataset.ci]); else edit(null, b.dataset.day); }));
     $$(".cal-row", m).forEach((b) => (b.onclick = () => edit(items[+b.dataset.ci])));
   };
   const edit = (it, day = "") => {
-    const codes = [...new Set([...sets().map(termCaption), ...(S.journal?.codes || [])])];
+    const codes = [...new Set([...sets().map(termCaption), ...(S.journal?.codes || []).map(journalCode)])];
     const f = document.createElement("div");
     f.className = "modal-veil";
-    f.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)"><div class="modal-head"><h2>${it ? `${esc(it.code)} — ${esc(it.group)}` : "Выдать задание"}</h2></div>
+    f.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)"><div class="modal-head"><h2>${it ? `${esc(journalCode(it))} — ${esc(it.group)}` : "Выдать задание"}</h2></div>
       <div class="modal-body"><div class="grid2">
         ${it ? "" : `<div class="field" style="grid-column:1/-1"><span>Группы</span><div class="cal-gs">${groups.map((x) => `<label class="idea"><input type="checkbox" class="cbx" value="${esc(x)}" ${x === ($("#calGroup", m).value || S.jGroup) ? "checked" : ""}><span>${esc(x)}</span></label>`).join("") || `<span class="small muted">Групп пока нет — добавьте их в журнале.</span>`}</div></div>`}
-        <label class="field"><span>Задание (шифр)</span><input class="input" id="ceCode" list="ceCodes" value="${esc(it?.code || "")}" ${it ? "readonly" : ""} placeholder="ПР3"><datalist id="ceCodes">${codes.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
+        <label class="field"><span>Задание (шифр)</span><input class="input" id="ceCode" list="ceCodes" value="${esc(journalCode(it))}" ${it ? "readonly" : ""} placeholder="ПР3"><datalist id="ceCodes">${codes.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
         <label class="field"><span>Вид</span><select class="select input" id="ceKind"><option value="">по названию</option><option value="work" ${it?.kind === "work" && !it.auto ? "selected" : ""}>работа</option><option value="test" ${it?.kind === "test" ? "selected" : ""}>тест</option><option value="exam" ${it?.kind === "exam" ? "selected" : ""}>итоговая (зачёт, экзамен)</option></select></label>
         <label class="field" style="grid-column:1/-1"><span>Название</span><input class="input" id="ceTitle" value="${esc(it?.title || "")}" placeholder="Практическая работа 3. Сетевые протоколы"></label>
-        <label class="field"><span>Предмет</span><input class="input" id="ceSubj" list="ceSubjs" value="${esc(it?.subject || "")}"><datalist id="ceSubjs">${(S.journal?.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
+        <label class="field"><span>Предмет</span><input class="input" id="ceSubj" list="ceSubjs" value="${esc(it?.subject || S.jFilter?.subject || "")}"><datalist id="ceSubjs">${(S.journal?.subjects || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
         <label class="field"><span>Выдано</span><input class="input" type="date" id="ceIssued" value="${esc(it?.issued || day)}"></label>
         <label class="field"><span>Срок сдачи (необязательно)</span><input class="input" type="datetime-local" id="ceDeadline" value="${esc(it?.deadline || "")}"></label>
         <label class="field"><span>Заметка</span><input class="input" id="ceNote" value="${esc(it?.note || "")}"></label>
@@ -8197,18 +8290,18 @@ async function openCalendar(start) {
     const done = () => { f.classList.remove("on"); setTimeout(() => f.remove(), 250); };
     $("#ceNo", f).onclick = done;
     $("#ceOk", f).onclick = async () => {
-      const code = trimText($("#ceCode", f).value);
+      const code = it?.code || trimText($("#ceCode", f).value);
       const gs = it ? [it.group] : $$(".cal-gs input:checked", f).map((x) => x.value);
       if (!code || !gs.length) { toast(code ? "Отметьте группу" : "Укажите задание", "err"); return; }
       const g0 = S.journal?.groups.find((x) => x.name === gs[0]);
       const old = (g0?.topics || []).find((t) => t.code === code) || {};
       try {
-        await api("journal_topic", { groups: gs, code, action: "set", topic: { kind: $("#ceKind", f).value || old.kind_set || "", title: trimText($("#ceTitle", f).value), subject: trimText($("#ceSubj", f).value), semester: old.semester_set || "", issued: $("#ceIssued", f).value, deadline: $("#ceDeadline", f).value, note: trimText($("#ceNote", f).value), unit: old.unit || "" } });
+        await api("journal_topic", { groups: gs, code, action: "set", by_scope: !it, topic: { kind: $("#ceKind", f).value || old.kind_set || "", title: trimText($("#ceTitle", f).value), subject: trimText($("#ceSubj", f).value), semester: it ? (it.semester || old.semester_set || "") : (S.jFilter?.semester || ""), issued: $("#ceIssued", f).value, deadline: $("#ceDeadline", f).value, note: trimText($("#ceNote", f).value), unit: old.unit || "" } });
         await loadJournal(); await load(); done(); draw(); toast("Сохранено");
       } catch (e) { toast(String(e), "err"); }
     };
     $("#ceDel", f)?.addEventListener("click", async () => {
-      await api("journal_topic", { group: it.group, code: it.code, action: "set", topic: { kind: it.kind_set || "", title: it.title, subject: it.subject, unit: it.unit || "" } });
+      await api("journal_topic", { group: it.group, code: it.code, action: "set", topic: { kind: it.kind_set || "", title: it.title, subject: it.subject, semester: it.semester || "", unit: it.unit || "" } });
       await loadJournal(); await load(); done(); draw(); toast("Даты убраны — оценки остались");
     });
   };
@@ -8528,15 +8621,15 @@ function debtWhy(s, t) {
 }
 
 /** Короткая подпись темы для графиков, чипов и шапок: своё короткое имя («ПР1.1», «Тест Р2») или шифр, не длиннее n знаков. */
-const tLabel = (t, n = 22) => clip(t?._label || t?.short || t?.code || "", n);
+const tLabel = (t, n = 22) => clip(t?._label || t?.short || journalCode(t), n);
 /** Короткие подписи без повторов: если короткое имя совпало с шифром другой темы («ПР1»), берётся начало полного шифра. */
 function tLabelsUnique(list) {
   const taken = new Map();
-  list.forEach((t) => { if (!t.short) taken.set(t.code, t.code); });
+  list.forEach((t) => { if (!t.short) taken.set(journalCode(t), t.code); });
   list.forEach((t) => {
-    if (!t.short) { t._label = t.code; return; }
+    if (!t.short) { t._label = journalCode(t); return; }
     const own = taken.get(t.short);
-    t._label = own && own !== t.code ? t.code : t.short;
+    t._label = own && own !== t.code ? journalCode(t) : t.short;
     taken.set(t._label, t.code);
   });
 }
@@ -8612,7 +8705,7 @@ function statsDetailHtml(det, which, multi = false) {
       ${d.calc.length ? `<dt>Расчётные</dt><dd>${d.calc.map(([n, v, c]) => `<span class="sd-line">${esc(n)}: <b>${v == null ? "—" : esc(String(c.digits < 0 ? Math.round(v) : (+v).toFixed(Math.max(0, Math.min(4, c.digits)))).replace(".", ","))}</b></span>`).join("")}</dd>` : ""}
     </dl></article>`).join("")}</div>`;
   if (which === "topics") return `<div class="sd-grid">${det.topics.map((d) => `<article class="sd-card">
-    <header><div class="sd-who"><b class="sd-name" title="${esc(d.t.code)}">${esc(d.t.short ? d.t.short : d.t.code)}${d.t.short ? ` <span class="sd-title">${esc(d.t.code)}</span>` : ""}${d.t.title && d.t.title !== d.t.code ? ` <span class="sd-title">${esc(d.t.title)}</span>` : ""}</b><small>${d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа"}${d.t.issued ? ` · выдано ${esc(fmtDay(d.t.issued))}` : ""}${d.t.deadline ? ` · срок ${esc(fmtDay(String(d.t.deadline).slice(0, 10)))}` : ""}${d.lesson ? ` · на занятии ${esc(fmtDay(d.lesson.date))}` : ""}</small></div><span class="sd-avg${d.p.avg != null ? ` g${gradeTone(d.p.avg)}` : ""}">${f(d.p.avg)}</span></header>
+    <header><div class="sd-who"><b class="sd-name" title="${esc(journalCode(d.t))}">${esc(d.t.short ? d.t.short : d.t.code)}${d.t.short ? ` <span class="sd-title">${esc(journalCode(d.t))}</span>` : ""}${d.t.title && d.t.title !== d.t.code ? ` <span class="sd-title">${esc(d.t.title)}</span>` : ""}</b><small>${d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа"}${d.t.issued ? ` · выдано ${esc(fmtDay(d.t.issued))}` : ""}${d.t.deadline ? ` · срок ${esc(fmtDay(String(d.t.deadline).slice(0, 10)))}` : ""}${d.lesson ? ` · на занятии ${esc(fmtDay(d.lesson.date))}` : ""}</small></div><span class="sd-avg${d.p.avg != null ? ` g${gradeTone(d.p.avg)}` : ""}">${f(d.p.avg)}</span></header>
     <p class="sd-sum">${esc(d.summary)}</p>
     <dl class="sd-facts">${[5, 4, 3, 2].map((k) => d.byG[k].length ? `<dt><span class="sd-dot g${k}"></span>«${k}» — ${d.byG[k].length}</dt><dd>${list(d.byG[k])}</dd>` : "").join("")}
       ${d.debtors.length ? `<dt>Долг</dt><dd>${d.debtors.map((x) => `<span class="sd-line">${esc(x)}</span>`).join("")}</dd>` : ""}
@@ -8624,7 +8717,16 @@ function statsDetailHtml(det, which, multi = false) {
 }
 
 /** Статистика журнала: показатели, графики на выбор, выводы, таблицы и выгрузка (Word с графиками, Excel, HTML, картинки). */
-async function openJournalStats() {
+function openJournalStats() {
+  const view = S.view;
+  return withPendingAction("journal-stats", "Считаю статистику журнала…", async () => {
+    // Расчёт таблиц синхронный: даём браузеру нарисовать индикатор до начала работы.
+    await Promise.race([new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      new Promise(resolve => setTimeout(resolve, 70))]);
+    if (S.view === view) await loadJournalStats();
+  }).catch(e => toast(String(e), "err"));
+}
+async function loadJournalStats() {
   const j0 = S.journal;
   if (!j0?.groups.length) { toast("Журнал пуст"); return; }
   const st = { group: S.jGroup || j0.groups[0].name, kind: "all", semester: S.jFilter.semester || "", subject: S.jFilter.subject || "", metric: "avg" };
@@ -8751,10 +8853,10 @@ async function openJournalStats() {
     const graded = per.filter((p) => p.n >= 2);
     if (graded.length >= 2) {
       const best = graded.reduce((a, b) => (b.avg > a.avg ? b : a)), worst = graded.reduce((a, b) => (b.avg < a.avg ? b : a));
-      if (best !== worst) out.push(["", `Лучше всего сдана <b>${esc(best.t.code)}</b> (${f2(best.avg)}), хуже всего — <b>${esc(worst.t.code)}</b> (${f2(worst.avg)}${worst.d[2] ? `, «2» — ${worst.d[2]}` : ""}).${worst.avg < 3.2 ? " Тему стоит разобрать ещё раз или упростить задание." : ""}`]);
+      if (best !== worst) out.push(["", `Лучше всего сдана <b>${esc(journalCode(best.t))}</b> (${f2(best.avg)}), хуже всего — <b>${esc(journalCode(worst.t))}</b> (${f2(worst.avg)}${worst.d[2] ? `, «2» — ${worst.d[2]}` : ""}).${worst.avg < 3.2 ? " Тему стоит разобрать ещё раз или упростить задание." : ""}`]);
     }
     const notDone = per.filter((p) => p.of && p.n / p.of < 0.6 && p.t.due);
-    if (notDone.length) out.push(["warn", `Мало сдали: ${notDone.map((p) => `<b>${esc(p.t.code)}</b> (${p.n} из ${p.of})`).join(", ")}.`]);
+    if (notDone.length) out.push(["warn", `Мало сдали: ${notDone.map((p) => `<b>${esc(journalCode(p.t))}</b> (${p.n} из ${p.of})`).join(", ")}.`]);
     if (missing) out.push(["warn", `Долгов — ${missing}. Больше всего у: ${stud.filter((x) => x.debts).sort((a, b) => b.debts - a.debts).slice(0, 5).map((x) => `${esc(x.s.name)} (${x.debts})`).join(", ")}.`]);
     const vAi = stud.reduce((a, x) => a + x.ai, 0), vCp = stud.reduce((a, x) => a + x.copy, 0);
     if (vAi + vCp) out.push(["bad", `Нарушений — ${vAi + vCp}: ИИ ${vAi}, списывание ${vCp} (${fmtP(((vAi + vCp) / Math.max(1, total.n)) * 100)} всех оценок). Повторно: ${stud.filter((x) => x.viol >= 2).map((x) => esc(x.s.name)).join(", ") || "никто"}.`]);
@@ -8841,8 +8943,8 @@ async function openJournalStats() {
     const two = (x, t) => { const v = withMissingTwo(x, t); return [v, v != null && x.s.cells?.[t.code]?.grade == null]; };
     const avg2 = (x) => { const v = topics.map((t) => two(x, t)[0]).filter((q) => q != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
     const noTwo = topics.filter((t) => t.no_two);
-    const heat2 = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.code)}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}${t.no_two ? " — без «2» за несдачу" : ""}">${esc(tLabel(t, 18))}${t.no_two ? " ◦" : ""}</th>`).join("")}<th>Средний</th><th>Было</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const [v, auto] = two(x, t); return `<td class="${v != null ? `h${gradeTone(v)}` : ""} ${auto ? "h-auto" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v == null ? (t.no_two ? "не сдано, «2» не ставится" : "нет") : auto ? "не сдано — «2»" : v}`)}">${v != null ? String(v).replace(".", ",") : ""}</td>`; }).join("")}<td><b>${fmtNum(avg2(x))}</b></td><td class="muted">${fmtNum(x.avg)}</td></tr>`).join("")}</tbody></table></div>`;
-    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(t.code)}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}">${esc(tLabel(t, 18))}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && (t.due || x.s.cells?.[t.code]?.returned_debt) ? "hd" : ""}" title="${esc(`${x.s.name} — ${t.code}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due && !x.s.cells?.[t.code]?.returned ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
+    const heat2 = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(journalCode(t))}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}${t.no_two ? " — без «2» за несдачу" : ""}">${esc(tLabel(t, 18))}${t.no_two ? " ◦" : ""}</th>`).join("")}<th>Средний</th><th>Было</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const [v, auto] = two(x, t); return `<td class="${v != null ? `h${gradeTone(v)}` : ""} ${auto ? "h-auto" : ""}" title="${esc(`${x.s.name} — ${journalCode(t)}: ${v == null ? (t.no_two ? "не сдано, «2» не ставится" : "нет") : auto ? "не сдано — «2»" : v}`)}">${v != null ? String(v).replace(".", ",") : ""}</td>`; }).join("")}<td><b>${fmtNum(avg2(x))}</b></td><td class="muted">${fmtNum(x.avg)}</td></tr>`).join("")}</tbody></table></div>`;
+    const heat = `<div class="js-heat"><table><thead><tr><th>Студент</th>${topics.map((t) => `<th title="${esc(journalCode(t))}${t.title && t.title !== t.code ? ` — ${t.title}` : ""}">${esc(tLabel(t, 18))}</th>`).join("")}<th>Средний</th></tr></thead><tbody>${stud.map((x) => `<tr><td>${esc(x.s.name)}${model.groups.length > 1 ? ` <span class="muted small">${esc(x.group)}</span>` : ""}</td>${topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; const has = (x.s.g.topics || []).some((y) => y.code === t.code); const vv = x.s.cells?.[t.code]?.violation; return `<td class="${v != null ? `h${gradeTone(v)}` : has && (t.due || x.s.cells?.[t.code]?.returned_debt) ? "hd" : ""}" title="${esc(`${x.s.name} — ${journalCode(t)}: ${v != null ? v : "нет"}${vv ? ` (${violName(vv)})` : ""}`)}">${v != null ? String(v).replace(".", ",") + (vv ? "*" : "") : has && t.due && !x.s.cells?.[t.code]?.returned ? "—" : ""}</td>`; }).join("")}<td><b>${fmtNum(x.avg)}</b></td></tr>`).join("")}</tbody></table></div>`;
     const ins = insights();
     const vAll = stud.reduce((a, x) => a + x.viol, 0);
     $("#jsBody", m).innerHTML = `
@@ -8858,7 +8960,7 @@ async function openJournalStats() {
       ${big.map((c) => (c.id === "students" ? `<div class="js-metric small">Студенты по: <select class="select input sm" id="jsMetric" style="width:auto"><option value="avg">среднему баллу</option>${st.kind === "all" ? `<option value="avgW">среднему по работам</option><option value="avgT">среднему по тестам</option>` : ""}<option value="sou">СОУ</option><option value="debts">долгам</option><option value="viol">нарушениям</option>${calcs.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (расчётный)</option>`).join("")}</select></div>` : "") + chartBox(c)).join("")}
       ${secs.has("topics_t") ? `<h3 class="sec">По темам</h3>
       <table class="hist-table an-table"><thead><tr><th>Тема</th><th>Вид</th><th>Выдано</th><th>Средний</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th><th>5 / 4 / 3 / 2</th><th>Сдали</th><th>Долги</th><th>ИИ / списано</th></tr></thead><tbody>
-        ${per.map((p) => `<tr><td><b>${esc(p.t.code)}</b>${p.t.title ? `<div class="small muted">${esc(p.t.title)}</div>` : ""}</td><td class="small">${p.t.kind === "test" ? "тест" : "работа"}</td><td class="small nowrap">${esc(fmtDay(p.t.issued) || "—")}</td><td><b>${fmtNum(p.avg)}</b></td><td>${fmtNum(p.med)}</td><td>${fmtP(p.pass)}</td><td>${fmtP(p.quality)}</td><td>${fmtP(p.sou)}</td><td class="nowrap">${p.d[5]} / ${p.d[4]} / ${p.d[3]} / ${p.d[2]}</td><td class="nowrap">${p.n} из ${p.of}</td><td>${p.due || ""}</td><td class="nowrap">${p.viol ? `${p.ai} / ${p.copy}` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
+        ${per.map((p) => `<tr><td><b>${esc(journalCode(p.t))}</b>${p.t.title ? `<div class="small muted">${esc(p.t.title)}</div>` : ""}</td><td class="small">${p.t.kind === "test" ? "тест" : "работа"}</td><td class="small nowrap">${esc(fmtDay(p.t.issued) || "—")}</td><td><b>${fmtNum(p.avg)}</b></td><td>${fmtNum(p.med)}</td><td>${fmtP(p.pass)}</td><td>${fmtP(p.quality)}</td><td>${fmtP(p.sou)}</td><td class="nowrap">${p.d[5]} / ${p.d[4]} / ${p.d[3]} / ${p.d[2]}</td><td class="nowrap">${p.n} из ${p.of}</td><td>${p.due || ""}</td><td class="nowrap">${p.viol ? `${p.ai} / ${p.copy}` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
       ${secs.has("topics_d") ? `<details class="js-det"><summary><h3 class="sec">Подробно по темам <span class="muted small">— кто на что сдал, кто должен и почему</span></h3></summary>${statsDetailHtml(model.det, "topics")}</details>` : ""}
       ${secs.has("lessons_d") && model.det.lessons.length ? `<details class="js-det"><summary><h3 class="sec">Посещаемость по занятиям <span class="muted small">— кого не было, кто по уважительной, кто опоздал</span></h3></summary>${statsDetailHtml(model.det, "lessons")}</details>` : ""}
       ${secs.has("risk") ? `<h3 class="sec">Группа риска <span class="muted small">— средний ниже «3», два долга и больше или нарушения</span></h3>
@@ -8921,7 +9023,7 @@ async function openJournalStats() {
     const vAi = stud.reduce((a, x) => a + x.ai, 0), vCp = stud.reduce((a, x) => a + x.copy, 0);
     return {
       kpi: { heads: ["Показатель", "Значение"], rows: [["Студентов", model.students.length], ["Тем", topics.length], ["Оценок", total.n], ["Средний балл", f(total.avg)], ...(both && totW.n && totT.n ? [["Средний по работам", f(totW.avg)], ["Средний по тестам", f(totT.avg)]] : []), ...(model.totE.n ? [["Итоговая аттестация, средний", f(model.totE.avg)]] : []), ...(model.attAvg != null ? [["Посещаемость, в среднем", p(model.attAvg)], ...(model.heldLs.length ? [["Проведено занятий", model.heldLs.length]] : [])] : []), ["Медиана", f(total.med)], ["Успеваемость (3–5)", p(total.pass)], ["Качество (4–5)", p(total.quality)], ["СОУ", p(total.sou)], ["Оценок «5» / «4» / «3» / «2»", `${total.d[5]} / ${total.d[4]} / ${total.d[3]} / ${total.d[2]}`], ["Долгов", missing], ["Нарушений: ИИ / списывание", `${vAi} / ${vCp}`]].map((r) => r.map(String)) },
-      topics: { heads: ["Тема", "Вид", "Выдано", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ", "«5»", "«4»", "«3»", "«2»", "Сдали", "Из", "Долги", "ИИ", "Списано"], rows: per.map((x) => [x.t.code, x.t.kind === "test" ? "тест" : "работа", fmtDay(x.t.issued), f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou), x.d[5], x.d[4], x.d[3], x.d[2], x.n, x.of, x.due, x.ai, x.copy].map(String)) },
+      topics: { heads: ["Тема", "Вид", "Выдано", "Средний", "Медиана", "Успеваемость", "Качество", "СОУ", "«5»", "«4»", "«3»", "«2»", "Сдали", "Из", "Долги", "ИИ", "Списано"], rows: per.map((x) => [journalCode(x.t), x.t.kind === "test" ? "тест" : "работа", fmtDay(x.t.issued), f(x.avg), f(x.med), p(x.pass), p(x.quality), p(x.sou), x.d[5], x.d[4], x.d[3], x.d[2], x.n, x.of, x.due, x.ai, x.copy].map(String)) },
       students: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", ...(both ? ["Работы", "Тесты"] : []), "Медиана", "СОУ", "Оценок", "«5»", "«4»", "«3»", "«2»", "Долги", "ИИ", "Списано", ...(model.attAvg != null ? ["Посещаемость"] : []), "Динамика", ...calcs.map((c) => c.name)], rows: stud.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), ...(both ? [f(x.avgW), f(x.avgT)] : []), f(x.med), p(x.sou), x.n, x.d[5], x.d[4], x.d[3], x.d[2], x.debts, x.ai, x.copy, ...(model.attAvg != null ? [p(x.att)] : []), x.trend == null ? "" : (x.trend > 0 ? "+" : "") + f(x.trend), ...calcs.map((c) => { const v = x.s.calc?.[c.name]; return v == null ? "" : String(c.digits < 0 ? Math.round(v) : v.toFixed(Math.max(0, c.digits))).replace(".", ","); })].map(String)) },
       risk: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Долги", "ИИ", "Списано", "Почему в списке"], rows: risk.map((x) => [x.s.name, ...(g2 ? [x.group] : []), f(x.avg), x.debts, x.ai, x.copy, riskWhy(x)].map(String)) },
       heat2: (() => {
@@ -8930,7 +9032,7 @@ async function openJournalStats() {
       })(),
       heat: { heads: ["Студент", ...topics.map((t) => tLabel(t, 24)), "Средний"], rows: stud.map((x) => [x.s.name, ...topics.map((t) => { const v = x.s.cells?.[t.code]?.grade; return v == null ? "" : String(v).replace(".", ",") + (x.s.cells?.[t.code]?.violation ? "*" : ""); }), f(x.avg)]) },
       detStud: { heads: ["Студент", ...(g2 ? ["Группа"] : []), "Средний", "Место", "Сдано", "Оценки по темам", "Долги — почему", "Нарушения", ...(model.det.students.some((d) => d.att) ? ["Посещаемость", "Не был", "Уважительная", "Опоздал"] : []), "Группа риска — почему", "Итого"], rows: model.det.students.map((d) => [d.name, ...(g2 ? [d.group] : []), f(d.x.avg), d.x.rank ? `${d.x.rank} из ${d.x.rankOf}` : "", `${d.grades.filter((g) => g.grade != null).length} из ${d.grades.length}`, d.grades.map((g) => `${g.label}: ${g.grade != null ? f(g.grade) : "—"}${g.viol ? "*" : ""}`).join("; "), d.debts.map((x) => `${x.code} — ${x.why}`).join("\n"), d.viols.map((x) => `${x.code} — ${x.why}`).join("\n"), ...(model.det.students.some((q) => q.att) ? (d.att ? [`${d.att.present} из ${d.att.held}${d.att.pct != null ? ` (${Math.round(d.att.pct)} %)` : ""}`, d.att.absent.join(", "), d.att.excused.join(", "), d.att.late.join(", ")] : ["", "", "", ""]) : []), d.risk.join("; "), d.summary].map(String)) },
-      detTopics: { heads: ["Тема", "Вид", "Выдано", "Срок", "Средний", "Сдали", "«5»", "«4»", "«3»", "«2»", "Долг — почему", "Ещё не сдали", "Нарушения"], rows: model.det.topics.map((d) => [d.t.code + (d.t.title ? ` — ${d.t.title}` : ""), d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа", fmtDay(d.t.issued), d.t.deadline ? fmtDay(String(d.t.deadline).slice(0, 10)) : "", f(d.p.avg), `${d.p.n} из ${d.p.of}`, d.byG[5].join(", "), d.byG[4].join(", "), d.byG[3].join(", "), d.byG[2].join(", "), d.debtors.join("\n"), d.waiting.join(", "), d.viol.join("\n")].map(String)) },
+      detTopics: { heads: ["Тема", "Вид", "Выдано", "Срок", "Средний", "Сдали", "«5»", "«4»", "«3»", "«2»", "Долг — почему", "Ещё не сдали", "Нарушения"], rows: model.det.topics.map((d) => [journalCode(d.t) + (d.t.title ? ` — ${d.t.title}` : ""), d.t.kind === "test" ? "тест" : d.t.kind === "exam" ? "итоговая" : "работа", fmtDay(d.t.issued), d.t.deadline ? fmtDay(String(d.t.deadline).slice(0, 10)) : "", f(d.p.avg), `${d.p.n} из ${d.p.of}`, d.byG[5].join(", "), d.byG[4].join(", "), d.byG[3].join(", "), d.byG[2].join(", "), d.debtors.join("\n"), d.waiting.join(", "), d.viol.join("\n")].map(String)) },
       detLessons: model.det.lessons.length ? { heads: ["Занятие", "Пометка", "Было", "Не было", "Уважительная", "Опоздали", "Выдано"], rows: model.det.lessons.map((d) => [fmtDay(d.l.date), d.l.note || "", `${d.present} из ${d.of}`, d.absent.join(", "), d.excused.join(", "), d.late.join(", "), (d.l.topics || []).join(", ")]) } : null,
       groups: byGroup.length > 1 && g2 ? { heads: ["Группа", "Студентов", "Оценок", "Средний", "Работы", "Тесты", "Медиана", "Успеваемость", "Качество", "СОУ"], rows: byGroup.map((x) => [x.g.name, x.students, x.n, f(x.avg), f(x.w), f(x.tst), f(x.med), p(x.pass), p(x.quality), p(x.sou)].map(String)) } : null,
     };
@@ -9728,7 +9830,7 @@ function editCell(group, student, code) {
   const t = (g?.topics || []).find((x) => x.code === code) || { kind: "work" };
   const x = s0?.cells[code];
   if (t.kind === "custom") {
-    openDrawer(`<h2>${esc(student)}</h2><p class="muted">${esc(code)} • ${esc(group)}</p>
+    openDrawer(`<h2>${esc(student)}</h2><p class="muted">${esc(journalCode(code))} • ${esc(group)}</p>
       <label class="field"><span>Значение${t.unit ? `, ${esc(t.unit)}` : ""}</span><input class="input" type="number" step="any" id="jcNum" value="${x?.grade ?? ""}" placeholder="например, 4"></label>
       <label class="field" style="margin-top:12px"><span>Комментарий</span><input class="input" id="jcCom" value="${esc(x?.comment || "")}"></label><div class="remarks" id="jcRemarks"></div>
       <div class="section-actions" style="margin-top:12px"><button class="btn primary" id="jcSave">Сохранить</button>${x ? `<button class="btn ghost danger" id="jcDel">Очистить</button>` : ""}</div>`);
@@ -9745,7 +9847,7 @@ function editCell(group, student, code) {
   }
   // Изменение отзыва не должно перезаписать первичный балл показанной двойкой.
   const entered = x?.raw ?? x?.grade ?? null;
-  openDrawer(`<h2>${esc(student)}</h2><p class="muted">${esc(code)}${t.title ? ` — ${esc(t.title)}` : ""} • ${esc(group)}</p>
+  openDrawer(`<h2>${esc(student)}</h2><p class="muted">${esc(journalCode(code))}${t.title ? ` — ${esc(t.title)}` : ""} • ${esc([group, t.subject, t.semester].filter(Boolean).join(" • "))}</p>
     ${x ? `<p class="small">Сейчас: «${fmtG(x.grade)}»${x.returned ? " (возвращена на доработку)" : x.raw != null && x.raw !== x.grade ? ` (исходный балл: ${fmtG(x.raw)})` : ""}${x.violation ? ` (${violName(x.violation)})` : ""}${x.file ? `, ${esc(x.file)}` : ""}${x.date ? `, ${new Date(x.date * 1000).toLocaleDateString("ru-RU")}` : ""}</p>` : `<p class="small muted">Оценки нет.</p>`}
     ${x?.stale_grade ? '<p class="review">Оценка устарела. Предыдущий балл не учитывается в итогах. Проверьте изменённую работу заново.</p>' : ""}
     ${x?.attempt ? `<p class="small muted">Попытка ${+x.attempt}${x.prior_grades?.length ? " · Прежние оценки: " + esc(x.prior_grades.map(g => fmtG(g)).join("; ")) : ""}</p>` : ""}
@@ -9793,13 +9895,16 @@ async function importJournalXlsx() {
   if (!picked[0]) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
-  const st = { group: S.jGroup || groups[0] || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, dates: null, who: {}, attW: {}, gradeW: {} };
+  const st = { group: S.jGroup || groups[0] || "", subject: S.jFilter?.subject || "", semester: S.jFilter?.semester || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, dates: null, who: {}, attW: {}, gradeW: {} };
+  const scopeOptions = (values, active) => ["", ...new Set([active, ...values].filter(Boolean))]
+    .map(v => `<option value="${esc(v)}" ${v === active ? "selected" : ""}>${esc(v || "Не указано")}</option>`).join("");
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
     { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
   $("#jiNo", el).onclick = md.close;
-  const payload = () => ({ path, group: st.group, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, only_codes: st.codes, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
+  const payload = () => ({ path, group: st.group, import_subject: st.subject, import_semester: st.semester, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, only_codes: st.codes, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
   const draw = async () => {
+    $("#jiOk", el).disabled = true;
     $("#jiBody", el).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю таблицы…</span></div>`;
     let r;
     try { r = await api("journal_import_xlsx", { ...payload(), dry: true }); } catch (e) { $("#jiBody", el).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
@@ -9807,13 +9912,15 @@ async function importJournalXlsx() {
     $("#jiBody", el).innerHTML = `
       <div class="grid2"><label class="field"><span>Группа журнала</span><select class="select input" id="jiGroup">${groups.map((g) => `<option ${g === st.group ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></label>
         <div class="field"><span>Загрузить</span><div class="snd-ev"><label class="idea"><input type="checkbox" class="cbx" id="jiGr" ${st.grades ? "checked" : ""}><span>оценки</span></label><label class="idea"><input type="checkbox" class="cbx" id="jiAt" ${st.att ? "checked" : ""}><span>посещаемость</span></label></div></div></div>
+      <div class="grid2"><label class="field"><span>Предмет оценок без подписи</span><select class="select input" id="jiSubject">${scopeOptions(S.journal?.subjects || [], st.subject)}</select></label>
+        <label class="field"><span>Семестр оценок без подписи</span><select class="select input" id="jiSemester">${scopeOptions(S.journal?.semesters || [], st.semester)}</select></label></div>
       <label class="idea"><input type="checkbox" class="cbx" id="jiOver" ${st.over ? "checked" : ""}><span>заменять оценки, которые уже есть в журнале</span></label>
       <label class="idea"><input type="checkbox" class="cbx" id="jiAdd" ${st.add ? "checked" : ""}><span>всех, кого нет в списке группы, — добавить (каждого можно выбрать ниже)</span></label>
       <div class="hist-sum" style="margin-top:10px">
         <div><b>${tot("students")}</b><span>студентов</span></div><div><b>${tot("grades_new")}</b><span>новых оценок</span></div><div><b>${tot("changed")}</b><span>изменится</span></div><div><b>${tot("same")}</b><span>без изменений</span></div>
         <div><b>${tot("topics_new")}</b><span>новых тем</span></div><div><b>${tot("lessons")}</b><span>занятий</span></div><div><b>${tot("marks")}</b><span>отметок</span></div>
       </div>
-      ${st.grades && r.codes?.length ? `<div class="field ji-pick"><span>Темы <button type="button" class="btn sm ghost" data-jall="codes">все</button><button type="button" class="btn sm ghost" data-jnone="codes">ни одной</button></span><div class="ji-chips">${r.codes.map((c) => `<label class="idea"><input type="checkbox" class="cbx" data-jc2="${esc(c.code)}" ${!st.codes || st.codes.includes(c.code) ? "checked" : ""}><span><b>${esc(c.code)}</b> <span class="muted small">${c.n} оц.${c.new ? ", новая" : ""}${c.kind === "exam" ? ", итоговая" : c.kind === "test" ? ", тест" : ""}</span></span></label>`).join("")}</div></div>` : ""}
+      ${st.grades && r.codes?.length ? `<div class="field ji-pick"><span>Темы <button type="button" class="btn sm ghost" data-jall="codes">все</button><button type="button" class="btn sm ghost" data-jnone="codes">ни одной</button></span><div class="ji-chips">${r.codes.map((c) => `<label class="idea"><input type="checkbox" class="cbx" data-jc2="${esc(c.code)}" ${!st.codes || st.codes.includes(c.code) ? "checked" : ""}><span><b>${esc(c.code_label || c.code)}</b>${c.scope_label ? ` <span class="muted small">${esc(c.scope_label)}</span>` : ""} <span class="muted small">${c.n} оц.${c.new ? ", новая" : ""}${c.kind === "exam" ? ", итоговая" : c.kind === "test" ? ", тест" : ""}</span></span></label>`).join("")}</div></div>` : ""}
       ${st.att && r.dates?.length ? `<div class="field ji-pick"><span>Даты посещаемости <button type="button" class="btn sm ghost" data-jall="dates">все</button><button type="button" class="btn sm ghost" data-jnone="dates">ни одной</button></span><div class="ji-chips">${r.dates.map((d) => `<label class="idea"><input type="checkbox" class="cbx" data-jd2="${esc(d.date)}" ${!st.dates || st.dates.includes(d.date) ? "checked" : ""}><span><b>${esc(fmtDay(d.date))}</b>${d.note ? ` (${esc(d.note)})` : ""} <span class="muted small">${d.n} отм.</span></span></label>`).join("")}</div></div>` : ""}
       ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
         <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
@@ -9833,10 +9940,12 @@ async function importJournalXlsx() {
         ${(r.att_words || []).map((w) => `<tr><td>«${esc(w.sample)}» <span class="small muted">посещаемость, ${w.n} раз</span></td><td><select class="select input sm" data-aw="${esc(w.word)}">${[["", "не учитывать"], ["+", "был"], ["+-", "опоздал / ушёл раньше"], ["н", "не был"], ["у", "уважительная причина"]].map(([v, t]) => `<option value="${v}" ${(st.attW[w.word] ?? w.value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></td></tr>`).join("")}
         ${(r.grade_words || []).map((w) => `<tr><td>«${esc(w.sample)}» <span class="small muted">вместо оценки, ${w.n} раз</span></td><td><select class="select input sm" data-gw="${esc(w.word)}">${[["", "не учитывать (пусто)"], ["5", "5"], ["4", "4"], ["3", "3"], ["2", "2"]].map(([v, t]) => `<option value="${v}" ${(st.gradeW[w.word] ?? w.value ?? "") === v ? "selected" : ""}>${t}</option>`).join("")}</select></td></tr>`).join("")}
         </tbody></table><small class="muted">Выбор запоминается: в следующих файлах эти слова поймутся сами (поправить — здесь же).</small></div>` : ""}
-      ${r.skipped.length ? `<p class="small muted">Не загружаю: ${r.skipped.map((x) => esc(clip(x, 90))).join("; ")}. Блок «несданные — это 2» — копия основных оценок, журнал считает её сам.</p>` : ""}
+      ${r.skipped.length ? `<p class="small muted">Не загружаю: ${r.skipped.map((x) => esc(x)).join("; ")}. Блок «несданные — это 2» — копия основных оценок, журнал считает её сам.</p>` : ""}
       <p class="small muted">Столбцы «Средний…», «Долги», «Нарушения», «Итог» и расчётные журнал считает сам — их не загружаю. «Итоговый тест», «Зачёт», «Экзамен» станут итоговой аттестацией. Даты посещаемости без года — текущего учебного года.</p>`;
     $("#jiOk", el).disabled = !(tot("grades_new") + tot("changed") + tot("marks") + tot("lessons"));
-    $("#jiGroup", el).onchange = (e) => { st.group = e.target.value; st.who = {}; draw(); };
+    $("#jiGroup", el).onchange = (e) => { st.group = e.target.value; st.who = {}; st.codes = st.dates = null; draw(); };
+    $("#jiSubject", el).onchange = (e) => { st.subject = e.target.value; st.codes = null; draw(); };
+    $("#jiSemester", el).onchange = (e) => { st.semester = e.target.value; st.codes = null; draw(); };
     $("#jiGr", el).onchange = (e) => { st.grades = e.target.checked; draw(); };
     $("#jiAt", el).onchange = (e) => { st.att = e.target.checked; draw(); };
     $("#jiOver", el).onchange = (e) => { st.over = e.target.checked; draw(); };
@@ -11190,7 +11299,10 @@ function partsModal(title, lead, avail, okText) {
 }
 /* @end */
 /** Экспорт: что выгрузить — по разделам и по пунктам (какие работы, журнал каких групп). */
-async function openExport() {
+function openExport() {
+  return withPendingAction("export", "Открываю настройки экспорта…", loadExport);
+}
+async function loadExport() {
   let encrypt;
   try { encrypt = (await api("vault_status")).on; }
   catch (e) { toast(String(e), "err"); return; }
@@ -12035,7 +12147,10 @@ async function takeSubjectRequest() {
 }
 /* @end */
 
-async function openSettings({ installSubject = false } = {}) {
+function openSettings(options) {
+  return withPendingAction("settings", "Открываю настройки…", () => loadSettings(options));
+}
+async function loadSettings({ installSubject = false } = {}) {
   const st = settings();
   const tray = st.tray || {};
   const desk = !!TAURI;
@@ -13022,37 +13137,55 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   } else {
     m.className = "modal-veil dv-veil";
     m.innerHTML = `<div class="modal dv-modal" role="dialog" aria-modal="true">
-      <div class="dv-head">${heading}
+      <div class="dv-head"><div class="dv-head-main">${heading}
         ${owner ? `<button class="btn sm" id="dvGallery">Фото и текст · ${esc(owner.pages)}</button>` : ""}
-        <button class="btn ghost sm" id="dvExt" title="Открыть в Word, Excel или PowerPoint">В программе</button>
-        <button class="btn ghost sm" id="dvClose" title="Закрыть (Esc)">${ICON.x}</button></div>
+        <button class="btn ghost sm" id="dvExt" title="Открыть в Word, Excel или PowerPoint">В программе</button></div>
+        <button class="btn ghost sm" id="dvClose" aria-label="Закрыть документ" title="Закрыть (Esc)">${ICON.x}</button></div>
       ${content}</div>`;
-    document.body.appendChild(m);
-    requestAnimationFrame(() => m.classList.add("on"));
   }
   const st = { M: null, edit: false, dirty: false, hid: true, zoom: 1, sheet: 0, slide: 0, cells: {}, sel: null };
   try { st.hid = localStorage.getItem("dvHid") !== "0"; } catch (e) { /* нет хранилища */ }
   const body = $("#dvBody", m), tools = $("#dvTools", m);
   const key = (e) => {
-    if (e.key === "Escape" && /^(INPUT|TEXTAREA)$/.test(e.target.tagName) && m.contains(e.target)) return;
-    if (e.key === "Escape" && !document.querySelector(".modal-veil.on:not(.dv-veil) .modal")) { e.preventDefault(); e.stopPropagation(); close(); }
+    if (!m.contains(e.target) || e.defaultPrevented) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "ы")) { e.preventDefault(); if (st.dirty) save(); }
   };
+  let closeDialog;
+  let closing = false;
+  const releasePdf = () => {
+    const pdf = st.pdf;
+    if (!pdf) return;
+    pdf.drawId = (pdf.drawId || 0) + 1;
+    const job = pdf.loading;
+    pdf.loading = pdf.doc = null;
+    if (job) Promise.resolve().then(() => job.destroy()).catch(() => {});
+  };
   const dispose = () => {
+    if (st.disposed) return;
+    st.disposed = true;
     document.removeEventListener("keydown", key, true);
     window.removeEventListener("resize", resize);
-    st.access?.stop();
-    st.pdf?.doc?.destroy()?.catch(() => {});
+    // Сбои освобождения ресурсов не должны удерживать окно или фокус.
+    if (st.access) Promise.resolve().then(() => st.access.stop()).catch(() => {});
+    releasePdf();
   };
   const close = async () => {
-    if (st.saving) return;
-    if (st.dirty && !(await askConfirm("Изменения не сохранены. Закрыть без сохранения?", { ok: "Закрыть", cancel: "Вернуться" }))) return;
-    dispose();
-    m.classList.remove("on");
-    setTimeout(() => { m.remove(); onClose?.(); }, 250);
+    if (closing || st.disposed || st.saving) return;
+    closing = true;
+    try {
+      if (st.dirty && !(await askConfirm("Изменения не сохранены. Закрыть без сохранения?", { ok: "Закрыть", cancel: "Вернуться" }))) return;
+      closeDialog();
+      dispose();
+      onClose?.();
+    } finally { closing = false; }
   };
   if (inline) inline.dispose = dispose;
   else {
+    closeDialog = mountKeyboardDialog(m, {
+      initial: "#dvClose", onEscape: close,
+      // Escape у редактора ячейки или пометки сначала завершает ввод.
+      canEscape: e => !m.contains(e.target) || !e.target.matches?.(".dv-pdftext, .dv-grid-wrap input, #dvFx:not([readonly])"),
+    });
     document.addEventListener("keydown", key, true);
     $("#dvClose", m).onclick = close;
     $("#dvGallery", m)?.addEventListener("click", gallery);
@@ -13083,9 +13216,11 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   };
 
   const load = async () => {
-    try { st.M = inline ? {...inline.model, editable:false} : await api("doc_view", { path }); } catch (e) { if (criterion) return jumpToCriterion(); body.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    try { st.M = inline ? {...inline.model, editable:false} : await api("doc_view", { path }); } catch (e) { if (st.disposed) return; if (criterion) return jumpToCriterion(); body.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    if (st.disposed) return;
     st.dirty = false; st.cells = {};
     const M = st.M;
+    if (M.kind === "pdf") releasePdf(); // После сохранения или отката читаем новую версию файла.
     if (inline && M.kind === "docx" && M.page?.w > 0) st.zoom = Math.max(.4,Math.min(1,(body.clientWidth - 32) / M.page.w));
     st.codeText = null;
     $("#dvSub", m).textContent = [{ access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
@@ -13129,15 +13264,18 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     $("#dvPsz", tools)?.addEventListener("change", (e) => { st.pdf.size = +e.target.value; });
     $$("[data-pcol]", tools).forEach((b) => (b.onclick = () => { st.pdf.color = b.dataset.pcol; drawTools(); }));
     $("#dvPdfText", tools)?.addEventListener("click", async () => {
-      const doc = st.pdf.doc; if (!doc) return;
-      const parts = [];
-      for (let i = 1; i <= Math.min(doc.numPages, 300); i++) parts.push(`— страница ${i} —\n` + pdfPageText(await (await doc.getPage(i)).getTextContent()));
-      const txt = trimText(parts.join("\n\n"));
-      const w = document.createElement("div"); w.className = "modal-veil";
-      w.innerHTML = `<div class="modal" style="width:min(820px,100%)"><div class="modal-head"><h2>Текст PDF</h2></div><div class="modal-body"><textarea class="input" style="min-height:60vh;font-size:13px" readonly>${esc(txt || "В PDF нет текстового слоя — это скан. Текст распознаёт нейросеть при проверке.")}</textarea></div><div class="modal-foot"><button class="btn" id="ptCopy">Копировать</button><span style="flex:1"></span><button class="btn ghost" id="ptClose">Закрыть</button></div></div>`;
-      document.body.appendChild(w); requestAnimationFrame(() => w.classList.add("on"));
-      $("#ptClose", w).onclick = () => { w.classList.remove("on"); setTimeout(() => w.remove(), 250); };
-      $("#ptCopy", w).onclick = () => { copyText(txt); toast("Скопировано"); };
+      const doc = st.pdf.doc; if (!doc || st.disposed) return;
+      try {
+        const parts = [];
+        for (let i = 1; i <= Math.min(doc.numPages, 300) && !st.disposed; i++) parts.push(`— страница ${i} —\n` + pdfPageText(await (await doc.getPage(i)).getTextContent()));
+        if (st.disposed) return;
+        const txt = trimText(parts.join("\n\n"));
+        const dlg = simpleModal("Текст PDF", `<textarea class="input" style="min-height:60vh;font-size:13px" readonly>${esc(txt || "В PDF нет текстового слоя — это скан. Текст распознаёт нейросеть при проверке.")}</textarea>`, {
+          width: 820, foot: '<button class="btn" id="ptCopy">Копировать</button><span style="flex:1"></span><button class="btn ghost" id="ptClose">Закрыть</button>',
+        });
+        $("#ptClose", dlg.el).onclick = dlg.close;
+        $("#ptCopy", dlg.el).onclick = () => { copyText(txt); toast("Скопировано"); };
+      } catch (e) { if (!st.disposed) toast(String(e), "err"); }
     });
     $("#dvSave", tools)?.addEventListener("click", () => save());
     $("#dvSaveAs", tools)?.addEventListener("click", () => save(true));
@@ -13403,18 +13541,23 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   };
   const drawPdf = async () => {
     const P = st.pdf;
+    const drawId = P.drawId = (P.drawId || 0) + 1;
+    const active = () => !st.disposed && m.isConnected && P.drawId === drawId;
     body.innerHTML = `<div class="dv-pdf"><div class="thinking"><div class="spinner"></div><span>Рисую страницы…</span></div></div>`;
     try {
       const pdfjs = await import("./vendor/pdf.min.js");
       pdfjs.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.js";
-      if (!P.doc) P.doc = await pdfjs.getDocument({ data: b64ToBytes(st.M.b64) }).promise;
-      if (!m.isConnected) { await P.doc.destroy(); return; }
-      const doc = P.doc;
+      if (!active()) return;
+      P.loading ||= pdfjs.getDocument({ data: b64ToBytes(st.M.b64) });
+      const doc = await P.loading.promise;
+      if (!active()) return;
+      P.doc = doc;
       const box = $(".dv-pdf", body); box.innerHTML = "";
       const W = Math.min(body.clientWidth - 60, 1000) * st.zoom;
       const n = Math.min(doc.numPages, 300);
       for (let i = 0; i < n; i++) {
         const page = await doc.getPage(i + 1);
+        if (!active()) return;
         const rot = ((page.rotate || 0) + (P.rot[i] || 0)) % 360;
         const v1 = page.getViewport({ scale: 1, rotation: rot });
         P.vps[i] = v1;
@@ -13428,11 +13571,11 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
         const cv = $("canvas", wrap);
         cv.width = vp.width; cv.height = vp.height; cv.style.width = `${W}px`;
         await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
-        if (!m.isConnected) return;
+        if (!active()) return;
       }
       if (doc.numPages > n) box.insertAdjacentHTML("beforeend", `<p class="small muted">Показаны первые ${n} страниц из ${doc.numPages}.</p>`);
       bindPdf();
-    } catch (e) { body.innerHTML = `<div class="ev"><span class="w bad"></span><div>PDF не открылся: ${esc(String(e))}</div></div>`; }
+    } catch (e) { if (active()) body.innerHTML = `<div class="ev"><span class="w bad"></span><div>PDF не открылся: ${esc(String(e))}</div></div>`; }
   };
   const redrawSvg = (i) => { const old = $(`svg[data-pg="${i}"]`, body); if (old) { old.outerHTML = pdfSvg(i); bindSvg($(`svg[data-pg="${i}"]`, body)); } };
   const bindPdf = () => {
@@ -13629,7 +13772,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
         } : null);
         if (r.refreshed) await reloadWork();
       }
-      if (!out) { st.pedits = {}; st.pdf = { ...st.pdf, anns: {}, rot: {}, del: new Set(), vps: [], doc: null, sel: null }; await load(); }
+      if (!out) { st.pedits = {}; Object.assign(st.pdf, { anns: {}, rot: {}, del: new Set(), vps: [], sel: null }); await load(); }
       else if (M.kind !== "docx") { st.dirty = false; drawTools(); }
     } catch (e) { toast(String(e), "err"); }
   };

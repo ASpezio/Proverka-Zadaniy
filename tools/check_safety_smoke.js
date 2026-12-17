@@ -79,14 +79,41 @@ const { setTimeout: delay } = require("node:timers/promises");
     }
     let page = await openCheck();
     assert.match(await page.textContent(".safety-strip"),/Локально и в облаке/);
+    let reached, release;
+    const requested = new Promise(resolve => { reached = resolve; });
+    const waiting = new Promise(resolve => { release = resolve; });
+    let preflights = 0;
+    const intercept = async route => {
+      preflights++;
+      reached();
+      await waiting;
+      await route.continue();
+    };
+    await page.route("**/api/state", intercept);
     await page.click("#runBtn");
+    await requested;
+    assert.equal(await page.locator("#runBtn").isDisabled(), true);
+    assert.match(await page.textContent("#actionStatus.show"), /Подготавливаю работы/);
+    await page.evaluate(() => startCheck(null)); // запуск из другого места тоже не обходит блокировку
+    assert.equal(preflights,1);
+    release();
+    await page.unroute("**/api/state", intercept);
     const detail = await page.textContent(".safety-details");
     assert.match(detail,/example\.invalid/);
     assert.match(detail,/Перепроверка только спорных/);
     assert.match(detail,/Иванов\.txt/);
+    assert.equal(await page.locator("#actionStatus.show").count(),0);
     await page.click("[data-safety-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#runBtn")?.disabled);
+    assert.equal(await page.locator("#actionStatus.show").count(),0);
     assert.equal(calls.length,0);
     assert.equal((await api("state")).running,false);
+
+    await page.route("**/api/state", route => route.fulfill({ status:503, json:{error:"Тестовый сбой подготовки"} }), {times:1});
+    await page.click("#runBtn");
+    await page.locator(".toast.err").filter({hasText:"Тестовый сбой подготовки"}).waitFor();
+    assert.equal(await page.locator("#actionStatus.show").count(),0);
+    assert.equal(await page.locator("#runBtn").isDisabled(), false);
     await page.close();
 
     await api("set_settings",{settings:{double_check:{enabled:false}}});
@@ -107,7 +134,7 @@ const { setTimeout: delay } = require("node:timers/promises");
     assert.ok(!calls.slice(1).some(call=>call.includes(/Материал номер \d+/.exec(calls[0])[0])));
     assert.equal((await api("state")).checkpoint,null);
     assert.deepEqual(errors,[]);
-    console.log("OK: mixed preview/cancel, one-click local, forced restart mid-request, 1 saved + 2 resumed");
+    console.log("OK: immediate loading, duplicate guard, cancel and error recovery, one-click local, forced restart, 1 saved + 2 resumed");
   } finally {
     await browser?.close();
     await stop();

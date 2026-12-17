@@ -474,18 +474,22 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                                 && o.assignment_id == transferable[&w.id]))
                             .map(|(i,e)| (i, e.code.clone(), e.student.clone())).collect();
                         for (i, code, name) in targets {
-                            let topic = j.topic(source, &code);
-                            let dest = j.topic(&group, &code);
-                            if j.entries.iter().any(|e| e.group == group && e.code == code && e.student == name)
-                                || (!dest.semester.is_empty() && dest.semester != topic.semester) {
-                                return Err(format!("В группе «{group}» уже занята ячейка «{code}» для {name} или указан другой семестр."));
+                            let mut topic = j.topic(source, &code);
+                            let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
+                            let term = j.topic_dates(source, &code, &topic, tz).1;
+                            let label = super::journal::topic_label(&code);
+                            let key = j.topic_key_in(&group, label, &topic.subject, &term, "")
+                                .unwrap_or_else(|| j.fresh_topic_key(&group, label, &topic.subject, &term));
+                            if j.entries.iter().any(|e| e.group == group && e.code == key && e.student == name) {
+                                return Err(format!("В группе «{group}» уже занята ячейка «{label}» для {name}."));
                             }
                             let student_id = j.author(&group, &name).id;
                             j.entries[i].group = group.clone();
+                            j.entries[i].code = key.clone();
                             if let Some(origin) = &mut j.entries[i].origin { origin.student_id = student_id; }
-                            if dest.is_empty() { j.set_topic(&group, &code, topic); }
-                            else if dest.semester.is_empty() && !topic.semester.is_empty() {
-                                j.set_topic(&group, &code, super::journal::Topic { semester: topic.semester, ..dest });
+                            if j.topic(&group, &key).is_empty() {
+                                topic.semester = term;
+                                j.set_topic(&group, &key, topic);
                             }
                             changed = true;
                         }
@@ -1599,7 +1603,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "moodle".into());
             let root = if path.to_lowercase().ends_with(".zip") {
                 let safe: String = stem.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == ' ' || c == '_' { c } else { '_' }).take(60).collect();
-                let dest = core.data_dir.join("moodle").join(format!("{}-{}", safe.trim(), super::core::now_s()));
+                let dest = super::moodle::new_unpack_dir(&core.data_dir.join("moodle"), &format!("{}-{}", safe.trim(), super::core::now_s()))?;
                 let n = super::moodle::unzip(&path, &dest)?;
                 core.log(&format!("Moodle: распаковано файлов: {} → {}", n, dest.display()));
                 dest
@@ -1791,11 +1795,38 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let mut codes: Vec<String> = Vec::new();
             let mut tests: Vec<String> = Vec::new();
             let subject = p.get("subject").str_or("").trim().to_string();
+            let semester = p.get("semester").str_or("");
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
+                let mut targets = std::collections::BTreeMap::new();
+                let mut claimed = std::collections::BTreeSet::new();
+                for im in &list {
+                    let source = (im.code.as_str(), im.header.as_str());
+                    if targets.contains_key(&source) { continue; }
+                    let keys: Vec<_> = j.topic_keys_named(&group, &im.code).into_iter().filter(|key| {
+                        let t = j.topic(&group, key);
+                        (subject.is_empty() || t.subject == subject)
+                            && (semester.is_empty() || j.topic_dates(&group, key, &t, tz).1 == semester)
+                    }).collect();
+                    let exact: Vec<_> = keys.iter().filter(|key| {
+                        !im.header.is_empty() && j.topic(&group, key).moodle == im.header
+                    }).collect();
+                    let target = match (exact.as_slice(), keys.as_slice()) {
+                        ([key], _) => (*key).clone(),
+                        ([], [key]) => key.clone(),
+                        ([], []) => j.fresh_topic_key(&group, &im.code, &subject, &semester),
+                        _ => return Err(format!("«{}» относится к нескольким темам. Выберите предмет и семестр в журнале.", im.code)),
+                    };
+                    if !claimed.insert(target.clone()) {
+                        return Err(format!("В файле несколько столбцов с шифром «{}». Загрузите их по отдельности, чтобы не смешать оценки.", im.code));
+                    }
+                    targets.insert(source, target);
+                }
                 // группа из импорта сразу видна в «Группах и направлениях»
                 j.ensure_group(&group);
                 for im in &list {
+                    let code = targets[&(im.code.as_str(), im.header.as_str())].clone();
                     // ФИО из Moodle — к записи в списке группы («Лесовиков Иван» = «Иван Лесовиков»)
                     let roster = j.rosters.get(&group).cloned().unwrap_or_default();
                     let name = match j.find_student(&group, &im.student).or_else(|| roster.iter().find(|n| super::moodle::same_person(n, &im.student)).cloned()) {
@@ -1811,19 +1842,26 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     if !im.email.trim().is_empty() {
                         j.emails.entry(group.clone()).or_default().insert(name.clone(), im.email.trim().to_string());
                     }
-                    if !codes.contains(&im.code) {
-                        codes.push(im.code.clone());
-                        j.touch_topic(&group, &im.code, &im.kind, &im.title, &subject);
-                        j.note_moodle(&group, &im.code, &im.header, p.get("scales").get(&im.header).as_f64().unwrap_or(im.scale));
-                        if j.kind_of(&group, &im.code) == "test" {
-                            tests.push(im.code.clone());
+                    if !codes.contains(&code) {
+                        codes.push(code.clone());
+                        j.touch_topic(&group, &code, &im.kind, &im.title, &subject);
+                        if !semester.is_empty() {
+                            let mut t = j.topic(&group, &code);
+                            if t.semester.is_empty() {
+                                t.semester = semester.clone();
+                                j.set_topic(&group, &code, t);
+                            }
+                        }
+                        j.note_moodle(&group, &code, &im.header, p.get("scales").get(&im.header).as_f64().unwrap_or(im.scale));
+                        if j.kind_of(&group, &code) == "test" {
+                            tests.push(code.clone());
                         }
                     }
-                    let exists = j.entries.iter().any(|e| e.group == group && e.student == name && e.code == im.code);
+                    let exists = j.entries.iter().any(|e| e.group == group && e.student == name && e.code == code);
                     if exists && !replace {
                         // оценку не трогаем, но отзыв из Moodle дописываем, если его ещё не было
                         if !im.comment.trim().is_empty() {
-                            if let Some(e) = j.entries.iter_mut().find(|e| e.group == group && e.student == name && e.code == im.code && e.comment.trim().is_empty()) {
+                            if let Some(e) = j.entries.iter_mut().find(|e| e.group == group && e.student == name && e.code == code && e.comment.trim().is_empty()) {
                                 e.comment = im.comment.clone();
                                 e.flag = super::journal::comment_flags(&im.comment);
                                 comments += 1;
@@ -1852,7 +1890,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         group: group.clone(),
                         student: name,
                         origin: None,
-                        code: im.code.clone(),
+                        code: code.clone(),
                         // как в Moodle, до сотых: тест на 2,6 или 3,8 так и остаётся (не округляется до половинок)
                         grade: Some(((im.grade.clamp(0.0, 5.0)) * 100.0).round() / 100.0),
                         violation: String::new(),
@@ -2126,7 +2164,6 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
                 for g in &groups {
-                    let codes = j.codes_of(g);
                     for (name, kind, issued, due) in &items {
                         if issued.is_empty() && due.is_empty() {
                             continue;
@@ -2137,18 +2174,46 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         if let Some(r) = keys.iter().find(|x| x.starts_with("тест:р") || x.starts_with("тест:м")).cloned() {
                             keys.push(format!("тест:{}", &r["тест:р".len()..]));
                         }
-                        // тема: по заголовку Moodle, названию, шифру или ключу («ПР 1», «тест по разделу 1»)
-                        let found = codes.iter().find(|c| {
+                        // Точный заголовок Moodle, затем название/шифр, затем ключ.
+                        // Не меняем первый из нескольких столбцов с одинаковым шифром.
+                        let term = j.semester_for(g, if issued.is_empty() { due.get(..10).unwrap_or("") } else { issued });
+                        let subject = p.get("f_subject").str_or("");
+                        let codes = j.codes_of(g);
+                        let exact: Vec<_> = codes.iter().filter(|c| {
                             let t = j.topic(g, c);
-                            let mname = t.moodle.splitn(2, ':').nth(1).map(|x| x.trim().to_string()).unwrap_or_default();
-                            (!mname.is_empty() && norm(&mname) == norm(name)) || (!t.title.is_empty() && norm(&t.title) == norm(name)) || norm(c) == norm(name) || (!guess.is_empty() && **c == guess)
-                        }).or_else(|| codes.iter().find(|c| { let t = j.topic(g, c); let ks = super::schedule::keys_of(c, &t.title, &j.kind_of(g, c)); keys.iter().filter(|k| !k.starts_with("txt:")).any(|k| ks.contains(k)) })).cloned();
-                        let code = found.clone().unwrap_or_else(|| if guess.is_empty() { name.chars().take(60).collect() } else { guess.clone() });
+                            let mname = t.moodle.split_once(':').map(|(_, m)| m.trim()).unwrap_or("");
+                            !mname.is_empty() && norm(mname) == norm(name) && (subject.is_empty() || subject == t.subject)
+                        }).collect();
+                        let matches: Vec<_> = codes.iter().filter(|c| {
+                            let t = j.topic(g, c);
+                            if !subject.is_empty() && subject != t.subject { return false; }
+                            let label = super::journal::topic_label(c);
+                            if !exact.is_empty() { return exact.contains(c); }
+                            (!t.title.is_empty() && norm(&t.title) == norm(name)) || norm(label) == norm(name)
+                                || (!guess.is_empty() && label == guess)
+                                || {
+                                    let ks = super::schedule::keys_of(label, &t.title, &j.kind_of(g, c));
+                                    keys.iter().filter(|k| !k.starts_with("txt:")).any(|k| ks.contains(k))
+                                }
+                        }).collect();
+                        let (found, ambiguous) = match matches.as_slice() {
+                            [] => (None, false),
+                            [code] => (Some((*code).clone()), false),
+                            _ => {
+                                let in_term: Vec<_> = matches.iter().filter(|c| {
+                                    let t = j.topic(g, c);
+                                    !term.is_empty() && j.topic_dates(g, c, &t, tz).1 == term
+                                }).collect();
+                                match in_term.as_slice() { [c] => (Some((***c).clone()), false), _ => (None, true) }
+                            }
+                        };
+                        let label = if guess.is_empty() { name.chars().take(60).collect::<String>() } else { guess.clone() };
+                        let code = found.clone().unwrap_or_else(|| j.fresh_topic_key(g, &label, &subject, &term));
                         let old = j.topic(g, &code);
                         let new_issued = if !issued.is_empty() && (overwrite || old.issued.is_empty()) { issued.clone() } else { old.issued.clone() };
                         let new_due = if !due.is_empty() && (overwrite || old.deadline.is_empty()) { due.clone() } else { old.deadline.clone() };
-                        let action = if found.is_some() { if new_issued != old.issued || new_due != old.deadline { "update" } else { "same" } } else if create { "create" } else { "skip" };
-                        out.push(Json::obj().with("group", g.as_str()).with("moodle", name.as_str()).with("kind", *kind).with("code", code.as_str()).with("exists", found.is_some()).with("old_issued", old.issued.as_str()).with("old_deadline", old.deadline.as_str()).with("issued", new_issued.as_str()).with("deadline", new_due.as_str()).with("action", action));
+                        let action = if ambiguous { "skip" } else if found.is_some() { if new_issued != old.issued || new_due != old.deadline { "update" } else { "same" } } else if create { "create" } else { "skip" };
+                        out.push(Json::obj().with("group", g.as_str()).with("moodle", name.as_str()).with("kind", *kind).with("code", code.as_str()).with("code_label", super::journal::topic_label(&code)).with("ambiguous", ambiguous).with("exists", found.is_some()).with("old_issued", old.issued.as_str()).with("old_deadline", old.deadline.as_str()).with("issued", new_issued.as_str()).with("deadline", new_due.as_str()).with("action", action));
                         if dry || action == "skip" || action == "same" {
                             continue;
                         }
@@ -2156,10 +2221,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         t.issued = new_issued;
                         t.deadline = new_due;
                         if found.is_none() {
-                            if *kind != super::journal::auto_kind(&code, name) {
+                            t.subject = subject;
+                            t.semester = term;
+                            if *kind != super::journal::auto_kind(&label, name) {
                                 t.kind = kind.to_string();
                             }
-                            if name != &code {
+                            if name != &label {
                                 t.title = name.clone();
                             }
                             t.moodle = format!("{}:{}", if *kind == "test" { "Тест" } else { "Задание" }, name);
@@ -2239,18 +2306,19 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             for c in &codes {
                 let t = j.topic(&group, c);
                 let mname = t.moodle.splitn(2, ':').nth(1).map(|x| x.trim().to_string()).unwrap_or_default();
+                let label = super::journal::topic_label(c);
                 let manual = p.get("map").get(c).f64_or(0.0) as i64;
                 let a = assigns.iter().find(|a| manual > 0 && a.get("id").f64_or(0.0) as i64 == manual).or_else(|| {
-                    if manual < 0 {
+                    if manual < 0 || j.topic_keys_named(&group, label).len() > 1 {
                         return None;
                     }
                     assigns.iter().find(|a| {
                         let n = norm(&a.get("name").str_or(""));
-                        (!mname.is_empty() && n == norm(&mname)) || (!t.title.is_empty() && n == norm(&t.title)) || n == norm(c) || super::text::find_work_code(&a.get("name").str_or("")).map(|x| x == *c).unwrap_or(false)
+                        (!mname.is_empty() && n == norm(&mname)) || (!t.title.is_empty() && n == norm(&t.title)) || n == norm(label) || super::text::find_work_code(&a.get("name").str_or("")).map(|x| x == label).unwrap_or(false)
                     })
                 });
                 let Some(a) = a else {
-                    plan.push(Json::obj().with("code", c.as_str()).with("assign", Json::Null).with("n", 0).with("rows", Json::arr()));
+                    plan.push(Json::obj().with("code", c.as_str()).with("code_label", label).with("subject", t.subject.as_str()).with("semester", t.semester.as_str()).with("assign", Json::Null).with("n", 0).with("rows", Json::arr()));
                     continue;
                 };
                 let aid = a.get("id").f64_or(0.0) as i64;
@@ -2332,6 +2400,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 plan.push(
                     Json::obj()
                         .with("code", c.as_str())
+                        .with("code_label", label)
+                        .with("subject", t.subject.as_str())
+                        .with("semester", t.semester.as_str())
                         .with("assign", a.get("name").str_or("").as_str())
                         .with("assign_id", aid)
                         .with("n", entries.len())
@@ -3514,52 +3585,82 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let mut n = 0;
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
-                // Проверяем все группы до первой записи: код может быть занят
-                // и темой, скрытой текущим фильтром семестра или предмета.
+                use super::journal::{topic_label, Topic};
                 let action = p.get("action").str_or("set");
                 let to = p.get("to").str_or("").trim().to_owned();
-                if action == "rename" && to.is_empty() {
-                    return Err("Не указано новое название темы".into());
+                let create = p.get("create_only").bool_or(false);
+                let upsert = action == "set" && p.get("by_scope").bool_or(false);
+                let label = match action.as_str() {
+                    "rename" => to.as_str(),
+                    "set" if create => code.as_str(),
+                    "set" => if to.is_empty() { topic_label(&code) } else { to.as_str() },
+                    _ => topic_label(&code),
+                };
+                if label.is_empty() || topic_label(label) != label {
+                    return Err("Укажите допустимый шифр темы".into());
                 }
-                if (action == "rename" && to != code && !p.get("merge_existing").bool_or(false))
-                    || (action == "set" && p.get("create_only").bool_or(false)) {
-                    let target = if action == "rename" { &to } else { &code };
-                    if let Some(g) = groups.iter().find(|g| j.codes_of(g).contains(target)) {
-                        return Err(format!("В группе «{g}» уже есть тема «{target}». Выберите другой шифр или откройте существующую тему."));
-                    }
-                }
+                let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
+                // Сначала проверяем всю операцию: перенос темы меняет только её собственные оценки.
+                let mut plan = Vec::new();
                 for g in &groups {
+                    let draft = Topic::from_json(p.get("topic"));
+                    let scoped = if upsert {
+                        let term = j.topic_term(g, &draft, &draft.issued);
+                        Some(j.topic_key_in(g, label, &draft.subject, &term, "")
+                            .unwrap_or_else(|| j.fresh_topic_key(g, label, &draft.subject, &term)))
+                    } else { None };
+                    let prior = scoped.as_deref().unwrap_or(&code);
+                    let old = if create { Topic::default() } else { j.topic(g, prior) };
+                    let mut t = if action == "set" { draft } else { old.clone() };
+                    if action == "set" {
+                        if t.moodle.is_empty() { t.moodle = old.moodle.clone(); }
+                        if t.mscale.is_empty() { t.mscale = old.mscale.clone(); }
+                        if p.get("topic").get("short").is_null() { t.short = old.short.clone(); }
+                        if p.get("topic").get("no_two").is_null() { t.no_two = old.no_two; }
+                        if p.get("topic").get("no_debt").is_null() { t.no_debt = old.no_debt; }
+                    }
+                    let lookup = if create { "" } else { &code };
+                    let term = j.topic_dates(g, lookup, &t, tz).1;
+                    let old_term = j.topic_dates(g, &code, &old, tz).1;
+                    let label_changed = label != topic_label(&code);
+                    let changes_scope = t.subject != old.subject || term != old_term;
+                    let mut key = prior.to_owned();
+                    let named = j.topic_keys_named(g, label);
+                    if action == "rename" && label_changed && !named.is_empty() {
+                        // Старый API переименования без новой области не создаёт
+                        // одноимённый столбец. Объединение только по подтверждению.
+                        let merge = p.get("merge_existing").bool_or(false);
+                        let exact = j.topic_key_in(g, label, &t.subject, &term, lookup);
+                        match (merge, exact, named.as_slice()) {
+                            (true, Some(target), _) => key = target,
+                            (true, None, [target]) => key = target.clone(),
+                            _ => return Err(format!("В группе «{g}» уже есть тема «{label}». Выберите предмет и семестр или подтвердите объединение.")),
+                        }
+                    } else if !upsert && matches!(action.as_str(), "rename" | "set") && (create || label_changed || changes_scope) {
+                        if j.topic_key_in(g, label, &t.subject, &term, lookup).is_some()
+                            || (create && t.subject.is_empty() && term.is_empty() && !named.is_empty()) {
+                            return Err(format!("В группе «{g}» уже есть тема «{label}». Укажите другой предмет или семестр."));
+                        }
+                        if create || label_changed {
+                            key = j.fresh_topic_key(g, label, &t.subject, &term);
+                        }
+                    }
+                    plan.push((g, key, t));
+                }
+                for (g, key, t) in plan {
                     match action.as_str() {
                         "set" => {
                             j.ensure_group(g);
-                            // заголовок и шкала Moodle в форме не редактируются — сохраняем прежние
-                            let old = j.topic(g, &code);
-                            let mut t = super::journal::Topic::from_json(p.get("topic"));
-                            if t.moodle.is_empty() {
-                                t.moodle = old.moodle;
-                            }
-                            if t.mscale.is_empty() {
-                                t.mscale = old.mscale;
-                            }
-                            // короткое имя меняется только там, где его поле есть в форме
-                            if p.get("topic").get("short").is_null() {
-                                t.short = old.short;
-                            }
-                            if p.get("topic").get("no_two").is_null() {
-                                t.no_two = old.no_two;
-                            }
-                            if p.get("topic").get("no_debt").is_null() {
-                                t.no_debt = old.no_debt;
-                            }
-                            j.set_topic(g, &code, t);
-                            // тема без даты и без оценок всё равно должна остаться столбцом
-                            if j.topic(g, &code).is_empty() && !j.entries.iter().any(|e| &e.group == g && e.code == code) {
-                                j.set_topic(g, &code, super::journal::Topic { kind: super::journal::auto_kind(&code, "").into(), ..Default::default() });
+                            if !create && !upsert && key != code { j.rename_topic(g, &code, &key); }
+                            j.set_topic(g, &key, t);
+                            // Тема без даты и без оценок всё равно должна остаться столбцом.
+                            if j.topic(g, &key).is_empty() && !j.entries.iter().any(|e| &e.group == g && e.code == key) {
+                                j.set_topic(g, &key, Topic { kind: super::journal::auto_kind(label, "").into(), ..Default::default() });
                             }
                         }
                         "delete" => n += j.delete_topic(g, &code),
-                        "forget" => j.set_topic(g, &code, Default::default()),
-                        "rename" => j.rename_topic(g, &code, &to),
+                        "forget" => j.set_topic(g, &code, Topic::default()),
+                        "rename" => j.rename_topic(g, &code, &key),
                         _ => return Err("Неизвестное действие".into()),
                     }
                 }
@@ -3588,7 +3689,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                             return None;
                         }
                         let (_, semester) = journal_topic_dates(&j, &group, c, &t, tz);
-                        Some(Json::obj().with("code", c.as_str()).with("kind", kind)
+                        Some(Json::obj().with("code", c.as_str()).with("code_label", super::journal::topic_label(c)).with("kind", kind)
                             .with("subject", t.subject).with("semester", semester))
                     }).collect();
                     let finals = super::attestation::final_codes(&candidates, rules);
@@ -3667,7 +3768,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             for (g, m) in &j.topics {
                 for (c, t) in m {
                     let kind = j.kind_of(g, c);
-                    items.push(t.to_json().with("group", g.as_str()).with("code", c.as_str()).with("kind", kind.as_str()).with("graded", j.graded_count(g, c, &kind)));
+                    items.push(t.to_json().with("group", g.as_str()).with("code", c.as_str()).with("code_label", super::journal::topic_label(c)).with("kind", kind.as_str()).with("graded", j.graded_count(g, c, &kind)));
                 }
             }
             // оценённые темы без календаря — тоже, с датой первой оценки
@@ -3679,7 +3780,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 }
                 let first = j.entries.iter().filter(|x| x.group == e.group && x.code == e.code && x.date > 0).map(|x| x.date).min().unwrap_or(0);
                 let kind = j.kind_of(&e.group, &e.code);
-                items.push(Json::obj().with("group", e.group.as_str()).with("code", e.code.as_str()).with("kind", kind.as_str()).with("issued", if first > 0 { super::core::ymd(first as i64 + tz) } else { String::new() }).with("deadline", "").with("title", "").with("subject", "").with("note", "").with("auto", true).with("graded", j.graded_count(&e.group, &e.code, &kind)));
+                items.push(Json::obj().with("group", e.group.as_str()).with("code", e.code.as_str()).with("code_label", super::journal::topic_label(&e.code)).with("kind", kind.as_str()).with("issued", if first > 0 { super::core::ymd(first as i64 + tz) } else { String::new() }).with("deadline", "").with("title", "").with("subject", "").with("note", "").with("auto", true).with("graded", j.graded_count(&e.group, &e.code, &kind)));
             }
             Ok(Json::obj().with("items", items))
         }
@@ -4406,6 +4507,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let o = super::jimport::Opts {
                 marks: p.get("marks").as_obj().iter().map(|(k, v)| (k.clone(), v.str_or(""))).collect(),
                 group: p.get("group").str_or(""),
+                subject: p.get("import_subject").str_or(&p.get("f_subject").str_or("")),
+                semester: p.get("import_semester").str_or(&p.get("f_semester").str_or("")),
                 add_students: p.get("add_students").bool_or(false),
                 overwrite: p.get("overwrite").bool_or(true),
                 grades: p.get("grades").bool_or(true),
@@ -4599,9 +4702,29 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let g = p.get("group").str_or("");
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
-                for (code, sem) in p.get("set").as_obj() {
+                let updates = p.get("set").as_obj();
+                let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
+                let codes = j.codes_of(&g);
+                // Сверяем будущие значения целиком: перестановка двух семестров
+                // допустима, а объединение двух одноимённых тем — только явно.
+                let mut scopes = std::collections::BTreeMap::new();
+                for code in &codes {
                     let mut t = j.topic(&g, code);
-                    t.semester = sem.str_or("").trim().to_string();
+                    if let Some((_, sem)) = updates.iter().find(|(key, _)| key == code) {
+                        t.semester = sem.str_or("").trim().to_owned();
+                    }
+                    let label = super::journal::topic_label(code);
+                    let term = j.topic_dates(&g, code, &t, tz).1;
+                    if let Some(old) = scopes.insert((label, t.subject, term), code) {
+                        if updates.iter().any(|(key, _)| key == old || key == code) {
+                            return Err(format!("«{label}» уже есть в этом предмете и семестре; оценки не перенесены."));
+                        }
+                    }
+                }
+                for (code, sem) in updates {
+                    if !codes.contains(code) { continue; }
+                    let mut t = j.topic(&g, code);
+                    t.semester = sem.str_or("").trim().to_owned();
                     j.set_topic(&g, code, t);
                 }
                 j.save()?;
@@ -5628,6 +5751,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     let mut codes: Vec<String> = Vec::new();
     let mut code_periods: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut code_subjects = std::collections::HashMap::<String, String>::new();
     for g in &groups {
         for t in g.get("topics").as_arr() {
             let c = t.get("code").str_or("");
@@ -5643,6 +5767,10 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
             code_periods.entry(c.clone()).and_modify(|old| {
                 if *old != period { old.clear(); }
             }).or_insert(period);
+            let subject = t.get("subject").str_or("");
+            code_subjects.entry(c.clone()).and_modify(|old| {
+                if *old != subject { old.clear(); }
+            }).or_insert(subject);
             kinds.insert(c, k);
         }
     }
@@ -5652,7 +5780,15 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
         Some("custom") => 2,
         _ => 0,
     };
-    codes.sort_by_key(|c| (rank(c), natural_key(c)));
+    codes.sort_by_key(|c| (rank(c), natural_key(super::journal::topic_label(c)), code_periods.get(c).cloned().unwrap_or_default()));
+    let mut count_by_label = std::collections::HashMap::<String, usize>::new();
+    for c in &codes { *count_by_label.entry(super::journal::topic_label(c).to_owned()).or_default() += 1; }
+    let heading = |c: &str| {
+        let label = super::journal::topic_label(c);
+        if count_by_label.get(label).copied().unwrap_or(0) > 1 {
+            super::journal::topic_heading(c, code_subjects.get(c).map_or("", String::as_str), code_periods.get(c).map_or("", String::as_str))
+        } else { label.to_owned() }
+    };
     // итоговая аттестация (итоговый тест, зачёт, экзамен) — после средних и долгов, перед расчётными
     let exam_codes: Vec<String> = codes.iter().filter(|c| kinds.get(*c).map(|k| k == "exam").unwrap_or(false)).cloned().collect();
     codes.retain(|c| !exam_codes.contains(c));
@@ -5680,7 +5816,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
         heads.push("Группа".into());
     }
     let first_grade = heads.len();
-    heads.extend(codes.iter().cloned());
+    heads.extend(codes.iter().map(|c| heading(c)));
     let last_grade = heads.len();
     let rounded = p.get("round_average").bool_or(false);
     let fmt2 = |x: &Json| x.as_f64().map(|a| if rounded { a.round().to_string() } else { format!("{:.2}", a).replace('.', ",") }).unwrap_or_default();
@@ -5733,7 +5869,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
             }
         }
     }
-    heads.extend(extra.iter().map(|(_, h)| h.clone()));
+    heads.extend(extra.iter().map(|(kind, h)| if *kind == "exam" { heading(h) } else { h.clone() }));
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut n = 0;
     let mut formulas = super::report::Formulas::new();
@@ -5842,8 +5978,9 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     let legend = legend_parts.join("; ");
     // цвет — только у оценок; дробные («3,5») — по ближайшей целой
     let fill_of = |i: usize, x: &str| -> &'static str {
-        let exam_col = i >= last_grade && (kinds.get(&heads[i]).map(|k| k == "exam").unwrap_or(false) || heads[i] == "Итог по среднему");
-        if (!exam_col && (i < first_grade || i >= last_grade)) || kinds.get(&heads[i]).map(|k| k == "custom").unwrap_or(false) {
+        let exam_col = i >= last_grade && (extra.get(i - last_grade).is_some_and(|(k, _)| *k == "exam") || heads[i] == "Итог по среднему");
+        let custom = i >= first_grade && i < last_grade && kinds.get(&codes[i - first_grade]).is_some_and(|k| k == "custom");
+        if (!exam_col && (i < first_grade || i >= last_grade)) || custom {
             return "";
         }
         match x.trim_end_matches(['*', '•']).replace(',', ".").parse::<f64>().ok().map(|g| super::report::grade_bucket(g) as i64) {
@@ -5868,9 +6005,9 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
         wx.push(10);
     }
     wd.extend(codes.iter().map(|_| 900u32));
-    wx.extend(codes.iter().map(|c| (c.chars().count() as u32 + 2).clamp(8, 22)));
+    wx.extend(heads[first_grade..last_grade].iter().map(|h| (h.chars().count() as u32 + 2).clamp(8, 22)));
     wd.extend(extra.iter().map(|_| 1100u32));
-    wx.extend(extra.iter().map(|(_, h)| (h.chars().count() as u32 + 4).clamp(11, 24)));
+    wx.extend(heads[last_grade..].iter().map(|h| (h.chars().count() as u32 + 4).clamp(11, 24)));
     let footer = layout::block_footer(core, p, groups.iter().flat_map(|g| g.get("topics").as_arr().iter()));
     let column_periods = codes.iter().enumerate().map(|(i, c)| (first_grade + i, c))
         .chain(extra.iter().enumerate().filter(|(_, (k, _))| *k == "exam")
@@ -6193,15 +6330,7 @@ fn journal_subject_catalog(j: &super::journal::Journal, st: &Json) -> Vec<String
 
 #[cfg(not(feature = "checking-only"))]
 fn journal_topic_dates(j: &super::journal::Journal, group: &str, code: &str, t: &super::journal::Topic, tz: i64) -> (String, String) {
-    let issued = if t.issued.is_empty() {
-        j.entries.iter().filter(|e| e.group == group && e.code == code && e.date > 0)
-            .map(|e| e.date).min().map(|date| super::core::ymd(date as i64 + tz)).unwrap_or_default()
-    } else {
-        t.issued.clone()
-    };
-    let sem_date = if issued.is_empty() { t.deadline.get(..10).unwrap_or("") } else { &issued };
-    let semester = if t.semester.is_empty() { j.semester_for(group, sem_date) } else { t.semester.clone() };
-    (issued, semester)
+    j.topic_dates(group, code, t, tz)
 }
 
 #[cfg(not(feature = "checking-only"))]
@@ -6262,7 +6391,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
     let mut out = Json::arr();
     for g in &groups {
         let mut codes_all = j.codes_of(g);
-        codes_all.sort_by_key(|c| natural_key(c));
+        codes_all.sort_by_key(|c| natural_key(super::journal::topic_label(c)));
         // темы группы: вид, даты, семестр; фильтр по семестру и предмету
         let mut codes: Vec<String> = Vec::new();
         let mut topics = Json::arr();
@@ -6289,6 +6418,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
             topics.push(
                 Json::obj()
                     .with("code", c.as_str())
+                    .with("code_label", super::journal::topic_label(c))
                     .with("kind", kind.as_str())
                     .with("kind_set", t.kind.as_str())
                     .with("title", t.title.as_str())
@@ -6301,7 +6431,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                     .with("overdue", dl > 0 && dl < now)
                     .with("note", t.note.as_str())
                     .with("unit", t.unit.as_str())
-                    .with("short", if t.short.is_empty() { let a = super::journal::auto_short(c, &t.title); if !a.is_empty() && codes_all.iter().any(|x| x != c && x == &a) { String::new() } else { a } } else { t.short.clone() })
+                    .with("short", if t.short.is_empty() { let a = super::journal::auto_short(super::journal::topic_label(c), &t.title); if !a.is_empty() && codes_all.iter().any(|x| x != c && super::journal::topic_label(x) == a) { String::new() } else { a } } else { t.short.clone() })
                     .with("short_set", t.short.as_str())
                     .with("moodle", t.moodle.as_str())
                     .with("mscale", t.mscale.as_str())
