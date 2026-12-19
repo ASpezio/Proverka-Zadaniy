@@ -34,9 +34,30 @@ const { setTimeout: delay } = require("node:timers/promises");
   }
   async function start() {
     child = spawn(app,["serve","0","ui"], { env:{...process.env, PROVERKA_DATA:temp}, stdio:["ignore","ignore","pipe"] });
-    const [msg] = await once(child.stderr,"data");
-    const base = /http:\/\/127\.0\.0\.1:\d+/.exec(msg.toString())?.[0];
-    assert.ok(base,msg.toString());
+    // stderr is a stream: the address may span multiple chunks.
+    const base = await new Promise((resolve, reject) => {
+      const current = child;
+      let output = "";
+      const finish = (err, url) => {
+        clearTimeout(timeout);
+        current.stderr.off("data", data);
+        current.off("error", failure);
+        current.off("exit", exit);
+        if (err) reject(err); else resolve(url);
+      };
+      const failure = err => finish(err);
+      const exit = (code, signal) => finish(new Error(`devserver exited (${code ?? signal}): ${output}`));
+      const data = chunk => {
+        output = (output + chunk.toString()).slice(-8192);
+        // Wait for a delimiter, otherwise a port split across chunks is truncated.
+        const url = /http:\/\/127\.0\.0\.1:\d+(?=[ \t\r\n])/.exec(output)?.[0];
+        if (url) finish(null, url);
+      };
+      const timeout = setTimeout(() => finish(new Error(`devserver startup timed out: ${output}`)), 15000);
+      current.once("error", failure);
+      current.once("exit", exit);
+      current.stderr.on("data", data);
+    });
     const headers = {"X-Proverka-Client":"devserver",Origin:base};
     const token = (await (await fetch(base+"/dev-session",{headers})).json()).token;
     const api = async (method,payload={}) => {
