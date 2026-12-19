@@ -247,6 +247,8 @@ API: `roster_import {path | image(base64)+mime}` (Excel/Word/текст чере
 ### Несколько моделей-проверяющих
 `settings.double_check.checkers = [{provider, model, num_ctx, no_think?}]` (старый формат `provider`+`model` читается `grader::checkers_of`). `grader::checker_providers` собирает провайдеров (id `<provider>#<n>`), контекст каждого определяется перед проверкой и сохраняется (`remember_checker_ctx`). Мнения копятся в `llm.opinions` (первое дублируется в `llm.second_opinion`), объединение — `Core::attach_second_opinion` (политики primary/avg/median/min/max → `llm.merged_grade` → `refinalize`).
 
+При включённой перепроверке `grader::run_batch` запускает один проход на модель; очереди моделей не пересекаются. Состав пачки фиксируется при запуске. `Checkpoint::batch` хранит кандидат и следующий проход в атомарном снимке, отдельно от принятого результата. После перезапуска продолжается незавершённый проход; до последнего нужного мнения оценка не готова для журнала.
+
 ### Moodle (`moodle.rs`)
 `parse_name` разбирает «ФИО_id_assignsubmission_…», `unzip` (с защитой от «..», время файлов из архива), `collect` выбирает главный файл студента, остальные (`extra`) `moodle_import` присоединяет через `attach_sources`; повторный импорт того же ответа пропускается (ФИО + хэш + имя). Присоединённые PDF ждут интерфейс: `Work.pending_pdf` → `pdf_sources` в JSON → `read_file_b64 {source}` → `set_source_text {i, text, images|failed}`; ФИО хранится в `Work.student` (сохраняется в сессии; `add_works` сам распознаёт имена Moodle). API: `moodle_import {path, group, roster}`, `moodle_grades {path, group, feedback}` — заполняет CSV-таблицу оценок Moodle (`parse_csv`/`write_csv`, сопоставление ФИО `same_person`).
 

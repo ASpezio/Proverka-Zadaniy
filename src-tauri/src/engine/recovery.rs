@@ -10,6 +10,7 @@ pub struct Checkpoint {
     route: String,
     keys: HashMap<String, String>,
     pub completed: HashSet<String>,
+    pub batch: HashMap<String, Json>,
     pub reason: String,
     missing: usize,
 }
@@ -59,6 +60,7 @@ pub fn remove(ws: &mut Workspace, id: &str) {
     ws.paused.retain(|i| i != id);
     ws.checkpoint.completed.remove(id);
     ws.checkpoint.keys.remove(id);
+    ws.checkpoint.batch.remove(id);
 }
 
 pub fn validate(core: &Core, ws: &Workspace, route: Option<&str>) -> Result<(), String> {
@@ -93,6 +95,8 @@ impl Checkpoint {
             item.set("run_key", key.as_str());
             if self.completed.contains(id) {
                 item.set("run_done", true);
+            } else if let Some(partial) = self.batch.get(id) {
+                item.set("run_batch", partial.clone());
             }
         }
     }
@@ -127,6 +131,10 @@ impl Checkpoint {
                 continue;
             }
             ck.keys.insert(id.clone(), key.to_owned());
+            let partial = item.get("run_batch");
+            if item.get("paused").bool_or(false) && partial.get("pass").i64_or(0) > 0 {
+                ck.batch.insert(id.clone(), partial.clone());
+            }
         }
         ck.missing = (saved.get("count").i64_or(0).max(0) as usize).saturating_sub(ck.keys.len());
         ck

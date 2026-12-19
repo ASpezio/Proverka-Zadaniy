@@ -130,6 +130,8 @@ pub struct RunQueue {
     active: HashSet<String>,
     dropped: HashSet<String>,
     accepting: bool,
+    pub batch: bool,
+    pub pass: Json,
     completed: HashSet<String>,
     pub done: usize,
     pub total: usize,
@@ -140,6 +142,7 @@ impl RunQueue {
     fn event(&self, core: &Core, event: Json) -> Json {
         let running = core.running.load(Ordering::SeqCst);
         run_event(core, event.with("running", running).with("done", self.done).with("total", self.total)
+            .with("batch", self.batch).with("pass", self.pass.clone())
             .with("pausing", running && core.pause.load(Ordering::SeqCst))
             .with("stopping", running && core.cancel.load(Ordering::SeqCst)))
     }
@@ -192,6 +195,9 @@ fn revert_outcome(core: &Core, id: &str, keep_paused: bool) -> bool {
 
 pub fn enqueue(core: &Core, ids: Vec<String>, run_id: Option<u64>) -> Result<Json, String> {
     let mut queue = core.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.batch && queue.accepting {
+        return Err("Состав пакетной проверки зафиксирован. Запустите новые работы после этой пачки.".into());
+    }
     if !queue.accepting || run_id.is_some_and(|id| id != core.run_id.load(Ordering::SeqCst)) {
         return Err("Очередь уже закрыта для новых работ".into());
     }
@@ -264,7 +270,7 @@ pub fn stop(core: &Core, run_id: Option<u64>, pause: bool) -> Result<Json, Strin
         let mut ids: Vec<_> = queue.active.iter().filter(|id| !queue.dropped.contains(*id)).cloned().collect();
         ids.sort_by_key(|id| ws.works.iter().position(|w| &w.id == id).unwrap_or(usize::MAX));
         ids.extend(queue.pending.iter().cloned());
-        ws.paused = ids;
+        if !queue.batch { ws.paused = ids; }
         ws.checkpoint.reason = "pause".into();
         ws.paused_fresh = core.no_cache.load(Ordering::SeqCst);
         let left = ws.paused.len();
@@ -827,6 +833,13 @@ pub fn start(core: &Arc<Core>, ids: Vec<String>, fresh: bool, resume: bool) -> R
     let provider = active_provider(core).filter(|p| !p.model.is_empty())
         .ok_or("Не выбрана модель — откройте раздел «Модель» и выберите её")?;
     let route = super::privacy::route_key(core, &provider);
+    let dc = core.settings().get("double_check").clone();
+    let batch = dc.get("enabled").bool_or(false);
+    let expected = checkers_of(&dc).len().max(1);
+    let checkers = if batch { checker_providers(core, &provider) } else { Vec::new() };
+    if batch && checkers.is_empty() {
+        return Err("Выберите отдельную дополнительную модель или отключите проверку несколькими моделями.".into());
+    }
     let (mut ids, fresh) = {
         let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
         if resume {
@@ -851,7 +864,13 @@ pub fn start(core: &Arc<Core>, ids: Vec<String>, fresh: bool, resume: bool) -> R
     let (ready, begin) = mpsc::channel();
     std::thread::Builder::new().name("grader".into()).spawn(move || {
         if begin.recv().is_ok() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(c.clone(), works, provider)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if batch {
+                    run_batch(c.clone(), provider, checkers, expected, dc.get("when").str_or("all") == "disputed");
+                } else {
+                    run(c.clone(), works, provider);
+                }
+            }));
             if result.is_err() {
                 recover_run(&c);
             }
@@ -871,7 +890,7 @@ pub fn start(core: &Arc<Core>, ids: Vec<String>, fresh: bool, resume: bool) -> R
         ws.checkpoint.start(route);
         before
     };
-    *queue = RunQueue { accepting: true, ..RunQueue::default() };
+    *queue = RunQueue { accepting: true, batch, ..RunQueue::default() };
     for id in ids {
         queue_work(core, &mut queue, id);
     }
@@ -922,6 +941,202 @@ fn recover_run(core: &Core) {
         .with("error", "Проверка прервана из-за внутренней ошибки"));
 }
 
+/// A fixed batch goes through one model at a time. The candidate is separate
+/// from the previously published outcome until its last required pass.
+fn run_batch(
+    core: Arc<Core>, primary: Provider, checkers: Vec<(usize, Provider)>, expected: usize, only_disputed: bool,
+) {
+    super::perf::run_started(&core);
+    let started = Instant::now();
+    core.compute_plagiarism();
+    let passes = checkers.len() + 1;
+    let providers = std::iter::once((None, primary.clone()))
+        .chain(checkers.into_iter().map(|(i, p)| (Some(i), p)));
+    let allow_anon = providers.clone().any(|(_, p)| !p.is_private());
+    let anon = allow_anon.then(|| anon_for(&core)).flatten();
+    'batch: for (pass, (checker, mut provider)) in providers.enumerate() {
+        let eligible = {
+            let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !q.accepting { break; }
+            let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+            let eligible: Vec<_> = q.pending.iter().filter(|id| {
+                ws.checkpoint.batch.get(*id).map_or(0, |p| p.get("pass").i64_or(0)) == pass as i64
+            }).cloned().collect();
+            drop(ws);
+            if eligible.is_empty() { continue; }
+            q.pass = Json::obj().with("index", pass + 1).with("count", passes)
+                .with("model", &provider.model).with("done", 0).with("total", eligible.len());
+            q.emit(&core, Json::obj());
+            eligible
+        };
+        core.log(&format!("Пакетная проверка: проход {}/{} · {} · {} работ", pass + 1, passes, provider.model, eligible.len()));
+        // Probe only the current provider, never the model of a future pass.
+        if let Some(n) = detect_run_context(&core, &provider) {
+            if n != provider.num_ctx {
+                provider.num_ctx = n;
+                if let Some(i) = checker { remember_checker_ctx(&core, i, n); }
+                else { remember_ctx(&core, &provider, n); }
+            }
+        }
+        let mut pass_done = 0;
+        for wid in eligible {
+            {
+                let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if !q.accepting { break 'batch; }
+                let Some(i) = q.pending.iter().position(|id| id == &wid) else { continue };
+                q.pending.remove(i);
+                q.active.insert(wid.clone());
+            }
+            CURRENT.with(|c| *c.borrow_mut() = wid.clone());
+            UNAVAILABLE.set(false);
+            set_anon(anon.clone());
+            let t0 = Instant::now();
+            let mut cached = false;
+            let result = core.check_source_revision(&wid).and_then(|_| {
+                if should_stop(&core) { return Err(STOPPED.into()); }
+                if pass == 0 {
+                    cached = !core.no_cache.load(Ordering::SeqCst) && core.cache_restore(&wid);
+                    if !cached {
+                        if let Some(n) = check_one(&core, &provider, &wid, "основная модель")? {
+                            provider.num_ctx = n;
+                        }
+                    }
+                } else {
+                    restore_batch_candidate(&core, &wid)?;
+                    match second_opinion(&core, &provider, &wid, &format!("проход {}", pass + 1), pass + 1, passes) {
+                        Ok(Some(n)) => {
+                            provider.num_ctx = n;
+                            if let Some(i) = checker { remember_checker_ctx(&core, i, n); }
+                        }
+                        Ok(None) => {}
+                        Err(e) if UNAVAILABLE.get() || e == STOPPED => return Err(e),
+                        Err(e) => {
+                            let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(o) = ws.outcomes.get_mut(&wid) {
+                                o.review.push(format!("Модель {} не смогла проверить работу: {}", provider.model, e));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }).and_then(|_| core.check_source_revision(&wid));
+            CURRENT.with(|c| c.borrow_mut().clear());
+
+            let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.active.remove(&wid);
+            if q.dropped.remove(&wid) || core.cancel.load(Ordering::SeqCst) || matches!(&result, Err(e) if e == STOPPED) {
+                let graded = revert_outcome(&core, &wid, false);
+                emit_progress(&core, &wid, if graded { "done" } else { "pending" }, "stopped", "Проверка остановлена");
+            } else if result.is_err() && UNAVAILABLE.get() {
+                pause_after_fault(&core, &mut q, "network");
+                q.pending.push_front(wid.clone());
+                core.log(&format!("Пакетная проверка приостановлена: {}", result.as_ref().unwrap_err()));
+            } else {
+                let mut cache_write = false;
+                match result {
+                    Ok(()) => {
+                        let needs_checkers = pass > 0 || !only_disputed || disputed(&core, &wid).is_some();
+                        let next = !cached && needs_checkers && pass + 1 < passes;
+                        let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                        let fingerprint = if !next && !cached {
+                            ws.works.iter().find(|w| w.id == wid).map(|w| core.fingerprint(&ws, w))
+                        } else { None };
+                        let o = ws.outcomes.entry(wid.clone()).or_default();
+                        if !cached {
+                            o.duration_ms = if pass == 0 { 0 } else { o.duration_ms }
+                                .saturating_add(t0.elapsed().as_millis() as u64);
+                            o.model = primary.model.clone();
+                            o.from_cache = 0;
+                            if pass == 0 && needs_checkers { o.llm.set("expected_opinions", expected); }
+                            if pass == 0 && !needs_checkers {
+                                o.log.push("Модели перепроверяют только спорные работы; эта не попала в выборку".into());
+                            }
+                        }
+                        if next {
+                            let outcome = o.to_json(&wid, "");
+                            let Some(w) = ws.works.iter().find(|w| w.id == wid) else {
+                                drop(ws);
+                                revert_outcome(&core, &wid, false);
+                                continue;
+                            };
+                            let links = w.link_docs.iter().map(|l| l.to_json(true)).collect::<Vec<_>>();
+                            let partial = Json::obj().with("pass", pass + 1).with("outcome", outcome)
+                                .with("transcript", w.transcript.as_str()).with("link_docs", Json::Arr(links));
+                            ws.checkpoint.batch.insert(wid.clone(), partial);
+                            drop(ws);
+                            q.pending.push_back(wid.clone());
+                            emit_progress(&core, &wid, "queued", "batch_wait", "Ответ сохранён, работа ждёт следующего прохода");
+                        } else {
+                            if !cached {
+                                o.checked_at = super::core::now_s();
+                                o.fingerprint = fingerprint.unwrap_or_default();
+                            }
+                            // The session keeps the original only while the result is in flight.
+                            o.status = "done".into();
+                            ws.run_originals.remove(&wid);
+                            ws.paused.retain(|id| id != &wid);
+                            ws.checkpoint.batch.remove(&wid);
+                            ws.checkpoint.completed.insert(wid.clone());
+                            drop(ws);
+                            q.done += 1;
+                            q.completed.insert(wid.clone());
+                            cache_write = !cached;
+                            emit_progress(&core, &wid, "done", if cached { "cache" } else { "done" },
+                                if cached { "Без изменений — результат прошлой проверки" } else { "Все необходимые проходы завершены" });
+                        }
+                    }
+                    Err(e) => {
+                        revert_outcome(&core, &wid, false);
+                        if e.starts_with("На ручную проверку:") {
+                            let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                            let o = ws.outcomes.entry(wid.clone()).or_default();
+                            o.review_confirmation.clear();
+                            o.review.push(e.clone());
+                        }
+                        q.done += 1;
+                        q.completed.insert(wid.clone());
+                        emit_progress(&core, &wid, "error", "error", &e);
+                    }
+                }
+                pass_done += 1;
+                q.pass.set("done", pass_done);
+                if let Err(e) = core.try_save_session() {
+                    core.log(&e);
+                    pause_after_fault(&core, &mut q, "storage");
+                } else if cache_write {
+                    core.cache_store(&wid);
+                }
+            }
+            q.emit(&core, Json::obj());
+            if !q.accepting { break 'batch; }
+        }
+    }
+    set_anon(None);
+    finish_run(core, started, false);
+}
+
+fn restore_batch_candidate(core: &Core, wid: &str) -> Result<(), String> {
+    let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+    let partial = ws.checkpoint.batch.get(wid).cloned().ok_or("Не найден ответ предыдущего прохода")?;
+    let w = ws.works.iter_mut().find(|w| w.id == wid).ok_or("Работа не найдена")?;
+    let transcript = partial.get("transcript").str_or("");
+    if !transcript.is_empty() && !w.transcribed {
+        w.visible.push_str(&transcript);
+        w.marked.push_str(&transcript);
+        w.transcript = transcript;
+        w.transcribed = true;
+    }
+    w.link_docs = partial.get("link_docs").as_arr().iter().map(|l| super::links::LinkDoc {
+        url: l.get("url").str_or(""), kind: l.get("kind").str_or(""), title: l.get("title").str_or(""),
+        text: l.get("text").str_or(""), error: l.get("error").str_or(""),
+    }).collect();
+    let mut o = Outcome::from_json(partial.get("outcome"));
+    o.log = partial.get("outcome").get("log").str_list();
+    o.status = "running".into();
+    ws.outcomes.insert(wid.to_owned(), o);
+    Ok(())
+}
+
 fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     super::perf::run_started(&core);
     let started = Instant::now();
@@ -934,20 +1149,8 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
             remember_ctx(&core, &provider, n);
         }
     }
-    // дополнительные модели-проверяющие: у каждой свой контекст
-    let mut checkers = checker_providers(&core, &provider);
-    for (idx, cp) in checkers.iter_mut() {
-        if let Some(n) = detect_run_context(&core, cp) {
-            if n != cp.num_ctx {
-                cp.num_ctx = n;
-                remember_checker_ctx(&core, *idx, n);
-            }
-        }
-    }
-    let second: Vec<Provider> = checkers.into_iter().map(|(_, p)| p).collect();
-    // После дозагрузки работ нужно включить новых авторов в обезличивание.
     let initial_count = core.ws.lock().unwrap_or_else(|e| e.into_inner()).works.len();
-    let any_cloud = !provider.is_private() || second.iter().any(|s| !s.is_private());
+    let any_cloud = !provider.is_private();
     let anon = if any_cloud { anon_for(&core) } else { None };
     if let Some(a) = &anon {
         let imgs = core.settings().get("privacy").get("cloud_images").bool_or(false);
@@ -958,16 +1161,8 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         ));
     }
     core.log(&format!(
-        "Старт проверки: {} работ, модель {} ({}), контекст {} токенов{}",
-        total,
-        provider.model,
-        provider.name,
-        provider.num_ctx,
-        if second.is_empty() {
-            String::new()
-        } else {
-            format!("; ещё проверяют: {}", second.iter().map(|s| format!("{} (контекст {})", s.model, s.num_ctx)).collect::<Vec<_>>().join(", "))
-        }
+        "Старт проверки: {} работ, модель {} ({}), контекст {} токенов",
+        total, provider.model, provider.name, provider.num_ctx,
     ));
 
     let st = core.settings();
@@ -984,7 +1179,6 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
         let busy = busy.clone();
         let waited = waited.clone();
         let provider = provider.clone();
-        let second = second.clone();
         let mut anon = anon.clone();
         let mut author_count = initial_count;
         let worker = std::thread::Builder::new().name(format!("grader-{}", t + 1)).spawn(move || loop {
@@ -1046,50 +1240,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
                 if let Ok(Some(n)) = &res {
                     provider.lock().unwrap_or_else(|e| e.into_inner()).num_ctx = *n;
                 }
-                Some(res.and_then(|r| {
-                    // копия: вторые модели смотрели образец
-                    if copied.is_some() {
-                        return Ok(r);
-                    }
-                    // «только спорные»: оценка однозначная — остальные модели не нужны
-                    if !second.is_empty() && core.settings().get("double_check").get("when").str_or("all") == "disputed" {
-                        match disputed(&core, &wid) {
-                            None => {
-                                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(o) = ws.outcomes.get_mut(&wid) {
-                                    o.log.push("Оценка однозначная — другие модели эту работу не проверяли (режим «только спорные»)".to_string());
-                                }
-                                return Ok(r);
-                            }
-                            Some(why) => {
-                                emit_progress(&core, &wid, "running", "second", &format!("Спорная работа ({}) — проверяют другие модели", why));
-                            }
-                        }
-                    }
-                    let dc = core.settings().get("double_check").clone();
-                    if dc.get("enabled").bool_or(false) {
-                        let expected = checkers_of(&dc).len().max(1);
-                        if let Some(o) = core.ws.lock().unwrap_or_else(|e| e.into_inner()).outcomes.get_mut(&wid) {
-                            o.llm.set("expected_opinions", expected);
-                        }
-                    }
-                    for (k, sp) in second.iter().enumerate() {
-                        if should_stop(&core) {
-                            break;
-                        }
-                        if let Err(e) = second_opinion(&core, sp, &wid, &format!("поток {}·{}", t + 1, k + 2), k + 2, second.len() + 1) {
-                            if UNAVAILABLE.get() { return Err(e); }
-                            if e != STOPPED {
-                                core.log(&format!("Модель {} не смогла проверить {}: {}", sp.model, wid, e));
-                                let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(o) = ws.outcomes.get_mut(&wid) {
-                                    o.review.push(format!("Модель {} не смогла проверить работу: {}", sp.model, e));
-                                }
-                            }
-                        }
-                    }
-                    Ok(None::<i64>)
-                }))
+                Some(res)
             }));
             CURRENT.with(|c| c.borrow_mut().clear());
             let (res, failed) = match res {
@@ -1201,11 +1352,15 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     for worker in handles {
         join_failed |= worker.join().is_err();
     }
+    finish_run(core, started, no_workers || join_failed);
+}
+
+fn finish_run(core: Arc<Core>, started: Instant, workers_failed: bool) {
     let (paused, failed) = {
         let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.accepting = false;
-        q.failed |= no_workers || join_failed;
-        if no_workers || join_failed {
+        q.failed |= workers_failed;
+        if workers_failed {
             pause_after_fault(&core, &mut q, "worker");
         }
         let paused = core.pause.swap(false, Ordering::SeqCst) && !core.cancel.load(Ordering::SeqCst);
@@ -1235,8 +1390,12 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
     let cancelled = core.cancel.load(Ordering::SeqCst) || paused;
     // Все рабочие потоки уже отпустили исходные результаты.
     core.refresh_revisions(true, |_| true);
-    let mut journal_error = String::new();
-    if !cancelled && super::recovery::journal_auto_pending(&core) {
+    // A final result may be the very write that detected a storage fault.
+    // Retry making it durable before writing any grade into the journal.
+    let mut journal_error = if cancelled { String::new() } else {
+        core.try_save_session().err().unwrap_or_default()
+    };
+    if !cancelled && journal_error.is_empty() && super::recovery::journal_auto_pending(&core) {
         // Берём только полностью проверенные работы, в том числе до паузы,
         // без старых оценок работ с ошибкой. Журнал использует upsert.
         let completed = core.ws.lock().unwrap_or_else(|e| e.into_inner()).checkpoint.completed.clone();
@@ -1942,9 +2101,7 @@ fn direct_verdict(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str,
             }
             Err(e) => return Err(e.to_string()),
             Ok(r) => {
-                if primary {
-                    store_tokens(core, wid, r.tokens_in, r.tokens_out);
-                }
+                store_tokens(core, wid, r.tokens_in, r.tokens_out);
                 if json_tries == 0 && r.tokens_in > 0 {
                     learn_cpt(&p, prompt_chars, r.tokens_in);
                 }
@@ -2354,15 +2511,15 @@ pub fn disputed(core: &Core, wid: &str) -> Option<String> {
     None
 }
 
-fn second_opinion(core: &Arc<Core>, p: &Provider, wid: &str, tag: &str, no: usize, of: usize) -> Result<(), String> {
+fn second_opinion(core: &Arc<Core>, p: &Provider, wid: &str, tag: &str, no: usize, of: usize) -> Result<Option<i64>, String> {
     emit_progress(core, wid, "running", "second", &format!("Проверка моделью {} из {}: {}", no, of, p.model));
     let checks = core.ws.lock().unwrap_or_else(|e|e.into_inner()).outcomes.get(wid)
         .map(|o|o.llm.get("subject_check").clone()).unwrap_or_default();
     let client = McpClient::with_checks(core.clone(), tag, wid, checks);
     client.initialize()?;
-    let (j, _) = direct_verdict(core, &client, p, wid, false)?;
+    let (j, learned) = direct_verdict(core, &client, p, wid, false)?;
     core.attach_second_opinion(wid, &j, &format!("{} ({})", p.model, p.name));
-    Ok(())
+    Ok(learned)
 }
 
 // ------------------------------------------------------------------ разовые запросы
@@ -2492,7 +2649,7 @@ mod tests {
         let mut settings = core.settings.lock().unwrap();
         settings.set("active_provider", "fixture");
         settings.set("providers", Json::Arr(vec![Json::obj().with("id", "fixture").with("kind", "openai")
-            .with("base_url", "http://127.0.0.1:1234/v1").with("model", "fixture")]));
+            .with("base_url", "http://127.0.0.1:1234/v1").with("model", "fixture").with("retries", 0)]));
         settings.set("reuse_copies", false);
         drop(settings);
         let ws = core.ws.lock().unwrap();
@@ -2519,6 +2676,96 @@ mod tests {
         fn request(&self, _: &str, _: &str, _: &[(String, String)], _: Option<&str>, _: u64) -> Result<HttpResponse, String> {
             Ok(verdict())
         }
+    }
+
+    #[derive(Default)]
+    struct BatchModel {
+        calls: Mutex<Vec<(String, String)>>,
+        offline: AtomicBool,
+        disagree: bool,
+    }
+
+    impl HttpClient for BatchModel {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], body: Option<&str>, _: u64) -> Result<HttpResponse, String> {
+            let req = json::parse(body.unwrap()).unwrap();
+            let model = req.get("model").str_or("");
+            self.calls.lock().unwrap().push((model.clone(), req.get("messages").to_string()));
+            if model == "reviewer" && self.offline.load(Ordering::SeqCst) {
+                return Err("connection refused".into());
+            }
+            let mut answer = verdict();
+            if model == "reviewer" && self.disagree {
+                answer.body = answer.body.replace(r#"\"grade\":4"#, r#"\"grade\":3"#);
+            }
+            Ok(answer)
+        }
+    }
+
+    fn set_batch(core: &Core) {
+        core.settings.lock().unwrap().set("double_check", Json::obj()
+            .with("enabled", true).with("when", "all").with("provider", "fixture").with("model", "reviewer"));
+        core.save_settings();
+    }
+
+    #[test]
+    fn batch_runs_in_model_order_and_keeps_disagreement_out_of_journal() {
+        let _vault = super::super::vault::TEST_VAULT_ROTATION.lock().unwrap_or_else(|e| e.into_inner());
+        let model = Arc::new(BatchModel { disagree: true, ..Default::default() });
+        let (core, ids, rx) = fixture("batch-order", model.clone(), |_, _| {});
+        set_batch(&core);
+        start(&core, ids.clone(), true, false).unwrap();
+        let event = finished(&rx);
+        assert!(event.get("finished").bool_or(false), "{event:?}");
+        assert_eq!(event.get("done").i64_or(0), 2);
+        let calls = model.calls.lock().unwrap();
+        assert_eq!(calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["fixture", "fixture", "reviewer", "reviewer"]);
+        for k in 0..2 {
+            let work = format!("ПР1 Вариант {}.txt", k + 1);
+            assert!(calls[k].1.contains(&work));
+            assert!(calls[k+2].1.contains(&work));
+            assert!(!calls[k+2].1.contains("Ответ проверен"));
+            assert!(!calls[k+2].1.contains("Нет единиц"));
+        }
+        let ws = core.ws.lock().unwrap();
+        for id in &ids {
+            let o = &ws.outcomes[id];
+            assert_eq!(o.status, "done");
+            assert_eq!(o.llm.get("opinions").as_arr().len(), 1);
+            assert!(o.review_reasons().iter().any(|r| r.starts_with("Модели расх")), "{:?}", o.review_reasons());
+            assert!(o.journal_grade().is_none());
+        }
+    }
+
+    #[test]
+    fn batch_restarts_at_second_pass_after_connection_failure() {
+        let _vault = super::super::vault::TEST_VAULT_ROTATION.lock().unwrap_or_else(|e| e.into_inner());
+        let model = Arc::new(BatchModel::default());
+        model.offline.store(true, Ordering::SeqCst);
+        let (core, ids, rx) = fixture("batch-resume", model.clone(), |_, _| {});
+        set_batch(&core);
+        start(&core, ids.clone(), true, false).unwrap();
+        let event = finished(&rx);
+        assert!(event.get("paused").bool_or(false), "{event:?}");
+        assert_eq!(event.get("pause_reason").str_or(""), "network");
+        {
+            let ws = core.ws.lock().unwrap();
+            assert_eq!(ws.checkpoint.batch.len(), 2);
+            assert!(ws.outcomes.values().all(|o| o.journal_grade().is_none()));
+        }
+        core.reload_from_disk();
+        {
+            let ws = core.ws.lock().unwrap();
+            assert_eq!(ws.checkpoint.batch.len(), 2);
+            assert_eq!(ws.paused.len(), 2);
+        }
+        model.offline.store(false, Ordering::SeqCst);
+        model.calls.lock().unwrap().clear();
+        start(&core, Vec::new(), false, true).unwrap();
+        assert!(finished(&rx).get("finished").bool_or(false));
+        assert_eq!(model.calls.lock().unwrap().iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["reviewer", "reviewer"]);
+        let ws = core.ws.lock().unwrap();
+        assert!(ws.paused.is_empty());
+        assert_eq!(ws.outcomes.values().filter(|o| o.status == "done" && o.llm.get("opinions").as_arr().len() == 1).count(), 2);
     }
 
     #[test]

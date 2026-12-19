@@ -93,7 +93,7 @@ fn reviewer_outage_does_not_commit_a_partial_grade() {
     core.reload_from_disk();
     safety_api(&core,"resume_check",&Json::obj()).unwrap();
     assert!(finished(&rx).get("finished").bool_or(false));
-    assert_eq!(model.calls.load(Ordering::SeqCst),4);
+    assert_eq!(model.calls.load(Ordering::SeqCst),3); // основная модель не вызывается повторно после сбоя проверяющей
     assert_eq!(core.journal.lock().unwrap().entries.len(),1);
     std::fs::remove_dir_all(&core.data_dir).unwrap();
 }

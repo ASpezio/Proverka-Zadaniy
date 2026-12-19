@@ -3809,6 +3809,7 @@ impl Core {
             .with("run_seq", self.event_seq.load(Ordering::SeqCst))
             .with("run_done", queue.done)
             .with("run_total", queue.total)
+            .with("run_batch", queue.batch).with("run_pass", queue.pass.clone())
             .with("run_tokens_in", self.run_tokens_in.load(Ordering::SeqCst))
             .with("run_tokens_out", self.run_tokens_out.load(Ordering::SeqCst))
             .with("pausing", self.pause.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst))

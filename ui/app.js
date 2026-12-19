@@ -500,7 +500,7 @@ function updateRunState(r) {
   if (r.running && r.pausing) run.pausing = true;
   if (r.running && r.stopping) run.stopping = true;
   if (r.run_id !== run.id && r.run_seq >= run.tokenSeq) run.tok = { in: 0, out: 0 };
-  Object.assign(run, { id: r.run_id, seq: r.run_seq, running: r.running, done: r.done, total: r.total });
+  Object.assign(run, { id: r.run_id, seq: r.run_seq, running: r.running, done: r.done, total: r.total, batch: !!r.batch, pass: r.pass });
   if (r.running && !run.started) { run.started = Date.now(); loadPerf(); }
   if (changed) {
     applyLock();
@@ -517,7 +517,7 @@ function syncRunSnapshot(st) {
   if (seq < run.snapshotSeq) return { ...st, ...run.snapshot, added_ids: st.added_ids, errors: st.errors };
   run.snapshotSeq = seq;
   updateRunState({ run_id: st.run_id, run_seq: seq, running: st.running, done: st.run_done, total: st.run_total,
-    pausing: st.pausing, stopping: st.stopping });
+    pausing: st.pausing, stopping: st.stopping, batch: st.run_batch, pass: st.run_pass });
   if (seq >= run.tokenSeq) {
     run.tokenSeq = seq;
     run.tok = { in: st.run_tokens_in, out: st.run_tokens_out };
@@ -4023,7 +4023,7 @@ VIEWS.model = async (v) => {
     <div id="quickPanel" class="quick-panel"></div>
     <div class="providers" id="provs"></div>
     <div id="provEdit"></div>
-    ${fold("dc", "Проверка несколькими моделями", "Вторая и третья модели перепроверяют каждую работу — с любого сервера", `<div class="card pad" id="dcBox"></div>`)}
+    ${fold("dc", "Проверка несколькими моделями", "Каждая модель проходит всю свою очередь, затем управление переходит к следующей", `<div class="card pad" id="dcBox"></div>`)}
     ${fold("ctxz", "Длинные работы и приватность", "Как сжимать работы, не влезающие в контекст; обезличивание для облака (всегда) и картинки", `<div class="card pad" id="ctxzBox"></div>`)}
     ${fold("mode", "Как модель работает с MCP", "Прямой или агентный режим, сколько работ одновременно", `<div class="card pad">
       <div class="mode-tabs" id="modeTabs"><span class="knob"></span>
@@ -5126,10 +5126,10 @@ function renderRunBtn() {
     if ($("#runPause", w)) return;
     w.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="run-btn stop" id="runBtn"><span class="pen">${ICON.stop}</span>Остановить</button>
       <button class="btn lock-ok" id="runPause" title="Доделать начатые работы и остановиться. Остальные продолжатся по кнопке «Продолжить» — в том числе после перезапуска приложения">Пауза</button>
-      <button class="btn lock-ok" id="runPick" title="Добавить загруженные работы в идущую проверку">Выбрать из списка…</button></div>
-      ${dropzone("works", "Добавить в очередь", "Выберите файлы или папку. Повторы будут пропущены.")}`;
+      ${S.run.batch ? '<span class="small muted">Новые работы можно запустить после этой пачки.</span>' : '<button class="btn lock-ok" id="runPick" title="Добавить загруженные работы в идущую проверку">Выбрать из списка…</button>'}</div>
+      ${S.run.batch ? "" : dropzone("works", "Добавить в очередь", "Выберите файлы или папку. Повторы будут пропущены.")}`;
     bindPick(w);
-    $("#runPick").onclick = () => openPickWorks();
+    if ($("#runPick")) $("#runPick").onclick = () => openPickWorks();
     $("#runPause").onclick = async () => {
       const run_id = S.run.id;
       S.run.pausing = true;
@@ -5504,7 +5504,7 @@ function resumeCheck() {
   return prepareCheck("resume_check", { run_id: S.run.id }, updateRunState);
 }
 
-const PHASE = { second: "перепроверка", vision: "распознавание", links: "открытие ссылок", squeeze: "сокращение текста", queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
+const PHASE = { batch_wait: "ждёт следующего прохода", second: "перепроверка", vision: "распознавание", links: "открытие ссылок", squeeze: "сокращение текста", queue: "в очереди", mcp: "подключение к MCP", context: "сбор контекста через MCP", tools: "получение инструментов", llm: "нейросеть думает", tool: "вызов инструмента", submit: "сдача оценки", fallback: "переход в прямой режим", done: "готово", error: "ошибка" };
 
 // фильтры очереди: состояние, работа (задание), группа, поиск
 const QF_ST = [["all", "Все"], ["active", "Проверяются"], ["done", "Готово"], ["error", "Ошибки"], ["look", "На ручную проверку"], ["pending", "Не проверены"]];
@@ -5708,12 +5708,15 @@ function updateProgress() {
   updateCurrentWork();
   const bar = line.parentElement;
   if (S.run.running) {
-    const pct = S.run.total ? (S.run.done / S.run.total) * 100 : 0;
+    const pass = S.run.pass;
+    const done = pass?.done ?? S.run.done;
+    const total = pass?.total ?? S.run.total;
+    const pct = total ? (done / total) * 100 : 0;
     line.style.width = pct + "%";
-    bar.setAttribute("aria-valuenow",S.run.done);
-    bar.setAttribute("aria-valuemax",Math.max(1,S.run.total));
-    $("#progText").textContent = `Обработано ${S.run.done} из ${S.run.total}`;
-    if (S.run.done > 0) {
+    bar.setAttribute("aria-valuenow",done);
+    bar.setAttribute("aria-valuemax",Math.max(1,total));
+    $("#progText").textContent = pass ? `Проход ${pass.index}/${pass.count} · ${pass.model}: ${done}/${total}` : `Обработано ${done} из ${total}`;
+    if (!pass && S.run.done > 0) {
       const per = (Date.now() - S.run.started) / S.run.done;
       const left = Math.round((per * (S.run.total - S.run.done)) / 1000);
       $("#progEta").textContent = left > 0 ? `осталось ≈ ${left > 90 ? Math.round(left / 60) + " мин" : left + " с"}` : "";
