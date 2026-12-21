@@ -5,6 +5,21 @@ use super::json::{self, Json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Recognise only a semester band, not arbitrary headings which happen to contain a number.
+/// The second result is empty for a label without an academic year.
+pub(super) fn numbered_period(s: &str) -> Option<(u8, String)> {
+    let n = s.to_lowercase();
+    let mut w = n.split_whitespace();
+    let number: u8 = w.next()?.trim_end_matches("-й").parse().ok()?;
+    if !(1..=2).contains(&number) || !matches!(w.next(), Some("семестр" | "сем.")) { return None; }
+    let Some(year) = w.next() else { return Some((number, String::new())); };
+    if w.next().is_some() { return None; }
+    let (a,b) = year.split_once('/')?;
+    let first = a.parse::<u16>().ok()?;
+    if !(1000..=9998).contains(&first) || !(b == (first+1).to_string() || b == format!("{:02}",(first+1)%100)) { return None; }
+    Some((number, format!("{first}/{}",first+1)))
+}
+
 /// Исходный балл нужен для порога теста. Ноль не округляем: у него отдельная настройка.
 pub fn test_grade(value: f64) -> f64 {
     if value > 0.0 && value < 2.0 { 2.0 } else { value }

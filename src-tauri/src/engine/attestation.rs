@@ -106,7 +106,7 @@ fn key<'a>(j: &'a Json, k: &str) -> &'a str {
 }
 // Only alias unambiguous numbered semesters within the separately checked academic year.
 fn same_period(a:&str,b:&str,year:&str)->bool {
-    a==b || super::jimport::numbered_period(a).zip(super::jimport::numbered_period(b)).is_some_and(|((i,x),(j,y))|
+    a==b || super::journal::numbered_period(a).zip(super::journal::numbered_period(b)).is_some_and(|((i,x),(j,y))|
         i==j && (x.is_empty() || x==year) && (y.is_empty() || y==year))
 }
 pub(super) fn match_history(row: &Json, student: &str, subject: &str, semester: &str, year: &str) -> bool {

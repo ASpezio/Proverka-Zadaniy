@@ -3,7 +3,7 @@
 //! первый блок и явно названные семестровые блоки — оценки; условные двойки пропускаются,
 //! блок с датами в шапке — посещаемость.
 
-use super::journal::{att_norm, auto_kind, Entry, Journal};
+use super::journal::{att_norm, auto_kind, numbered_period, Entry, Journal};
 use super::json::Json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -116,21 +116,6 @@ fn is_export_separator(s: &str) -> bool {
     // начинаются в A. Число заполненных клеток их не различает.
     is_semester_grades(s) || ["дисциплина:", "пояснение:", "компетенции ·", "посещаемость группы ",
         "с учетом того, что несданные работы"].iter().any(|label| v.starts_with(label))
-}
-
-/// Recognise only a semester band, not arbitrary headings which happen to contain a number.
-/// The second result is empty for a label without an academic year.
-pub(super) fn numbered_period(s: &str) -> Option<(u8, String)> {
-    let n = norm(s);
-    let mut w = n.split_whitespace();
-    let number: u8 = w.next()?.trim_end_matches("-й").parse().ok()?;
-    if !(1..=2).contains(&number) || !matches!(w.next(), Some("семестр" | "сем.")) { return None; }
-    let Some(year) = w.next() else { return Some((number, String::new())); };
-    if w.next().is_some() { return None; }
-    let (a,b) = year.split_once('/')?;
-    let first = a.parse::<u16>().ok()?;
-    if !(1000..=9998).contains(&first) || !(b == (first+1).to_string() || b == format!("{:02}",(first+1)%100)) { return None; }
-    Some((number, format!("{first}/{}",first+1)))
 }
 
 fn band_periods(row: Option<&Vec<String>>, size: usize, known: &BTreeSet<String>) -> Vec<String> {
