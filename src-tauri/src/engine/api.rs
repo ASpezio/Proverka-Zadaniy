@@ -6769,7 +6769,14 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
             let (mut sex, mut nex) = (0f64, 0);
             let mut viol_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut shown: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+            // The score formula can be reused in an attestation scoped to several
+            // periods, without treating the whole group's debt total as this subject's.
+            let mut debt_by_topic = Json::obj();
             for c in &codes {
+                let prior_missing = missing;
+                let mut record_debt = |n: i64| {
+                    if n > prior_missing { debt_by_topic.set(c,n-prior_missing); }
+                };
                 let kind = kinds.get(c).map(|s| s.as_str()).unwrap_or("work");
                 let e = j.entries.iter().find(|e| &e.group == g && &e.student == stu && &e.code == c);
                 let raw = e.and_then(|e| e.grade);
@@ -6872,6 +6879,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                     );
                     if returned {
                         if returned_debt { missing += 1; }
+                        record_debt(missing);
                         continue;
                     }
                     if p.get("learning").bool_or(false) && kind != "custom" && !vdebt && !drop_violation_grade && rdebt.is_none() && raw.is_some() {
@@ -6892,6 +6900,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                     if let Some(t) = tv.last_mut() {
                         t.1 = None;
                     }
+                    record_debt(missing);
                     continue;
                 }
                 match (kind, val) {
@@ -6923,6 +6932,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                 if as_two {
                     missing += 1;
                 }
+                record_debt(missing);
             }
             let mut own = Json::obj();
             for (name, list) in &avgs {
@@ -7045,7 +7055,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                 for (k, c) in calcs.iter().enumerate() {
                     let v = match &parsed[k] {
                         Ok(f) => match f.eval(&cx) {
-                            Ok(v) => v.map(|x| if c.digits < 0 { super::calc::grade_of(x) } else { let p = 10f64.powi(c.digits.min(4) as i32); (x * p + 1e-9 * x.signum()).round() / p }),
+                            Ok(v) => v.map(|x| super::calc::column_value(x, c.digits)),
                             Err(e) => {
                                 if calc_err[k].is_empty() {
                                     calc_err[k] = e;
@@ -7100,6 +7110,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                     .with("viol_ai", viol_ai)
                     .with("viol_copy", viol_copy)
                     .with("flags", flags)
+                    .with("debt_by_topic", debt_by_topic)
                     .with("missing", missing),
             );
         }

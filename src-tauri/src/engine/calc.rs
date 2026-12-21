@@ -585,7 +585,44 @@ fn eval(n: &Node, cx: &Ctx) -> Result<V, String> {
     })
 }
 
+/// Round once in the precision saved for the actual journal column.
+pub fn column_value(x: f64, digits: i64) -> f64 {
+    if digits < 0 { return grade_of(x); }
+    let p = 10f64.powi(digits.clamp(0, 4) as i32);
+    (x * p + 1e-9 * x.signum()).round() / p
+}
+
 impl Formula {
+    /// An attestation formula must not silently count a missing/out-of-period
+    /// topic as zero (including inside lazy branches or violation counters).
+    pub(super) fn check_score_scope(&self, cx: &Ctx) -> Result<(), String> {
+        fn check(node: &Node, cx: &Ctx) -> Result<(), String> {
+            let topic = |s: &str| cx.topics.iter().any(|(c, _, _)| norm(c) == norm(s));
+            let bad = |s: &str| format!("«{}» недоступно для автомата в этом предмете и периоде", s);
+            match node {
+                Node::Num(_) => Ok(()),
+                Node::Name(n) => {
+                    let k = norm(n);
+                    if matches!(k.as_str(), "все_оценки" | "оценки" | "оценки_работ" | "оценки_тестов")
+                        || topic(n) || cx.names.contains_key(&k) { Ok(()) } else { Err(bad(n)) }
+                }
+                Node::Range(a,b) => if !topic(a) { Err(bad(a)) } else if !topic(b) { Err(bad(b)) } else { Ok(()) },
+                Node::Neg(x) | Node::Pct(x) => check(x,cx),
+                Node::Bin(_,a,b) => { check(a,cx)?; check(b,cx) }
+                Node::Call(f,args) => {
+                    let counter = matches!(norm(f).as_str(), "ии" | "ai" | "списано" | "списывание" | "plagiarism" | "нарушения" | "нарушений");
+                    for a in args {
+                        if counter {
+                            if let Node::Name(n) = a { if !topic(n) { return Err(bad(n)); } }
+                        }
+                        check(a,cx)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        check(&self.0,cx)
+    }
     pub fn eval(&self, cx: &Ctx) -> Result<Option<f64>, String> {
         Ok(eval(&self.0, cx)?.one().filter(|x| x.is_finite()))
     }

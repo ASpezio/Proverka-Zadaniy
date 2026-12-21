@@ -74,6 +74,33 @@ const Attestation = (() => {
   const check = (id,title,value) =>
     `<label class="idea"><input class="cbx" id="${id}" type="checkbox" ${value?"checked":""}><span>${title}</span></label>`;
   const unique = values => [...new Set(values.filter(Boolean))];
+  const builtInSources = [
+    ["avg", "Средний"], ["works", "Средний по работам"], ["tests", "Средний по тестам"],
+    ["balanced", "Средний по работам и тестам"]
+  ];
+  const scoreNumber = value => value == null ? "нет значения" :
+    Number(value).toLocaleString("ru-RU", {minimumFractionDigits:2, maximumFractionDigits:20, useGrouping:false});
+  function sourceField(group, subject, terms, i, cumulative) {
+    const term = terms[i], included = cumulative ? terms.slice(0,i+1) : [term];
+    const current = term.auto_source || "avg";
+    const groups = [
+      ["Стандартные показатели", builtInSources],
+      ["Работы, тесты и свои числовые столбцы", (group?.topics || []).filter(t => t.subject === subject &&
+        ["work","test","custom"].includes(t.kind) && !t.attestation_final &&
+        included.some(p => p.semester === t.semester && p.test_code !== t.code))
+        .map(t => ["topic:" + t.code, [t.code_label || t.code, t.title, included.length > 1 ? t.semester : ""].filter(Boolean).join(" · ")])],
+      ["Свои средние группы", (group?.averages || []).map(c => ["own:" + c.name, c.name])],
+      ["Расчётные столбцы группы", (group?.calcs || []).map(c => ["calc:" + c.name, c.name])]
+    ];
+    // Правила предмета общие. Открытие в другой группе или удаление столбца
+    // не должно незаметно заменить сохранённый источник первым пунктом списка.
+    if (!groups.some(([,choices]) => choices.some(([key]) => key === current))) {
+      groups.push(["Сохранённый источник", [[current, current.replace(/^(calc|own|topic):/, "") + " (недоступен для этого периода или группы)"]]]);
+    }
+    return `<label class="field"><span>Столбец для автомата · ${esc(term.semester)}</span>
+      <select class="select input" id="atSource${i}" ${term.auto === false ? "disabled" : ""}>${groups.filter(([,choices])=>choices.length)
+        .map(([label,choices])=>`<optgroup label="${esc(label)}">${opts(choices,current)}</optgroup>`).join("")}</select></label>`;
+  }
 
   function yearOf(semester) {
     const now = new Date();
@@ -110,8 +137,10 @@ const Attestation = (() => {
         <p class="small muted" id="atCheatingHelp"></p>
       </section>
       <section><h3>Автомат</h3>
+        <div class="at-grid" id="atSources"></div>
+        <p class="small muted">По умолчанию выбран прежний «Средний»: каждая оценка имеет одинаковый вес. Расчёт ведётся для выбранного предмета и семестра, а в режиме «Накопительно» включает и предыдущий семестр. В «Среднем по работам и тестам» работы и тесты имеют одинаковый вес. Свои средние и расчётные столбцы берутся из текущей группы по названию. Если выбранного столбца или оценки нет, автомат по другому показателю не выставляется.</p>
         <div class="at-grid">
-          ${number("atAvg","Средний от",r.auto_average ?? 4.3)}
+          ${number("atAvg","Порог автомата, от",r.auto_average ?? 4.3)}
           ${number("atPct","Посещаемость от, %",r.auto_attendance ?? 100,100)}
           ${number("atAllowed","Долгов не больше",r.auto_debts ?? 0,10000,1)}
           ${select("atAttendance","Занятия",{subject:"Только по предмету",group:"Все занятия группы"},r.attendance_mode || "subject")}
@@ -156,13 +185,16 @@ const Attestation = (() => {
       return `<tr><th scope="row">${esc(s.name)}</th>${a.semesters.map(t=>{
         const canFix = rule.require_all!==false && t.debts>0 && !t.locked;
         const canReset = (t.locked || t.cheated) && !t.confirmed && !t.at_limit;
-        const values = [`средний ${fmtNum(t.average)}`, `посещаемость ${t.attendance==null?"—":fmtNum(t.attendance)+" %"} (${t.visited}/${t.held})`, `долгов по работам: ${t.debts}`];
+        const values = [ `посещаемость ${t.attendance==null?"—":fmtNum(t.attendance)+" %"} (${t.visited}/${t.held})`, `долгов по работам: ${t.debts}`];
         const testScore = t.auto_test_grade === 5 ? '<span class="at-test-five">5 · автомат</span>' : t.test_raw != null && t.test_raw !== t.test_grade
           ? `исходный балл ${fmtNum(t.test_raw)}, оценка ${fmtNum(t.test_grade)}` : fmtNum(t.test_grade);
+        if (t.auto_source !== "avg") values.unshift(`средний ${fmtNum(t.average)}`);
         if (t.attendance_unknown) values.push(`не отмечено: ${t.attendance_unknown}`);
         const autoDetail = t.manual_credit ? "" : t.auto_reason ? `Нет автомата: ${t.auto_reason}.`
           : t.eligible && !t.automatic && !t.test_exempt ? "Условия автомата выполнены, но итоговый тест обязателен." : "";
         return `<td><b>${mark(t.result)}${t.automatic?" · автомат":""}</b> ${esc(t.reason)}
+          <div class="small at-source-result">Для автомата: ${esc(t.auto_source_label || "Средний")} · <b>${scoreNumber(t.auto_source_value)}</b> (порог ${scoreNumber(rule.auto_average ?? 4.3)})</div>
+          ${t.auto_source_error && !String(autoDetail).includes(t.auto_source_error) ? `<div class="small">${esc(t.auto_source_error)}</div>` : ""}
           <div class="small muted">${values.join(" · ")}</div>
           ${autoDetail ? `<div class="small">${esc(autoDetail)}</div>` : ""}
           <div class="small">Тест: ${esc(t.test_code || "не выбран")} · ${testScore}${t.test_exempt?" (необязателен)":""}</div>
@@ -228,7 +260,7 @@ const Attestation = (() => {
 
     let draft, dirty=false;
     const readTerms = () => Array.from(q("#atTerms").children, (_,i) =>
-      ({semester:value("atSem"+i),test_code:value("atTest"+i),auto:yes("atAuto"+i),result_column:value("atColumn"+i)}));
+      ({semester:value("atSem"+i),test_code:value("atTest"+i),auto:yes("atAuto"+i),auto_source:value("atSource"+i),result_column:value("atColumn"+i)}));
     function paintTerms() {
       const count=num("atCount");
       const year=value("atYear");
@@ -253,10 +285,17 @@ const Attestation = (() => {
           ${check("atAuto"+i,"Автомат",t.auto!==false)}
           ${group?`<button type="button" class="btn sm" id="atMake${i}">+ Столбец теста</button>`:""}</div>`;
       }).join("");
+      const paintSources=()=>{q("#atSources").innerHTML=draft.slice(0,count)
+        .map((_,i)=>sourceField(group,subject(),draft,i,count===2 && value("atMode")==="cumulative")).join("");};
+      paintSources();
       const capture=()=>readTerms().forEach((t,i)=>draft[i]=t);
+      q("#atSources").onchange=capture;
+      q("#atMode").onchange=()=>{capture();paintSources();};
       draft.slice(0,count).forEach((_,i)=>{
         q("#atSem"+i).onchange=()=>{capture();draft[i].test_code="";paintTerms();};
-        q("#atTest"+i).onchange=q("#atAuto"+i).onchange=q("#atColumn"+i).onchange=capture;
+        q("#atTest"+i).onchange=()=>{capture();paintSources();};
+        q("#atColumn"+i).onchange=capture;
+        q("#atAuto"+i).onchange=()=>{capture();q("#atSource"+i).disabled=!draft[i].auto;};
         if(group)q("#atMake"+i).onclick=async()=>{
           capture();
           const semester=draft[i].semester;

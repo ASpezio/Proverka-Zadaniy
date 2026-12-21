@@ -1,5 +1,8 @@
 //! Условия аттестации применяются к фактам журнала, не меняя ни оценок, ни состав группы.
 //! Чтение и выгрузка не фиксируют долги; контрольная точка пишется только при изменениях.
+#[path = "attestation_auto_source.rs"]
+mod auto_source;
+
 use super::{
     core::Core,
     journal::{returned_work, test_grade, Journal},
@@ -45,6 +48,12 @@ pub(super) fn validate(rule: &Json) -> Result<(), String> {
         })
     {
         return Err("Выберите один или два семестра".into());
+    }
+    for term in terms {
+        let v = term.get("auto_source");
+        if !v.is_null() && !v.as_str().is_some_and(auto_source::valid_key) {
+            return Err("Выберите допустимый столбец для автомата".into());
+        }
     }
     if terms.len() == 2 && terms[0].get("semester") == terms[1].get("semester") {
         return Err("Для двух семестров выберите разные периоды".into());
@@ -132,7 +141,7 @@ fn attendance(
     rule: &Json,
     subject: &str,
     terms: &[Json],
-) -> (Option<f64>, usize, usize, usize) {
+) -> (Option<f64>, usize, usize, usize, usize) {
     let lessons = group.get("lessons").as_arr();
     let mode = key(group, "att_excused_mode");
     let relevant = |l: &Json| {
@@ -143,7 +152,7 @@ fn attendance(
                 .iter()
                 .any(|s| s.as_str() == Some(subject))
     };
-    let (mut present, mut total, mut unknown) = (0, 0, 0);
+    let (mut present, mut total, mut unknown, mut excused) = (0, 0, 0, 0);
     for l in lessons.iter().filter(|l| {
         !l.get("makeup").bool_or(false)
             && l.get("held").bool_or(false)
@@ -162,6 +171,7 @@ fn attendance(
         if !closed && mark.is_empty() {
             unknown += 1;
         }
+        if mark == "у" { excused += 1; }
         if !closed && mark == "у" && mode == "skip" {
             continue;
         }
@@ -175,6 +185,7 @@ fn attendance(
         present,
         total,
         unknown,
+        excused,
     )
 }
 fn final_code<'a>(topics: &'a [Json], subject: &str, term: &Json) -> Option<&'a str> {
@@ -336,8 +347,12 @@ impl Course<'_> {
         let n = debts.len();
         let limit = rule.get("debt_limit").i64_or(5) as usize;
         let at_limit = limit > 0 && n >= limit;
-        let (pct, visited, held, unknown) = attendance(group, student, rule, subject, relevant);
+        let attendance_facts = attendance(group, student, rule, subject, relevant);
+        let (pct, visited, held, unknown, _) = attendance_facts;
         let avg = ordinary.mean();
+        let source_key = term.get("auto_source").as_str().unwrap_or("avg");
+        let source_score = auto_source::standard(source_key, avg, works.mean(), tests.mean())
+            .unwrap_or_else(|| auto_source::resolve(source_key, self, relevant, &codes, attendance_facts));
         let marker = |field: &str| {
             history.iter().any(|r| {
                 match_history(
@@ -368,7 +383,7 @@ impl Course<'_> {
         let required_avg = rule.get("auto_average").f64_or(4.3);
         let allowed_debts = rule.get("auto_debts").i64_or(0) as usize;
         let fmt = super::core::fmt_grade;
-        // Средний в деталях и порог автомата сравниваем в одном масштабе — до сотых.
+        // Сравниваем именно отображаемое значение выбранного столбца, в его точности.
         let auto_reason = if !term.get("auto").bool_or(true) {
             Some("отключён на этот семестр".to_string())
         } else if cheated {
@@ -383,8 +398,14 @@ impl Course<'_> {
             Some(format!("долгов {n}, порог должника {limit}"))
         } else if n > allowed_debts {
             Some(format!("долгов {n}, допускается {allowed_debts}"))
-        } else if !avg.is_some_and(|v| round(v) + 1e-9 >= required_avg) {
-            Some(format!("нужен средний балл от {}", fmt(required_avg)))
+        } else if let Some(err) = &source_score.error {
+            Some(err.clone())
+        } else if !source_score.value.is_some_and(|v| v + 1e-9 >= required_avg) {
+            Some(if source_key == "avg" {
+                format!("нужен средний балл от {}", fmt(required_avg))
+            } else {
+                format!("по столбцу «{}» нужно не меньше {}", source_score.label, fmt(required_avg))
+            })
         } else if required_att > 0.0 && unknown > 0 {
             Some(format!("есть неотмеченные занятия: {unknown}"))
         } else if required_att > 0.0 && !pct.is_some_and(|v| v + 1e-9 >= required_att) {
@@ -505,6 +526,10 @@ impl Course<'_> {
             .with("manual_minus", manual_minus)
             .with("eligible", eligible)
             .with("auto_reason", auto_reason)
+            .with("auto_source", source_key)
+            .with("auto_source_label", source_score.label)
+            .with("auto_source_value", source_score.value)
+            .with("auto_source_error", source_score.error.unwrap_or_default())
             .with("test_code", code)
             .with("resolved_test_code", selected)
             .with("test_raw", test_raw)
@@ -1055,12 +1080,12 @@ mod tests {
         let first = &rule.get("semesters").as_arr()[..1];
         assert_eq!(
             attendance(&group, &student, &rule, "А", first),
-            (Some(80.), 4, 5, 1)
+            (Some(80.), 4, 5, 1, 1)
         );
         let closed = student.with("att_closed", Json::obj().with("5", "9"));
         assert_eq!(
             attendance(&group, &closed, &rule, "А", first),
-            (Some(100.), 5, 5, 0)
+            (Some(100.), 5, 5, 0, 1)
         );
     }
 
