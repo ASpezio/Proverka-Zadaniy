@@ -2072,6 +2072,7 @@ details.adv[open] > summary { border-bottom: 1px solid var(--line); }
 .sc-ed input[type="date"] { width: 138px; }
 .sc-kinds { display: flex; flex-wrap: wrap; gap: 3px; max-width: 250px; }
 .sc-kinds .chip-btn { padding: 2px 8px; font-size: 12px; }
+.rg-table tr.sc-section > th { position: static; text-align: center; padding: 6px 12px; font-weight: 700; background: var(--paper-2); color: var(--ink); white-space: normal; }
 .sc-topic { width: 100%; min-width: 320px; height: auto !important; min-height: 0; resize: vertical; font-size: 13px; line-height: 1.35; }
 .sc-table td:last-child { white-space: nowrap; }
 .sc-rowbtn { white-space: nowrap; }

@@ -67,6 +67,8 @@ pub struct Topic {
     /// "custom" — свой столбец (пропуски, посещения…): в средний балл и долги не входит
     pub kind: String,
     pub title: String,
+    /// Заголовок раздела для графика занятий; не входит в идентификатор темы.
+    pub section: String,
     pub subject: String,
     /// "" — по дате выдачи или первой оценки
     pub semester: String,
@@ -95,6 +97,7 @@ impl Topic {
         Json::obj()
             .with("kind", self.kind.as_str())
             .with("title", self.title.as_str())
+            .with("section", self.section.as_str())
             .with("subject", self.subject.as_str())
             .with("semester", self.semester.as_str())
             .with("issued", self.issued.as_str())
@@ -109,7 +112,7 @@ impl Topic {
     }
     pub fn from_json(j: &Json) -> Topic {
         let f = |k: &str| j.get(k).str_or("").trim().to_string();
-        Topic { kind: f("kind"), title: f("title"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale"), no_two: j.get("no_two").bool_or(false), no_debt: j.get("no_debt").bool_or(false) }
+        Topic { kind: f("kind"), title: f("title"), section: f("section"), subject: f("subject"), semester: f("semester"), issued: f("issued"), deadline: f("deadline"), note: f("note"), unit: f("unit"), short: f("short"), moodle: f("moodle"), mscale: f("mscale"), no_two: j.get("no_two").bool_or(false), no_debt: j.get("no_debt").bool_or(false) }
     }
     pub fn is_empty(&self) -> bool {
         *self == Topic::default()

@@ -287,6 +287,11 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
                     marks_count(&before),
                     marks_count(&after)
                 ));
+                let groups=result.get("imported").get("groups").as_arr();
+                let count=|key:&str|groups.iter().map(|g|g.get(key).i64_or(0)).sum::<i64>();
+                if count("credits")+count("noncredits")+count("credit_kept")>0 {
+                    lines.push(format!("Семестровые отметки: записать «+» — {}, «−» — {}; оставить ранее выставленные — {}.",count("credits"),count("noncredits"),count("credit_kept")));
+                }
             }
         }
         if matches!(

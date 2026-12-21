@@ -51,8 +51,25 @@ window.JournalInsights = (() => {
   }
 
   /* @edition journal */
+  // Used only with the allow-listed presentation returned by the importer, or our own export form.
+  function rememberExport(p) {
+    const read=k=>JSON.parse(localStorage.getItem(k)||"{}");
+    const cols={...read("jexpCols"),...(p.cols||{})};
+    const mode=p.sem_mode==="filter" ? (p.f_semester?"one":"all"):p.sem_mode;
+    for(const [key,val] of Object.entries({__sem:mode,__sum:p.summary,__round:p.final_round,
+      __na:p.final_na,__year:p.year_mode,__parts:p.parts})) if(val!=null)cols[key]=val;
+    const appearance=read("jexpPresentation");
+    for(const k of ["competencies","round_average","attendance_result","hide_semester_year","att_labels","semesters","f_semester"])
+      if(p[k]!=null)appearance[k]=p[k];
+    if(p.sem_mode && !p.f_semester)delete appearance.f_semester;
+    if(p.sem_mode && !p.semesters?.length)delete appearance.semesters;
+    localStorage.setItem("jexpCols",JSON.stringify(cols));
+    localStorage.setItem("jexpMarks",JSON.stringify({...read("jexpMarks"),...(p.marks||{})}));
+    localStorage.setItem("jexpPresentation",JSON.stringify(appearance));
+  }
+
   async function refreshGrade(options) {
-    try { localStorage.setItem("jexpCols", JSON.stringify(options.cols)); } catch { /* нет хранилища */ }
+    try { rememberExport(options); } catch { /* нет хранилища */ }
     if (S.view !== "journal") return;
     try {
       await loadJournal("journal", {final_round:options.final_round,final_na:options.final_na});
@@ -271,9 +288,9 @@ window.JournalInsights = (() => {
     };
   }
   /* @end */
-  return { matrix, options,
+  return {matrix, options,
     /* @edition journal */
-    refreshGrade, gradeButton, calculation,
+    rememberExport, refreshGrade, gradeButton, calculation,
     /* @end */
     /* @edition checking */
     feedback,

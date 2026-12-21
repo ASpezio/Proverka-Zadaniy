@@ -37,6 +37,7 @@ pub fn is_computed_head(h: &str) -> bool {
         || h == "№"
         || h == "n"
         || h == "группа"
+        || h.starts_with("за выбранные семестры:")
         || h.starts_with("средний")
         || h.starts_with("среднее")
         || h.starts_with("долг")
@@ -119,7 +120,7 @@ fn is_export_separator(s: &str) -> bool {
 
 /// Recognise only a semester band, not arbitrary headings which happen to contain a number.
 /// The second result is empty for a label without an academic year.
-fn numbered_period(s: &str) -> Option<(u8, String)> {
+pub(super) fn numbered_period(s: &str) -> Option<(u8, String)> {
     let n = norm(s);
     let mut w = n.split_whitespace();
     let number: u8 = w.next()?.trim_end_matches("-й").parse().ok()?;
@@ -136,10 +137,10 @@ fn band_periods(row: Option<&Vec<String>>, size: usize, known: &BTreeSet<String>
     let mut out = vec![String::new(); size];
     let Some(row) = row else { return out; };
     let filled: Vec<_> = row.iter().enumerate().filter(|(_, s)| !s.trim().is_empty()).collect();
-    if filled.is_empty() || filled.iter().any(|(_,s)| numbered_period(s).is_none() && !known.contains(s.trim())) { return out; }
+    if filled.is_empty() || filled.iter().any(|(_,s)| norm(s)!="итого за выбранные семестры" && numbered_period(s).is_none() && !known.contains(s.trim())) { return out; }
     let mut active = "";
     for (i,p) in out.iter_mut().enumerate() {
-        if let Some(s) = row.get(i).filter(|s| !s.trim().is_empty()) { active=s.trim(); }
+        if let Some(s) = row.get(i).filter(|s| !s.trim().is_empty()) { active=if norm(s)=="итого за выбранные семестры" {""} else {s.trim()}; }
         *p = active.to_owned();
     }
     out
@@ -186,6 +187,27 @@ fn blocks(sheets: &[(String, Vec<Vec<String>>)], start_year: i64, known: &BTreeS
         }
     }
     out
+}
+
+/// No metadata in older exports and teacher-made charts. Infer only visible layout,
+/// never rubrics, marks, colours, absent sections or arbitrary Excel formatting.
+fn visible_preset(blocks:&[Block], sheets:usize)->Option<Json> {
+    if sheets!=1{return None;}
+    let mut grade_blocks=blocks.iter().filter(|b|b.kind=="grades" && b.heads.iter().any(|h|
+        norm(h).starts_with("зачет за семестр (+/-)")) && b.periods.iter().any(|s|!s.is_empty()));
+    let b=grade_blocks.next()?;
+    if grade_blocks.next().is_some(){return None;}
+    let mut terms=Vec::new();
+    for t in b.periods.iter().filter(|s|!s.is_empty()){
+        if t.chars().count()>100 || t.chars().any(|c|c.is_control()) {return None;}
+        if !terms.contains(t){terms.push(t.clone());}
+    }
+    if terms.len()>32{return None;}
+    let mut parts=vec!["grades".to_string()];
+    if blocks.iter().any(|b|b.kind=="attendance"){parts.push("attendance".into());}
+    let total=b.heads.iter().any(|h|norm(h).starts_with("за выбранные семестры:"));
+    Some(Json::obj().with("sem_mode",if total {"template_total"}else{"template"}).with("semesters",terms)
+        .with("parts",parts).with("cols",Json::obj().with("num",b.heads.first().is_some_and(|s|s.trim()=="№"))))
 }
 
 /// Оценка из ячейки: «4», «4,5», «2*», «2•» → число; пусто и текст — None.
@@ -320,6 +342,8 @@ pub struct Opts {
     pub column_semesters: BTreeMap<String, String>,
     pub skip_columns: BTreeSet<String>,
     pub import_credits: bool,
+    pub replace_credits: bool,
+    pub credit_year: String,
     pub rules: Json,
     /// загрузить посещаемость только за эти даты «2026-11-20» (None — все)
     pub only_dates: Option<Vec<String>>,
@@ -392,6 +416,38 @@ fn legend_marks(sheets: &[(String, Vec<Vec<String>>)]) -> std::collections::BTre
     out
 }
 
+fn credit_value(s: &str) -> Option<&'static str> {
+    match s.trim() { "+" => Some("+"), "-" | "−" => Some("-"), _ => None }
+}
+/// Our non-template layouts may suffix the credit heading with the semester and/or subject.
+fn credit_heading<'a>(head: &'a str, fallback: &'a str, rules: &Json, known: &BTreeSet<String>) -> Option<(&'a str,&'a str)> {
+    let mut parts = head.split(" · ");
+    if !matches!(norm(parts.next()?).as_str(),"зачет за семестр (+/-)"|"итог по семестру (+/-)") {return None;}
+    let mut subject = fallback;
+    let mut term = "";
+    for suffix in parts {
+        if numbered_period(suffix).is_some() || known.contains(suffix) {term=suffix;}
+        else if suffix==fallback || matches!(rules.get(suffix),Json::Obj(_)) {subject=suffix;}
+        else {return None;}
+    }
+    Some((subject,term))
+}
+
+/// No global rule is installed by import. Without a local credit rule, keep an explicit
+/// outcome only when the receiving course, term and academic year are unambiguous.
+fn credit_year(o:&Opts, subject:&str, semester:&str)->Option<(String,bool)> {
+    if subject.is_empty() || semester.is_empty() {return None;}
+    let rule=o.rules.get(subject);
+    if !rule.is_null() {
+        if rule.get("kind").as_str()!=Some("credit") || !rule.get("semesters").as_arr().iter()
+            .any(|s|s.get("semester").as_str()==Some(semester)) {return None;}
+        return rule.get("academic_year").as_str().filter(|s|!s.is_empty()).map(|y|(y.to_string(),false));
+    }
+    let from_term=numbered_period(semester).map(|p|p.1).filter(|s|!s.is_empty());
+    let from_user=numbered_period(&format!("1 семестр {}",o.credit_year)).map(|p|p.1).filter(|s|!s.is_empty());
+    from_term.or(from_user).map(|y|(y,true))
+}
+
 /// Пометка у оценки: «2•» → «•».
 fn mark_of(s: &str) -> &'static str {
     if s.contains('•') {
@@ -405,6 +461,23 @@ fn mark_of(s: &str) -> &'static str {
 
 /// Разобрать (и при `apply` — записать) книгу. Возвращает сводку по группам.
 pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64, now: u64) -> Result<Json, String> {
+    let preset=super::journal_preset::read(bytes);
+    // Apply this workbook’s custom attendance legend to this import only. Ambiguous labels get no automatic mapping.
+    let mut legend_att=BTreeMap::<String,String>::new();
+    if let Some(p)=&preset {
+        for (code,v) in p.get("att_labels").as_obj() {
+            if let Some(value)=v.as_str(){
+                legend_att.entry(word_key(value)).and_modify(|old|old.clear()).or_insert_with(||code.clone());
+            }
+        }
+    }
+    let read_att=|raw:&str|{
+        let k=word_key(raw);
+        let literal=attendance_mark(raw);
+        if !literal.is_empty(){return literal;}
+        if let Some(v)=o.att_words.get(&k){return att_norm(v);}
+        legend_att.get(&k).cloned().unwrap_or_default()
+    };
     let mut sources = std::collections::BTreeMap::new();
     let mut topic_plan = j.clone();
     let mut yellow = BTreeMap::<String,BTreeSet<(usize,usize)>>::new();
@@ -426,6 +499,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     known.extend(o.rules.as_obj().iter().flat_map(|(_,r)|r.get("semesters").as_arr().iter()
         .filter_map(|t|t.get("semester").as_str().map(str::to_owned))));
     let bl = blocks(&sheets, start_year,&known);
+    let inferred=if preset.is_none(){visible_preset(&bl,sheets.len())}else{None};
     if bl.is_empty() {
         return Err("В файле не нашлось таблицы со столбцом «Студент» или «ФИО».".into());
     }
@@ -444,6 +518,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     // всё, что есть в файле, — для выбора тем и дат в окне: (тема, оценок, новая) и (дата, пометка, отметок)
     let mut all_codes: Vec<(String, i64, bool, String)> = Vec::new();
     let mut input_columns = Vec::new();
+    let mut term_marks=BTreeMap::new();
     let mut written_sources = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     let mut code_scopes = std::collections::BTreeMap::new();
@@ -517,29 +592,40 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             let xrow=source_rows.get(&b.sheet).and_then(|v|v.get(b.first_row-1)).copied().unwrap_or(b.first_row);
             let id = format!("{}!{}{}", b.sheet, letter, xrow);
             let heading = h.split_whitespace().collect::<Vec<_>>().join(" ");
-            let (label,subject,stamped) = super::journal::split_topic_heading(&heading, &o.subject, "");
-            let credit = norm(&heading) == "зачет за семестр (+/-)";
+            let (joined_period,head)=heading.split_once(": ").filter(|(p,_)| known.contains(*p) || numbered_period(p).is_some()).unwrap_or(("",&heading));
+            let (label,subject,stamped) = super::journal::split_topic_heading(head,&o.subject,joined_period);
+            let credit_scope = credit_heading(head,subject,&o.rules,&known);
+            let credit = credit_scope.is_some();
+            let (subject,stamped) = credit_scope.map(|(s,t)|(s,if t.is_empty(){stamped}else{t})).unwrap_or((subject,stamped));
             let band = b.periods.get(c).map_or("", String::as_str);
             let block_term = b.title.split_once('·').filter(|_| is_semester_grades(&b.title)).map_or("", |(_, t)| t.trim());
             let sheet_term=if known.contains(&b.sheet) || numbered_period(&b.sheet).is_some() {b.sheet.as_str()} else {""};
-            let default = [stamped, band, block_term, sheet_term, &o.semester].into_iter().find(|t| !t.is_empty()).unwrap_or("");
+            let from_book=preset.as_ref().and_then(|p|p.get("f_semester").as_str().or_else(||
+                if p.get("semesters").as_arr().len()==1 {p.get("semesters").idx(0).as_str()} else {None})).unwrap_or("");
+            let default = [stamped, band, block_term, sheet_term, &o.semester,from_book].into_iter().find(|t| !t.is_empty()).unwrap_or("");
             // Full and abbreviated years in the workbook are the same academic year.
             // Reuse the exact spelling from the subject's rules so attestation finds the data.
             let rule = o.rules.get(subject);
+            let saved_terms=preset.as_ref().map(|p|p.get("semesters").as_arr()).unwrap_or_default();
+            let short_period=numbered_period(default).filter(|(_,y)|y.is_empty());
+            let mut candidates=saved_terms.iter().filter_map(Json::as_str).filter(|s|
+                short_period.as_ref().zip(numbered_period(s)).is_some_and(|((i,_),(k,y))|*i==k&&!y.is_empty()));
+            let saved=candidates.next();
+            let default=saved.filter(|_|candidates.next().is_none()).unwrap_or(default);
             let term = o.column_semesters.get(&id).map(String::as_str).unwrap_or_else(||
                 rule.get("semesters").as_arr().iter().filter_map(|t| t.get("semester").as_str())
                     .find(|t| *t==default || numbered_period(t).zip(numbered_period(default)).is_some_and(|((i,y),(k,z))|
                         i==k && (y==z || y.is_empty() && Some(z.as_str())==rule.get("academic_year").as_str())))
                     .unwrap_or(default));
-            let active = b.kind == "grades" && c != b.name_col && Some(c)!=b.group_col
-                && (!computed[c] || credit) && !bad_cols.contains(&c);
-            let used = b.rows.iter().filter(|r| r.get(c).is_some_and(|s| !matches!(s.trim(),""|"-"|"—"))).count();
+            let active = (b.kind == "grades" || (credit && o.grades)) && c != b.name_col && Some(c)!=b.group_col
+                && ((!computed[c] && !is_computed_head(label)) || credit) && !bad_cols.contains(&c);
+            let used = b.rows.iter().filter(|r| r.get(c).is_some_and(|s| if credit {credit_value(s).is_some()} else {!matches!(s.trim(),""|"-"|"—")})).count();
             if active {
                 input_columns.push(Json::obj().with("id", &id).with("letter",&letter).with("sheet",&b.sheet)
                     .with("row",xrow).with("label",label).with("semester",term).with("detected",default)
                     .with("subject",subject).with("n",used).with("credit",credit));
             }
-            cols.push((id,label.to_owned(),subject.to_owned(),term.to_owned(),credit,active,used, label!=heading));
+            cols.push((id,label.to_owned(),subject.to_owned(),term.to_owned(),credit,active,used, label!=head));
         }
         let comparable=|term:&str|numbered_period(term).map(|(i,y)|format!("{i} семестр {y}")).unwrap_or_else(||term.to_owned());
         let mut targets = BTreeMap::new();
@@ -557,11 +643,9 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                 if !skipped.contains(&note) { skipped.push(note); }
             }
             if *credit && o.import_credits {
-                let rule = o.rules.get(subject);
-                if rule.get("kind").as_str()!=Some("credit") || rule.get("academic_year").str_or("").is_empty()
-                    || !rule.get("semesters").as_arr().iter().any(|s| s.get("semester").as_str()==Some(semester.as_str())) {
+                if credit_year(o,subject,semester).is_none() {
                     rejected.insert(id.clone());
-                    let note=format!("Плюсы {id} не будут записаны. Выберите предмет с настроенным зачётом и семестр из его правил. Можно загрузить оценки сейчас, затем настроить аттестацию и повторить импорт только зачётов.");
+                    let note=format!("Отметки {id} пропущены: укажите предмет, семестр и учебный год. Если правила уже есть, семестр и тип «Зачёт» должны совпадать.");
                     if !skipped.contains(&note) {skipped.push(note);}
                 }
             }
@@ -621,7 +705,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                             continue;
                         }
                         let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
-                        if !raw.trim().is_empty() && attendance_mark(raw).is_empty() {
+                        if !raw.trim().is_empty() && read_att(raw).is_empty() {
                             att_unknown.entry(word_key(raw)).or_insert_with(|| (raw.trim().to_string(), 0)).1 += 1;
                         }
                     }
@@ -654,35 +738,40 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             if counted.insert((g.clone(), student.clone())) {
                 stat(&mut per, &g, "students", 1);
             }
+            let auto5 = |index:usize| {
+                let (_,label,subject,semester,_,_,_,_) = &cols[index];
+                let named_final=matches!(norm(label).as_str(),"итоговый тест"|"итоговый тест за семестр");
+                let selected=o.rules.get(subject).get("semesters").as_arr().iter().any(|t|
+                    t.get("semester").as_str()==Some(semester) && t.get("test_code").as_str()
+                    .is_some_and(|s|!s.is_empty() && super::journal::topic_label(s)==label));
+                (named_final || selected) && yellow.get(&b.sheet).is_some_and(|m|m.contains(&(b.first_row+row,index)))
+                    && cols.iter().enumerate().any(|(i,col)| col.4 && col.2==*subject && col.3==*semester
+                        && r.get(i).is_some_and(|x|x.trim()=="+"))
+            };
+            for (c,_) in b.heads.iter().enumerate() {
+                let (id, _, subject, semester, credit, active, _, _) = &cols[c];
+                if !active || o.skip_columns.contains(id) || rejected.contains(id) || c >= r.len() { continue; }
+                if *credit {
+                    if let Some(mark) = credit_value(&r[c]).filter(|_|o.import_credits) {
+                        let Some((year,deferred))=credit_year(o,subject,semester) else {continue};
+                        let yellow_five=mark=="+" && cols.iter().enumerate().any(|(i,col)| col.5 && !col.4
+                            && !o.skip_columns.contains(&col.0) && !rejected.contains(&col.0) && col.2==*subject
+                            && col.3==*semester && auto5(i));
+                        let entry=term_marks.entry((g.clone(),student.clone(),subject.clone(),semester.clone(),year))
+                            .or_insert((mark,false,deferred,id.clone()));
+                        if entry.0!=mark {
+                            conflicts.insert(format!("Разные отметки за один семестр: {} и {}. Оставьте один столбец.",entry.3,id));
+                        } else {entry.1 |= yellow_five;}
+
+                    }
+                }
+            }
             if b.kind == "grades" {
                 for (c, h) in b.heads.iter().enumerate() {
                     let (id, label, subject, semester, credit, active, _, qualified) = &cols[c];
-                    if !active || o.skip_columns.contains(id) || rejected.contains(id) || c >= r.len() { continue; }
-                    if *credit {
-                        if o.import_credits && r[c].trim()=="+" {
-                            let year=o.rules.get(subject).get("academic_year").str_or("");
-                            let already=j.attestation_history.get(&g).into_iter().flatten().any(|x|
-                                x.get("manual_credit").bool_or(false) && x.get("student").as_str()==Some(&student)
-                                 && x.get("subject").as_str()==Some(subject) && x.get("semester").as_str()==Some(semester)
-                                 && x.get("academic_year").as_str()==Some(&year));
-                            if !already {
-                                stat(&mut per,&g,"credits",1);
-                                if apply { super::attestation::set_semester_credit(j,&g,&student,subject,semester,&year,true); }
-                            }
-                        }
-                        continue;
-                    }
+                    if *credit || !active || o.skip_columns.contains(id) || rejected.contains(id) || c >= r.len() { continue; }
                     let (label,subject,semester,qualified)=(label.as_str(),subject.as_str(),semester.as_str(),*qualified);
-                    // In this workbook convention, bright yellow 5 alongside '+' in the
-                    // same term's credit column is a display-only automatic five, not an attempt.
-                    // Ordinary green fives and other subjects/semesters are independent.
-                    let named_final=matches!(norm(label).as_str(),"итоговый тест"|"итоговый тест за семестр");
-                    let selected_final=o.rules.get(subject).get("semesters").as_arr().iter().any(|t|
-                        t.get("semester").as_str()==Some(semester) && t.get("test_code").as_str()
-                        .is_some_and(|s|!s.is_empty() && super::journal::topic_label(s)==label));
-                    if (named_final || selected_final) && yellow.get(&b.sheet).is_some_and(|m|m.contains(&(b.first_row+row,c)))
-                        && cols.iter().enumerate().any(|(i,col)| col.4 && col.2==subject && col.3==semester
-                            && r.get(i).is_some_and(|x|x.trim()=="+")) {
+                    if auto5(c) {
                         stat(&mut per,&g,"display_fives",1);
                         continue;
                     }
@@ -809,7 +898,7 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
                     }
                     let Some((date, note)) = head_date(h, start_year) else { continue };
                     let raw = r.get(c).map(|x| x.as_str()).unwrap_or("");
-                    let mut m = attendance_mark(raw);
+                    let mut m = read_att(raw);
                     if m.is_empty() && !raw.trim().is_empty() {
                         let k = word_key(raw);
                         match o.att_words.get(&k) {
@@ -845,6 +934,24 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
             }
         }
     }
+    if apply && !conflicts.is_empty(){return Err(conflicts.iter().cloned().collect::<Vec<_>>().join("; "));}
+    for ((g,student,subject,semester,year),(mark,yellow_five,deferred,_)) in term_marks {
+        let prior=j.attestation_history.get(&g).into_iter().flatten().find(|x|
+            super::attestation::match_history(x,&student,&subject,&semester,&year));
+        let prior_mark=prior.map_or("",super::attestation::manual_term_mark);
+        let prior_five=prior.is_some_and(|x|x.get("imported_auto_five").bool_or(false));
+        if !prior_mark.is_empty() && prior_mark!=mark && !o.replace_credits {
+            stat(&mut per,&g,"credit_kept",1);
+        } else if prior_mark!=mark || (yellow_five && !prior_five) {
+            stat(&mut per,&g,if mark=="+" {"credits"} else {"noncredits"},1);
+            if deferred {stat(&mut per,&g,"deferred_credits",1);}
+            if apply {
+                let subjects=j.assigned_subjects.entry(g.clone()).or_default();
+                if !subjects.contains(&subject) {subjects.push(subject.clone());}
+                super::attestation::set_semester_mark(j,&g,&student,&subject,&semester,&year,mark,yellow_five);
+            }
+        }
+    }
     let groups = Json::Arr(per.iter().map(|(g, v)| v.clone().with("group", g.as_str())).collect());
     let words = |m: &std::collections::BTreeMap<String, (String, i64)>, dict: &std::collections::BTreeMap<String, String>| -> Json {
         Json::Arr(m.iter().map(|(k, (sample, n))| Json::obj().with("word", k.as_str()).with("sample", sample.as_str()).with("n", *n).with("value", dict.get(k).cloned().map(Json::Str).unwrap_or(Json::Null))).collect())
@@ -858,6 +965,8 @@ pub fn run(j: &mut Journal, bytes: &[u8], o: &Opts, apply: bool, start_year: i64
     let dates_j = Json::Arr(all_dates.iter().map(|(d, note, n)| Json::obj().with("date", d.as_str()).with("note", note.as_str()).with("n", *n)).collect());
     Ok(Json::obj()
         .with("conflicts", conflicts.into_iter().collect::<Vec<_>>())
+        .with("preset_inferred",inferred.is_some())
+        .with("export_preset",preset.or(inferred))
         .with("columns", Json::Arr(input_columns))
         .with("codes", codes_j)
         .with("dates", dates_j)
@@ -925,6 +1034,11 @@ mod tests {
         assert!(j.entries.is_empty() && j.attestation_history.is_empty());
         let done=run(&mut j,&file,&o,true,2026,1).unwrap();
         assert_eq!(done.get("groups").as_arr()[0].get("credits").i64_or(0),2);
+        assert_eq!(done.get("groups").idx(0).get("noncredits").i64_or(0),1);
+        assert_eq!(done.get("export_preset").get("sem_mode").as_str(),Some("template"));
+        assert!(done.get("preset_inferred").bool_or(false));
+        assert!(j.attestation_history["Г"].iter().any(|r|r.get("student").as_str()==Some("Петров Олег") && r.get("manual_minus").bool_or(false)));
+        assert_eq!(credit_value("−"),Some("-")); assert_eq!(credit_value(""),None); assert_eq!(credit_value("—"),None);
         let grade=|n:&str,label:&str,sem:&str| j.entries.iter().find(|e|e.student==n && super::super::journal::topic_label(&e.code)==label && j.topic("Г",&e.code).semester==sem).and_then(|e| e.grade);
         assert_eq!(grade("Тестов Иван","ПР1",a),Some(4.));
         assert_eq!(grade("Тестов Иван","ПР1",b),Some(3.));

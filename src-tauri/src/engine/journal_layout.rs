@@ -212,6 +212,7 @@ impl Attestations {
                     let value = result.map(|x| x.get("result"));
                     let (value, fill) = match value {
                         Some(Json::Str(s)) if credit && s == "+" => ("+".to_string(), "C6EFCE"),
+                        Some(Json::Str(s)) if credit && s == "-" => ("-".to_string(), "F8CBAD"),
                         Some(Json::Num(g)) if !credit && g.is_finite() => {
                             let s = crate::engine::core::fmt_grade(*g);
                             let fill = super::grade_fill(&s);
@@ -601,6 +602,80 @@ mod tests {
         ));
         let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
         (dir, core)
+    }
+
+    #[test]
+    fn four_period_scopes_ignore_unselected_periods_and_pool_marks_not_means() {
+        let (dir, core) = fixture("period-averages");
+        let s1 = "Осень"; let s2 = "Весна";
+        let p = Json::obj().with("group","Учебная группа").with("f_subject","ИТ")
+            .with("parts",vec!["grades".to_owned()]).with("round_average",false);
+        for (code,kind,sem,subject,grade) in [
+            ("ПР1","work",s1,"ИТ",Some(5.)), ("Т1","test",s1,"ИТ",Some(5.)), ("Т2","test",s1,"ИТ",Some(4.)),
+            ("ПР2","work",s2,"ИТ",Some(3.)), ("ПР3","work",s2,"ИТ",Some(3.)), ("ПР4","work",s2,"ИТ",Some(3.)),
+            ("Т3","test",s2,"ИТ",Some(1.7)), ("Возврат","work",s2,"ИТ",Some(0.)),
+            ("Не сдано","work",s2,"ИТ",None), ("Другой год","work","Давний","ИТ",Some(2.)),
+            ("Другой предмет","work",s1,"Физика",Some(2.)), ("Экзамен","exam",s2,"ИТ",Some(5.))] {
+            handle(&core,"journal_topic",&p.clone().with("code",code)
+                .with("topic",Json::obj().with("kind",kind).with("semester",sem).with("subject",subject)
+                    .with("deadline","2020-03-03"))).unwrap();
+            if let Some(grade)=grade { handle(&core,"journal_set",&p.clone().with("code",code).with("student","Учебный Студент").with("grade",grade)).unwrap(); }
+        }
+        handle(&core,"journal_averages",&p.clone().with("averages",vec![Json::obj().with("name","Лабораторные").with("codes",["ПР1","ПР2","ПР3","ПР4","Другой год"].map(String::from).to_vec())])).unwrap();
+        handle(&core,"journal_calcs",&p.clone().with("calcs",vec![Json::obj().with("name","С весами").with("expr","работы * 0.6 + тесты * 0.4").with("digits",2)])).unwrap();
+        let sems = [s1,s2].map(String::from).to_vec();
+        let make = |mode: &str| p.clone().with("sem_mode",mode).with("semesters",sems.clone());
+        let preview = |req: &Json| handle(&core,"journal_preview",req).unwrap();
+        let vals = |view: &Json, name: &str| {
+            let mut found = vec![];
+            for page in view.get("pages").as_arr() {
+                let blocks = if page.get("blocks").is_null() { vec![page] } else { page.get("blocks").as_arr().iter().collect() };
+                for b in blocks {
+                    for (i,h) in b.get("heads").as_arr().iter().enumerate() {
+                        if h.as_str()==Some(name) { found.push(b.get("rows").idx(0).idx(i).str_or("")); }
+                    }
+                }
+            }
+            found
+        };
+        for fmt in ["xlsx","docx"] {
+            let one=preview(&p.clone().with("format",fmt).with("f_semester",s1));
+            assert_eq!(vals(&one,"Средний по работам и тестам"),["4,67"]);
+            let pooled=preview(&make("pooled").with("format",fmt));
+            assert_eq!(vals(&pooled,"ПР1 [предмет: ИТ; семестр: Осень]"),["5"]);
+            assert_eq!(vals(&pooled,"Средний по работам"),["3,50"]);
+            assert_eq!(vals(&pooled,"Средний по тестам"),["3,67"]);
+            assert_eq!(vals(&pooled,"Средний по работам и тестам"),["3,57"]);
+            assert_eq!(vals(&pooled,"Лабораторные"),["3,50"]);
+            assert!(!pooled.to_string().contains("Другой год") && !pooled.to_string().contains("Другой предмет"));
+            let separate=preview(&make("split").with("format",fmt).with("summary",true));
+            assert_eq!(vals(&separate,"Средний по работам и тестам"),["4,67","2,75"]);
+            assert!(vals(&separate,"Средний за все семестры").is_empty());
+            for mode in ["joined","template_total"] {
+                let opts=make(mode).with("format",fmt);
+                let both=preview(&opts);
+                assert_eq!(vals(&both,"За выбранные семестры: Средний по тестам"),["3,67"]);
+                assert_eq!(vals(&both,"За выбранные семестры: Средний по работам"),["3,50"]);
+                assert_eq!(vals(&both,"Средний за все семестры"),["3,57"]);
+                if mode=="joined" {
+                    assert_eq!(vals(&both,"За выбранные семестры: Лабораторные"),["3,50"]);
+                    assert_eq!(vals(&both,"За выбранные семестры: С весами"),["3,57"]);
+                }
+                let dest=dir.join(format!("{mode}.{fmt}"));
+                handle(&core,"journal_export",&opts.clone().with("path",dest.to_string_lossy().to_string()).with("snapshot",both.get("snapshot").clone())).unwrap();
+                let bytes=std::fs::read(dest).unwrap();
+                let xml=ZipArchive::open(&bytes).unwrap().read_string(if fmt=="xlsx" {"xl/worksheets/sheet1.xml"} else {"word/document.xml"}).unwrap();
+                assert!(xml.contains("За выбранные семестры: Средний по работам"));
+            }
+            let finals=preview(&make("joined").with("format",fmt).with("year_mode","finals"));
+            assert_eq!(vals(&finals,"Средний за все семестры"),["4,00"]);
+            assert_eq!(vals(&finals,"За выбранные семестры: Средний по работам и тестам"),["3,57"]);
+            let twos=preview(&make("pooled").with("format",fmt).with("parts",vec!["twos".to_owned()]));
+            assert_eq!(vals(&twos,"Средний по работам и тестам"),["3,38"]);
+        }
+        assert!(handle(&core,"journal_preview",&make("pooled").with("semesters",Vec::<String>::new())).is_err());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1316,6 +1391,76 @@ mod tests {
             let doc = handle(&core,"journal_preview",&p.clone().with("format","docx")).unwrap();
             assert!(doc.to_string().contains(desc));
         }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn debtor_export_distinguishes_a_submitted_two_from_a_missing_submission() {
+        use crate::engine::journal::Topic;
+        let (dir, core) = fixture("debtor-report");
+        let (group, student, sub, sem) = ("Группа A", "Студент A", "Предмет", "1 семестр");
+        handle(&core, "set_settings", &Json::obj().with("settings",Json::obj().with("journal_opts",
+            Json::obj().with("tests_min2", true).with("viol_debt", "all")
+                .with("text_rules", vec![Json::obj().with("text","переделать").with("as","debt")])))).unwrap();
+        {
+            let mut j = core.journal.lock().unwrap();
+            j.rosters.insert(group.into(), vec![student.into()]);
+            for (name, kind, grade) in [
+                ("Сдано", "work", Some(2.)), ("Возврат", "work", Some(0.)),
+                ("Пусто", "work", None), ("Подстановка", "work", None),
+                ("Ноль тест", "test", Some(0.)), ("Нарушение", "work", Some(2.)),
+                ("Правило", "work", Some(2.)), ("Дробная", "work", Some(2.25)),
+                ("Необязательное", "work", None), ("Потом", "work", None),
+                ("Чужой семестр", "work", Some(0.)), ("Вне предмета", "work", Some(0.)),
+            ] {
+                j.set_topic(group,name,Topic {kind:kind.into(), short:name.into(),
+                    semester: if name == "Чужой семестр" {"2 семестр"} else {sem}.into(),
+                    subject: if name == "Вне предмета" {"Другое"} else {sub}.into(),
+                    deadline: if name == "Потом" {""} else {"2000-02-01T10:00"}.into(),
+                    no_debt: name == "Необязательное", ..Default::default()});
+                if let Some(value) = grade {
+                    j.upsert(Entry {group:group.into(), student:student.into(), code:name.into(), grade:Some(value),
+                        violation: if name == "Нарушение" {"ai"} else {""}.into(),
+                        comment: if name == "Правило" {"переделать"} else {""}.into(), ..Default::default()});
+                }
+            }
+            assert_eq!(j.fill_missing(group, &["Подстановка".into()], 2., 1), 1);
+            j.save().unwrap();
+        }
+        let params = Json::obj().with("group",group).with("f_subject",sub).with("f_semester",sem);
+        for skip in [false, true] {
+            let p = params.clone().with("exclude_submitted_twos",skip);
+            let preview = handle(&core,"journal_debtors",&p.clone().with("preview",true)).unwrap();
+            assert_eq!(preview.get("students").i64_or(-1),1);
+            let row = preview.get("rows").idx(0);
+            let debts = row.idx(3).as_str().unwrap();
+            let low = row.idx(4).as_str().unwrap();
+            for name in ["Возврат", "Подстановка", "Пусто", "Нарушение (ИИ)", "Правило («переделать»)"] {
+                assert!(debts.contains(name),"{debts}");
+            }
+            assert_eq!(low.contains("Сдано («2»)"), !skip);
+            assert!(low.contains("Ноль тест («0»)") && low.contains("Дробная («2,25»)"));
+            assert_eq!(row.idx(5).as_str(),Some(if skip {"7"} else {"8"}));
+            for name in ["Потом", "Необязательное", "Чужой семестр", "Вне предмета"] {
+                assert!(!row.to_string().contains(name));
+            }
+            let display_twos = handle(&core,"journal_debtors",&p.clone().with("preview",true).with("missing_two",true)).unwrap();
+            assert_eq!(display_twos.to_string(),preview.to_string());
+            for (ext, entry) in [("docx","word/document.xml"),("xlsx","xl/worksheets/sheet1.xml")] {
+                let path = dir.join(format!("debt-{skip}.{ext}"));
+                let result = handle(&core,"journal_debtors",&p.clone().with("path",path.to_string_lossy().to_string())).unwrap();
+                assert_eq!(result.get("students").as_f64(),Some(1.));
+                let bytes = std::fs::read(path).unwrap();
+                let xml = ZipArchive::open(&bytes).unwrap().read_string(entry).unwrap();
+                assert!(xml.contains(debts) && xml.contains(low));
+                assert_eq!(xml.contains("Сдано («2»)"),!skip);
+            }
+        }
+        // После реальной сдачи с ручной оценкой 2 источник «не сдано» больше не действует.
+        handle(&core,"journal_set",&params.clone().with("student",student).with("code","Подстановка").with("grade",2)).unwrap();
+        let cleared = handle(&core,"journal_debtors",&params.with("exclude_submitted_twos",true).with("preview",true)).unwrap();
+        assert!(!cleared.get("rows").to_string().contains("Подстановка"));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

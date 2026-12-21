@@ -2,7 +2,7 @@
 "use strict";
 const Attestation = (() => {
   const kinds = {credit:"Зачёт", graded_credit:"Зачёт с оценкой", exam:"Экзамен"};
-  const mark = value => value === "+" ? "+" : fmtNum(value);
+  const mark = value => value === "+" || value === "-" ? value : fmtNum(value);
   function periodLabel(name, hideYear) {
     const m = name.trim().match(/^([12](?:-й)? семестр)\s+(\d{4})\/(\d{2}|\d{4})$/iu);
     if (!m) return name;
@@ -60,7 +60,7 @@ const Attestation = (() => {
         const course = student.attestations[index];
         const item = period ? course.semesters.find(t => t.semester === period) : course;
         return `<td class="avg"><button type="button" class="ji-detail at-mark" data-at-sub="${esc(course.subject)}" data-at-name="${esc(student.name)}" data-at-semester="${esc(period || "")}"
-          title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${item.status==="test_rejected" ? "Не зачтён" : item.test_debt && item.status==="test" ? "Долг за тест" : mark(item.result)}${item.manual_credit ? "<small>вручную</small>" : item.automatic ? "<small>автомат</small>" : ""}</button></td>`;
+          title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${item.status==="test_rejected" ? "Не зачтён" : item.test_debt && item.status==="test" ? "Долг за тест" : mark(item.result)}${item.manual_credit || item.manual_minus ? "<small>вручную</small>" : item.automatic ? "<small>автомат</small>" : ""}</button></td>`;
       }).join("")
     };
   }
@@ -170,7 +170,7 @@ const Attestation = (() => {
           ${t.strict && t.pending_codes.length ? `<div class="small">Осталось принять: ${esc(t.pending_codes.join(", "))}</div>` : ""}
           ${t.cheated && !t.manual_credit && !t.confirmed && !t.retake ? '<div class="small">Пересдача принята</div>' : ""}
           ${t.locked && (t.debts || t.pending_codes.length) ? '<div class="small">Должник зафиксирован</div>' : ""}
-          ${rule.kind === "credit" ? `<button type="button" class="btn sm" data-at-credit="${esc(s.name)}" data-term="${esc(t.semester)}" data-enable="${!t.manual_credit}">${t.manual_credit ? "Снять ручной зачёт" : "Поставить + за семестр"}</button>` : ""}
+          ${rule.kind === "credit" ? `<button type="button" class="btn sm" data-at-credit="${esc(s.name)}" data-term="${esc(t.semester)}" data-enable="${!t.manual_credit}">${t.manual_credit ? "Снять ручной зачёт" : "Поставить + за семестр"}</button> <button type="button" class="btn sm ghost" data-at-minus="${esc(s.name)}" data-term="${esc(t.semester)}" data-mark="${t.manual_minus?"":"-"}">${t.manual_minus?"Снять ручной незачёт":"Поставить − за семестр"}</button>` : ""}
           ${canFix ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="false">Зафиксировать должника</button>` : ""}
           ${canReset ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="true">Снять фиксацию</button>` : ""}
         </td>`;
@@ -300,12 +300,12 @@ const Attestation = (() => {
           creditButtons.find(b=>b.dataset.atCredit===name && b.dataset.term===focusSemester)?.focus();
           focusSemester="";
         }
-        creditButtons.forEach(b=>b.onclick=async()=>{
+        [...creditButtons,...$$("[data-at-minus]",pane)].forEach(b=>b.onclick=async()=>{
           if(request!==revision || !md.el.isConnected || chosen!==subject() || groupName!==S.jGroup)return;
           b.disabled=true;
           try {
-            await api("journal_semester_credit",{group:groupName,student:b.dataset.atCredit,subject:chosen,
-              semester:b.dataset.term,academic_year:rule.academic_year,enabled:b.dataset.enable==="true"});
+            await api("journal_semester_credit",{group:groupName,student:b.dataset.atCredit??b.dataset.atMinus,subject:chosen,
+              semester:b.dataset.term,academic_year:rule.academic_year,mark:b.dataset.mark??(b.dataset.enable==="true"?"+":"")});
             await refresh();
             if(md.el.isConnected && request===revision)await paint(true);
           }catch(e){b.disabled=false;message(e);}

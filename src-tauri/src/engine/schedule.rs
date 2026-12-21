@@ -18,6 +18,8 @@ pub struct Row {
     pub topic: String,
     /// часы занятия
     pub hours: String,
+    /// Заголовок раздела; относится к занятию, не является отдельным занятием.
+    pub section: String,
     /// номер таблицы (подгруппы) в документе
     pub part: usize,
 }
@@ -46,6 +48,7 @@ pub struct Item {
     pub num: String,
     /// название без «ПР 1.»
     pub title: String,
+    pub section: String,
     /// строка графика как есть
     pub text: String,
     /// таблица (подгруппа)
@@ -292,8 +295,25 @@ fn find_cols(head: &[String]) -> Option<Cols> {
     Some(Cols { date: Some(date), kind, nums, topic, hours })
 }
 
+// Word expands a horizontally merged cell across the row; Excel stores only its anchor.
+// Restrict recognition to a heading (not a topic like «Тест по разделу …»).
+fn section_marker(r: &[String]) -> Option<String> {
+    let mut values = r.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let first = values.next()?;
+    if values.any(|v| v != first) { return None; }
+    let low = norm(first);
+    if low == "без раздела" { return Some(String::new()); }
+    let tail = low.strip_prefix("раздел")?;
+    if !tail.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '№') { return None; }
+    Some(first.to_string())
+}
+
 /// Шапку ищем в первых строках; без шапки — угадываем колонку дат и самую «текстовую».
 fn rows_of_table(table: &[Vec<String>], start_year: i64, part: usize, sch: &mut Schedule) {
+    rows_of_table_from(table, start_year, part, "", sch);
+}
+
+fn rows_of_table_from(table: &[Vec<String>], start_year: i64, part: usize, initial_section: &str, sch: &mut Schedule) {
     let mut cols: Option<Cols> = None;
     let mut first = 0;
     for (i, r) in table.iter().enumerate().take(8) {
@@ -328,8 +348,14 @@ fn rows_of_table(table: &[Vec<String>], start_year: i64, part: usize, sch: &mut 
     };
     let get = |r: &Vec<String>, c: Option<usize>| c.and_then(|i| r.get(i)).map(|x| x.trim().to_string()).unwrap_or_default();
     let mut last_date = String::new();
+    let mut section = initial_section.to_owned();
     for r in &table[first..] {
         if r.iter().all(|x| x.trim().is_empty()) {
+            continue;
+        }
+        if let Some(label) = section_marker(r) {
+            section = label;
+            last_date.clear();
             continue;
         }
         let raw_date = get(r, cols.date);
@@ -356,7 +382,7 @@ fn rows_of_table(table: &[Vec<String>], start_year: i64, part: usize, sch: &mut 
             continue;
         }
         let hours = get(r, cols.hours);
-        sch.rows.push(Row { date, kind, nums, topic, hours: if hours.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') { hours } else { String::new() }, part });
+        sch.rows.push(Row { date, kind, nums, topic, section: section.clone(), hours: if hours.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') { hours } else { String::new() }, part });
     }
 }
 
@@ -452,10 +478,15 @@ pub fn read_file(name: &str, bytes: &[u8]) -> Result<Schedule, String> {
     Ok(sch)
 }
 
-pub const SYSTEM_VISION: &str = "Ты переписываешь с фотографии или скана график (расписание) занятий преподавателя. Перепиши шапку над таблицей и ВСЕ строки таблицы по порядку. Формат ответа строго такой:\nШАПКА: первая строка над таблицей\nШАПКА: следующая строка (название дисциплины, группа, специальность, семестр, учебный год)\nЧАСТЬ: подпись прямо над таблицей, если есть (например «Группа 1 — с 23.10.2026 по 04.12.2026»)\nДата | Часы | Вид занятия | № | Тема\n20.11.2026 | 6 | Лекция / Практика | 1, 2 | Лекция 1. Название / ПР 1. Название / ПР 2. Название\n…\nЕсли таблиц несколько (подгруппы) — перед каждой пиши свою строку «ЧАСТЬ:». Даты пиши полностью ДД.ММ.ГГГГ. Если в ячейке несколько тем или видов занятия — раздели их знаком « / »; одна тема, перенесённая на следующую строку ячейки, — это одна тема, пиши её целиком. Номера работ («ПР 4.1») переписывай точно. Колонку «№» с номерами работ переноси как есть, пустую оставь пустой. Колонки «№ занятия» и «День» не нужны. Если ячейка объединена на несколько колонок — пиши текст в колонку «Тема». Неразборчивое восстанови по смыслу. Ничего не добавляй от себя и не пиши пояснений.";
+pub const SYSTEM_VISION: &str = "Ты переписываешь с фотографии или скана график (расписание) занятий преподавателя. Перепиши шапку над таблицей и ВСЕ строки таблицы по порядку. Формат ответа строго такой:\nШАПКА: первая строка над таблицей\nШАПКА: следующая строка (название дисциплины, группа, специальность, семестр, учебный год)\nЧАСТЬ: подпись прямо над таблицей, если есть (например «Группа 1 — с 23.10.2026 по 04.12.2026»)\nДата | Часы | Вид занятия | № | Тема\n20.11.2026 | 6 | Лекция / Практика | 1, 2 | Лекция 1. Название / ПР 1. Название / ПР 2. Название\n…\nЕсли таблиц несколько (подгруппы) — перед каждой пиши свою строку «ЧАСТЬ:». Объединённую строку «Раздел N. Название» перед занятиями перепиши отдельной строкой без колонок, даты и часов. Даты пиши полностью ДД.ММ.ГГГГ. Если в ячейке несколько тем или видов занятия — раздели их знаком « / »; одна тема, перенесённая на следующую строку ячейки, — это одна тема, пиши её целиком. Номера работ («ПР 4.1») переписывай точно. Колонку «№» с номерами работ переноси как есть, пустую оставь пустой. Колонки «№ занятия» и «День» не нужны. Если ячейка объединена на несколько колонок — пиши текст в колонку «Тема». Неразборчивое восстанови по смыслу. Ничего не добавляй от себя и не пиши пояснений.";
 
 /// Разобрать ответ нейросети (строки « | »).
-pub fn from_vision_text(t: &str) -> Schedule {
+#[cfg(test)]
+fn from_vision_text(t: &str) -> Schedule {
+    vision_page(t, "")
+}
+
+fn vision_page(t: &str, previous_section: &str) -> Schedule {
     let mut sch = Schedule::default();
     let head_row = || vec!["Дата".to_string(), "Часы".into(), "Вид занятия".into(), "№".into(), "Тема".into()];
     let mut tables: Vec<(String, Vec<Vec<String>>)> = vec![(String::new(), vec![head_row()])];
@@ -477,6 +508,10 @@ pub fn from_vision_text(t: &str) -> Schedule {
             continue;
         }
         let cells: Vec<String> = l.trim_matches('|').split('|').map(|c| c.trim().to_string()).collect();
+        if let Some(label) = section_marker(&cells) {
+            tables.last_mut().unwrap().1.push(vec![if label.is_empty() { "Без раздела".into() } else { label }]);
+            continue;
+        }
         if cells.len() < 2 || find_cols(&cells).is_some() || cells.iter().all(|c| c.chars().all(|x| x == '-' || x == ':' || x == ' ')) {
             continue;
         }
@@ -498,7 +533,8 @@ pub fn from_vision_text(t: &str) -> Schedule {
     let mut part = 0;
     for (lab, t) in &tables {
         let before = sch.rows.len();
-        rows_of_table(t, y, part, &mut sch);
+        let carry = if part == 0 && lab.is_empty() { previous_section } else { "" };
+        rows_of_table_from(t, y, part, carry, &mut sch);
         if sch.rows.len() > before {
             sch.parts.push(if lab.is_empty() { format!("Таблица {}", part + 1) } else { lab.clone() });
             part += 1;
@@ -519,7 +555,7 @@ pub fn read_photos(core: &std::sync::Arc<super::core::Core>, images: &[(String, 
         let ask = format!("Перепиши график занятий с этого фото (страница {} из {}).", i + 1, images.len());
         let t = super::grader::vision_text(core, SYSTEM_VISION, &ask, std::slice::from_ref(img), false)?;
         let t = super::json::strip_think(&t);
-        let s = from_vision_text(&t);
+        let s = vision_page(&t, all.rows.last().map(|r| r.section.as_str()).unwrap_or(""));
         if all.head.is_empty() {
             all.head = s.head.clone();
             all.title = s.title.clone();
@@ -691,14 +727,14 @@ pub fn items(sch: &Schedule) -> Vec<Item> {
                 // номер указан в теме — номера в колонке «№» идут по порядку, пропускаем один
                 nums.next();
                 if prefix == "КР" && is_test_text(&low) {
-                    out.push(Item { date: r.date.clone(), kind: "test".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), part: r.part });
+                    out.push(Item { date: r.date.clone(), kind: "test".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), section: r.section.clone(), part: r.part });
                 } else {
-                    out.push(Item { date: r.date.clone(), kind: "work".into(), prefix, num, title: clean_title(&line[end..]), text: line.clone(), part: r.part });
+                    out.push(Item { date: r.date.clone(), kind: "work".into(), prefix, num, title: clean_title(&line[end..]), text: line.clone(), section: r.section.clone(), part: r.part });
                 }
                 continue;
             }
             if is_test_text(&low) || (test_row && !practice_row && !lecture_row) {
-                out.push(Item { date: r.date.clone(), kind: "test".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), part: r.part });
+                out.push(Item { date: r.date.clone(), kind: "test".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), section: r.section.clone(), part: r.part });
                 continue;
             }
             if practice_row && !lecture_row {
@@ -707,11 +743,11 @@ pub fn items(sch: &Schedule) -> Vec<Item> {
                 // одна тема на несколько номеров — каждая работа с этим названием
                 let take: Vec<String> = if single { rest } else { rest.into_iter().take(1).collect() };
                 for n in take {
-                    out.push(Item { date: r.date.clone(), kind: "work".into(), prefix: if lab_row { "ЛР".into() } else { "ПР".into() }, num: n, title: clean_title(line), text: line.clone(), part: r.part });
+                    out.push(Item { date: r.date.clone(), kind: "work".into(), prefix: if lab_row { "ЛР".into() } else { "ПР".into() }, num: n, title: clean_title(line), text: line.clone(), section: r.section.clone(), part: r.part });
                 }
                 continue;
             }
-            out.push(Item { date: r.date.clone(), kind: "lecture".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), part: r.part });
+            out.push(Item { date: r.date.clone(), kind: "lecture".into(), prefix: String::new(), num: String::new(), title: line.clone(), text: line.clone(), section: r.section.clone(), part: r.part });
         }
     }
     out
@@ -808,6 +844,7 @@ pub struct Opts {
 /// План: что поменяется в журнале группы.
 pub fn plan(j: &Journal, group: &str, sch: &Schedule, o: &Opts) -> Json {
     let list: Vec<Item> = items(sch).into_iter().filter(|i| o.part.map(|p| p == i.part).unwrap_or(true)).collect();
+    let has_sections = sch.rows.iter().any(|r| o.part.is_none_or(|p| p == r.part) && !r.section.is_empty());
     let codes = j.codes_of(group);
     let keyed: Vec<(String, Vec<String>)> = codes.iter().map(|c| {
         let t = j.topic(group, c);
@@ -826,6 +863,7 @@ pub fn plan(j: &Journal, group: &str, sch: &Schedule, o: &Opts) -> Json {
             .with("prefix", it.prefix.as_str())
             .with("title", it.title.as_str())
             .with("text", it.text.as_str());
+        if has_sections { row = row.with("section", it.section.as_str()); }
         if it.kind == "lecture" {
             out.push(row.with("action", "skip"));
             continue;
@@ -914,6 +952,10 @@ pub fn apply(j: &mut Journal, group: &str, items: &[Json], semester: &str) -> (u
         let exists = j.codes_of(group).contains(&code);
         let mut t: Topic = j.topic(group, &code);
         let before = t.clone();
+        // Omitted in a legacy flat schedule; explicit empty means «Без раздела».
+        if !it.get("section").is_null() {
+            t.section = it.get("section").str_or("").trim().to_owned();
+        }
         if !issued.is_empty() {
             t.issued = issued.clone();
         }
@@ -963,7 +1005,7 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
     for (k, g) in groups.iter().enumerate() {
         sch.parts.push(g.clone());
         // дата: заданная в теме или первой оценки
-        let mut by_date: std::collections::BTreeMap<String, Vec<(String, String, String)>> = std::collections::BTreeMap::new();
+        let mut by_date: std::collections::BTreeMap<(String, String), Vec<(String, String, String)>> = std::collections::BTreeMap::new();
         for code in j.codes_of(g) {
             let t = j.topic(g, &code);
             let kind = j.kind_of(g, &code);
@@ -982,9 +1024,9 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
             if !sems.contains(&sem) {
                 sems.push(sem);
             }
-            by_date.entry(date).or_default().push((super::journal::topic_label(&code).to_owned(), t.title.clone(), kind));
+            by_date.entry((date, t.section.clone())).or_default().push((super::journal::topic_label(&code).to_owned(), t.title.clone(), kind));
         }
-        for (date, list) in by_date {
+        for ((date, section), list) in by_date {
             let mut kinds: Vec<&str> = Vec::new();
             let mut nums: Vec<String> = Vec::new();
             let mut lines: Vec<String> = Vec::new();
@@ -1000,7 +1042,7 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
                     lines.push(if title.is_empty() { code.clone() } else { format!("{}. {}", code, title) });
                 }
             }
-            sch.rows.push(Row { date, kind: kinds.join("\n"), nums: nums.join(", "), topic: lines.join("\n"), hours: String::new(), part: k });
+            sch.rows.push(Row { date, section, kind: kinds.join("\n"), nums: nums.join(", "), topic: lines.join("\n"), hours: String::new(), part: k });
         }
     }
     if sems.len() == 1 && !sems[0].is_empty() {
@@ -1015,8 +1057,9 @@ pub fn from_journal(j: &Journal, groups: &[String], subject: &str) -> Schedule {
 
 const T_HEADS: [&str; 7] = ["№", "Дата", "День", "Часы", "Вид занятия", "№", "Тема"];
 
-const T_HELP: [&str; 7] = [
+const T_HELP: [&str; 8] = [
     "Как заполнять: одна строка — одно занятие (учебный день). Дата — ДД.ММ.ГГГГ.",
+    "Перед первым занятием раздела можно вставить объединённую строку «Раздел 1. Название» на всю ширину. Она не имеет даты, номера и часов.",
     "«Вид занятия» — что будет на занятии, каждое с новой строки: Лекция, Практика, Лабораторная, Тест. Лекции в журнал не попадают.",
     "Колонка «№» — номера практических работ этого занятия через запятую: «3, 4» или «4.1, 4.2».",
     "«Тема» — каждая лекция, работа и тест с новой строки и со своим шифром: «Лекция 3. …», «ПР 3. …», «ПР 4.1. …», «Тестирование по разделу №1», «Итоговое тестирование».",
@@ -1091,6 +1134,20 @@ fn doc_rows(rows: &[&Row]) -> Vec<Vec<String>> {
     rows.iter().enumerate().map(|(i, r)| vec![(i + 1).to_string(), dmy(&r.date), weekday(&r.date).to_string(), r.hours.clone(), r.kind.clone(), r.nums.clone(), r.topic.clone()]).collect()
 }
 
+/// Позиции разделителей в пределах одной подгруппы; сквозные номера занятий не меняются.
+fn dividers(rows: &[&Row]) -> Vec<(usize, String)> {
+    let mut headings = Vec::new();
+    let mut prev = "";
+    for (i, row) in rows.iter().enumerate() {
+        let cur = row.section.trim();
+        if cur != prev {
+            headings.push((i, if cur.is_empty() { "Без раздела".into() } else { cur.into() }));
+            prev = cur;
+        }
+    }
+    headings
+}
+
 /// Таблицы по подгруппам: (подпись, строки).
 fn parts_of(sch: &Schedule) -> Vec<(String, Vec<&Row>)> {
     let n = sch.rows.iter().map(|r| r.part + 1).max().unwrap_or(0).max(sch.parts.len()).max(1);
@@ -1123,8 +1180,9 @@ pub fn to_docx(sch: &Schedule, help: bool) -> Vec<u8> {
         if !label.is_empty() {
             blocks.push(Block::Bold(label));
         }
+        let sections = dividers(&rows);
         let rows: Vec<Vec<(String, String)>> = doc_rows(&rows).into_iter().map(|r| r.into_iter().map(|c| (c, String::new())).collect()).collect();
-        blocks.push(Block::Table { heads: T_HEADS.iter().map(|x| x.to_string()).collect(), widths: vec![450, 1250, 750, 750, 1350, 800, 4450], rows });
+        blocks.push(Block::SectionTable { sections, heads: T_HEADS.iter().map(|x| x.to_string()).collect(), widths: vec![450, 1250, 750, 750, 1350, 800, 4450], rows });
     }
     if help {
         blocks.push(Block::Heading("Как заполнять".into()));
@@ -1140,6 +1198,7 @@ pub fn to_xlsx(sch: &Schedule, help: bool) -> Vec<u8> {
     let (title, sub) = head_lines(sch);
     let parts = parts_of(sch);
     let many = parts.len() > 1;
+    let headings: Vec<_> = parts.iter().map(|(_, rows)| dividers(rows)).collect();
     let mut sheets: Vec<super::report::XSheet> = parts
         .iter()
         .enumerate()
@@ -1159,7 +1218,7 @@ pub fn to_xlsx(sch: &Schedule, help: bool) -> Vec<u8> {
     if help {
         sheets.push(super::report::XSheet { name: "Как заполнять".into(), title: String::new(), heads: vec!["Подсказка".into()], rows: T_HELP.iter().map(|h| vec![h.to_string()]).collect(), widths: vec![120], fills: Vec::new(), frozen: 0 });
     }
-    super::report::xlsx_sheets(&sheets)
+    super::report::xlsx_sheets_with_sections(&sheets, &headings)
 }
 
 fn template() -> Schedule {
@@ -1172,7 +1231,7 @@ fn template() -> Schedule {
     let mut rows = Vec::new();
     for (part, start) in [(0usize, "2026-10-02"), (1, "2026-10-06")] {
         for (k, (h, kind, nums, topic)) in plan.iter().enumerate() {
-            rows.push(Row { date: add_days(start, 7 * k as i64), kind: kind.to_string(), nums: nums.to_string(), topic: topic.to_string(), hours: h.to_string(), part });
+            rows.push(Row { date: add_days(start, 7 * k as i64), kind: kind.to_string(), nums: nums.to_string(), topic: topic.to_string(), hours: h.to_string(), section: if k < 2 { "Раздел 1. Основы" } else { "Раздел 2. Практика" }.into(), part });
         }
     }
     Schedule {
@@ -1310,6 +1369,75 @@ mod tests {
         // сохранённый из приложения и прочитанный снова — те же строки
         let s3 = read_file("x.docx", &to_docx(&s, false)).unwrap();
         assert_eq!(s3.rows, s.rows);
+    }
+
+    #[test]
+    fn sections_roundtrip_merged_rows_without_changing_lesson_numbers_or_subgroups() {
+        let mut sch = Schedule::default();
+        for (i, section) in ["", "Раздел 1. Данные", "Раздел 1. Данные", "Раздел 2. Связи", "", ""].into_iter().enumerate() {
+            let mut r = row(&add_days("2026-10-01", i as i64), "Практика", &(i + 1).to_string(), &format!("Практикум {}", i + 1));
+            r.section = section.into();
+            r.part = usize::from(i == 5);
+            sch.rows.push(r);
+        }
+        let doc = to_docx(&sch, false);
+        let xls = to_xlsx(&sch, false);
+        let word = super::super::zip::ZipArchive::open(&doc).unwrap().read_string("word/document.xml").unwrap();
+        assert_eq!(word.matches("<w:gridSpan w:val=\"7\"/>").count(), 3); // includes returning to no section
+        assert_eq!(word.matches("w:fill=\"D9E2F3\"").count(), 3);
+        let sheet = super::super::zip::ZipArchive::open(&xls).unwrap().read_string("xl/worksheets/sheet1.xml").unwrap();
+        for m in ["A4:G4", "A7:G7", "A9:G9"] {
+            assert!(sheet.contains(&format!("<mergeCell ref=\"{m}\"/>")));
+        }
+        for (name, data) in [("plan.docx", doc), ("plan.xlsx", xls)] {
+            let back = read_file(name, &data).unwrap();
+            assert_eq!(back.rows, sch.rows);
+            assert_eq!(items(&back).len(), 6);
+            assert_eq!(items(&back)[3].num, "4");
+        }
+        let text = "Дата | Вид занятия | № | Тема\nРаздел 1. Данные\n01.10.2026 | Практика | 1 | Основы\nРаздел 2. Связи\n02.10.2026 | Тест | | Тест по разделу 1";
+        let vision = from_vision_text(text);
+        assert_eq!(vision.rows.len(), 2);
+        assert_eq!(vision.rows[1].section, "Раздел 2. Связи");
+        let next = "03.10.2026 | 3 | Практика | 2 | Новая тема";
+        assert_eq!(vision_page(next, "Раздел 2. Связи").rows[0].section, "Раздел 2. Связи");
+        assert_eq!(vision_page(&format!("ЧАСТЬ: Другая группа\n{next}"), "Раздел 2. Связи").rows[0].section, "");
+        assert_eq!(vision_page(&format!("Без раздела\n{next}"), "Раздел 2. Связи").rows[0].section, "");
+    }
+
+    #[test]
+    fn section_persists_in_journal_without_replacing_grades_or_merging_sections_on_one_date() {
+        let dir = std::env::temp_dir().join(format!("pv_sched_sections_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = Journal::load(&dir);
+        j.ensure_group("А");
+        j.upsert(super::super::journal::Entry { group: "А".into(), student: "Студент 01".into(), code: "ПР1".into(), grade: Some(5.0), ..Default::default() });
+        let mut sch = Schedule::default();
+        for (n, section) in [("1", "Раздел 1. Данные"), ("2", "Раздел 2. Связи")] {
+            let mut r = row("2026-10-01", "Практика", n, &format!("ПР {n}. Тема"));
+            r.section = section.into();
+            sch.rows.push(r);
+        }
+        let o = Opts { deadline: "same".into(), tests_same: true, overwrite: true, create: true, days: 0, part: None };
+        let p = plan(&j, "А", &sch, &o);
+        apply(&mut j, "А", p.get("items").as_arr(), "");
+        j.save().unwrap();
+        let mut j = Journal::load(&dir);
+        assert_eq!(j.entries.len(), 1);
+        assert_eq!(j.entries[0].grade, Some(5.0));
+        assert_eq!(j.topic("А", "ПР1").section, "Раздел 1. Данные");
+        let from = from_journal(&j, &["А".into()], "");
+        assert_eq!(from.rows.len(), 2);
+        assert_eq!(from.rows[1].section, "Раздел 2. Связи");
+        // Legacy imports cannot erase an assigned section; explicit clearing can.
+        for r in &mut sch.rows { r.section.clear(); }
+        let old = plan(&j, "А", &sch, &o);
+        apply(&mut j, "А", old.get("items").as_arr(), "");
+        assert_eq!(j.topic("А", "ПР1").section, "Раздел 1. Данные");
+        apply(&mut j, "А", &[Json::obj().with("code", "ПР1").with("section", "")], "");
+        assert!(j.topic("А", "ПР1").section.is_empty());
+        assert_eq!(j.entries[0].grade, Some(5.0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

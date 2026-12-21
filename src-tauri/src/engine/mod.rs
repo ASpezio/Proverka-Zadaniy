@@ -92,6 +92,8 @@ pub mod roster;
 pub mod schedule;
 #[cfg(not(feature = "checking-only"))]
 pub mod jimport;
+#[cfg(not(feature = "checking-only"))]
+mod journal_preset;
 #[cfg(not(feature = "journal-only"))]
 pub mod variants;
 pub mod settings;

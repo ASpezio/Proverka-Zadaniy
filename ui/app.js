@@ -1731,19 +1731,48 @@ async function checkReminders() {
   if (S.view === "journal" && document.querySelector(".j-remind") == null && S.reminders.length) renderJournal();
 }
 
-/** Должники: кто что не сдал (и что на «2») — Word или Excel для куратора. */
+/** Выгрузка долгов: одна и та же выборка для экрана, Word и Excel. */
 async function exportDebtors(group) {
-  const all = await askChoice("Должники: кто что не сдал (с учётом фильтров журнала)", [
-    ...(group ? [["group-docx", `Группа «${group}» — Word`], ["group-xlsx", `Группа «${group}» — Excel`]] : []), ["all-docx", "Все группы — Word"], ["all-xlsx", "Все группы — Excel"]]);
-  if (!all) return;
-  const [scope, ext] = all.split("-");
-  const g = scope === "group" ? group : "";
-  const path = await pickSave(`Должники${g ? "_" + g : ""}.${ext}`, ext);
-  if (!path) return;
-  try {
-    const r = await api("journal_debtors", { path, group: g, twos: true, f_semester: S.jFilter?.semester || "", f_subject: S.jFilter?.subject || "" });
-    toast(r.students ? `Сохранено: должников ${r.students}` : "Сохранено: задолженностей нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
-  } catch (e) { toast(String(e), "err"); }
+  const filter = { f_semester: S.jFilter?.semester || "", f_subject: S.jFilter?.subject || "" };
+  const filterLabel = [filter.f_subject, filter.f_semester].filter(Boolean).join(" · ") || "все предметы и семестры";
+  const saved = settings().journal_opts?.debt_export_skip_twos === true;
+  const md = simpleModal("Выгрузка долгов", `
+    <div class="grid2"><label class="field"><span>Группы</span><select id="jdScope" class="select input">${group ? `<option value="${esc(group)}">${esc(group)}</option>` : ""}<option value="">Все группы</option></select></label>
+    <label class="field"><span>Формат</span><select id="jdFormat" class="select input"><option value="docx">Word (.docx)</option><option value="xlsx">Excel (.xlsx)</option></select></label></div>
+    <p class="small muted">Выборка журнала: ${esc(filterLabel)}.</p>
+    ${swHtml("jdSkipTwos", saved, "Не включать сданные на «2»", "Несданные работы, нули, возвраты и отдельные долги по правилам остаются. Оценки в журнале не меняются.")}
+    <h3 class="sec">Предпросмотр</h3><div id="jdRows" class="table-scroll" aria-live="polite"></div>`, {
+    width: 840, foot: '<span style="flex:1"></span><button class="btn ghost" data-cancel>Отмена</button><button class="btn primary" id="jdSave" disabled>Сохранить…</button>' });
+  const el = md.el, scope = $("#jdScope", el), skip = $("#jdSkipTwos", el), box = $("#jdRows", el), btn = $("#jdSave", el);
+  const params = () => ({ ...filter, group: scope.value, exclude_submitted_twos: skip.checked });
+  let revision = 0;
+  async function preview() {
+    const n = ++revision;
+    btn.disabled = true;
+    box.textContent = "Собираю список…";
+    try {
+      const r = await api("journal_debtors", { ...params(), preview: true });
+      if (n !== revision || el.inert) return;
+      box.innerHTML = r.students ? `<table class="tp-table"><thead><tr>${r.heads.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead><tbody>${r.rows.map(row => `<tr>${row.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : "Задолженностей нет.";
+      btn.disabled = false;
+    } catch (e) { if (n === revision) box.textContent = String(e); }
+  }
+  scope.onchange = skip.onchange = preview;
+  $("[data-cancel]", el).onclick = md.close;
+  btn.onclick = async () => {
+    const p = params(), ext = $("#jdFormat", el).value;
+    btn.disabled = true;
+    try {
+      const path = await pickSave(`Должники${p.group ? "_" + p.group : ""}.${ext}`, ext);
+      if (!path) return;
+      const r = await api("journal_debtors", { ...p, path });
+      md.close();
+      if (p.exclude_submitted_twos !== saved) await saveSettings({journal_opts: {debt_export_skip_twos: p.exclude_submitted_twos}});
+      toast(r.students ? `Сохранено: должников ${r.students}` : "Сохранено: задолженностей нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
+    } catch (e) { toast(String(e), "err"); }
+    finally { if (!el.inert) btn.disabled = false; }
+  };
+  await preview();
 }
 
 /* @end */
@@ -7177,6 +7206,7 @@ function renderJournal() {
   const options = names => names.map(x => `<option value="${esc(x)}" ${x === filt.subject ? "selected" : ""}>${esc(x)}</option>`).join("");
   const filterBar = `<div class="j-filter">
       <label>Семестр <select class="select input sm" id="jfSem"><option value="">все</option>${[...new Set([...(j.semesters || []), ...(S.state?.works || []).map(w => w.semester), filt.semester].filter(Boolean))].map((x) => `<option ${x === filt.semester ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
+      <button class="btn sm" id="jfAverages" title="Посмотреть средние по работам и тестам за один или несколько выбранных семестров">Средние по семестрам…</button>
       <button class="btn sm ghost" id="jfSemCal" title="Когда начинается и заканчивается каждый семестр — общий календарь или свой для группы">Даты семестров…</button>
       <label style="max-width:100%">Предмет <select class="select input sm" id="jfSub" style="min-width:0;width:clamp(170px,20vw,320px)"><option value="">все</option>${assigned.length
         ? `<optgroup label="Предметы группы">${options(assigned)}</optgroup>${others.length ? `<optgroup label="Остальные предметы">${options(others)}</optgroup>` : ""}`
@@ -7259,6 +7289,7 @@ function renderJournal() {
   };
   $("#jfSem").onchange = refilter; $("#jfSub").onchange = refilter;
   $("#jGroupSubjects").onclick = () => editGroupSubjects(g);
+  $("#jfAverages")?.addEventListener("click", () => exportJournal("averages"));
   $("#jfSemCal")?.addEventListener("click", () => openSemesterCalendar());
   $("#jfSort").onchange = (e) => { try { localStorage.setItem("jSort", e.target.value); } catch (x) { /* нет хранилища */ } S.jSortV = e.target.value; renderJournal(); };
   $(".jt th.name")?.addEventListener("click", () => { const v = jSort() === "az" ? "za" : "az"; try { localStorage.setItem("jSort", v); } catch (x) { /* нет хранилища */ } S.jSortV = v; renderJournal(); });
@@ -7781,6 +7812,24 @@ function scLoadDraft() { try { const d = JSON.parse(localStorage.getItem("schedD
 function scSaveDraft(d) { try { localStorage.setItem("schedDraft", JSON.stringify(d)); } catch (e) { /* нет хранилища */ } }
 const scEmpty = () => ({ title: "График занятий по дисциплине «»", head: ["График занятий по дисциплине «»", ""], parts: ["Группа 1"], rows: [] });
 
+// A section belongs to its lessons; headings are never dated or numbered as work.
+const scSectionHeading = (s) => /^раздел(?:\s|:|№)/iu.test(s) || /^без раздела$/iu.test(s);
+function scTopicList(rows) {
+  let prev = ""; const lines = [];
+  for (const { r } of rows) {
+    if (!String(r.topic || "").trim()) continue;
+    const label = r.section || "";
+    if (label !== prev) lines.push(label || "Без раздела");
+    lines.push(r.topic); prev = label;
+  }
+  return lines.join("\n");
+}
+function scSetSection(rows, start, label) {
+  const pos = rows.findIndex(({ i }) => i === start);
+  if (pos < 0) return;
+  const old = rows[pos].r.section || "";
+  for (let k = pos; k < rows.length && (rows[k].r.section || "") === old; k++) { rows[k].r.section = label; rows[k].r.sectionEdited = true; }
+}
 /** Разложить темы по занятиям. Темы — строки по порядку; без «Лекция/ПР/тест» — практические работы
  *  с номерами по порядку. mode: block — лекция со своими работами в один день, even — поровну, one — по одной.
  *  Возвращает {days: [[строки]…], total, empty, note} или {error}. */
@@ -7788,6 +7837,34 @@ function scDistribute(text, nDays, mode, finalAlone) {
   let lines = String(text || "").split("\n").map((x) => trimText(x)).filter(Boolean);
   if (!lines.length) return { error: "Впишите темы — каждую с новой строки" };
   if (!nDays) return { error: "Сначала расставьте даты занятий (выше) — темы лягут на них" };
+  // Keep section boundaries even when redistributing topics. Each nonempty block
+  // needs its own day; remaining days are distributed in proportion to topics.
+  if (lines.some(scSectionHeading)) {
+    const blocks = []; let section = "", current = null;
+    for (const line of lines) {
+      if (scSectionHeading(line)) { section = /^без раздела$/iu.test(line) ? "" : line; current = null; }
+      else { if (!current) { current = { section, topics: [], n: 1 }; blocks.push(current); } current.topics.push(line); }
+    }
+    if (!blocks.length) return { error: "Укажите хотя бы одну тему под заголовком раздела" };
+    if (blocks.length > nDays) return { error: "Дат меньше, чем разделов: добавьте занятия или объедините разделы" };
+    // Number unlabelled practicals across the whole plan, not from 1 in every section.
+    let num = 0;
+    for (const b of blocks) b.topics = b.topics.map((line) => {
+      const m = line.match(/^(?:ПР|Практическая работа)\s*№?\s*(\d+)/iu);
+      if (m) { num = +m[1]; return line; }
+      return /^(Лекци|ПР|ЛР|Практическ|Лабораторн)/iu.test(line) || /тест|контроль за|зач[её]т|экзамен/iu.test(line) ? line : `ПР ${++num}. ${line}`;
+    });
+    for (let spare = nDays - blocks.length; spare > 0; spare--) {
+      const chosen = blocks.reduce((a, b) => b.topics.length / b.n > a.topics.length / a.n ? b : a);
+      chosen.n++;
+    }
+    const days = [], sections = []; let total = 0, empty = 0;
+    blocks.forEach((b, i) => {
+      const result = scDistribute(b.topics.join("\n"), b.n, mode, finalAlone && i === blocks.length - 1);
+      days.push(...result.days); sections.push(...result.days.map(() => b.section)); total += result.total; empty += result.empty;
+    });
+    return { days, sections, total, empty, note: "Границы разделов сохранены." };
+  }
   // нумерация: строки без шифра — практические работы по порядку
   // работа без шифра — следующая по номеру после предыдущей
   let pr = 0;
@@ -7913,6 +7990,15 @@ function openSchedule(tab = "load") {
       <td class="small">${chg(it.old_issued, it.issued)}${esc(fmtDay(it.issued))}</td><td class="small">${dl}</td>
       <td class="small">${it.ambiguous ? "Неоднозначный шифр: измените тему вручную" : it.exists ? "есть в журнале" : it.action === "create" ? `<b class="ok-t">новая тема</b>` : "нет в журнале"}</td></tr>`;
   };
+  const previewRows = (g, items) => {
+    let prev = "";
+    return items.map((it, i) => {
+      if (it.kind === "lecture") return "";
+      const cur = it.section || "";
+      const divider = cur !== prev ? `<tr class="sc-section"><th scope="rowgroup" colspan="8">${esc(cur || "Без раздела")}</th></tr>` : "";
+      prev = cur; return divider + planRow(g, it, i);
+    }).join("");
+  };
   const renderLoad = () => {
     const sc = st.sched;
     const parts = sc?.labels?.length ? sc.labels : sc?.parts || [];
@@ -7941,7 +8027,7 @@ function openSchedule(tab = "load") {
       </div>
       <h3 class="sec">Что изменится</h3>
       ${Object.keys(st.map).length ? Object.keys(st.map).map((g) => { const pl = st.plans[g]; if (!pl) return `<div class="small muted">${esc(g)}: считаю…</div>`; if (pl.error) return `<div class="ev"><span class="w bad"></span><div>${esc(g)}: ${esc(pl.error)}</div></div>`; const its = pl.items.filter((x) => x.kind !== "lecture"); const lect = pl.items.length - its.length; return `<details class="sc-plan" open><summary><b>${esc(g)}</b> <span class="small muted">${parts.length > 1 ? `таблица «${esc(String(parts[st.map[g]] || "").split(" — ")[0])}», ` : ""}работ и тестов: ${its.length}, обновится ${its.filter((x) => x.exists).length}, новых ${its.filter((x) => x.action === "create").length}${lect ? `, лекций пропущено: ${lect}` : ""}</span></summary>
-        <div class="rg-wrap"><table class="rg-table sc-table"><thead><tr><th></th><th>Дата</th><th>Что</th><th>Шифр</th><th>Название</th><th>Выдано</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${pl.items.map((it, i) => (it.kind === "lecture" ? "" : planRow(g, it, i))).join("")}</tbody></table></div></details>`; }).join("") : `<p class="small muted">Отметьте группы, в журнал которых загрузить даты.</p>`}`}`;
+        <div class="rg-wrap"><table class="rg-table sc-table"><thead><tr><th></th><th>Дата</th><th>Что</th><th>Шифр</th><th>Название</th><th>Выдано</th><th>Срок сдачи</th><th></th></tr></thead><tbody>${previewRows(g, pl.items)}</tbody></table></div></details>`; }).join("") : `<p class="small muted">Отметьте группы, в журнал которых загрузить даты.</p>`}`}`;
     foot.innerHTML = `${sc ? `<button class="btn ghost" id="scToEd" title="Открыть строки графика в редакторе, поправить и сохранить в Word или Excel">Изменить в редакторе</button>` : ""}<span style="flex:1"></span><button class="btn ghost" id="scClose">Закрыть</button>${sc ? `<button class="btn primary" id="scApply" ${Object.keys(st.map).length ? "" : "disabled"}>Применить к журналу${Object.keys(st.map).length > 1 ? ` (${Object.keys(st.map).length} групп)` : ""}</button>` : ""}`;
     bindLoad();
   };
@@ -7980,7 +8066,8 @@ function openSchedule(tab = "load") {
       for (const g of Object.keys(st.map)) {
         const pl = st.plans[g];
         if (!pl || pl.error) continue;
-        const items = pl.items.map((it, i) => ({ it, i })).filter(({ it, i }) => it.kind !== "lecture" && $(`[data-pick="${CSS.escape(`${g}|${i}`)}"]`, el)?.checked).map(({ it, i }) => ({ code: (st.codes[`${g}|${i}`] ?? it.code_label ?? it.code) || it.code, topic_key: it.exists && (st.codes[`${g}|${i}`] == null || st.codes[`${g}|${i}`] === it.code_label) ? it.code : "", kind: it.kind, title: it.title, issued: it.issued, deadline: it.deadline }));
+        const hasSections = st.sched.rows.some((r) => (r.part || 0) === st.map[g] && (r.section || r.sectionEdited));
+        const items = pl.items.map((it, i) => ({ it, i })).filter(({ it, i }) => it.kind !== "lecture" && $(`[data-pick="${CSS.escape(`${g}|${i}`)}"]`, el)?.checked).map(({ it, i }) => ({ code: (st.codes[`${g}|${i}`] ?? it.code_label ?? it.code) || it.code, topic_key: it.exists && (st.codes[`${g}|${i}`] == null || st.codes[`${g}|${i}`] === it.code_label) ? it.code : "", kind: it.kind, title: it.title, ...(hasSections ? { section: it.section || "" } : {}), issued: it.issued, deadline: it.deadline }));
         if (!items.length) continue;
         const lessons = st.sched.rows.filter((x) => (x.part || 0) === st.map[g]).map((x) => ({ date: x.date, note: "" }));
         try { const r = await loadJournal("schedule_apply", { group: g, items, semester: pl.semester || st.sched.semester || "", lessons }); total += r.updated + r.created; created += r.created; groupsDone++; } catch (e) { toast(`${g}: ${e}`, "err"); }
@@ -8015,19 +8102,20 @@ function openSchedule(tab = "load") {
           <button class="btn sm" id="edGen">Расставить</button></div>
         <p class="small muted">Строки таблицы получат даты по порядку; если дат больше — добавятся пустые строки. Праздники уберите вручную.</p></details>
       <details class="sc-gen" id="edAutoBox"><summary>Раскидать темы по дням автоматически</summary>
-        <p class="small muted">Впишите темы по порядку — каждую с новой строки: «Лекция 1. …», «ПР 1. …», «Тестирование по разделу №1», «Итоговое тестирование». Номера можно не писать: строки без «Лекция»/«ПР»/«тест» станут практическими работами по порядку. Сначала расставьте даты — темы лягут на них.</p>
-        <textarea class="input sc-topic" id="edAutoList" rows="7" placeholder="Лекция 1. Аппаратное обеспечение&#10;ПР 1. Аппаратное обеспечение&#10;Лекция 2. Программное обеспечение&#10;ПР 2. Программное обеспечение&#10;Тестирование по разделу №1&#10;Итоговое тестирование">${esc(rows.map(({ r }) => r.topic || "").filter(Boolean).join("\n"))}</textarea>
+        <p class="small muted">Впишите темы по порядку — каждую с новой строки: «Лекция 1. …», «ПР 1. …», «Тестирование по разделу №1», «Итоговое тестирование». Номера можно не писать: строки без «Лекция»/«ПР»/«тест» станут практическими работами по порядку. Для группировки поставьте перед темами отдельную строку «Раздел 1. Название». Сначала расставьте даты — темы лягут на них.</p>
+        <textarea class="input sc-topic" id="edAutoList" rows="7" placeholder="Лекция 1. Аппаратное обеспечение&#10;ПР 1. Аппаратное обеспечение&#10;Лекция 2. Программное обеспечение&#10;ПР 2. Программное обеспечение&#10;Тестирование по разделу №1&#10;Итоговое тестирование">${esc(scTopicList(rows))}</textarea>
         <div class="sc-genrow"><select class="select input sm" id="edAutoMode" style="width:auto"><option value="block">лекция и её работы — в один день</option><option value="even">поровну по занятиям, по порядку</option><option value="one">одна тема — одно занятие</option></select>
           <label class="idea"><input type="checkbox" class="cbx" id="edAutoFinal" checked><span>итоговый тест — отдельным последним занятием</span></label>
           <button class="btn sm" id="edAutoGo">Раскидать</button></div>
         <p class="small muted" id="edAutoNote"></p></details>
+      <p class="small muted">Чтобы начать раздел, нажмите «Раздел…» у первого занятия. Он действует до следующего заголовка; даты и номера работ не меняются.</p>
       <div class="rg-wrap sc-ed"><table class="rg-table"><thead><tr><th>№</th><th>Дата</th><th>День</th><th>Часы</th><th>Вид занятия</th><th>№ работ</th><th>Тема — каждая с новой строки</th><th></th></tr></thead><tbody>
-        ${rows.map(({ r, i }, n) => `<tr><td class="rg-i">${n + 1}</td><td><input class="input sm" type="date" data-ed="${i}" data-f="date" value="${esc(r.date || "")}"></td><td class="small">${scWeekday(r.date)}</td>
+        ${rows.map(({ r, i }, n) => `${(r.section || "") !== (rows[n-1]?.r.section || "") ? `<tr class="sc-section"><th scope="rowgroup" colspan="8">${esc(r.section || "Без раздела")}</th></tr>` : ""}<tr><td class="rg-i">${n + 1}</td><td><input class="input sm" type="date" data-ed="${i}" data-f="date" value="${esc(r.date || "")}"></td><td class="small">${scWeekday(r.date)}</td>
           <td><input class="input sm" data-ed="${i}" data-f="hours" value="${esc(r.hours || "")}" style="width:48px"></td>
           <td><div class="sc-kinds">${SC_KINDS.map((k) => `<button class="chip-btn ${String(r.kind || "").split(/\n|\s*\/\s*/).some((x) => trimText(x).toLowerCase().startsWith(k.slice(0, 4).toLowerCase())) ? "on" : ""}" data-ek="${i}" data-k="${k}">${k === "Лабораторная" ? "Лаб." : k}</button>`).join("")}</div></td>
           <td><input class="input sm" data-ed="${i}" data-f="nums" value="${esc(r.nums || "")}" placeholder="${esc(scNums(r.topic))}" style="width:72px"></td>
           <td><textarea class="input sm sc-topic" rows="${Math.max(2, String(r.topic || "").split("\n").length)}" data-ed="${i}" data-f="topic" placeholder="Лекция 1. …&#10;ПР 1. …&#10;Тестирование по разделу №1">${esc(r.topic || "")}</textarea></td>
-          <td class="sc-rowbtn"><button class="icon-btn" data-up="${i}" title="Выше">↑</button><button class="icon-btn" data-dn="${i}" title="Ниже">↓</button><button class="icon-btn" data-rm="${i}" title="Удалить строку">✕</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small" style="padding:14px">Строк пока нет. Расставьте даты по дням недели, добавьте строку вручную или возьмите темы из журнала.</td></tr>`}
+          <td class="sc-rowbtn"><button class="btn sm ghost" data-ed-section="${i}" title="Задать раздел с этого занятия">Раздел…</button><button class="icon-btn" data-up="${i}" title="Выше">↑</button><button class="icon-btn" data-dn="${i}" title="Ниже">↓</button><button class="icon-btn" data-rm="${i}" title="Удалить строку">✕</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted small" style="padding:14px">Строк пока нет. Расставьте даты по дням недели, добавьте строку вручную или возьмите темы из журнала.</td></tr>`}
       </tbody></table></div>
       <div class="section-actions"><button class="btn sm" id="edAdd">${ICON.plus}Строка</button><span class="sc-hrs"><span class="small muted">Часы всем строкам таблицы:</span><input class="input sm" id="edHoursAll" style="width:56px" value="${esc(rows[0]?.r.hours || "")}"><label class="idea"><input type="checkbox" class="cbx" id="edHoursEmpty"><span>только пустым</span></label><button class="btn sm ghost" id="edHoursGo">Поставить</button></span><button class="btn sm ghost" id="edFromJ" title="Темы с датами выдачи из журнала выбранных групп">Взять из журнала…</button><span style="flex:1"></span><button class="btn sm ghost danger" id="edClear">Очистить всё</button></div>`;
     foot.innerHTML = `<span class="small muted">Черновик сохраняется сам.</span><span style="flex:1"></span><button class="btn" data-edsave="docx">${ICON.down}Word</button><button class="btn" data-edsave="xlsx">${ICON.down}Excel</button><button class="btn primary" id="edToLoad">Загрузить в журнал…</button>`;
@@ -8066,6 +8154,18 @@ function openSchedule(tab = "load") {
       ed.rows = ed.rows.filter((r) => (r.part || 0) !== st.edPart).map((r) => ({ ...r, part: (r.part || 0) > st.edPart ? r.part - 1 : r.part || 0 }));
       ed.parts.splice(st.edPart, 1); st.edPart = 0; edSave(); renderCreate();
     });
+    $$("[data-ed-section]", el).forEach((btn) => (btn.onclick = async () => {
+      const i = +btn.dataset.edSection, list = edRows(), pos = list.findIndex((e) => e.i === i);
+      const old = ed.rows[i].section || "";
+      const isStart = old && old !== (list[pos - 1]?.r.section || "");
+      const answer = await askText("Раздел с этого занятия (пусто — без раздела)", isStart ? old : "", "Например, Раздел 2. Базы данных");
+      if (answer === null) return;
+      let label = answer.trim();
+      if (/^без раздела$/iu.test(label)) label = "";
+      if (label && !scSectionHeading(label)) label = `Раздел: ${label}`;
+      scSetSection(list, i, label);
+      edSave(); renderCreate();
+    }));
     $$("[data-ed]", el).forEach((i) => (i.oninput = i.onchange = () => {
       const r = ed.rows[+i.dataset.ed];
       r[i.dataset.f] = i.value;
@@ -8082,11 +8182,11 @@ function openSchedule(tab = "load") {
       b.classList.toggle("on", !has); edSave();
     }));
     const move = (i, d) => { const list = edRows().map(({ i }) => i); const pos = list.indexOf(i); const j = list[pos + d]; if (j == null) return; const a = ed.rows[i], b = ed.rows[j]; // меняем содержимое, даты остаются на месте
-      [a.kind, b.kind] = [b.kind, a.kind]; [a.nums, b.nums] = [b.nums, a.nums]; [a.topic, b.topic] = [b.topic, a.topic]; [a.hours, b.hours] = [b.hours, a.hours]; edSave(); renderCreate(); };
+      [a.section, b.section] = [b.section, a.section]; [a.kind, b.kind] = [b.kind, a.kind]; [a.nums, b.nums] = [b.nums, a.nums]; [a.topic, b.topic] = [b.topic, a.topic]; [a.hours, b.hours] = [b.hours, a.hours]; edSave(); renderCreate(); };
     $$("[data-up]", el).forEach((b) => (b.onclick = () => move(+b.dataset.up, -1)));
     $$("[data-dn]", el).forEach((b) => (b.onclick = () => move(+b.dataset.dn, 1)));
     $$("[data-rm]", el).forEach((b) => (b.onclick = () => { ed.rows.splice(+b.dataset.rm, 1); edSave(); renderCreate(); }));
-    $("#edAdd", el).onclick = () => { const last = edRows().slice(-1)[0]?.r; ed.rows.push({ date: last?.date ? "" : "", hours: last?.hours || "2", kind: "", nums: "", topic: "", part: st.edPart }); edSave(); renderCreate(); $$(".sc-topic", el).slice(-1)[0]?.focus(); };
+    $("#edAdd", el).onclick = () => { const last = edRows().slice(-1)[0]?.r; ed.rows.push({ date: "", section: last?.section || "", hours: last?.hours || "2", kind: "", nums: "", topic: "", part: st.edPart }); edSave(); renderCreate(); $$(".sc-topic", el).slice(-1)[0]?.focus(); };
     $("#edGen", el).onclick = () => {
       const from = $("#edFrom", el).value, to = $("#edTo", el).value, hours = trimText($("#edHours", el).value);
       const wd = $$("[data-wd]", el).filter((c) => c.checked).map((c) => +c.dataset.wd);
@@ -8095,7 +8195,7 @@ function openSchedule(tab = "load") {
       for (let d = new Date(from + "T12:00:00"); d <= new Date(to + "T12:00:00") && dates.length < 200; d.setDate(d.getDate() + 1)) if (wd.includes((d.getDay() + 6) % 7)) dates.push(d.toISOString().slice(0, 10));
       if (!dates.length) { toast("В этом периоде нет выбранных дней", "err"); return; }
       const mine = edRows().map(({ r }) => r);
-      dates.forEach((d, k) => { if (mine[k]) { mine[k].date = d; if (hours) mine[k].hours = hours; } else ed.rows.push({ date: d, hours, kind: "", nums: "", topic: "", part: st.edPart }); });
+      dates.forEach((d, k) => { if (mine[k]) { mine[k].date = d; if (hours) mine[k].hours = hours; } else ed.rows.push({ date: d, hours, kind: "", nums: "", topic: "", section: mine[mine.length - 1]?.section || "", part: st.edPart }); });
       const extra = mine.length - dates.length;
       edSave(); renderCreate();
       toast(extra > 0 ? `Дат ${dates.length}, а строк ${mine.length}: у последних ${extra} дата осталась прежней` : `Расставлено дат: ${dates.length}`);
@@ -8114,7 +8214,7 @@ function openSchedule(tab = "load") {
       if (res.error) { $("#edAutoNote", el).textContent = res.error; toast(res.error, "err"); return; }
       const before = JSON.stringify(ed.rows);
       const dated = edRows().map(({ r }) => r).filter((r) => r.date).sort((a, b) => a.date.localeCompare(b.date));
-      dated.forEach((r, k) => { const lines = res.days[k] || []; r.topic = lines.join("\n"); r.kind = scKindOf(r.topic); r.nums = scNums(r.topic); });
+      dated.forEach((r, k) => { const lines = res.days[k] || []; if (r.section || res.sections) r.sectionEdited = true; r.section = res.sections?.[k] || ""; r.topic = lines.join("\n"); r.kind = scKindOf(r.topic); r.nums = scNums(r.topic); });
       edSave(); renderCreate();
       $("#edAutoBox", el).open = true;
       const note = `Тем: ${res.total}, занятий: ${dated.length}${res.empty ? `, без тем осталось: ${res.empty}` : ""}. ${res.note || ""}`;
@@ -9926,14 +10026,14 @@ async function importJournalXlsx() {
   if (!picked[0]) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
-  const st = { group: S.jGroup || groups[0] || "", subject: S.jFilter?.subject || "", semester: S.jFilter?.semester || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, semesters: {}, skipCols: [], credits:true, dates: null, who: {}, attW: {}, gradeW: {} };
+  const st = { group: S.jGroup || groups[0] || "", subject: S.jFilter?.subject || "", semester: S.jFilter?.semester || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, semesters: {}, skipCols: [], credits:true, replaceCredits:false, creditYear:"", preset:false, dates: null, who: {}, attW: {}, gradeW: {} };
   const scopeOptions = (values, active) => ["", ...new Set([active, ...values].filter(Boolean))]
     .map(v => `<option value="${esc(v)}" ${v === active ? "selected" : ""}>${esc(v || "Не указано")}</option>`).join("");
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
     { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
   $("#jiNo", el).onclick = md.close;
-  const payload = () => ({ path, group: st.group, import_subject: st.subject, import_semester: st.semester, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, column_semesters: st.semesters, skip_columns: st.skipCols, import_credits: st.credits, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
+  const payload = () => ({ path, group: st.group, import_subject: st.subject, import_semester: st.semester, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, column_semesters: st.semesters, skip_columns: st.skipCols, import_credits: st.credits, replace_credits:st.replaceCredits, credit_year:st.creditYear, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
   let renderId=0;
   const draw = async () => {
     const id=++renderId;
@@ -9949,6 +10049,8 @@ async function importJournalXlsx() {
         <div class="field"><span>Загрузить</span><div class="snd-ev"><label class="idea"><input type="checkbox" class="cbx" id="jiGr" ${st.grades ? "checked" : ""}><span>оценки</span></label><label class="idea"><input type="checkbox" class="cbx" id="jiAt" ${st.att ? "checked" : ""}><span>посещаемость</span></label></div></div></div>
       <div class="grid2"><label class="field"><span>Предмет оценок без подписи</span><select class="select input" id="jiSubject">${scopeOptions(S.journal?.subjects || [], st.subject)}</select></label>
         <label class="field"><span>Семестр оценок без подписи</span><select class="select input" id="jiSemester">${semesterMapOptions(st.semester)}</select></label></div>
+      ${r.columns?.some(c=>c.credit)?`<details${st.creditYear?" open":""}><summary>Предмет или учебный год не указан в книге</summary><div class="grid2"><label class="field">Название предмета (если нет в списке)<input class="input" id="jiSubjectName" maxlength="100" value="${esc(st.subject)}"></label><label class="field">Учебный год (если нет в шапке и правилах)<input class="input" id="jiCreditYear" placeholder="2026/2027" maxlength="9" value="${esc(st.creditYear)}"></label></div></details>`:""}
+      ${r.export_preset?`<label class="idea"><input class="cbx" type="checkbox" id="jiPreset" ${st.preset?"checked":""}><span>${r.preset_inferred?"Распознать оформление по видимой таблице: семестры рядом, нумерация и наличие посещаемости. Исходные настройки в книге не сохранены.":"Перенести настройки выгрузки и оформление этой книги: макет, семестры, столбцы, пометки, подписи посещаемости и округление."} Применится к следующей выгрузке, не изменит правила предмета.</span></label>`:""}
       <label class="idea"><input type="checkbox" class="cbx" id="jiOver" ${st.over ? "checked" : ""}><span>заменять оценки, которые уже есть в журнале</span></label>
       <label class="idea"><input type="checkbox" class="cbx" id="jiAdd" ${st.add ? "checked" : ""}><span>всех, кого нет в списке группы, — добавить (каждого можно выбрать ниже)</span></label>
       <div class="hist-sum" style="margin-top:10px">
@@ -9958,7 +10060,7 @@ async function importJournalXlsx() {
       ${st.grades && r.columns?.length ? `<div class="field"><span>Распределение столбцов по семестрам</span><small class="muted">Семестр взят из шапки Excel, если она есть. Можно поменять его у каждого столбца. Пустые столбцы не создают долгов. Жёлтая «5» за итоговый тест рядом с «+» за тот же семестр не считается попыткой сдачи.</small>
         <div><button type="button" class="btn sm ghost" data-jcols="all">Выбрать все</button> <button type="button" class="btn sm ghost" data-jcols="none">Снять выбор</button></div>
         <div class="ji-map"><table><thead><tr><th>Импорт</th><th>Столбец из Excel</th><th>Семестр</th></tr></thead><tbody>${r.columns.map(c=>`<tr><td><input type="checkbox" class="cbx" data-ji-col="${esc(c.id)}" ${st.skipCols.includes(c.id)?"":"checked"} aria-label="Загрузить: ${esc(c.label)}"></td><td>${esc(c.label)}<small>${esc(c.id)} · заполнено: ${+c.n}</small></td><td><select class="select input" data-ji-sem="${esc(c.id)}" aria-label="Семестр для ${esc(c.id)}">${semesterMapOptions(st.semesters[c.id]??c.semester, detectedPeriods)}</select></td></tr>`).join("")}</tbody></table></div>
-        ${r.columns.some(c=>c.credit)?`<label class="idea"><input class="cbx" type="checkbox" id="jiCredits" ${st.credits?"checked":""}><span>Загрузить «+» как ручной зачёт за семестр. «−» и пустая ячейка не изменят решение. Новых зачётов: ${tot("credits")}. Автоматических пятёрок, не записываемых как попытку: ${tot("display_fives")}.</span></label>`:""}</div>` : ""}
+        ${r.columns.some(c=>c.credit)?`<label class="idea"><input class="cbx" type="checkbox" id="jiCredits" ${st.credits?"checked":""}><span>Загрузить ручные отметки за семестр: «+» (зачёт) и «−» (незачёт). Пустые ячейки и длинное тире ничего не изменят. Будет записано: зачётов ${tot("credits")}, незачётов ${tot("noncredits")}. Автоматических пятёрок, не записываемых как попытку: ${tot("display_fives")}.</span></label><label class="idea"><input class="cbx" type="checkbox" id="jiReplaceCredits" ${st.replaceCredits?"checked":""}><span>Заменять отличающиеся ручные отметки из журнала. Сохранено без замены: ${tot("credit_kept")}.</span></label>${tot("deferred_credits")?`<p class="small">Отметок без настроенного правила: ${tot("deferred_credits")}. Они сохранятся за указанными предметом, семестром и годом. Чтобы увидеть их в журнале, выберите тот же год, семестр и тип «Зачёт» в «Аттестация → Правила».</p>`:""}`:""}</div>` : ""}
       ${st.att && r.dates?.length ? `<div class="field ji-pick"><span>Даты посещаемости <button type="button" class="btn sm ghost" data-jall="dates">все</button><button type="button" class="btn sm ghost" data-jnone="dates">ни одной</button></span><div class="ji-chips">${r.dates.map((d) => `<label class="idea"><input type="checkbox" class="cbx" data-jd2="${esc(d.date)}" ${!st.dates || st.dates.includes(d.date) ? "checked" : ""}><span><b>${esc(fmtDay(d.date))}</b>${d.note ? ` (${esc(d.note)})` : ""} <span class="muted small">${d.n} отм.</span></span></label>`).join("")}</div></div>` : ""}
       ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
         <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
@@ -9981,7 +10083,7 @@ async function importJournalXlsx() {
       ${r.conflicts?.length ? `<p class="ev" role="alert">${r.conflicts.map(esc).join("; ")}</p>` : ""}
       ${r.skipped.length ? `<p class="small muted">Не загружаю: ${r.skipped.map((x) => esc(x)).join("; ")}. Блок «несданные — это 2» — копия основных оценок, журнал считает её сам.</p>` : ""}
       <p class="small muted">Столбцы «Средний…», «Долги», «Нарушения», «Итог» и расчётные журнал считает сам — их не загружаю. «Итоговый тест», «Зачёт», «Экзамен» станут итоговой аттестацией. Даты посещаемости без года — текущего учебного года.</p>`;
-    $("#jiOk", el).disabled = !!r.conflicts?.length || !(tot("grades_new") + tot("changed") + tot("marks") + tot("lessons") + tot("credits"));
+    $("#jiOk", el).disabled = !!r.conflicts?.length || !(tot("grades_new") + tot("changed") + tot("marks") + tot("lessons") + tot("credits") + tot("noncredits") + (r.export_preset && st.preset ? 1:0));
     $("#jiGroup", el).onchange = (e) => { st.group = e.target.value; st.who = {}; st.codes = st.dates = null; draw(); };
     $("#jiSubject", el).onchange = (e) => { st.subject = e.target.value; st.codes = null; draw(); };
     $("#jiSemester", el).onchange = (e) => { st.semester = e.target.value; st.codes = null; draw(); };
@@ -9997,6 +10099,10 @@ async function importJournalXlsx() {
     $$("[data-ji-sem]",el).forEach(x=>x.onchange=()=>{st.semesters[x.dataset.jiSem]=x.value;draw();});
     $$("[data-ji-col]",el).forEach(x=>x.onchange=()=>{st.skipCols=$$("[data-ji-col]",el).filter(v=>!v.checked).map(v=>v.dataset.jiCol);draw();});
     $$("[data-jcols]",el).forEach(x=>x.onclick=()=>{st.skipCols=x.dataset.jcols==="all"?[]:r.columns.map(c=>c.id);draw();});
+    if ($("#jiSubjectName",el))$("#jiSubjectName",el).onchange=e=>{st.subject=e.target.value.trim();draw();};
+    if ($("#jiCreditYear",el))$("#jiCreditYear",el).onchange=e=>{st.creditYear=e.target.value.trim();draw();};
+    if ($("#jiReplaceCredits",el))$("#jiReplaceCredits",el).onchange=e=>{st.replaceCredits=e.target.checked;draw();};
+    if ($("#jiPreset",el))$("#jiPreset",el).onchange=e=>{st.preset=e.target.checked;draw();};
     if ($("#jiCredits",el)) $("#jiCredits",el).onchange=e=>{st.credits=e.target.checked;draw();};
     $$("[data-jd2]", el).forEach((x) => (x.onchange = () => { st.dates = $$("[data-jd2]", el).filter((c) => c.checked).map((c) => c.dataset.jd2); if (st.dates.length === allD.length) st.dates = null; draw(); }));
     $$("[data-jall]", el).forEach((b) => (b.onclick = () => { st[b.dataset.jall] = null; draw(); }));
@@ -10009,9 +10115,14 @@ async function importJournalXlsx() {
       if (Object.keys(st.attW).length || Object.keys(st.gradeW).length) {
         try { await api("set_settings", { settings: { journal_opts: { att_words: st.attW, grade_words: st.gradeW } } }); } catch (e) { /* не страшно: выбор просто не запомнится */ }
       }
+      let restored="";
+      if(st.preset && r.imported?.export_preset) {
+        try { JournalInsights.rememberExport(r.imported.export_preset); restored=", оформление перенесено"; }
+        catch { restored=", сохранить настройки выгрузки не удалось"; }
+      }
       S.jGroup = st.group; md.close(); renderJournal(); SND.play("done");
       const g = r.imported?.groups?.[0] || {};
-      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}${g.credits ? ", зачётов " + g.credits : ""}`);
+      toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}${g.credits ? ", зачётов " + g.credits : ""}${g.noncredits ? ", незачётов " + g.noncredits : ""}${restored}`);
     } catch (e) { toast(String(e), "err"); }
   };
   draw();
@@ -10259,9 +10370,10 @@ function openSemesterCalendar() {
 
 async function exportJournal(fmt) {
   const showPreview = fmt === "preview";
-  if (showPreview) fmt = "xlsx";
-  let cols = {}, marks = {};
-  try { cols = JSON.parse(localStorage.getItem("jexpCols") || "{}"); marks = JSON.parse(localStorage.getItem("jexpMarks") || "{}"); } catch (e) { /* нет хранилища */ }
+  const averages = fmt === "averages";
+  if (showPreview || averages) fmt = "xlsx";
+  let cols = {}, marks = {}, presentation={};
+  try { presentation=JSON.parse(localStorage.getItem("jexpPresentation")||"{}"); cols = JSON.parse(localStorage.getItem("jexpCols") || "{}"); marks = JSON.parse(localStorage.getItem("jexpMarks") || "{}"); } catch (e) { /* нет хранилища */ }
   const groups = S.journal?.groups || [];
   const available = S.journal?.semesters || [];
   const activePeriods = name => {
@@ -10278,24 +10390,29 @@ async function exportJournal(fmt) {
     return active;
   };
   const initially = S.jFilter.semester || activePeriods(S.jGroup).size;
-  const preferred = cols.__sem && !(cols.__sem === "template" && fmt === "docx") ? cols.__sem :
+  const isTemplate = v => v === "template" || v === "template_total";
+  const multisem = v => ["template", "template_total", "pooled", "split", "each", "joined", "summary"].includes(v);
+  const preferred = averages ? (!available.length ? "all" : S.jFilter.semester || available.length === 1 ? "one" : "pooled") :
+    cols.__sem && !(isTemplate(cols.__sem) && fmt === "docx") ? cols.__sem :
     fmt !== "docx" && available.length && initially ? "template" : S.jFilter.semester ? "one" : "all";
   const m = document.createElement("div");
   m.className = "modal-veil";
   m.dataset.format = fmt;
-  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(620px,100%)"><div class="modal-head"><h2>Журнал в ${fmt === "docx" ? "Word" : "Excel"}</h2></div>
+  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(620px,100%)"><div class="modal-head"><h2>${averages ? "Средние по семестрам" : "Журнал в " + (fmt === "docx" ? "Word" : "Excel")}</h2></div>
     <div class="modal-body" style="display:grid;gap:10px">
       <label class="field"><span>Группа</span><select class="select input" id="jeGroup">${groups.map((g) => `<option ${g.name === S.jGroup ? "selected" : ""}>${esc(g.name)}</option>`).join("")}<option value="">все группы в одной таблице</option></select></label>
       <div class="field"><span>Семестры и итоги <a href="#" class="small" id="jeCal" style="font-weight:400">даты семестров…</a></span>
         <select class="select input" id="jeSemMode">${[
-          ...(fmt === "docx" || !available.length ? [] : [["template", "По образцу: семестры рядом, зачёт в конце каждого"]]),
-          ["one", "Один семестр"],
-          ["all", "Все семестры вместе — одна таблица, общие итоги"],
-          ["each", "Каждый семестр отдельно — со своими итогами"],
-          ["joined", "Все семестры в одной таблице — у каждого свои итоги + итог за всё"],
+          ...(fmt === "docx" || !available.length ? [] : [["template", "По образцу: семестры рядом, зачёт в конце каждого"], ["template_total", "По образцу + общий итог за выбранные семестры"]]),
+          ["one", "Один выбранный семестр"],
+          ["pooled", "Выбранные семестры вместе — только общие средние"],
+          ["split", "Выбранные семестры по отдельности — без общей сводки"],
+          ["joined", "Выбранные семестры по отдельности + общие итоги"],
+          ["all", "Все периоды без отбора (включая темы без семестра)"],
+          ["each", "Блоки семестров с дополнительной сводкой"],
           ["summary", "Только итоги по семестрам — средний, долги, посещаемость, итоговые оценки"],
         ].map(([v, t]) => `<option value="${v}" ${v === preferred ? "selected" : ""}>${t}</option>`).join("")}</select>
-        <select class="select input sm" id="jeOne" style="margin-top:6px">${(S.journal?.semesters || []).map((x) => `<option ${x === S.jFilter.semester ? "selected" : ""}>${esc(x)}</option>`).join("") || `<option value="">семестров нет</option>`}</select>
+        <select class="select input sm" id="jeOne" style="margin-top:6px">${(S.journal?.semesters || []).map((x) => `<option ${x === (presentation.f_semester||S.jFilter.semester) ? "selected" : ""}>${esc(x)}</option>`).join("") || `<option value="">семестров нет</option>`}</select>
         <div class="snd-ev" id="jeSems" style="margin-top:6px">${(S.journal?.semesters || []).map((x) => `<label class="idea"><input type="checkbox" class="cbx" data-jsem="${esc(x)}" checked><span>${esc(x)}</span></label>`).join("")}</div>
         <label class="idea" id="jeSumL"><input type="checkbox" class="cbx" id="jeSum" ${cols.__sum !== false ? "checked" : ""}><span>И раздел «Итоги по семестрам»: средний, долги, посещаемость и итог за каждый семестр и за год</span></label>
         <div class="grid2" id="jeFinal" style="margin-top:6px">
@@ -10311,8 +10428,9 @@ async function exportJournal(fmt) {
         <div id="jeAttL" class="je-labels"><span class="small muted">Как подписать отметки:</span>${[["+", "был"], ["+-", "опоздал"], ["н", "не был"], ["у", "уважительная"]].map(([k, t]) => `<label class="small">${t} <input class="input sm" data-al="${k}" value="${k === "у" ? "Уваж" : esc(k)}" style="width:72px"></label>`).join("")}</div>
         <label id="jeAttendanceResultLabel" class="idea"><input class="cbx" type="checkbox" id="jeAttendanceResult">Итог аттестации в посещаемости</label>
         <small class="muted">${fmt === "xlsx" ? "В Excel все выбранные разделы будут на одном листе, друг под другом." : "В Word — каждый блок своей таблицей."}</small></div>
-      <label class="idea"><input class="cbx" type="checkbox" id="jeSkills" checked>Включить аналитику компетенций</label>
-      <label class="idea"><input class="cbx" type="checkbox" id="jeRoundAvg">Округлять средний балл (только отображение)</label>
+      <label class="idea"><input class="cbx" type="checkbox" id="jeHideExportYear" ${(presentation.hide_semester_year??S.state?.settings?.journal_opts?.hide_semester_year)?"checked":""}>В подписи семестра не указывать учебный год</label>
+      <label class="idea"><input class="cbx" type="checkbox" id="jeSkills" ${presentation.competencies!==false?"checked":""}>Включить аналитику компетенций</label>
+      <label class="idea"><input class="cbx" type="checkbox" id="jeRoundAvg" ${presentation.round_average?"checked":""}>Округлять средний балл (только отображение)</label>
       <div class="field"><span>Столбцы</span><div class="snd-ev">${JEXP_COLS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jc="${k}" ${(cols[k] ?? d !== false) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div></div>
       <div class="field"><span>Пометки у оценок</span><div class="snd-ev">${JEXP_MARKS.map(([k, t, d]) => `<label class="idea"><input type="checkbox" class="cbx" data-jm="${k}" ${(marks[k] ?? d) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
         <small class="muted">Если в отзыве просто комментарий к работе, без ИИ и списывания, — оценка выгружается без пометки.</small></div>
@@ -10337,9 +10455,10 @@ async function exportJournal(fmt) {
   };
   $$("[data-jp]", m).forEach(el => el.addEventListener("change", attUi));
   attUi();
-  { const L = S.state?.settings?.journal_opts?.att_labels || {}; $$("[data-al]", m).forEach((i) => { if (L[i.dataset.al]) i.value = L[i.dataset.al]; }); }
+  if(presentation.attendance_result!=null)$("#jeAttendanceResult",m).checked=presentation.attendance_result;
+  { const L = presentation.att_labels || S.state?.settings?.journal_opts?.att_labels || {}; $$("[data-al]", m).forEach((i) => { if (L[i.dataset.al]) i.value = L[i.dataset.al]; }); }
   const selectPeriods = () => {
-    if ($("#jeSemMode", m).value !== "template") return;
+    if (!isTemplate($("#jeSemMode", m).value)) return;
     const active = activePeriods($("#jeGroup", m).value);
     for (const box of $$("[data-jsem]",m)) box.checked =
       S.jFilter.semester ? box.dataset.jsem === S.jFilter.semester : active.has(box.dataset.jsem);
@@ -10348,30 +10467,36 @@ async function exportJournal(fmt) {
     const v = $("#jeSemMode", m).value;
     // The sample has a fixed order of aggregates. Other Excel layouts retain the full column picker.
     for (const box of $$("[data-jc]", m)) {
-      box.closest("label").hidden = v === "template" && !["num","custom"].includes(box.dataset.jc);
+      box.closest("label").hidden = isTemplate(v) && !["num","custom"].includes(box.dataset.jc);
       box.closest("label").style.display = box.closest("label").hidden ? "none" : "";
     }
     $("#jeOne", m).style.display = v === "one" ? "" : "none";
-    $("#jeSems", m).style.display = ["template", "each", "joined", "summary"].includes(v) ? "" : "none";
+    $("#jeSems", m).style.display = multisem(v) ? "" : "none";
     $("#jeSumL", m).style.display = v === "each" ? "" : "none";
-    const fin = v !== "template" && (v !== "one" && v !== "all" || $('[data-jc="final"]', m)?.checked);
+    const fin = v !== "template" && (!["one","all","pooled","split"].includes(v) || $('[data-jc="final"]', m)?.checked);
     $("#jeFinal", m).style.display = fin ? "" : "none";
     const round = $("#jeRound", m).value !== "none";
+    $("#jeYear", m).closest("label").style.display = ["joined","summary","each","template_total"].includes(v) ? "" : "none";
     $("#jeYear", m).disabled = !round;
     if (!round) $("#jeYear", m).value = "grades";
     $("#jeNa", m).parentElement.style.display = fin && round ? "" : "none";
     $("#jeSemNote", m).textContent = {
       template: "Выберите нужные семестры. Их оценки и зачёты будут рядом на одном листе, посещаемость — ниже. Без отметки второй семестр не выгружается.",
       one: "Темы и занятия только выбранного семестра, средние и долги — за него.",
+      pooled: "Отметьте нужные периоды. Работы и тесты объединятся для расчёта средних; темы других семестров не попадут в результат.",
+      split: "У каждого выбранного семестра свои средние и итоги. Общего итога за несколько семестров не будет.",
+      template_total: "Та же форма с зачётом в конце каждого семестра, справа — общий итог и средние по работам и по тестам за выбранные периоды.",
       all: "Все темы всех семестров подряд, средние и долги — за всё время.",
       each: fmt === "docx" ? "Каждый семестр — своя таблица с новой страницы." : "Каждый семестр — отдельный блок на общем листе.",
-      joined: "Столбцы семестров идут подряд: темы семестра, его средние и долги, потом следующий семестр; в конце — итог за всё время.",
+      joined: "Сначала средние каждого отмеченного семестра, затем общие средние только за выбранные семестры. По умолчанию учитывается каждая оценка, а не среднее двух средних.",
       summary: "Одна строка на студента: по каждому семестру средний, число оценок, долги, нарушения, итоговая аттестация, посещаемость и итог; в конце — за год.",
     }[v];
   };
   $("#jeSemMode", m).onchange = () => { semUi(); selectPeriods(); };
   $("#jeGroup", m).onchange = selectPeriods;
   selectPeriods();
+  const savedPeriods=presentation.semesters||[];
+  if(savedPeriods.some(x=>available.includes(x))) for(const box of $$("[data-jsem]",m))box.checked=savedPeriods.includes(box.dataset.jsem);
   $("#jeRound", m).onchange = semUi;
   $('[data-jc="final"]', m)?.addEventListener("change", semUi);
   $("#jeCal", m).onclick = (e) => { e.preventDefault(); openSemesterCalendar(); };
@@ -10385,15 +10510,23 @@ async function exportJournal(fmt) {
     marks = Object.fromEntries($$("[data-jm]", m).map((c) => [c.dataset.jm, c.checked]));
     const grp = $("#jeGroup", m).value;
     const sm = $("#jeSemMode", m).value;
-    const multi = ["template", "each", "joined", "summary"].includes(sm);
+    const multi = multisem(sm);
+    if (sm === "one" && !$("#jeOne", m).value) throw new Error("В журнале нет семестра для выбора. Укажите семестр у темы или выберите «Все периоды без отбора».");
     const semesters = multi ? $$("[data-jsem]", m).filter((c) => c.checked).map((c) => c.dataset.jsem) : [];
     if (multi && !semesters.length) throw new Error("Отметьте хотя бы один семестр");
     const att_labels = Object.fromEntries($$("[data-al]", m).map((i) => [i.dataset.al, trimText(i.value) || i.dataset.al]));
-    return { attendance_result: $("#jeAttendanceResult",m).checked, competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
+    return { hide_semester_year:$("#jeHideExportYear",m).checked, attendance_result: $("#jeAttendanceResult",m).checked, competencies: $("#jeSkills",m).checked, round_average: $("#jeRoundAvg",m).checked, group: grp || null, cols, marks, parts, att_labels, sem_mode: multi ? sm : "filter", f_semester: sm === "one" ? $("#jeOne", m).value : "", f_subject: S.jFilter.subject, semesters, summary: $("#jeSum", m).checked, final_round: $("#jeRound", m).value, final_na: $("#jeNa", m).checked, year_mode: $("#jeYear", m).value };
   };
   $("#jePreview",m).onclick = () => journalPreview(m,readOptions,close);
+  if (averages) {
+    // The shortcut opens a read-only preview workflow by default, not an export or a grade mutation.
+    for (const box of $$("[data-jp]",m)) box.checked = box.dataset.jp === "grades";
+    $("#jeSkills",m).checked = false;
+    for (const key of ["avg","avg_works","avg_tests"]) $(`[data-jc="${key}"]`,m).checked = true;
+    attUi(); $("#jeSemMode",m).focus();
+  }
   if (showPreview) {
-    for (const k of ["grades","attendance"]) $(`[data-jp="${k}"]`,m).checked = true;
+    if(!cols.__parts)for (const k of ["grades","attendance"]) $(`[data-jp="${k}"]`,m).checked = true;
     attUi(); $("#jePreview",m).click();
   }
   $("#jeOk", m).onclick = async () => {

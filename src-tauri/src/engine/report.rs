@@ -330,6 +330,10 @@ fn p(text: &str, bold: bool, size_half_pt: u32, align: &str, color: &str) -> Str
 }
 
 fn cell(text: &str, width: u32, bold: bool, fill: &str, align: &str) -> String {
+    cell_span(text, width, bold, fill, align, 1)
+}
+
+fn cell_span(text: &str, width: u32, bold: bool, fill: &str, align: &str, span: usize) -> String {
     // несколько строк в ячейке — отдельные абзацы
     let paras: String = text
         .split('\n')
@@ -343,8 +347,9 @@ fn cell(text: &str, width: u32, bold: bool, fill: &str, align: &str) -> String {
         })
         .collect();
     format!(
-        "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{}<w:vAlign w:val=\"center\"/></w:tcPr>{}</w:tc>",
+        "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{}{}<w:vAlign w:val=\"center\"/></w:tcPr>{}</w:tc>",
         width,
+        if span > 1 { format!("<w:gridSpan w:val=\"{}\"/>", span) } else { String::new() },
         if fill.is_empty() { String::new() } else { format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>", fill) },
         paras
     )
@@ -571,6 +576,8 @@ pub enum Block {
     /// Абзац из кусков: (текст, скрытый — белый шрифт 1 пт, как ловушки в заданиях)
     Runs(Vec<(String, bool)>),
     Table { heads: Vec<String>, widths: Vec<u32>, rows: Vec<Vec<(String, String)>> }, // (текст, заливка)
+    /// Section titles before zero-based row indices, spanning the width of a single table.
+    SectionTable { heads: Vec<String>, widths: Vec<u32>, rows: Vec<Vec<(String, String)>>, sections: Vec<(usize, String)> },
     /// картинка PNG (график): ширина и высота в пикселях — для пропорций
     Image { png: Vec<u8>, w: u32, h: u32, caption: String },
 }
@@ -622,7 +629,9 @@ pub fn docx_blocks(title: &str, blocks: &[Block], landscape: bool) -> Vec<u8> {
                 }
                 body.push_str("</w:p>");
             }
-            Block::Table { heads, widths, rows } => {
+            Block::Table { heads, widths, rows } | Block::SectionTable { heads, widths, rows, .. } => {
+                let sections = match b { Block::SectionTable { sections, .. } => sections.as_slice(), _ => &[] };
+                let mut sections = sections.iter().peekable();
                 let total: u32 = widths.iter().sum();
                 let mut tbl = format!("<w:tbl><w:tblPr><w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblBorders>", total);
                 for bd in ["top", "left", "bottom", "right", "insideH", "insideV"] {
@@ -637,7 +646,13 @@ pub fn docx_blocks(title: &str, blocks: &[Block], landscape: bool) -> Vec<u8> {
                     tbl.push_str(&cell(h, *w, true, "D9E1F2", "center"));
                 }
                 tbl.push_str("</w:tr>");
-                for r in rows {
+                for (idx, r) in rows.iter().enumerate() {
+                    if sections.peek().is_some_and(|(i, _)| *i == idx) {
+                        let (_, label) = sections.next().unwrap();
+                        tbl.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+                        tbl.push_str(&cell_span(label, total, true, "D9E2F3", "center", heads.len()));
+                        tbl.push_str("</w:tr>");
+                    }
                     tbl.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
                     for (i, (t, fill)) in r.iter().enumerate() {
                         let w = widths.get(i).copied().unwrap_or(1000);
@@ -702,7 +717,7 @@ pub struct XSheet {
     pub frozen: usize,
 }
 
-fn sheet_xml(sh: &XSheet) -> String {
+fn sheet_xml(sh: &XSheet, sections: &[(usize, String)]) -> String {
     let (title, heads, rows, widths, fills, frozen) = (&sh.title, &sh.heads, &sh.rows, &sh.widths, &sh.fills, sh.frozen);
     let tl = format!("{}3", col(frozen));
     let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane xSplit=\"{}\" ySplit=\"2\" topLeftCell=\"{}\" activePane=\"bottomRight\" state=\"frozen\"/></sheetView></sheetViews><cols>", frozen, tl);
@@ -716,8 +731,18 @@ fn sheet_xml(sh: &XSheet) -> String {
         x.push_str(&s(2, i, h, 2));
     }
     x.push_str("</row>");
+    let last = col(heads.len().max(1) - 1);
+    let mut merges = vec![format!("A1:{last}1")];
+    let mut sections = sections.iter().peekable();
+    let mut rn = 2;
     for (k, r) in rows.iter().enumerate() {
-        let rn = k + 3;
+        if sections.peek().is_some_and(|(i, _)| *i == k) {
+            let (_, label) = sections.next().unwrap();
+            rn += 1;
+            x.push_str(&format!("<row r=\"{rn}\">{}</row>", s(rn, 0, label, 2)));
+            merges.push(format!("A{rn}:{last}{rn}"));
+        }
+        rn += 1;
         x.push_str(&format!("<row r=\"{}\">", rn));
         for (c, v) in r.iter().enumerate() {
             let t = v.trim();
@@ -736,7 +761,7 @@ fn sheet_xml(sh: &XSheet) -> String {
         }
         x.push_str("</row>");
     }
-    x.push_str(&format!("</sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:{}1\"/></mergeCells><pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/><pageSetup paperSize=\"9\" orientation=\"landscape\"/></worksheet>", col(heads.len().max(1) - 1)));
+    x.push_str(&format!("</sheetData><mergeCells count=\"{}\">{}</mergeCells><pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/><pageSetup paperSize=\"9\" orientation=\"landscape\"/></worksheet>", merges.len(), merges.iter().map(|m| format!("<mergeCell ref=\"{m}\"/>")).collect::<String>()));
     x
 }
 
@@ -919,20 +944,29 @@ fn page_xml(pg: &XPage) -> String {
 }
 
 /// Книга Excel из листов с блоками.
+#[cfg(test)]
 pub fn xlsx_pages(pages: &[XPage]) -> Vec<u8> {
+    xlsx_pages_with_preset(pages, None)
+}
+
+pub fn xlsx_pages_with_preset(pages: &[XPage], preset: Option<&str>) -> Vec<u8> {
     let mut used: Vec<String> = Vec::new();
     let names: Vec<String> = pages.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
-    package_xlsx(&names, pages.iter().map(page_xml).collect(), true)
+    package_xlsx(&names, pages.iter().map(page_xml).collect(), true, preset)
 }
 
 /// Книга Excel из нескольких листов.
 pub fn xlsx_sheets(sheets: &[XSheet]) -> Vec<u8> {
-    let mut used: Vec<String> = Vec::new();
-    let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
-    package_xlsx(&names, sheets.iter().map(sheet_xml).collect(), false)
+    xlsx_sheets_with_sections(sheets, &[])
 }
 
-fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool) -> Vec<u8> {
+pub fn xlsx_sheets_with_sections(sheets: &[XSheet], sections: &[Vec<(usize, String)>]) -> Vec<u8> {
+    let mut used: Vec<String> = Vec::new();
+    let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut used)).collect();
+    package_xlsx(&names, sheets.iter().enumerate().map(|(i, sheet)| sheet_xml(sheet, sections.get(i).map(Vec::as_slice).unwrap_or(&[]))).collect(), false, None)
+}
+
+fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool, preset: Option<&str>) -> Vec<u8> {
     let wb = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets></workbook>",
         names.iter().enumerate().map(|(i, n)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", xml_esc(n), i + 1, i + 1)).collect::<String>()
@@ -949,8 +983,14 @@ fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool) -> Vec<u8> {
         (1..=n).map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>", i)).collect::<String>()
     );
     let mut z = ZipWriter::new();
-    z.add_str("[Content_Types].xml", &ct);
-    z.add_str("_rels/.rels", rels);
+    if let Some(preset)=preset {
+        z.add_str("docProps/custom.xml",&format!(r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="Proverka.Journal.Presentation"><vt:lpwstr>{}</vt:lpwstr></property></Properties>"#,xml_esc(preset)));
+        z.add_str("[Content_Types].xml",&ct.replace("</Types>",r#"<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>"#));
+        z.add_str("_rels/.rels",&rels.replace("</Relationships>",r#"<Relationship Id="journalPresentation" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/></Relationships>"#));
+    } else {
+        z.add_str("[Content_Types].xml", &ct);
+        z.add_str("_rels/.rels", rels);
+    }
     z.add_str("xl/workbook.xml", &wb);
     z.add_str("xl/_rels/workbook.xml.rels", &wb_rels);
     for (i, sx) in xmls.iter().enumerate() {
