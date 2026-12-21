@@ -54,7 +54,7 @@ pub(super) fn validate(rule: &Json) -> Result<(), String> {
             return Err(bad.into());
         }
     }
-    for field in ["require_all", "round_grade", "cumulative"] {
+    for field in ["require_all", "round_grade", "cumulative", "auto_final_five"] {
         if !matches!(rule.get(field), Json::Null | Json::Bool(_)) {
             return Err(bad.into());
         }
@@ -378,12 +378,18 @@ impl Course<'_> {
         } else {
             None
         };
+        let credit = key(rule, "kind") == "credit";
+        let manual_credit = credit && marker("manual_credit");
         let eligible = auto_reason.is_none();
-        let exempt = match key(rule, "test_requirement") {
+        // The opt-in explicitly waives a missing test for a student who otherwise
+        // qualifies. An existing failed attempt and confirmed cheating keep their own rules.
+        let auto_five_enabled = rule.get("auto_final_five").bool_or(false);
+        let award_missing_test = auto_five_enabled && eligible && test_raw.is_none();
+        let exempt = manual_credit || award_missing_test || (match key(rule, "test_requirement") {
             "optional" => true,
             "except_auto" => eligible,
             _ => false,
-        } && !cheated;
+        } && !cheated);
         let mut components = Marks::default();
         if let Some(a) = works.mean() {
             components.add(a)
@@ -400,11 +406,12 @@ impl Course<'_> {
             "all" => ordinary.mean(),
             _ => components.mean(),
         };
-        let credit = key(rule, "kind") == "credit";
         // Долг за тест отделён от долгов за работы: не меняет порог должника.
         // Отсутствие результата не является неудачной попыткой.
         let test_debt = credit && failed && !exempt && !stale_test && !retake && !rejected;
-        let (status, reason) = if rejected {
+        let (status, reason) = if manual_credit {
+            ("manual_credit", "Зачёт поставлен преподавателем. Итоговый тест за этот семестр не требуется.".into())
+        } else if rejected {
             (
                 "test_rejected",
                 "Списывание подтверждено. Тест не засчитан, пересдача не предусмотрена. Семестр не зачтён.".into(),
@@ -450,7 +457,11 @@ impl Course<'_> {
         } else {
             ("passed", "Условия семестра выполнены".into())
         };
-        let passed = matches!(status, "auto" | "passed");
+        // Derived only after the actual decision, never fed back into eligibility or raw scores.
+        let auto_test_grade = (auto_five_enabled
+            && matches!(status, "auto" | "manual_credit") && test_raw.is_none()
+            && !stale_test && !confirmed).then_some(5.);
+        let passed = matches!(status, "auto" | "passed" | "manual_credit");
         let result = if !passed {
             Json::Null
         } else if credit {
@@ -465,11 +476,14 @@ impl Course<'_> {
             .with("status", status)
             .with("reason", reason)
             .with("automatic", status == "auto")
+            .with("manual_credit", manual_credit)
             .with("eligible", eligible)
             .with("auto_reason", auto_reason)
             .with("test_code", code)
+            .with("resolved_test_code", selected)
             .with("test_raw", test_raw)
             .with("test_grade", test)
+            .with("auto_test_grade", auto_test_grade)
             .with("test_debt", test_debt)
             .with("test_exempt", exempt)
             .with("average", avg.map(round))
@@ -485,7 +499,7 @@ impl Course<'_> {
             .with("strict", strict)
             .with("cheated", cheated)
             .with("confirmed", confirmed)
-            .with("retake", retake)
+            .with("retake", retake && !manual_credit)
             .with("passed", passed)
             .with("works_average", works.mean().map(round))
             .with("tests_average", tests.mean().map(round))
@@ -539,6 +553,11 @@ fn show_result_column(
     }
     let period = key(term, "semester");
     let name = key(group, "name");
+    if key(rule, "kind") == "credit" && journal.attestation_history.get(name).into_iter().flatten().any(|r|
+        key(r, "subject") == subject && key(r, "semester") == period
+        && key(r, "academic_year") == key(rule, "academic_year") && r.get("manual_credit").bool_or(false)) {
+        return true;
+    }
     let dates = journal.sem_periods.iter()
         .filter(|p| p.name == period && p.start.len() == 10)
         .filter(|p| p.groups.is_empty() || p.groups.iter().any(|g| g == name))
@@ -642,9 +661,22 @@ pub(super) fn attach(
                 .collect::<Vec<_>>();
             results.insert(student.get("name").str_or(""), list);
         }
+        let visible_codes: HashSet<_> = group.get("topics").as_arr().iter()
+            .map(|t| key(t,"code").to_owned()).collect();
         if let Some(Json::Arr(students)) = group.get_mut("students") {
             for student in students {
                 let list = results.remove(key(student, "name")).unwrap_or_default();
+                if let Some(cells) = student.get_mut("cells") {
+                    for term in list.iter().flat_map(|a| a.get("semesters").as_arr()) {
+                        let code = key(term, "resolved_test_code");
+                        if let Some(v) = term.get("auto_test_grade").as_f64().filter(|_| visible_codes.contains(code)) {
+                            let mut cell = cells.get(code).clone();
+                            if cell.is_null() { cell = Json::obj(); }
+                            cell.set("auto_test_grade", v);
+                            cells.set(code, cell);
+                        }
+                    }
+                }
                 if list.len() == 1 {
                     student.set("attestation", list[0].clone())
                 }
@@ -652,6 +684,49 @@ pub(super) fn attach(
             }
         }
     }
+}
+
+/// Teacher's explicit semester credit, independent of calculated eligibility, debt locks and test marks.
+pub(super) fn set_semester_credit(j: &mut Journal, group: &str, student: &str, subject: &str, semester: &str, year: &str, enabled: bool) -> bool {
+    let rows = j.attestation_history.entry(group.into()).or_default();
+    if let Some(i) = rows.iter().position(|r| match_history(r, student, subject, semester, year)) {
+        let row = &mut rows[i];
+        if row.get("manual_credit").bool_or(false) == enabled { return false; }
+        if enabled {
+            row.set("manual_credit", true);
+        } else {
+            row.remove("manual_credit");
+            if row.as_obj().iter().all(|(k,_)| matches!(k.as_str(), "student"|"subject"|"semester"|"academic_year")) {
+                rows.remove(i);
+            }
+        }
+        true
+    } else if enabled {
+        rows.push(Json::obj().with("student", student).with("subject", subject)
+            .with("semester", semester).with("academic_year", year).with("manual_credit", true));
+        true
+    } else { false }
+}
+
+pub(super) fn save_credit(core: &Arc<Core>, view: &Json, p: &Json) -> Result<(), String> {
+    let (group, student, subject, semester, year) = (key(p,"group"),key(p,"student"),key(p,"subject"),key(p,"semester"),key(p,"academic_year"));
+    let Json::Bool(enabled) = p.get("enabled") else { return Err("Не указано решение по зачёту.".into()); };
+    let course = view.get("groups").as_arr().iter().find(|g| key(g,"name")==group)
+        .and_then(|g| g.get("students").as_arr().iter().find(|s| key(s,"name")==student))
+        .and_then(|s| s.get("attestations").as_arr().iter().find(|a| key(a,"subject")==subject
+            && key(a,"academic_year")==year && key(a,"kind")=="credit"));
+    let term = course.and_then(|a| a.get("semesters").as_arr().iter().find(|t| key(t,"semester")==semester))
+        .ok_or("Зачёт для этого студента, предмета и семестра не найден. Обновите журнал.")?;
+    if term.get("manual_credit").bool_or(false) == *enabled { return Ok(()); }
+    core.snapshot("ручной зачёт за семестр")?;
+    let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+    // Publish the updated in-memory state only after the journal is saved.
+    let mut updated = j.clone();
+    if set_semester_credit(&mut updated, group, student, subject, semester, year, *enabled) {
+        updated.save()?;
+        *j = updated;
+    }
+    Ok(())
 }
 
 fn manual_decision(view: &Json, p: &Json) -> Result<(), String> {
@@ -740,7 +815,12 @@ pub(super) fn remember(
                     let found = |r: &Json| match_history(r, name, subject, sem, year);
                     if reset {
                         let len = data.len();
-                        data.retain(|r| !found(r));
+                        for row in data.iter_mut().filter(|r| found(r) && r.get("manual_credit").bool_or(false)) {
+                            changed |= row.get("locked").bool_or(false) || row.get("cheated").bool_or(false);
+                            row.remove("locked");
+                            row.remove("cheated");
+                        }
+                        data.retain(|r| !found(r) || r.get("manual_credit").bool_or(false));
                         changed |= data.len() != len;
                         continue;
                     }
@@ -822,6 +902,47 @@ mod tests {
             history,
         }
         .result()
+    }
+
+    #[test]
+    fn teacher_credit_does_not_consume_ordinary_debts_or_cross_terms_years_or_grade_types() {
+        let marker = Json::obj().with("student","Студент").with("subject","А")
+            .with("semester","I").with("academic_year","2025/2026")
+            .with("locked",true).with("manual_credit",true);
+        let rule = rule().with("test_requirement","always");
+        let base = evaluate(&rule, Json::obj(), &[]);
+        let with = evaluate(&rule, Json::obj(), std::slice::from_ref(&marker));
+        let term = with.get("semesters").idx(0);
+        assert!(term.get("manual_credit").bool_or(false) && term.get("test_exempt").bool_or(false));
+        assert!(term.get("locked").bool_or(false));
+        assert_eq!(key(term, "result"), "+");
+        assert_eq!(term.get("debt_codes").str_list(), ["П2"]);
+        assert_eq!(with.get("semesters").idx(1), base.get("semesters").idx(1));
+        for other in [marker.clone().with("academic_year","2024/2025"),
+            marker.clone().with("student","Другой"),marker.clone().with("subject","Б")] {
+            assert_eq!(evaluate(&rule, Json::obj(), &[other]), base);
+        }
+        let exam = rule.with("kind","exam");
+        assert!(!evaluate(&exam, Json::obj(), &[marker]).get("semesters").idx(0)
+            .get("manual_credit").bool_or(true));
+    }
+
+    #[test]
+    fn optional_yellow_five_is_derived_after_credit_even_without_a_test_column() {
+        let term = Json::obj().with("semester","I").with("auto",true).with("test_code","ещё нет");
+        let rule = rule().with("semesters",vec![term]).with("auto_final_five",true);
+        let before = evaluate(&rule,Json::obj(),&[]);
+        let row = before.get("semesters").idx(0);
+        assert!(row.get("automatic").bool_or(false));
+        assert_eq!(row.get("auto_test_grade").as_f64(),Some(5.));
+        assert!(row.get("test_grade").is_null() && row.get("test_raw").is_null());
+        assert!(row.get("resolved_test_code").is_null());
+        let mandatory = evaluate(&rule.clone().with("test_requirement","always"),Json::obj(),&[]);
+        assert_eq!(key(mandatory.get("semesters").idx(0),"result"),"+");
+        assert_eq!(mandatory.get("semesters").idx(0).get("auto_test_grade").as_f64(),Some(5.));
+        let disabled = evaluate(&rule.with("auto_final_five",false).with("test_requirement","always"),Json::obj(),&[]);
+        assert!(disabled.get("semesters").idx(0).get("result").is_null());
+        assert!(disabled.get("semesters").idx(0).get("auto_test_grade").is_null());
     }
 
     #[test]

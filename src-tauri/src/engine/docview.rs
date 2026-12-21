@@ -1668,6 +1668,15 @@ pub(super) fn xlsx_table_rows(bytes: &[u8]) -> Result<Vec<(String, Vec<Vec<Strin
 pub(super) fn xlsx_table_rows_with_formulas(
     bytes: &[u8], mut formula: impl FnMut(&str, usize, usize, &str, &str) -> Option<&'static str>,
 ) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
+    xlsx_table_rows_with_styles(bytes, &mut formula, |_,_,_,_,_,_| {})
+}
+
+/// Cell callback receives compact row index (same as the formula callback), actual
+/// spreadsheet row, zero-based column, displayed value and direct fill as #RRGGBB.
+pub(super) fn xlsx_table_rows_with_styles(
+    bytes: &[u8], mut formula: impl FnMut(&str, usize, usize, &str, &str) -> Option<&'static str>,
+    mut style: impl FnMut(&str, usize, usize, usize, &str, &str),
+) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
     const MAX_CELLS: usize = 1_000_000;
     const MAX_TEXT_BYTES: usize = 64 << 20;
     let zip = ZipArchive::open(bytes)?;
@@ -1722,6 +1731,7 @@ pub(super) fn xlsx_table_rows_with_formulas(
                     if value.is_empty() {
                         continue;
                     }
+                    style(name,rows.len(),row_number,col,value,book.styles.get(cell.num("s") as usize).map_or("",|s| &s.bg));
                     remaining_cells = remaining_cells.checked_sub(next_col - values.len())
                         .ok_or("В книге слишком много ячеек для импорта журнала")?;
                     remaining_bytes = remaining_bytes.checked_sub(value.len())

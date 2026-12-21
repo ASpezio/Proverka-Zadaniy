@@ -187,7 +187,8 @@ impl Attestations {
                 Some("exam") => ("экзамен", "Экзамен за семестр (балл)", false),
                 _ => continue,
             };
-            let suffix = if p.get("f_subject").str_or("").is_empty() {
+            let template = p.get("template_grade_columns").bool_or(false);
+            let suffix = if p.get("f_subject").str_or("").is_empty() && !(template && self.subjects.len() == 1) {
                 format!(" · {subject}")
             } else { String::new() };
             let terms = policy.get("semesters").as_arr();
@@ -207,14 +208,19 @@ impl Attestations {
                         Some(name) => a.get("semesters").as_arr().iter()
                             .find(|t| t.get("semester").as_str() == Some(name)),
                         None => Some(a)
-                    }).map(|x| x.get("result"));
-                    let (value, fill) = match result {
+                    });
+                    let value = result.map(|x| x.get("result"));
+                    let (value, fill) = match value {
                         Some(Json::Str(s)) if credit && s == "+" => ("+".to_string(), "C6EFCE"),
                         Some(Json::Num(g)) if !credit && g.is_finite() => {
                             let s = crate::engine::core::fmt_grade(*g);
                             let fill = super::grade_fill(&s);
                             (s, fill)
                         }
+                        _ if template && credit && result.is_some_and(|t|
+                            t.get("result").as_str() == Some("-") || t.get("test_debt").bool_or(false)
+                                || matches!(t.get("status").as_str(), Some("test_rejected" | "retake" | "debtor"))
+                        ) => ("-".to_string(), "F8CBAD"),
                         _ => (String::new(), ""),
                     };
                     row.push(value);
@@ -232,7 +238,7 @@ impl Attestations {
                     if *old < rank { *old = rank.clone(); }
                 }).or_insert(rank);
                 // В общем журнале разных групп период может начаться не у всех.
-                if keys.iter().filter_map(|k| data.get(k)).any(|a| {
+                if template || keys.iter().filter_map(|k| data.get(k)).any(|a| {
                     a.get("semesters").as_arr().iter().any(|t| t.get("semester").as_str() == Some(name)
                         && t.get("show_column").bool_or(true))
                 }) {
@@ -374,6 +380,8 @@ pub(super) fn excel(pages: &[XPage]) -> Json {
                         .with("header_height", b.header_height(&pg.widths))
                         .with("notes", b.notes.iter().map(|n| Json::obj().with("text", n)
                             .with("height", b.note_height(n, &pg.widths))).collect::<Vec<_>>())
+                        .with("bands", b.bands.iter().map(|(first,last,label)| Json::obj()
+                            .with("first",*first).with("last",*last).with("label",label)).collect::<Vec<_>>())
                         .with("period", &b.period)
                 })
                 .collect::<Vec<_>>();
@@ -434,6 +442,7 @@ pub(super) fn page(name: String, sheets: &[&JSheet], period_heads: &[(usize, &st
             if !explanations.is_empty() { notes.push(format!("Пояснение: {}", explanations.join("; "))); }
         }
         XBlock {
+            bands: sh.bands.clone(),
             title,
             period,
             notes,
@@ -592,6 +601,75 @@ mod tests {
         ));
         let core = Core::new(dir.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
         (dir, core)
+    }
+
+    #[test]
+    fn report_styles_keep_the_generated_five_yellow_and_the_real_one_green() {
+        let sh = JSheet { heads: vec!["Итог".into(),"Контроль".into()], wx: vec![18,18],
+            rows: vec![vec!["5".into(),"5".into()]], fills: vec![vec!["FFFF00".into(),"C6EFCE".into()]],
+            ..Default::default() };
+        let pages = [page("Журнал".into(), &[&sh], &[])];
+        let bytes = report::xlsx_pages(&pages);
+        let zip = ZipArchive::open(&bytes).unwrap();
+        let sheet = zip.read_string("xl/worksheets/sheet1.xml").unwrap();
+        let styles = zip.read_string("xl/styles.xml").unwrap();
+        assert!(sheet.contains("r=\"A2\" s=\"13\"><v>5</v>") && sheet.contains("r=\"B2\" s=\"4\"><v>5</v>"));
+        assert!(styles.contains("fgColor rgb=\"FFFFFF00\"") && styles.contains("fgColor rgb=\"FFC6EFCE\""));
+    }
+
+    #[test]
+    fn template_writes_selected_semester_bands_and_credit_marks_on_one_sheet() {
+        let (dir, core) = fixture("horizontal-template");
+        let s1 = "1 семестр 2026/27";
+        let s2 = "2 семестр 2026/27";
+        let sub = "Учебный предмет";
+        let p = Json::obj().with("group","Учебная группа").with("f_subject",sub);
+        let student = "Учебный Студент";
+        let rule = Json::obj().with("kind","credit").with("academic_year","2026/2027")
+            .with("semesters",vec![Json::obj().with("semester",s1).with("test_code","И1"),
+                                   Json::obj().with("semester",s2).with("test_code","И2")])
+            .with("test_requirement","always").with("test_min",2.5);
+        handle(&core,"set_settings",&Json::obj().with("settings",Json::obj()
+            .with("attestation_rules",Json::obj().with(sub,rule)))).unwrap();
+        for (sem,work,test,exam,grade) in [(s1,"Работа А","Тест А","И1",5), (s2,"Работа Б","Тест Б","И2",2)] {
+            for (code,k,val) in [(work,"work",4),(test,"test",4),(exam,"exam",grade)] {
+                handle(&core,"journal_topic",&p.clone().with("code",code).with("topic",Json::obj()
+                    .with("semester",sem).with("kind",k).with("subject",sub))).unwrap();
+                handle(&core,"journal_set",&p.clone().with("code",code).with("student",student).with("grade",val)).unwrap();
+            }
+        }
+        let path = dir.join("учебный-журнал.xlsx");
+        for (periods, both) in [(vec![s1],false),(vec![s1,s2],true)] {
+            let req = p.clone().with("format","xlsx").with("sem_mode","template")
+                .with("semesters",periods.iter().map(|s|s.to_string()).collect::<Vec<_>>())
+                .with("parts",vec!["grades".to_string()]).with("path",path.to_string_lossy().to_string());
+            let preview = handle(&core,"journal_preview",&req).unwrap();
+            let b = preview.get("pages").idx(0).get("blocks").idx(0);
+            let heads = b.get("heads").as_arr().iter().map(|x| x.str_or("")).collect::<Vec<_>>();
+            assert_eq!(&heads[..10], ["№","Студент","Работа А","Тест А","Средний по работам","Средний по тестам",
+                "Долги","Средний по работам и тестам","Итоговый тест за семестр","Зачёт за семестр (+/-)"]);
+            assert_eq!(b.get("rows").idx(0).idx(9).as_str(),Some("+"));
+            assert_eq!(b.get("bands").as_arr().len(),periods.len());
+            assert_eq!(heads.iter().filter(|h|h.as_str()=="Студент").count(),1);
+            if both {
+                assert!(heads[10].is_empty());
+                assert_eq!(&heads[11], "Работа Б");
+                assert_eq!(heads.last().unwrap(),"Зачёт за семестр (+/-)");
+                assert_eq!(b.get("rows").idx(0).idx(18).as_str(),Some("-"));
+            } else { assert_eq!(heads.len(),10); }
+            handle(&core,"journal_export",&req.with("snapshot",preview.get("snapshot").clone())).unwrap();
+            let bytes=std::fs::read(&path).unwrap();
+            let archive=ZipArchive::open(&bytes).unwrap();
+            let sheet=archive.read_string("xl/worksheets/sheet1.xml").unwrap();
+            assert!(archive.read_string("xl/worksheets/sheet2.xml").is_none());
+            assert!(sheet.contains("A1:J1") && sheet.contains("1 семестр 2026/2027"));
+            assert_eq!(sheet.contains("L1:S1") && sheet.contains("2 семестр 2026/2027"),both);
+            assert!(sheet.contains("r=\"J3\" t=\"inlineStr\" s=\"4\""));
+            assert!(sheet.contains("r=\"I3\" s=\"4\"><v>5</v>")); // real test: green, numeric, not a formula
+            if both { assert!(sheet.contains("r=\"S3\" t=\"inlineStr\" s=\"7\"")); }
+        }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

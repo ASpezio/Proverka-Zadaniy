@@ -2657,3 +2657,11 @@ img.dv-sh { object-fit: fill; }
 .rail [hidden] { display: none !important; }
 #sModules p { margin: 0; }
 #sModeApply { justify-self: start; }
+
+/* Сопоставление столбцов при загрузке и после неё. */
+.ji-map {max-height: min(45vh, 29rem); overflow: auto; margin: .5rem 0;}
+.ji-map table {border-collapse: collapse; width: 100%; text-align: left;}
+.ji-map th,.ji-map td {padding: .4rem; border-bottom: 1px solid var(--line);}
+.ji-map td small {display: block; opacity: .76;}
+.ji-map td:last-child {width: 36%; min-width: 9rem;}
+.ji-map .select {max-width: 100%;}

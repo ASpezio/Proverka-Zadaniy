@@ -60,8 +60,8 @@ const {chromium} = require("playwright");
       && document.querySelector("th[data-topic]")?.dataset.topic===c,c);
     assert.equal(await page.locator('th[data-topic] .th-code').textContent(),"ПР1");
 
-    // У одноимённого заголовка в выгрузке одного семестра нет подписи области.
-    // Произвольный столбец не выбирается: уточняем область в окне импорта.
+    // Заголовок периода определяет семестр. Без него три одноимённые темы
+    // неоднозначны: уточняем предмет и семестр прямо у столбца.
     const file = path.join(data,"Оценки.xlsx");
     const exp = {group,format:"xlsx",path:file,parts:["grades"],f_subject:"Excel",f_semester:second};
     const preview = await api("journal_preview",exp);
@@ -71,10 +71,14 @@ const {chromium} = require("playwright");
     await page.waitForFunction(()=>document.querySelectorAll("th[data-topic]").length===3);
     page.once("dialog", dialog => dialog.accept(file));
     await page.locator("#jImp").click();
+    const term = page.locator("[data-ji-sem]").first();
+    await term.waitFor();
+    assert.equal(await term.inputValue(),second);
+    await term.selectOption("");
     await page.locator("#jiBody").getByText(/неоднозначна/).waitFor();
     assert.ok(await page.locator("#jiOk").isDisabled());
     await page.locator("#jiSubject").selectOption("Excel");
-    await page.locator("#jiSemester").selectOption(second);
+    await term.selectOption(second);
     const applied = page.waitForResponse(r => r.url().endsWith("/api/operation_apply")
       && r.request().postDataJSON().target === "journal_import_xlsx");
     await page.locator("#jiOk").click();

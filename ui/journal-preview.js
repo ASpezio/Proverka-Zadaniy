@@ -46,7 +46,12 @@ function journalPreview(form, readOptions, closeForm) {
       const width = b.width || b.heads.length;
       const merged = (content, cls, height) => line(`<td class="${cls}" colspan="${width}" style="height:${height}pt">${esc(content)}</td>`);
       const blank = index ? merged("", "jp-gap", 8) : "";
-      const period = !doc && b.period ? merged(b.period, "jp-semester", 18) : "";
+      const bands = !doc && (b.bands || []);
+      const period = bands?.length ? line(bands.map((x,i) => {
+        const gap = i ? x.first - bands[i-1].last - 1 : x.first;
+        return (gap ? `<td class="jp-gap" colspan="${gap}"></td>` : "") +
+          `<td class="jp-semester" colspan="${x.last-x.first+1}" style="height:18pt">${esc(x.label)}</td>`;
+      }).join("")) : !doc && b.period ? merged(b.period, "jp-semester", 18) : "";
       const title = !doc && b.title ? merged(b.title, "jp-title", 20) : "";
       const heads = line(b.heads.map((h,j)=>`<th scope="col"${pin(b,j,!doc?`height:${b.header_height??24}pt`:"")}>${esc(h)}</th>`).join(""), true);
       const rows = b.rows.map((r,i)=>line(r.map((v,j)=>{

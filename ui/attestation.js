@@ -59,8 +59,8 @@ const Attestation = (() => {
         if (topic) return render(student, topic);
         const course = student.attestations[index];
         const item = period ? course.semesters.find(t => t.semester === period) : course;
-        return `<td class="avg"><button type="button" class="ji-detail at-mark" data-at-sub="${esc(course.subject)}" data-at-name="${esc(student.name)}"
-          title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${item.status==="test_rejected" ? "Не зачтён" : item.test_debt && item.status==="test" ? "Долг за тест" : mark(item.result)}${item.automatic ? "<small>автомат</small>" : ""}</button></td>`;
+        return `<td class="avg"><button type="button" class="ji-detail at-mark" data-at-sub="${esc(course.subject)}" data-at-name="${esc(student.name)}" data-at-semester="${esc(period || "")}"
+          title="${esc(item.reason || (course.passed ? "Аттестация пройдена" : "Нужны результаты всех семестров"))}">${item.status==="test_rejected" ? "Не зачтён" : item.test_debt && item.status==="test" ? "Долг за тест" : mark(item.result)}${item.manual_credit ? "<small>вручную</small>" : item.automatic ? "<small>автомат</small>" : ""}</button></td>`;
       }).join("")
     };
   }
@@ -102,6 +102,7 @@ const Attestation = (() => {
         <p class="small muted">Столбец итога в журнале и выгрузке можно скрыть без изменения расчёта. В режиме «Авто» первый виден всегда, второй появляется с началом семестра по календарю или с первыми данными.</p>
         <div class="at-grid at-tests">
           ${select("atRequirement","Итоговый тест",{always:"Обязателен для всех",except_auto:"Кроме получивших автомат",optional:"Необязателен"},r.test_requirement || "always")}
+          ${check("atAutoFive","Показывать жёлтую «5» за итоговый тест при автомате, если оценки ещё нет",r.auto_final_five)}
           ${number("atTestMin","Минимум за тест",r.test_min ?? 2.5)}
           ${select("atCheating","Списывание на тесте",{all:"Пересдать и закрыть все долги",retake:"Только пересдать",no_retake:"Не засчитывать тест, без пересдачи",ignore:"Не применять отдельное правило"},r.cheating || "all")}
         </div>
@@ -148,17 +149,17 @@ const Attestation = (() => {
     const rows = names.filter(n=>!name || n===name).map(n=>{
       const s = students.get(n);
       const a = s?.attestations?.find(c=>c.subject===subject);
-      if (!a || !hasTopics) {
+      if (!a || (!hasTopics && !group.assigned_subjects?.includes(subject))) {
         return `<tr><th scope="row">${esc(n)}</th><td colspan="${rule.semesters.length+1}">Нет результатов по предмету</td></tr>`;
       }
       return `<tr><th scope="row">${esc(s.name)}</th>${a.semesters.map(t=>{
         const canFix = rule.require_all!==false && t.debts>0 && !t.locked;
         const canReset = (t.locked || t.cheated) && !t.confirmed && !t.at_limit;
         const values = [`средний ${fmtNum(t.average)}`, `посещаемость ${t.attendance==null?"—":fmtNum(t.attendance)+" %"} (${t.visited}/${t.held})`, `долгов по работам: ${t.debts}`];
-        const testScore = t.test_raw != null && t.test_raw !== t.test_grade
+        const testScore = t.auto_test_grade === 5 ? '<span class="at-test-five">5 · автомат</span>' : t.test_raw != null && t.test_raw !== t.test_grade
           ? `исходный балл ${fmtNum(t.test_raw)}, оценка ${fmtNum(t.test_grade)}` : fmtNum(t.test_grade);
         if (t.attendance_unknown) values.push(`не отмечено: ${t.attendance_unknown}`);
-        const autoDetail = t.auto_reason ? `Нет автомата: ${t.auto_reason}.`
+        const autoDetail = t.manual_credit ? "" : t.auto_reason ? `Нет автомата: ${t.auto_reason}.`
           : t.eligible && !t.automatic && !t.test_exempt ? "Условия автомата выполнены, но итоговый тест обязателен." : "";
         return `<td><b>${mark(t.result)}${t.automatic?" · автомат":""}</b> ${esc(t.reason)}
           <div class="small muted">${values.join(" · ")}</div>
@@ -167,8 +168,9 @@ const Attestation = (() => {
           ${t.test_debt && t.status !== "test" ? `<div class="small">Долг за итоговый тест. Нужен исходный балл от ${fmtNum(rule.test_min ?? 2.5)}</div>` : ""}
           ${t.debts ? `<div class="small">Долги: ${esc(t.debt_codes.join(", "))}</div>` : ""}
           ${t.strict && t.pending_codes.length ? `<div class="small">Осталось принять: ${esc(t.pending_codes.join(", "))}</div>` : ""}
-          ${t.cheated && !t.confirmed && !t.retake ? '<div class="small">Пересдача принята</div>' : ""}
+          ${t.cheated && !t.manual_credit && !t.confirmed && !t.retake ? '<div class="small">Пересдача принята</div>' : ""}
           ${t.locked && (t.debts || t.pending_codes.length) ? '<div class="small">Должник зафиксирован</div>' : ""}
+          ${rule.kind === "credit" ? `<button type="button" class="btn sm" data-at-credit="${esc(s.name)}" data-term="${esc(t.semester)}" data-enable="${!t.manual_credit}">${t.manual_credit ? "Снять ручной зачёт" : "Поставить + за семестр"}</button>` : ""}
           ${canFix ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="false">Зафиксировать должника</button>` : ""}
           ${canReset ? `<button type="button" class="btn sm ghost" data-at-fix="${esc(s.name)}" data-term="${esc(t.semester)}" data-reset="true">Снять фиксацию</button>` : ""}
         </td>`;
@@ -179,7 +181,7 @@ const Attestation = (() => {
       ${rows?`<div class="at-scroll"><table><thead><tr><th>Студент</th>${columns}<th>За предмет</th></tr></thead><tbody>${rows}</tbody></table></div>`:names.length?"<p>Студент не найден в выбранной группе.</p>":"<p>В группе пока нет студентов.</p>"}`;
   }
 
-  async function open(preferred = "", name = "") {
+  async function open(preferred = "", name = "", focusSemester = "") {
     let journal;
     try { journal = await api("journal"); }
     catch (e) { toast(String(e),"err"); return; }
@@ -293,6 +295,21 @@ const Attestation = (() => {
         }
         pane.innerHTML=results(group,chosen,name,rule);
         if(q("#atShowAll"))q("#atShowAll").onclick=()=>{name="";paint(true);};
+        const creditButtons=$$("[data-at-credit]",pane);
+        if(focusSemester) {
+          creditButtons.find(b=>b.dataset.atCredit===name && b.dataset.term===focusSemester)?.focus();
+          focusSemester="";
+        }
+        creditButtons.forEach(b=>b.onclick=async()=>{
+          if(request!==revision || !md.el.isConnected || chosen!==subject() || groupName!==S.jGroup)return;
+          b.disabled=true;
+          try {
+            await api("journal_semester_credit",{group:groupName,student:b.dataset.atCredit,subject:chosen,
+              semester:b.dataset.term,academic_year:rule.academic_year,enabled:b.dataset.enable==="true"});
+            await refresh();
+            if(md.el.isConnected && request===revision)await paint(true);
+          }catch(e){b.disabled=false;message(e);}
+        });
         $$("[data-at-fix]",pane).forEach(b=>b.onclick=async()=>{
           const reset=b.dataset.reset==="true";
           const student=b.dataset.atFix, semester=b.dataset.term;
@@ -350,7 +367,7 @@ const Attestation = (() => {
           kind:value("atKind"), academic_year:value("atYear").trim(), semesters,
           cumulative:semesters.length===2 && value("atMode")==="cumulative",
           auto_average:num("atAvg"), auto_attendance:num("atPct"), auto_debts:num("atAllowed"), attendance_mode:value("atAttendance"),
-          test_requirement:value("atRequirement"), test_min:num("atTestMin"), cheating:value("atCheating"),
+          auto_final_five:yes("atAutoFive"), test_requirement:value("atRequirement"), test_min:num("atTestMin"), cheating:value("atCheating"),
           accepted_min:num("atAccepted"), debt_limit:num("atLimit"), require_all:yes("atAll"),
           ordinary_violation_debt:value("atViolationDebt"),
           score_mode:value("atScore"), round_grade:yes("atRound"), course_mode:value("atCourse")

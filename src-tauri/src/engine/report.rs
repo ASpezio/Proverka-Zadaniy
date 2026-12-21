@@ -760,6 +760,7 @@ pub type Formulas = std::collections::BTreeMap<(usize, usize), String>;
 /// «оценки / оценки с „2“ за несданные / посещаемость»).
 #[derive(Clone, Debug, Default)]
 pub struct XBlock {
+    pub bands: Vec<(usize, usize, String)>,
     pub formulas: Formulas,
     pub title: String,
     pub period: String,
@@ -778,7 +779,7 @@ impl XBlock {
 
     /// Номер первой строки данных используется и предпросмотром, и формулами.
     pub fn data_start(&self, preceding: usize, gap: bool) -> usize {
-        preceding + usize::from(gap) + usize::from(!self.period.is_empty())
+        preceding + usize::from(gap) + usize::from(!self.period.is_empty() || !self.bands.is_empty())
             + usize::from(!self.title.is_empty()) + usize::from(!self.heads.is_empty()) + 1
     }
 
@@ -841,7 +842,15 @@ fn page_xml(pg: &XPage) -> String {
             rn += 1;
             x.push_str(&format!("<row r=\"{rn}\" ht=\"8\" customHeight=\"1\"/>"));
         }
-        if !b.period.is_empty() {
+        if !b.bands.is_empty() {
+            rn += 1;
+            x.push_str(&format!("<row r=\"{rn}\" ht=\"18\" customHeight=\"1\">"));
+            for (first, last, caption) in &b.bands {
+                x.push_str(&s(rn, *first, caption, 10));
+                if first < last { merges.push(format!("{}{rn}:{}{rn}", col(*first), col(*last))); }
+            }
+            x.push_str("</row>");
+        } else if !b.period.is_empty() {
             rn += 1;
             merged(&mut x, &mut merges, rn, b.width(), &b.period, 10, 18);
         }
@@ -853,7 +862,7 @@ fn page_xml(pg: &XPage) -> String {
             rn += 1;
             x.push_str(&format!("<row r=\"{rn}\" ht=\"{}\" customHeight=\"1\">", b.header_height(&pg.widths)));
             for (i, h) in b.heads.iter().enumerate() {
-                x.push_str(&s(rn, i, h, 2));
+                if b.bands.is_empty() || !h.is_empty() { x.push_str(&s(rn, i, h, 2)); }
             }
             x.push_str("</row>");
         }
@@ -862,6 +871,7 @@ fn page_xml(pg: &XPage) -> String {
             rn += 1;
             x.push_str(&format!("<row r=\"{}\">", rn));
             for (c, v) in r.iter().enumerate() {
+                if !b.bands.is_empty() && b.heads.get(c).is_some_and(String::is_empty) { continue; }
                 let t = v.trim();
                 let st = match b.fills.get(k).and_then(|f| f.get(c)).map(|f| f.as_str()).unwrap_or("") {
                     "C6EFCE" | "E2F0D9" => 4,
@@ -869,6 +879,7 @@ fn page_xml(pg: &XPage) -> String {
                     "FFEB9C" => 6,
                     "F8CBAD" => 7,
                     "808080" => 12,
+                    "FFFF00" => 13,
                     "HEAD" => 2,
                     _ if c >= b.lead => 11,
                     _ => 3,
@@ -950,8 +961,8 @@ fn package_xlsx(names: &[String], xmls: Vec<String>, journal: bool) -> Vec<u8> {
 }
 
 fn xlsx_styles(journal: bool) -> String {
-    let fills = ["C6EFCE", "DDEBF7", "FFEB9C", "F8CBAD", "808080", "D8DCE6"];
-    let mut fill_xml = String::from("<fills count=\"9\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>");
+    let fills = ["C6EFCE", "DDEBF7", "FFEB9C", "F8CBAD", "808080", "D8DCE6", "FFFF00"];
+    let mut fill_xml = String::from("<fills count=\"10\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>");
     for f in fills {
         fill_xml.push_str(&format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{}\"/></patternFill></fill>", f));
     }
@@ -959,7 +970,7 @@ fn xlsx_styles(journal: bool) -> String {
     let g = |fill: u32| format!("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"{}\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"top\"/></xf>", fill);
     let style = |font, fill, border, align| format!("<xf numFmtId=\"0\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"{align}\" vertical=\"center\" wrapText=\"1\"/></xf>");
     let out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"13\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}{}{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"14\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{}<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FF999999\"/></left><right style=\"thin\"><color rgb=\"FF999999\"/></right><top style=\"thin\"><color rgb=\"FF999999\"/></top><bottom style=\"thin\"><color rgb=\"FF999999\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"14\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>{}{}{}{}{}{}{}{}{}{}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
         fill_xml,
         g(3),
         g(4),
@@ -970,6 +981,7 @@ fn xlsx_styles(journal: bool) -> String {
         style(2, 8, 1, "center"), // период
         style(0, 0, 1, "center"), // обычная отметка
         style(0, 7, 1, "center"), // занятие ещё не состоялось
+        style(2, 9, 1, "center"), // «5» за автомат, не оценка сданного теста
     );
     if journal { out.replace("Calibri", "Verdana") } else { out }
 }

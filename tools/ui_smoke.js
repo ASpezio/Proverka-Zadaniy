@@ -484,7 +484,8 @@ async function checkSubjectLaunch(browser) {
   if (!(await page.$$eval(".th-code", (x) => x.some((e) => e.textContent === "Тест Р1")))) errors.push("длинное название теста не сократилось до «Тест Р1»");
   await shot("journal");
   await page.click('[data-jexp="preview"]');
-  await page.locator(".jp-grid").filter({hasText:"Сдано, %"}).waitFor();
+  await page.locator(".jp-grid").filter({hasText: (await page.locator("#jeSemMode").inputValue()) === "template" ?
+    "Средний по работам и тестам" : "Сдано, %"}).waitFor();
   await shot("journal-xlsx");
   await page.click('[data-layout="docx"]');
   await page.locator(".jp-a4").filter({hasText:"Преподаватель"}).waitFor();
@@ -552,7 +553,7 @@ async function checkSubjectLaunch(browser) {
   // Отдельные чистые профили: запуск моделей и восстановление копии не изменяют основную сессию.
   const {execFileSync} = require("node:child_process");
   const path = require("node:path");
-  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js", "attestation_smoke.js", "editions_smoke.js", "check_safety_smoke.js", "scoped_topics_smoke.js"]) {
+  for (const test of ["grading_gate_smoke.js", "backup_restore_smoke.js", "revision_smoke.js", "journal_attendance_smoke.js", "assignment_scope_smoke.js", "platform_smoke.js", "curriculum_transfer_smoke.js", "attestation_smoke.js", "journal_semester_import_smoke.js", "journal_template_smoke.js", "editions_smoke.js", "check_safety_smoke.js", "scoped_topics_smoke.js"]) {
     execFileSync(process.execPath,[path.join(__dirname,test)],{stdio:"inherit",timeout:180000});
   }
   console.log("Интерфейс: всё открылось без ошибок");

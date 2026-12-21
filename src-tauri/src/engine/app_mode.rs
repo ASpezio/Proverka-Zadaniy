@@ -121,6 +121,7 @@ impl Mode {
                     | "journal_topics_move"
                     | "journal_semesters"
                     | "journal_attestation_fix"
+                    | "journal_semester_credit"
                     | "journal_import_xlsx"
                     | "moodle_import_grades"
                     | "moodle_ws_grades"
