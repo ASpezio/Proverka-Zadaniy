@@ -87,7 +87,7 @@ pub(super) fn semester_footer(core: &Arc<Core>, p: &Json) -> String {
 #[derive(Default)]
 pub(super) struct Attestations {
     // предмет → (группа, студент) → результат расчёта по этому предмету
-    subjects: std::collections::BTreeMap<String, std::collections::BTreeMap<(String, String), Json>>,
+    subjects: std::collections::BTreeMap<(String,String), std::collections::BTreeMap<(String, String), Json>>,
 }
 
 // Один и тот же порядок в предпросмотре и файле. Переставляем не только
@@ -138,7 +138,7 @@ fn order_periods(sh: &mut JSheet, periods: &std::collections::BTreeMap<String, (
 
 impl Attestations {
     pub(super) fn read(core: &Arc<Core>, p: &Json) -> Self {
-        if core.settings().get("attestation_rules").as_obj().is_empty() {
+        if core.settings().get("attestation_rules").as_obj().is_empty() && core.journal.lock().unwrap_or_else(|e|e.into_inner()).unassigned_rules.is_empty() {
             return Self::default();
         }
         let v = journal_view(core, &p.clone().with("f_semester", "").with("missing_two", false));
@@ -156,8 +156,9 @@ impl Attestations {
                 let key = (group.clone(), student.get("name").str_or(""));
                 for a in student.get("attestations").as_arr() {
                     let subject = a.get("subject").str_or("");
-                    if !subject.is_empty() && p.get("f_subject").as_str().is_none_or(|s| s.is_empty() || s == subject) {
-                        table.subjects.entry(subject).or_default().insert(key.clone(), a.clone());
+                    if p.get("f_subject").as_str().is_none_or(|s| s.is_empty() || s == subject) {
+                        let scope=if subject.is_empty(){group.clone()}else{String::new()};
+                        table.subjects.entry((subject,scope)).or_default().insert(key.clone(), a.clone());
                     }
                 }
             }
@@ -178,7 +179,7 @@ impl Attestations {
         let mut footer_labels = std::collections::BTreeSet::new();
         let mut periods = std::collections::BTreeMap::new();
         let mut used = false;
-        for (subject, data) in &self.subjects {
+        for ((subject,local_group), data) in &self.subjects {
             let Some(policy) = keys.iter().find_map(|k| data.get(k)) else { continue };
             let (kind, heading, credit) = match policy.get("kind").as_str() {
                 Some("credit") if attendance => ("зачёт", "Итог по семестру (+/-)", true),
@@ -188,7 +189,9 @@ impl Attestations {
                 _ => continue,
             };
             let template = p.get("template_grade_columns").bool_or(false);
-            let suffix = if p.get("f_subject").str_or("").is_empty() && !(template && self.subjects.len() == 1) {
+            let suffix = if subject.is_empty() {
+                if group.is_some(){ " · Без привязки к предмету".into() }else{format!(" · Без привязки к предмету · группа {local_group}")}
+            } else if p.get("f_subject").str_or("").is_empty() && !(template && self.subjects.len() == 1) {
                 format!(" · {subject}")
             } else { String::new() };
             let terms = policy.get("semesters").as_arr();

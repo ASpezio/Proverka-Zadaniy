@@ -223,13 +223,13 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
 }
 
 /// Части журнала, разложенные по группам (группа → …): переносятся и объединяются по группам.
-const JOURNAL_BY_GROUP: [&str; 13] = ["assigned_subjects", "attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
+const JOURNAL_BY_GROUP: [&str; 14] = ["unassigned_rules", "assigned_subjects", "attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
 fn journal_merge(cur: &Json, inc: &Json) -> Json {
     let inc_groups: Vec<String> = {
         let mut g: Vec<String> = inc.get("groups").as_arr().iter().map(|x| x.get("name").str_or("")).collect();
-        for k in ["rosters", "topics", "lessons", "attendance", "assigned_subjects"] {
+        for k in ["rosters", "topics", "lessons", "attendance", "assigned_subjects","unassigned_rules"] {
             g.extend(inc.get(k).as_obj().iter().map(|(k, _)| k.clone()));
         }
         g.extend(inc.get("entries").as_arr().iter().map(|e| e.get("group").str_or("")));
@@ -1051,6 +1051,30 @@ mod tests {
 
     use super::super::{api, http::StdHttp, journal::Entry, vault};
     use std::{fs, sync::Arc};
+
+    #[test]
+    fn unassigned_group_rules_and_history_restore_only_selected_groups() {
+        let term="1 семестр 2026/27";
+        let rule=Json::obj().with("kind","credit").with("academic_year","2026/2027")
+            .with("semesters",vec![Json::obj().with("semester",term)]);
+        let mut j=super::super::journal::Journal::default();
+        for g in ["А","Б"] {
+            j.ensure_group(g); j.unassigned_rules.insert(g.into(),rule.clone());
+            super::super::attestation::set_semester_mark(&mut j,g,"Иванова Анна","",term,"2026/2027","+",false);
+        }
+        let doc=j.document();
+        let subset=journal_only(&doc,&["А".into()]);
+        assert!(subset.get("unassigned_rules").get("Б").is_null());
+        assert!(subset.get("attestation_history").get("Б").is_null());
+        let mut altered=doc.clone();
+        let existing=altered.get_mut("unassigned_rules").unwrap();existing.set("Б",rule.clone().with("kind","exam"));existing.remove("А");
+        let merged=journal_merge(&altered,&subset);assert_eq!(merged.get("unassigned_rules").get("А"),&rule);
+        assert_eq!(merged.get("unassigned_rules").get("Б").get("kind").as_str(),Some("exam"));
+        assert!(super::super::journal::Journal::parse_document(&merged.to_string()).is_ok());
+        j.rename_group("А","В");assert!(j.unassigned_rules.contains_key("В") && !j.unassigned_rules.contains_key("А"));
+        assert!(j.attestation_history.get("В").unwrap()[0].get("manual_credit").bool_or(false));
+        j.delete_group("В",true);assert!(!j.unassigned_rules.contains_key("В") && j.unassigned_rules.contains_key("Б"));
+    }
 
     fn test_core(dir: &Path) -> Arc<Core> {
         Core::new(dir.to_path_buf(), Arc::new(StdHttp), Arc::new(|_, _| {}))

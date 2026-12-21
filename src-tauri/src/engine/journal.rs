@@ -463,6 +463,8 @@ pub struct GroupInfo {
 pub struct Journal {
     /// Долги на момент аттестации и подтверждённое преподавателем списывание.
     pub attestation_history: BTreeMap<String, Vec<Json>>,
+    /// Правила только для столбцов БЕЗ предмета, по группе (не запись в справочнике).
+    pub unassigned_rules: BTreeMap<String, Json>,
     pub(super) preview_only: bool,
     /// Ошибка открытия запрещает запись. После ошибки записи изменения остаются в памяти.
     pub read_error: Option<String>,
@@ -583,7 +585,8 @@ impl Journal {
             let valid = match key.as_str() {
                 "attestation_history" => matches!(value, Json::Obj(groups) if groups.iter().all(|(_, records)|
                     matches!(records, Json::Arr(rows) if rows.iter().all(|r|
-                        ["student", "subject", "semester"].iter().all(|k| r.get(k).as_str().is_some_and(|s| !s.is_empty())))))),
+                        r.get("subject").as_str().is_some() && ["student", "semester"].iter().all(|k| r.get(k).as_str().is_some_and(|s| !s.is_empty())))))),
+                "unassigned_rules" => matches!(value, Json::Obj(groups) if groups.iter().all(|(g,r)| !g.trim().is_empty() && super::attestation::validate(r).is_ok())),
                 "assigned_subjects" => matches!(value, Json::Obj(groups) if groups.iter().all(|(g, list)|
                     !g.trim().is_empty() && matches!(list, Json::Arr(items) if items.iter().all(|item|
                         item.as_str().is_some_and(|s| !s.trim().is_empty()))))),
@@ -614,6 +617,7 @@ impl Journal {
         for (g, list) in doc.get("assigned_subjects").as_obj() {
             j.assigned_subjects.insert(g.clone(), list.str_list());
         }
+        j.unassigned_rules = doc.get("unassigned_rules").as_obj().iter().cloned().collect();
         for (g, rows) in doc.get("attestation_history").as_obj() {
             j.attestation_history.insert(g.clone(), rows.as_arr().to_vec());
         }
@@ -758,6 +762,7 @@ impl Journal {
             let subjects = self.assigned_subjects.iter().map(|(g, names)| (g.clone(), Json::from(names.clone()))).collect();
             doc.set("assigned_subjects", Json::Obj(subjects));
         }
+        if !self.unassigned_rules.is_empty() { doc.set("unassigned_rules", Json::Obj(self.unassigned_rules.iter().map(|(g,r)|(g.clone(),r.clone())).collect())); }
         let history: Vec<_> = self.attestation_history.iter().filter(|(_, v)| !v.is_empty())
             .map(|(g, rows)| (g.clone(), Json::Arr(rows.clone()))).collect();
         if !history.is_empty() { doc.set("attestation_history", Json::Obj(history)); }
@@ -1068,6 +1073,7 @@ impl Journal {
         self.assigned.remove(name);
         self.teams.remove(name);
         if with_entries {
+            self.unassigned_rules.remove(name);
             self.assigned_subjects.remove(name);
             self.attestation_history.remove(name);
             self.profile_names.remove(name);
@@ -1213,6 +1219,7 @@ impl Journal {
         if old == new || old.is_empty() {
             return;
         }
+        if let Some(r) = self.unassigned_rules.remove(old) { self.unassigned_rules.insert(new.into(),r); }
         if let Some(subjects) = self.assigned_subjects.remove(old) {
             self.assigned_subjects.insert(new.to_string(), subjects);
         }

@@ -7,7 +7,7 @@ const Batch = (() => {
     "moodle_import", "moodle_ws_fetch", "rubric_set",
     /* @end */
     /* @edition journal */
-    "journal_calcs", "journal_fill",
+    "journal_calcs", "journal_fill", "journal_assign_subject",
     /* @end */
     /* @edition full */
     "moodle_import_grades", "moodle_ws_grades",

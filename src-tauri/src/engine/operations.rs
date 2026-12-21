@@ -44,6 +44,7 @@ fn name(method: &str, p: &Json) -> Result<&'static str, String> {
         "journal_import_xlsx" if !p.get("dry").bool_or(true) => "Журнал из Excel",
         "journal_roster" => "Изменение списка группы",
         "journal_variants" => "Распределение вариантов",
+        "journal_assign_subject" => "Назначение предмета столбцам",
         "journal_calcs" => "Расчётные столбцы журнала",
         "journal_fill" => "Оценки за несданные работы",
         "set_deadline" => "Срок сдачи и пересчёт",
@@ -257,6 +258,10 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             if c.app_mode() != super::app_mode::Mode::Checking && (method == "set_work_group" || !p.get("new_group").str_or("").is_empty()) {
                 lines.push("У работ с прежним заданием связанные записи журнала перейдут в новую группу.".into());
             }
+        }
+        if method == "journal_assign_subject" {
+            lines.push(format!("Группа «{}», предмет «{}»: столбцов — {}, записей в них — {}.", p.get("group").str_or(""), p.get("subject").str_or(""), result.get("assigned_columns").i64_or(0), result.get("assigned_entries").i64_or(0)));
+            lines.push("Семестры и оценки не изменятся. Правила аттестации и ручные итоги за группу не переносятся; расчётные итоги обновятся.".into());
         }
         let after = snapshot(&sim)?;
         let a = work_grades(&before);

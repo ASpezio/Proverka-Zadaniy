@@ -97,6 +97,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "group_delete",
     "journal_roster",
     "journal_group_subjects",
+    "journal_assign_subject",
     "journal_variants",
     "lmstudio_reload",
     "add_photo_work",
@@ -108,6 +109,8 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     // Во время прогона ws содержит промежуточные разборы, а исходники
     // могут смениться до заключительной сверки. Их нельзя публиковать.
     "journal_add",
+    "journal_group_rule",
+    "journal_group_grade",
     "journal_attestation_fix",
     "journal_semester_credit",
     "journal_export",
@@ -267,12 +270,13 @@ fn handle_with_attestation(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
     let mut result = dispatch_inner(core, method, p)?;
     let affects_marks = match method {
         "journal_import_xlsx" => !p.get("dry").bool_or(true),
-        "journal_set" | "journal_add" | "journal_topic" | "journal_fill" | "journal_semesters"
+        "journal_set" | "journal_add" | "journal_topic" | "journal_fill" | "journal_semesters" | "journal_assign_subject"
         | "moodle_import_grades" | "journal_retry" => !p.get("dry").bool_or(false),
+        "journal_group_rule" => true,
         "set_settings" => !p.get("settings").get("attestation_rules").is_null(),
         _ => false,
     };
-    if affects_marks && core.app_mode() != super::app_mode::Mode::Checking && !core.settings().get("attestation_rules").as_obj().is_empty() {
+    if affects_marks && core.app_mode() != super::app_mode::Mode::Checking && (!core.settings().get("attestation_rules").as_obj().is_empty() || !core.journal.lock().unwrap_or_else(|e|e.into_inner()).unassigned_rules.is_empty()) {
         let view = journal_view(core, &Json::obj());
         if super::attestation::remember(core, &view, None)? && !result.get("groups").is_null() && !result.get("filter").is_null() {
             result.set("groups", journal_view(core, p).get("groups").clone());
@@ -570,7 +574,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     if cfg!(feature = "checking-only") && (j.entries.iter().any(|e| e.group == old)
                         || j.topics.contains_key(&old) || j.lessons.contains_key(&old) || j.attend.contains_key(&old)
                         || j.averages.contains_key(&old) || j.calcs.contains_key(&old) || j.attestation_history.contains_key(&old)
-                        || j.assigned_subjects.contains_key(&old)
+                        || j.unassigned_rules.contains_key(&old) || j.assigned_subjects.contains_key(&old)
                         || j.sem_periods.iter().any(|period| period.groups.contains(&old))) {
                         return Err("У этой группы есть данные журнала. Переименуйте её в полной версии.".into());
                     }
@@ -3677,9 +3681,10 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let group = p.get("group").str_or("");
             let grade = p.get("grade").f64_or(2.0);
             let st = core.settings();
-            let rules = st.get("attestation_rules");
             let n = {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let effective=super::attestation::effective_rules(st.get("attestation_rules"),&j,&group);
+                let rules=&effective;
                 let all = j.codes_of(&group);
                 let mut codes = p.get("codes").str_list();
                 if !rules.as_obj().is_empty() {
@@ -3708,6 +3713,59 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 n
             };
             Ok(journal_view(core, &p).with("filled", n))
+        }
+
+        #[cfg(not(feature = "checking-only"))]
+        "journal_assign_subject" => {
+            use std::collections::{BTreeMap, BTreeSet};
+            use super::journal::topic_label;
+            let group = p.get("group").str_or("");
+            let subject = p.get("subject").as_str().unwrap_or("").trim();
+            if group.trim().is_empty() || subject.is_empty() || subject.chars().any(char::is_control) {
+                return Err("Выберите группу и укажите название предмета.".into());
+            }
+            let Json::Arr(items) = p.get("codes") else { return Err("Отметьте столбцы без предмета.".into()); };
+            let selected: BTreeSet<&str> = items.iter().filter_map(Json::as_str).collect();
+            if selected.is_empty() || selected.len() != items.len() || selected.contains("") {
+                return Err("Некорректный выбор столбцов. Откройте список заново.".into());
+            }
+            let n_entries;
+            {
+                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                j.ensure_readable()?;
+                let group_codes: BTreeSet<_> = j.codes_of(&group).into_iter().collect();
+                for &code in &selected {
+                    if !group_codes.contains(code) || !j.topic(&group, code).subject.trim().is_empty() || j.kind_of(&group,code) == "custom" {
+                        return Err(format!("Столбец «{}» изменился или уже привязан. Откройте выбор заново; ничего не перенесено.",topic_label(code)));
+                    }
+                }
+                // Compare prospective scopes, including collisions between selected columns.
+                // Keep physical keys, entries (including origin/raw score) and calendars unchanged.
+                let mut scopes = BTreeMap::new();
+                let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
+                for code in &group_codes {
+                    let t = j.topic(&group, code);
+                    let moving = selected.contains(code.as_str());
+                    if !moving && t.subject != subject { continue; }
+                    let term = j.topic_dates(&group, code, &t, tz).1;
+                    let label = topic_label(code);
+                    if let Some(other_moving) = scopes.insert((label, term.clone()), moving) {
+                        if moving || other_moving {
+                            return Err(format!("В предмете «{subject}» совпадает тема «{label}» (семестр: {}). Ничего не перенесено. Снимите отметку с этой темы или измените её название.", if term.is_empty() {"не указан"} else {&term}));
+                        }
+                    }
+                }
+                n_entries = j.entries.iter().filter(|e| e.group == group && selected.contains(e.code.as_str())).count();
+                let mut next = j.clone();
+                for &code in &selected {
+                    let mut t = next.topic(&group, code);
+                    t.subject = subject.to_owned();
+                    next.set_topic(&group, code, t);
+                }
+                next.save()?;
+                *j = next;
+            }
+            Ok(journal_view(core, p).with("assigned_columns", selected.len()).with("assigned_entries", n_entries))
         }
 
         #[cfg(not(feature = "checking-only"))]
@@ -4379,6 +4437,33 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         #[cfg(not(feature = "checking-only"))]
+        "journal_group_rule" => {
+            let g=p.get("group").str_or("");
+            let r=p.as_obj().iter().find(|(k,_)|k=="rule").map(|(_,r)|r).ok_or("Не переданы правила группы.")?;
+            if !r.is_null() {super::attestation::validate(r)?;}
+            {
+                let j=core.journal.lock().unwrap_or_else(|e|e.into_inner());
+                if !j.has_group(&g) && !j.topics.contains_key(&g) {return Err("Выберите существующую группу.".into());}
+                if j.unassigned_rules.get(&g).unwrap_or(&Json::Null)!=p.get("previous") {
+                    return Err("Правила изменились. Откройте настройки заново.".into());
+                }
+            }
+            core.snapshot("правила аттестации группы без предмета")?;
+            {
+                let mut j=core.journal.lock().unwrap_or_else(|e|e.into_inner());
+                if j.unassigned_rules.get(&g).unwrap_or(&Json::Null)!=p.get("previous") {return Err("Правила уже изменились.".into());}
+                let mut next=j.clone();
+                if r.is_null(){next.unassigned_rules.remove(&g);} else {next.unassigned_rules.insert(g,r.clone());}
+                next.save()?; *j=next;
+            }
+            Ok(journal_view(core,p))
+        }
+        #[cfg(not(feature = "checking-only"))]
+        "journal_group_grade" => {
+            super::attestation::save_group_grade(core,&journal_view(core,&Json::obj()),p)?;
+            Ok(journal_view(core,p))
+        }
+        #[cfg(not(feature = "checking-only"))]
         "journal_semester_credit" => {
             let view = journal_view(core, &Json::obj());
             super::attestation::save_credit(core, &view, p)?;
@@ -4741,9 +4826,10 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         "journal_semesters" => {
             // семестр тем: { код: «1 семестр 2026/27» } («» — по дате выдачи)
             let g = p.get("group").str_or("");
-            let rules = core.settings().get("attestation_rules").clone();
+            let global = core.settings().get("attestation_rules").clone();
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let rules=super::attestation::effective_rules(&global,&j,&g);
                 let updates = p.get("set").as_obj();
                 let tz = report::TZ_MIN.load(Ordering::Relaxed) * 60;
                 let codes = j.codes_of(&g);
@@ -5932,7 +6018,7 @@ fn journal_sheet(core: &Arc<Core>, p: &Json) -> JSheet {
     };
     // итоговая аттестация (итоговый тест, зачёт, экзамен) — после средних и долгов, перед расчётными
     let chosen_finals: std::collections::HashSet<String> = if p.get("template_grade_columns").bool_or(false) {
-        groups.iter().flat_map(|g| super::attestation::final_codes(g.get("topics").as_arr(), v.get("attestation_rules"))).collect()
+        groups.iter().flat_map(|g| g.get("topics").as_arr().iter().filter(|t|t.get("attestation_final").bool_or(false)).map(|t|t.get("code").str_or(""))).collect()
     } else { Default::default() };
     let exam_codes: Vec<String> = codes.iter().filter(|c| kinds.get(*c).is_some_and(|k| k == "exam") || chosen_finals.contains(*c)).cloned().collect();
     codes.retain(|c| !exam_codes.contains(c));
@@ -6485,7 +6571,7 @@ pub fn journal_view(core: &Arc<Core>, p: &Json) -> Json {
     let mut view = journal_base(core, p, &j, &st);
     let rules = st.get("attestation_rules");
     view.set("attestation_rules", rules.clone());
-    if !rules.as_obj().is_empty() {
+    if !rules.as_obj().is_empty() || !j.unassigned_rules.is_empty() {
         // Отображение «2» и фильтр не меняют факты аттестации.
         let filter = view.get("filter").clone();
         let full = (!p.get("f_semester").str_or("").is_empty() || !p.get("f_semesters").as_arr().is_empty() || !p.get("f_subject").str_or("").is_empty() || p.get("missing_two").bool_or(false))
@@ -6629,7 +6715,8 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                 all_codes.push(c.clone());
             }
         }
-        let rules = st.get("attestation_rules");
+        let effective = super::attestation::effective_rules(st.get("attestation_rules"),j,g);
+        let rules=&effective;
         let finals = super::attestation::final_codes(topics.as_arr(), rules);
         let violation_policies: std::collections::HashMap<_, _> = topics.as_arr().iter()
             .filter(|t| matches!(t.get("kind").as_str(), Some("work" | "test")))
@@ -7042,8 +7129,9 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                     let issued: Vec<String> = codes.iter().filter(|c| topics.as_arr().iter().any(|t| t.get("code").str_or("") == **c && t.get("issued").str_or("") == l.date)).cloned().collect();
                     let recorded = students.iter().any(|s| !j.mark(g, s, &l.date).is_empty());
                     let came = students.iter().filter(|s| { let m = j.mark(g, s, &l.date); m == "+" || m == "+-" || (m == "у" && exc == "present") }).count();
-                    let mut assigned: Vec<String> = group_subjects.iter().filter(|name| group_subjects.len() == 1 || topics.as_arr().iter().any(|t|
+                    let mut assigned: Vec<String> = group_subjects.iter().filter(|name| (!j.unassigned_rules.contains_key(g) && group_subjects.len() == 1) || topics.as_arr().iter().any(|t|
                         t.get("issued").as_str() == Some(l.date.as_str()) && t.get("subject").as_str() == Some(**name))).map(|s| s.to_string()).collect();
+                    if j.unassigned_rules.contains_key(g) && topics.as_arr().iter().any(|t| t.get("issued").as_str()==Some(l.date.as_str()) && t.get("subject").as_str()==Some("")) { assigned.push(String::new()); }
                     if !l.subject.is_empty() { assigned = vec![l.subject.clone()]; }
                     let mut lj = Json::obj().with("semester", j.semester_for(g, &l.date)).with("subject", l.subject.as_str())
                         .with("subjects", assigned).with("recorded", recorded).with("date", l.date.as_str()).with("note", l.note.as_str()).with("held", l.date <= today).with("topics", issued).with("present", came);
@@ -7063,6 +7151,7 @@ fn journal_base(core: &Arc<Core>, p: &Json, j: &super::journal::Journal, st: &Js
                 .with("name", g.as_str())
                 .with("program", j.program_of(g))
                 .with("in_registry", j.groups.iter().any(|x| &x.name == g))
+                .with("unassigned_rule", j.unassigned_rules.get(g).cloned().unwrap_or(Json::Null))
                 .with("assigned_subjects", assigned_subjects)
                 .with("topic_subjects", topic_subjects.into_iter().map(String::from).collect::<Vec<_>>())
                 .with("roster", roster)

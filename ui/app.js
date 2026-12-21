@@ -7250,6 +7250,7 @@ function renderJournal() {
       ${g.roster.length ? `<button class="btn sm" id="jVariants" title="Раздать варианты всей группе (по алфавиту, по порядку, случайно…) и выгрузить список с вариантами">Варианты…</button>` : ""}
       <button class="btn sm" id="jPractice" title="Сдано, не сдано и требует внимания по каждой ПР">График по практическим</button>
       <button class="btn sm" id="jFgos">Компетенции ФГОС</button>
+      <button class="btn sm" id="jSubjectMap" title="Привязать столбцы без предмета к выбранной дисциплине">Назначить предмет…</button>
       <button class="btn sm" id="jSemesterMap" title="Распределить столбцы и уже выставленные оценки по семестрам">По семестрам…</button>
       <button class="btn sm" id="jTopics" title="Вид тем (работа, тест, свой столбец), предмет, семестр, свои средние">Темы и средние</button>
       <button class="btn sm" id="jNewCol" title="Столбец не для оценок: пропуски, посещения… В средний балл и долги не входит">${ICON.plus}Свой столбец</button>
@@ -7307,6 +7308,7 @@ function renderJournal() {
     JournalInsights.calculation(g, g.students.find(s => s.name === b.dataset.jrFinal), filt));
   $("#jVariants")?.addEventListener("click", () => openVariants(S.jGroup));
   $$(".jt td[data-var]").forEach((td) => (td.onclick = () => openVariantOne(S.jGroup, td.dataset.var)));
+  $("#jSubjectMap").onclick = () => journalSubjectMap(S.jGroup);
   $("#jSemesterMap").onclick = () => journalSemesterMap(S.jGroup);
   $("#jTopics").onclick = () => editTopics(S.jGroup);
   $("#jNewCol").onclick = () => editTopic(S.jGroup, "", "custom");
@@ -10000,6 +10002,41 @@ function semesterMapOptions(current, extra = [], emptyLabel = "Не указан
     `<option value="${esc(v)}" ${v===current?"selected":""}>${esc(v || emptyLabel)}</option>`).join("");
 }
 
+async function journalSubjectMap(group) {
+  let full;
+  try { full = await api("journal", {}); } catch (e) { toast(String(e), "err"); return; }
+  const g = (full.groups || []).find(x => x.name === group);
+  const topics = g ? orderedTopics(g).filter(t => t.kind !== "custom" && !(t.subject || "").trim()) : [];
+  if (!topics.length) { toast("В этой группе нет работ или тестов без предмета"); return; }
+  const subjects = [...new Set([...(g.assigned_subjects || []), ...(full.subjects || [])])].filter(s => s.trim());
+  const m = simpleModal("Назначить предмет", `<p>Группа: <b>${esc(group)}</b>. Отметьте работы и тесты без предмета. Весь столбец перейдёт на выбранный предмет вместе с оценками и комментариями. Семестры останутся прежними.</p>
+    <label class="field"><span>Предмет назначения</span><input id="jsmSubject" class="input" list="jsmNames" placeholder="Выберите из списка или введите название"><datalist id="jsmNames">${subjects.map(s => `<option value="${esc(s)}"></option>`).join("")}</datalist></label>
+    <label class="idea"><input class="cbx" type="checkbox" id="jsmAll"><span>Выбрать все</span></label>
+    <div class="ji-map"><table><thead><tr><th>Работа или тест</th><th>Семестр</th></tr></thead><tbody>${topics.map(t=>`<tr><td><label class="idea"><input class="cbx" type="checkbox" data-jsm-code="${esc(t.code)}"><span>${esc(journalCode(t))}${t.title ? `<small>${esc(t.title)}</small>` : ""}</span></label></td><td>${esc(t.semester || "Не указан")}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted">Посещаемость, правила и ручные итоги за семестр не переносятся.</p>`,
+    {width:700,foot:'<button class="btn ghost" id="jsmCancel">Отмена</button><button class="btn primary" id="jsmSave" disabled>Продолжить</button>'});
+  const options = $$("[data-jsm-code]", m.el), all = $("#jsmAll",m.el), input = $("#jsmSubject",m.el), save = $("#jsmSave",m.el);
+  const picked = () => options.filter(x => x.checked).map(x => x.dataset.jsmCode);
+  const update = () => {
+    const n=picked().length;
+    all.checked = n === options.length; all.indeterminate = n > 0 && n < options.length;
+    save.disabled = !n || !input.value.trim();
+  };
+  all.onchange = () => { options.forEach(x => x.checked=all.checked); update(); };
+  options.forEach(x => x.onchange=update);
+  input.oninput=update;
+  $("#jsmCancel",m.el).onclick=m.close;
+  save.onclick=async () => {
+    const subject=input.value.trim(), codes=picked();
+    if (!subject || !codes.length) return;
+    save.disabled=true;
+    try {
+      await loadJournal("journal_assign_subject", {group,subject,codes});
+      m.close(); renderJournal(); toast(`Предмет «${subject}» назначен: столбцов — ${codes.length}`, "ok");
+    } catch (e) { if (e!==Batch.CANCEL) toast(String(e),"err"); update(); }
+  };
+}
+
 async function journalSemesterMap(group) {
   let full;
   try { full = await api("journal", {}); } catch (e) { toast(String(e), "err"); return; }
@@ -10060,7 +10097,7 @@ async function importJournalXlsx() {
       ${st.grades && r.columns?.length ? `<div class="field"><span>Распределение столбцов по семестрам</span><small class="muted">Семестр взят из шапки Excel, если она есть. Можно поменять его у каждого столбца. Пустые столбцы не создают долгов. Жёлтая «5» за итоговый тест рядом с «+» за тот же семестр не считается попыткой сдачи.</small>
         <div><button type="button" class="btn sm ghost" data-jcols="all">Выбрать все</button> <button type="button" class="btn sm ghost" data-jcols="none">Снять выбор</button></div>
         <div class="ji-map"><table><thead><tr><th>Импорт</th><th>Столбец из Excel</th><th>Семестр</th></tr></thead><tbody>${r.columns.map(c=>`<tr><td><input type="checkbox" class="cbx" data-ji-col="${esc(c.id)}" ${st.skipCols.includes(c.id)?"":"checked"} aria-label="Загрузить: ${esc(c.label)}"></td><td>${esc(c.label)}<small>${esc(c.id)} · заполнено: ${+c.n}</small></td><td><select class="select input" data-ji-sem="${esc(c.id)}" aria-label="Семестр для ${esc(c.id)}">${semesterMapOptions(st.semesters[c.id]??c.semester, detectedPeriods)}</select></td></tr>`).join("")}</tbody></table></div>
-        ${r.columns.some(c=>c.credit)?`<label class="idea"><input class="cbx" type="checkbox" id="jiCredits" ${st.credits?"checked":""}><span>Загрузить ручные отметки за семестр: «+» (зачёт) и «−» (незачёт). Пустые ячейки и длинное тире ничего не изменят. Будет записано: зачётов ${tot("credits")}, незачётов ${tot("noncredits")}. Автоматических пятёрок, не записываемых как попытку: ${tot("display_fives")}.</span></label><label class="idea"><input class="cbx" type="checkbox" id="jiReplaceCredits" ${st.replaceCredits?"checked":""}><span>Заменять отличающиеся ручные отметки из журнала. Сохранено без замены: ${tot("credit_kept")}.</span></label>${tot("deferred_credits")?`<p class="small">Отметок без настроенного правила: ${tot("deferred_credits")}. Они сохранятся за указанными предметом, семестром и годом. Чтобы увидеть их в журнале, выберите тот же год, семестр и тип «Зачёт» в «Аттестация → Правила».</p>`:""}`:""}</div>` : ""}
+        ${r.columns.some(c=>c.credit)?`<label class="idea"><input class="cbx" type="checkbox" id="jiCredits" ${st.credits?"checked":""}><span>Загрузить ручные отметки за семестр: «+» (зачёт) и «−» (незачёт). Пустые ячейки и длинное тире ничего не изменят. Будет записано: зачётов ${tot("credits")}, незачётов ${tot("noncredits")}. Автоматических пятёрок, не записываемых как попытку: ${tot("display_fives")}.</span></label><label class="idea"><input class="cbx" type="checkbox" id="jiReplaceCredits" ${st.replaceCredits?"checked":""}><span>Заменять отличающиеся ручные отметки из журнала. Сохранено без замены: ${tot("credit_kept")}.</span></label>${tot("deferred_credits")?`<p class="small">Отметок без настроенного правила: ${tot("deferred_credits")}. Они сохранятся за группой, семестром и годом. В «Аттестация → Правила» выберите нужный предмет (или «Без предмета»), тот же год, семестр и тип «Зачёт».</p>`:""}`:""}</div>` : ""}
       ${st.att && r.dates?.length ? `<div class="field ji-pick"><span>Даты посещаемости <button type="button" class="btn sm ghost" data-jall="dates">все</button><button type="button" class="btn sm ghost" data-jnone="dates">ни одной</button></span><div class="ji-chips">${r.dates.map((d) => `<label class="idea"><input type="checkbox" class="cbx" data-jd2="${esc(d.date)}" ${!st.dates || st.dates.includes(d.date) ? "checked" : ""}><span><b>${esc(fmtDay(d.date))}</b>${d.note ? ` (${esc(d.note)})` : ""} <span class="muted small">${d.n} отм.</span></span></label>`).join("")}</div></div>` : ""}
       ${Object.keys(r.marks || {}).length ? `<div class="field"><span>Пометки у оценок — нарушений: ${tot("violations")}</span>${Object.entries(r.marks).map(([sym, x]) => `<label class="ji-mark"><b class="ji-sym">«${esc(sym)}»</b> <span class="muted small">у ${x.count} оц.${x.legend ? `, по пояснению в файле` : ""}</span><select class="select input sm" data-jmark="${esc(sym)}">${[["mixed", "нарушение: ИИ или списывание"], ["ai", "нарушение: ИИ"], ["plagiarism", "нарушение: списывание"], ["none", "не учитывать"]].map(([v, t]) => `<option value="${v}" ${x.meaning === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}
         <small class="muted">Такие оценки попадут в журнал с пометкой нарушения: их видно в столбце «Нарушения», в статистике и формулах (<code>нарушения()</code>; «ИИ или списывание» — без деления на <code>ии()</code> и <code>списано()</code>).</small></div>` : ""}
@@ -10267,7 +10304,7 @@ function vdLegend() {
   const j = S.journal;
   const group = j?.groups?.find(g => g.name === S.jGroup);
   const policies = new Set((group?.topics || []).filter(t => !t.attestation_final && (t.kind === "work" || t.kind === "test"))
-    .map(t => j.attestation_rules?.[t.subject]?.ordinary_violation_debt || "journal"));
+    .map(t => (t.subject ? j.attestation_rules?.[t.subject] : group.unassigned_rule)?.ordinary_violation_debt || "journal"));
   if (policies.has("count") || policies.has("ignore")) {
     if (policies.size > 1) return " · нарушения учитываются по правилам каждого предмета";
     return policies.has("count") ? " · нарушение по работе или обычному тесту считается долгом"
@@ -10444,7 +10481,7 @@ async function exportJournal(fmt) {
   const attUi = () => {
     const visible = $('[data-jp="attendance"]', m).checked;
     $("#jeAttL", m).style.display = visible ? "" : "none";
-    const hasRules = Object.keys(S.journal?.attestation_rules || S.state?.settings?.attestation_rules || {}).length > 0;
+    const hasRules = Object.keys(S.journal?.attestation_rules || S.state?.settings?.attestation_rules || {}).length > 0 || S.journal?.groups?.some(g=>g.unassigned_rule && (!$("#jeGroup",m).value || $("#jeGroup",m).value===g.name));
     $("#jeAttendanceResultLabel", m).style.display = visible && hasRules ? "" : "none";
     const withGrades = ["grades","twos"].some(k => $(`[data-jp="${k}"]`, m).checked);
     const result = $("#jeAttendanceResult", m);

@@ -7,6 +7,14 @@ use super::{
 };
 use std::{collections::HashSet, sync::Arc};
 
+/// Empty subject is only meaningful with the selected group, never in the global directory.
+pub(super) fn effective_rules(global: &Json, journal: &Journal, group: &str) -> Json {
+    let mut rules=global.clone();
+    if rules.is_null(){rules=Json::obj();}
+    if let Some(rule)=journal.unassigned_rules.get(group){rules.set("",rule.clone());}
+    rules
+}
+
 pub(super) fn validate(rule: &Json) -> Result<(), String> {
     let bad = "Проверьте параметры аттестации предмета";
     if !matches!(
@@ -128,7 +136,8 @@ fn attendance(
     let lessons = group.get("lessons").as_arr();
     let mode = key(group, "att_excused_mode");
     let relevant = |l: &Json| {
-        rule.get("attendance_mode").as_str() == Some("group")
+        (subject.is_empty() && key(l,"subject").is_empty() && l.get("subjects").as_arr().is_empty())
+            || rule.get("attendance_mode").as_str() == Some("group")
             || l.get("subjects")
                 .as_arr()
                 .iter()
@@ -384,6 +393,9 @@ impl Course<'_> {
             None
         };
         let credit = key(rule, "kind") == "credit";
+        let manual_grade = (!credit && subject.is_empty()).then(||history.iter().find(|r|
+            match_history(r,key(student,"name"),subject,semester,key(rule,"academic_year")) && key(r,"grade_kind")==key(rule,"kind"))
+            .and_then(|r|r.get("manual_grade").as_f64())).flatten();
         let manual_minus = credit && marker("manual_minus");
         let manual_credit = credit && marker("manual_credit") && !manual_minus;
         let eligible = auto_reason.is_none();
@@ -415,7 +427,9 @@ impl Course<'_> {
         // Долг за тест отделён от долгов за работы: не меняет порог должника.
         // Отсутствие результата не является неудачной попыткой.
         let test_debt = credit && failed && !exempt && !stale_test && !retake && !rejected;
-        let (status, reason) = if manual_minus {
+        let (status, reason) = if manual_grade.is_some() {
+            ("manual_grade","Итоговая оценка за семестр выставлена преподавателем. Исходные оценки не изменены.".into())
+        } else if manual_minus {
             ("manual_minus", "Незачёт за этот семестр зафиксирован вручную. Снимите отметку, чтобы вернуться к расчёту по правилам.".into())
         } else if manual_credit {
             ("manual_credit", "Зачёт поставлен преподавателем. Итоговый тест за этот семестр не требуется.".into())
@@ -469,8 +483,8 @@ impl Course<'_> {
         let auto_test_grade = ((auto_five_enabled || (manual_credit && marker("imported_auto_five")))
             && matches!(status, "auto" | "manual_credit") && test_raw.is_none()
             && !stale_test && !confirmed).then_some(5.);
-        let passed = matches!(status, "auto" | "passed" | "manual_credit");
-        let result = if manual_minus {
+        let passed = matches!(status, "auto" | "passed" | "manual_credit") || manual_grade.is_some_and(|g|g>=3.0);
+        let result = if let Some(grade)=manual_grade {Json::from(grade)} else if manual_minus {
             Json::from("-")
         } else if !passed {
             Json::Null
@@ -486,6 +500,7 @@ impl Course<'_> {
             .with("status", status)
             .with("reason", reason)
             .with("automatic", status == "auto")
+            .with("manual_grade",manual_grade)
             .with("manual_credit", manual_credit)
             .with("manual_minus", manual_minus)
             .with("eligible", eligible)
@@ -564,9 +579,9 @@ fn show_result_column(
     }
     let period = key(term, "semester");
     let name = key(group, "name");
-    if key(rule, "kind") == "credit" && journal.attestation_history.get(name).into_iter().flatten().any(|r|
+    if journal.attestation_history.get(name).into_iter().flatten().any(|r|
         key(r, "subject") == subject && same_period(key(r,"semester"),period,key(rule,"academic_year"))
-        && key(r, "academic_year") == key(rule, "academic_year") && !manual_term_mark(r).is_empty()) {
+        && key(r, "academic_year") == key(rule, "academic_year") && (key(rule,"kind")=="credit" && !manual_term_mark(r).is_empty() || key(r,"grade_kind")==key(rule,"kind") && r.get("manual_grade").as_f64().is_some())) {
         return true;
     }
     let dates = journal.sem_periods.iter()
@@ -579,6 +594,7 @@ fn show_result_column(
     if group.get("lessons").as_arr().iter().any(|l| {
         key(l, "semester") == period && l.get("held").bool_or(false)
             && (key(rule, "attendance_mode") == "group"
+                || subject.is_empty() && key(l,"subject").is_empty() && l.get("subjects").as_arr().is_empty()
                 || l.get("subjects").as_arr().iter().any(|s| s.as_str() == Some(subject)))
     }) {
         return true;
@@ -637,9 +653,10 @@ pub(super) fn attach(
                     .filter_map(Json::as_str),
             )
             .collect();
-        let courses: Vec<_> = rules.as_obj().iter()
+        let scoped=effective_rules(rules,j,name);
+        let courses: Vec<_> = scoped.as_obj().iter()
             .filter(|(subject, _)| if chosen.is_empty() {
-                subjects.contains(subject.as_str())
+                subject.is_empty() || subjects.contains(subject.as_str())
             } else {
                 subject == chosen
             })
@@ -728,6 +745,31 @@ pub(super) fn set_semester_mark(j: &mut Journal, group: &str, student: &str, sub
     true
 }
 
+pub(super) fn save_group_grade(core:&Arc<Core>, view:&Json, p:&Json)->Result<(),String> {
+    let (group,student,term,year,kind)=(key(p,"group"),key(p,"student"),key(p,"semester"),key(p,"academic_year"),key(p,"kind"));
+    if !matches!(kind,"exam"|"graded_credit") || !key(p,"subject").is_empty() {return Err("Выберите экзамен или зачёт с оценкой для группы без предмета.".into());}
+    let grade=match p.as_obj().iter().find(|(k,_)|k=="grade").map(|(_,v)|v) {
+        Some(Json::Null)=>None, Some(Json::Num(n)) if n.fract()==0. && (2.0..=5.).contains(n)=>Some(*n),
+        _=>return Err("Нужна оценка от 2 до 5.".into())
+    };
+    let course=view.get("groups").as_arr().iter().find(|g|key(g,"name")==group)
+        .and_then(|g|g.get("students").as_arr().iter().find(|s|key(s,"name")==student))
+        .and_then(|s|s.get("attestations").as_arr().iter().find(|a|key(a,"subject").is_empty() && key(a,"kind")==kind && key(a,"academic_year")==year))
+        .ok_or("Результат не найден. Обновите журнал.")?;
+    let semester=course.get("semesters").as_arr().iter().find(|t|key(t,"semester")==term).ok_or("Семестр не найден.")?;
+    if semester.get("manual_grade").as_f64()==grade {return Ok(());}
+    core.snapshot("ручная оценка за семестр группы")?;
+    let mut j=core.journal.lock().unwrap_or_else(|e|e.into_inner()); let mut next=j.clone();
+    let rows=next.attestation_history.entry(group.into()).or_default();
+    let i=rows.iter().position(|r|match_history(r,student,"",term,year));
+    if grade.is_none() && i.is_none(){return Ok(());}
+    let i=i.unwrap_or_else(||{rows.push(Json::obj().with("student",student).with("subject","").with("semester",term).with("academic_year",year));rows.len()-1});
+    if let Some(n)=grade{rows[i].set("manual_grade",n);rows[i].set("grade_kind",kind);}
+    else{rows[i].remove("manual_grade");rows[i].remove("grade_kind");}
+    if rows[i].as_obj().iter().all(|(k,_)|matches!(k.as_str(),"student"|"subject"|"semester"|"academic_year")){rows.remove(i);}
+    next.save()?;*j=next;Ok(())
+}
+
 pub(super) fn save_credit(core: &Arc<Core>, view: &Json, p: &Json) -> Result<(), String> {
     let (group, student, subject, semester, year) = (key(p,"group"),key(p,"student"),key(p,"subject"),key(p,"semester"),key(p,"academic_year"));
     let mark = match (p.get("mark"),p.get("enabled")) {
@@ -769,7 +811,7 @@ fn manual_decision(view: &Json, p: &Json) -> Result<(), String> {
             return Err("Нет сохранённого обязательства, которое можно снять.".into());
         }
     } else {
-        let rule = view.get("attestation_rules").get(key(p, "subject"));
+        let rule = if key(p,"subject").is_empty() {view.get("groups").as_arr().iter().find(|g|key(g,"name")==key(p,"group")).unwrap_or(&Json::Null).get("unassigned_rule")} else {view.get("attestation_rules").get(key(p, "subject"))};
         if !rule.get("require_all").bool_or(true) {
             return Err("В правилах предмета отключено требование сдать все обязательные работы.".into());
         }
@@ -813,9 +855,8 @@ pub(super) fn remember(
                 if manual.is_some_and(|p| key(p, "subject") != subject) {
                     continue;
                 }
-                let require_all = view
-                    .get("attestation_rules")
-                    .get(subject)
+                let rule=if subject.is_empty(){g.get("unassigned_rule")}else{view.get("attestation_rules").get(subject)};
+                let require_all = rule
                     .get("require_all")
                     .bool_or(true);
                 for t in a.get("semesters").as_arr() {
@@ -839,12 +880,12 @@ pub(super) fn remember(
                     let found = |r: &Json| match_history(r, name, subject, sem, year);
                     if reset {
                         let len = data.len();
-                        for row in data.iter_mut().filter(|r| found(r) && !manual_term_mark(r).is_empty()) {
+                        for row in data.iter_mut().filter(|r| found(r) && (!manual_term_mark(r).is_empty() || r.get("manual_grade").as_f64().is_some())) {
                             changed |= row.get("locked").bool_or(false) || row.get("cheated").bool_or(false);
                             row.remove("locked");
                             row.remove("cheated");
                         }
-                        data.retain(|r| !found(r) || !manual_term_mark(r).is_empty());
+                        data.retain(|r| !found(r) || !manual_term_mark(r).is_empty() || r.get("manual_grade").as_f64().is_some());
                         changed |= data.len() != len;
                         continue;
                     }
