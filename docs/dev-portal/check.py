@@ -17,8 +17,8 @@ class Doc(HTMLParser):
         if tag=='html':self.lang=a.get('lang')
         if tag=='h1':self.h1+=1
         if tag=='img' and 'alt' not in a:self.errors.append('image missing alternative text')
-        if tag in ('a','link','script','img','source'):
-            for key in ('href','src'):
+        if tag in ('a','link','script','img','source','video','track'):
+            for key in ('href','src','poster'):
                 if key in a:self.hrefs.append(a[key])
 out=Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).parent/'site'
 out=out.resolve()

@@ -14,15 +14,23 @@ from urllib.parse import unquote, urlsplit
 # Explicit publication boundary: never accidentally ship workspace files,
 # spreadsheets, a student submission, a temporary script or a credentials file.
 PAGES = {x + ".html" for x in ("index", "404", "search", "start", "architecture", "checking", "journal", "platform")}
-ASSETS = {"site.css", "lab.css", "media.css", "site.js", "theme.js", "lab.js", "media.js", "search-data.js", "mark.svg"}
+ASSETS = {"site.css", "home.css", "lab.css", "media.css", "demo.css", "chapter-media.css", "site.js", "theme.js",
+          "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg"}
 ASSETS.update(f"{family}-{script}-wght-normal.woff2"
               for family in ("bitter", "golos-text") for script in ("latin", "cyrillic"))
 ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt"})
-ASSETS.update("media/" + n for n in ("check.png", "stats.png", "journal.png", "journal-practice.gif", "journal-export.gif"))
-FILES = PAGES | {".nojekyll"} | {"assets/" + n for n in ASSETS}
+# Curated, already published screenshots of fictional data; no directory globs.
+SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "stats",
+               "competencies", "tasks", "report-dark", "subject-checks", "model", "look"}
+CLIPS = {"journal-export", "journal-practice"}
+MEDIA_FILES = {"assets/media/" + name + ".png" for name in SCREENSHOTS}
+MEDIA_FILES.update("assets/media/" + name + ext for name in CLIPS for ext in (".gif", ".webm", "-poster.webp"))
+LOCAL_VIDEOS = {n for n in MEDIA_FILES if n.endswith(".webm")}
+LOCAL_POSTERS = {n for n in MEDIA_FILES if n.endswith((".png", ".webp"))}
+FILES = PAGES | MEDIA_FILES | {".nojekyll"} | {"assets/" + n for n in ASSETS}
 LOCAL_SCRIPTS = {"assets/" + n for n in ASSETS if n.endswith(".js")}
 REQUIRED_CSP = {s: "'none'" for s in ("default-src", "connect-src", "object-src", "frame-src", "worker-src", "form-action")}
-REQUIRED_CSP.update({s: "'self'" for s in ("script-src", "style-src", "img-src", "font-src", "base-uri")})
+REQUIRED_CSP.update({s: "'self'" for s in ("script-src", "style-src", "img-src", "font-src", "media-src", "base-uri")})
 CSS_URL = re.compile(r"""url\(\s*["']?([^\s"')]+)["']?\s*\)""", re.I)
 
 
@@ -91,10 +99,25 @@ class Page(HTMLParser):
                 self.error("unexpected base")
         if tag in {"style", "iframe", "frame", "frameset", "object", "embed", "foreignobject"}:
             self.error(f"unsupported <{tag}>")
+        # These links also become image sources in the screen inspector.
+        if tag == "a" and set(a.get("class", "").split()) & {"specimen-open", "tour-zoom", "tour-file", "tour-play"}:
+            if a.get("href") not in MEDIA_FILES:
+                self.error("gallery link must identify a curated local media file")
+        if tag == "video":
+            if "controls" not in a or "autoplay" in a or a.get("preload") != "none":
+                self.error("demos must be reader-controlled with preload=none and no autoplay")
+            if "src" in a and a["src"] not in LOCAL_VIDEOS:
+                self.error("unexpected video resource")
+            if "poster" in a and a["poster"] not in LOCAL_POSTERS:
+                self.error("unexpected video poster")
+        if tag == "source" and (a.get("src") not in LOCAL_VIDEOS or a.get("type", "video/webm") != "video/webm"):
+            self.error("unexpected media source or type")
         if tag == "script":
             self.script = True
             if self.svg or a.get("src") not in LOCAL_SCRIPTS:
                 self.error("script must refer to an explicitly published project script")
+        if tag == "input" and a.get("type", "").lower() in {"file", "password"}:
+            self.error("the public handbook must not request credentials or personal files")
         if tag == "form" and (a.get("method", "").lower() != "dialog" or "action" in a):
             self.error("only local dialog close forms are supported")
         if tag == "a" and a.get("target", "").lower() == "_blank" and "noopener" not in a.get("rel", "").lower().split():
@@ -125,6 +148,20 @@ class Page(HTMLParser):
         return self.errors
 
 
+def media_issue(path):
+    # Simple format/size regression guards, not codec-level validation or a PII scan.
+    if not 64 <= path.stat().st_size <= 2 * 1024 * 1024:
+        return "unexpected media size (expected 64 bytes to 2 MiB)"
+    with path.open("rb") as f:
+        h = f.read(256)
+    matches = {".png": h.startswith(b"\x89PNG\r\n\x1a\n"),
+               ".gif": h.startswith((b"GIF87a", b"GIF89a")),
+               ".webp": h.startswith(b"RIFF") and h[8:12] == b"WEBP",
+               ".webm": h.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in h}
+    if not matches.get(path.suffix, False):
+        return "unexpected media file header"
+
+
 def check(root):
     errors = []
     present = set()
@@ -139,7 +176,11 @@ def check(root):
         if rel not in FILES:
             errors.append(f"{rel}: not in publication allowlist")
             continue
-        if path.suffix in {".html", ".svg"}:
+        if rel in MEDIA_FILES:
+            issue = media_issue(path)
+            if issue:
+                errors.append(f"{rel}: {issue}")
+        elif path.suffix in {".html", ".svg"}:
             page = Page(path, root, svg=path.suffix == ".svg")
             page.feed(path.read_text(encoding="utf-8"))
             errors.extend(page.finish())

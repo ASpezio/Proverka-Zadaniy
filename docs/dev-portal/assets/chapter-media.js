@@ -1,0 +1,65 @@
+/* A chapter photograph always points to the original file. The inspector is progressive
+   enhancement only: no API, uploaded material, external data, or third-party viewer. */
+(() => {
+  const links = Array.from(document.querySelectorAll('.specimen-open'));
+  if (!links.length || !window.HTMLDialogElement ||
+      typeof HTMLDialogElement.prototype.showModal !== 'function') return;
+  const node = (tag, cls, label) => {
+    const n = document.createElement(tag); n.className = cls;
+    if (label) n.textContent = label;
+    return n;
+  };
+  const dialog = node('dialog','chapter-glass'), bar = node('div','cg-tools');
+  const title = node('h2','cg-title'), close = node('button','cg-close','Закрыть');
+  const toggle = node('button','cg-zoom','Масштаб 1:1'), original = node('a','cg-original','PNG ↗');
+  const stage = node('div','cg-scroll'), legend = node('p','cg-legend');
+  title.id = 'cg-heading'; legend.id = 'cg-description';
+  dialog.setAttribute('aria-labelledby',title.id);
+  dialog.setAttribute('aria-describedby',legend.id);
+  stage.tabIndex = 0; stage.setAttribute('role','region'); stage.setAttribute('aria-label','Изображение; в масштабе 1:1 область можно прокручивать');
+  toggle.type = close.type = 'button'; toggle.setAttribute('aria-pressed','false');
+  original.target = '_blank'; original.rel = 'noopener noreferrer';
+  bar.append(title,toggle,original,close); dialog.append(bar,stage,legend);
+  document.body.append(dialog);
+  let link, big, zoom = false, focusX = .5, focusY = .5;
+  function paint() {
+    toggle.setAttribute('aria-pressed',String(zoom));
+    stage.classList.toggle('is-native',zoom);
+    if (!zoom) { stage.scrollTop = stage.scrollLeft = 0; return; }
+    requestAnimationFrame(() => {
+      if (!big || !dialog.open || !zoom) return;
+      stage.scrollLeft = Math.max(0,focusX*big.clientWidth-stage.clientWidth/2);
+      stage.scrollTop = Math.max(0,focusY*big.clientHeight-stage.clientHeight/2);
+    });
+  }
+  links.forEach(l => {
+    l.setAttribute('aria-haspopup','dialog');
+    l.addEventListener('click',e => {
+      if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || dialog.open) return;
+      const frame = l.closest('figure'), thumb = l.querySelector('img');
+      if (!frame || !thumb) return;
+      e.preventDefault(); link = l; const view = getComputedStyle(frame);
+      focusX = Number.parseFloat(view.getPropertyValue('--aim-x')) || .5;
+      focusY = Number.parseFloat(view.getPropertyValue('--aim-y')) || .5;
+      title.textContent = frame.querySelector('.specimen-title').textContent;
+      legend.textContent = thumb.alt;
+      original.href = l.href; big = new Image(); big.alt = thumb.alt;
+      big.width = Number(thumb.getAttribute('width')); big.height = Number(thumb.getAttribute('height'));
+      big.addEventListener('load',paint,{once:true}); big.src = l.href;
+      stage.replaceChildren(big); zoom = false; paint(); dialog.showModal();
+      close.focus({preventScroll:true});
+    });
+  });
+  toggle.addEventListener('click',()=> { zoom = !zoom; paint(); });
+  close.addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('close',()=> {
+    stage.replaceChildren(); original.removeAttribute('href');
+    if (link) link.focus({preventScroll:true});
+    link = big = null; zoom = false;
+  });
+  dialog.addEventListener('click',e=>{
+    if (e.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dialog.close();
+  });
+})();

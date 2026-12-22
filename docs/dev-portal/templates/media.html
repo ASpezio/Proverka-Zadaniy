@@ -1,71 +1,55 @@
 <section id="media" class="wrap tour" aria-labelledby="tour-heading">
-  <header class="tour-head">
-    <div><p class="tour-eyebrow"><span aria-hidden="true"></span> Визуальный атлас</p>
-    <h2 id="tour-heading">От экрана к коду</h2></div>
-    <p>Три окна программы на данных учебной группы. Посмотрите, что видит преподаватель, а затем перейдите к механизму, который отвечает за результат.</p>
-  </header>
-  <p class="tour-privacy" role="note">Все студенты, ФИО, группы, оценки и работы на скриншотах, в демонстрациях и примерах вымышлены. Любые совпадения с реальными людьми и данными случайны.</p>
-  <nav class="tour-tabs" aria-label="Сцены визуального атласа">
-    <a id="tour-tab-check" href="#tour-check"><span>01</span> Проверка</a>
-    <a id="tour-tab-stats" href="#tour-stats"><span>02</span> Статистика</a>
-    <a id="tour-tab-export" href="#tour-export"><span>03</span> Экспорт</a>
-  </nav>
-
-  <article class="tour-panel" id="tour-check" aria-labelledby="tour-tab-check">
-    <figure class="tour-frame">
-      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Рабочая область проверки <span class="tour-index">01 / 03</span></div>
-      <a class="tour-zoom" href="assets/media/check.png" aria-label="Увеличить экран проверки">
-        <img src="assets/media/check.png" alt="В окне проверки справа показана очередь из восьми учебных работ, сверху кнопка запуска и счётчик проверенных работ." width="1480" height="1040" loading="lazy" decoding="async">
-        <span class="tour-expand" aria-hidden="true">⛶</span>
-      </a>
-      <figcaption class="tour-foot"><span>Экран проверки • демонстрационная группа</span><span class="tour-kind">Снимок</span></figcaption>
-    </figure>
-    <div class="tour-notes"><p class="tour-kicker">01 <span>/</span> Проверка работ</p>
-      <h3>Что происходит после кнопки «Проверить»?</h3>
-      <p>Слева преподаватель задаёт правила, справа отслеживает работы по отдельности. Галочка завершённого запроса не означает, что оценку можно автоматически перенести в журнал.</p>
-      <dl><dt>Где проходит граница</dt><dd><code>check_privacy</code> показывает, какие материалы получит модель. Перед стартом <code>start_check</code> сверяет подтверждённый состав и маршрут.</dd>
-      <dt>Что проверить при правке</dt><dd>Если после предпросмотра меняется сервер или состав работ, старое подтверждение нельзя использовать для нового запуска.</dd></dl>
-      <a class="tour-read" href="checking.html#checking-providers">Разобрать запуск проверки <span aria-hidden="true">→</span></a>
-    </div>
-  </article>
-  <article class="tour-panel" id="tour-stats" aria-labelledby="tour-tab-stats">
-    <figure class="tour-frame">
-      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Аналитика журнала <span class="tour-index">02 / 03</span></div>
-      <a class="tour-zoom" href="assets/media/stats.png" aria-label="Увеличить сводку группы">
-        <img src="assets/media/stats.png" alt="Сводка группы с фильтрами, средним баллом 4,22, распределением оценок и отдельным графиком долгов по темам." width="1480" height="1040" loading="lazy" decoding="async">
-        <span class="tour-expand" aria-hidden="true">⛶</span>
-      </a>
-      <figcaption class="tour-foot"><span>Сводка и детализация практических</span>
-        <a class="tour-play" href="assets/media/journal-practice.gif" data-tour-caption="Практические работы: диаграмма по темам и список по выбранному сегменту." aria-label="Воспроизвести анимацию детализации практических работ"><span aria-hidden="true">▷</span> Смотреть GIF</a></figcaption>
-    </figure>
-    <div class="tour-notes"><p class="tour-kicker">02 <span>/</span> Статистика</p>
-      <h3>Откуда взялось 4,22?</h3>
-      <p>На снимке это средний балл по выбранным данным, а не процент успеваемости и не итог аттестации. Фильтры над сводкой меняют набор, по которому мы его считаем.</p>
-      <dl><dt>Как читать график</dt><dd>Столбцы оценок отвечают на вопрос «как сдали», график долгов&nbsp;— «что ещё не сдано». Один не заменяет другой. В анимации показана детализация по практическим работам.</dd>
-      <dt>Что проверить при правке</dt><dd>Сравните «Все», «Работы» и «Тесты» на одной группе. Отдельно проверьте случай без оценок: его нельзя подменять средним баллом ноль.</dd></dl>
-      <a class="tour-read" href="journal.html#journal-average">Разобрать расчёт среднего <span aria-hidden="true">→</span></a>
-    </div>
-  </article>
-  <article class="tour-panel" id="tour-export" aria-labelledby="tour-tab-export">
-    <figure class="tour-frame">
-      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Журнал группы <span class="tour-index">03 / 03</span></div>
-      <a class="tour-zoom" href="assets/media/journal.png" aria-label="Увеличить экран журнала группы">
-        <img src="assets/media/journal.png" alt="Экран журнала: выбор группы и семестра, таблица студентов с оценками; кнопка экспорта находится над таблицей." width="1480" height="1040" loading="lazy" decoding="async">
-        <span class="tour-expand" aria-hidden="true">⛶</span>
-      </a>
-      <figcaption class="tour-foot"><span>Из журнала в Excel и Word</span>
-        <a class="tour-play" href="assets/media/journal-export.gif" data-tour-caption="Сначала макет Excel с оценками, затем посещаемость и ведомость Word: так можно сравнить содержимое до сохранения." aria-label="Воспроизвести анимацию предпросмотра выгрузки"><span aria-hidden="true">▷</span> Смотреть GIF</a></figcaption>
-    </figure>
-    <div class="tour-notes"><p class="tour-kicker">03 <span>/</span> Выгрузка</p>
-      <h3>Что именно попадёт в файл?</h3>
-      <p>Снимок показывает исходный журнал. Откройте анимацию: одна и та же группа превращается в таблицу Excel или в ведомость Word. До сохранения преподаватель видит её состав.</p>
-      <dl><dt>Один выбор для двух команд</dt><dd><code>journal_preview</code> возвращает снимок состояния. При вызове <code>journal_export</code> он связывает сохранение с просмотренной разметкой.</dd>
-      <dt>Что проверить при правке</dt><dd>Измените семестр после предпросмотра: не сохраняйте новый набор под видом уже просмотренного. Сначала покажите обновлённый макет.</dd></dl>
-      <a class="tour-read" href="journal.html#journal-export">Разобрать предпросмотр <span aria-hidden="true">→</span></a>
-    </div>
-  </article>
-  <dialog class="tour-dialog" aria-labelledby="tour-dialog-title" aria-describedby="tour-dialog-caption">
-    <header><span id="tour-dialog-title">Экран приложения</span><form method="dialog"><button class="tour-close" type="submit" aria-label="Закрыть просмотр">Закрыть <span aria-hidden="true">×</span></button></form></header>
-    <div class="tour-canvas"></div><footer><p id="tour-dialog-caption"></p><div class="tour-dialog-actions"><a class="tour-original" target="_blank" rel="noopener">Открыть оригинал ↗</a><button class="tour-toggle" type="button" hidden>Остановить GIF</button></div></footer>
-  </dialog>
+<header class="tour-head"><div class="tour-overline"><span aria-hidden="true">▤</span> Атлас интерфейса</div>
+<h2 id="tour-heading">Одна работа, шесть остановок</h2>
+<p>Проследите путь от загруженного файла до готовой ведомости. Снимки можно рассмотреть в исходном размере; у обеих записей есть перемотка и описание каждого кадра.</p></header>
+<nav class="tour-tabs" aria-label="Выбрать сцену">
+<a id="tour-tab-intake" href="#tour-intake"><span class="tour-num">01</span><span>Приём</span></a>
+<a id="tour-tab-check" href="#tour-check"><span class="tour-num">02</span><span>Проверка</span></a>
+<a id="tour-tab-report" href="#tour-report"><span class="tour-num">03</span><span>Ведомость</span></a>
+<a id="tour-tab-journal" href="#tour-journal"><span class="tour-num">04</span><span>Журнал</span></a>
+<a id="tour-tab-stats" href="#tour-stats"><span class="tour-num">05</span><span>Статистика</span></a>
+<a id="tour-tab-export" href="#tour-export"><span class="tour-num">06</span><span>Выгрузка</span></a>
+</nav>
+<article class="tour-panel" id="tour-intake" aria-labelledby="tour-tab-intake"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">01<small>/06</small></span><div><h3>Откуда взялась эта работа?</h3><p>После загрузки файл ещё нужно сопоставить с группой, заданием и вариантом. На экране «Работы студентов» видны привязки и подсказки; из карточки можно открыть сам документ.</p></div></header>
+<figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Список загруженных работ</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/works.png" data-focus-x="62" data-focus-y="54" data-shot-name="Список загруженных работ" aria-label="Рассмотреть: Список загруженных работ"><img src="assets/media/works.png" alt="Таблица работ с фамилиями условных студентов, группой, вариантом и привязанной практической; над ней находится область импорта." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>В строке работы рядом стоят группа, вариант и практическая. Именно эти поля нужно проверить до запуска.</span><a class="tour-file" href="assets/media/works.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure><details class="tour-more"><summary>Второй экран: открыть сам документ<span aria-hidden="true">+</span></summary><figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Документ студента</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/docview.png" data-focus-x="50" data-focus-y="37" data-shot-name="Документ студента" aria-label="Рассмотреть: Документ студента"><img src="assets/media/docview.png" alt="Окно просмотра файла DOCX: лист с вариантами задания, панель чтения и отдельные команды для сохранения копии и открытия в программе." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>В карточке файл открыт для чтения. Задание на самом листе можно сопоставить с привязкой в списке работ.</span><a class="tour-file" href="assets/media/docview.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure></details>
+<div class="tour-chapter"><span>В руководстве</span><a href="checking.html#checking-intake">Как устроен импорт работ <span aria-hidden="true">→</span></a></div></article>
+<article class="tour-panel" id="tour-check" aria-labelledby="tour-tab-check"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">02<small>/06</small></span><div><h3>Какие работы уйдут на проверку?</h3><p>Слева задают правила, справа проверяют очередь. Состояние «готово» относится к запуску проверки и само по себе не подтверждает оценку.</p></div></header>
+<figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Рабочая очередь</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/check.png" data-focus-x="78" data-focus-y="44" data-shot-name="Рабочая очередь" aria-label="Рассмотреть: Рабочая очередь"><img src="assets/media/check.png" alt="Слева правила оценивания, справа восемь подготовленных работ; фильтры над очередью отделяют готовые работы от пропусков и ошибок." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>В правой части окна видны конкретные работы и их состояние; слева остаются общие правила запуска.</span><a class="tour-file" href="assets/media/check.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure>
+<div class="tour-chapter"><span>В руководстве</span><a href="checking.html#checking-providers">Что проверяет движок перед отправкой <span aria-hidden="true">→</span></a></div></article>
+<article class="tour-panel" id="tour-report" aria-labelledby="tour-tab-report"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">03<small>/06</small></span><div><h3>Что преподаватель принимает в журнал?</h3><p>Итоговая ведомость собирает результаты проверки. Здесь видны оценки и короткие пояснения: преподаватель сверяет их с работой до переноса в журнал.</p></div></header>
+<figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Итоговая ведомость</strong><span class="tour-dim">1520 × 1200</span></div>
+<a class="tour-zoom" href="assets/media/report.png" data-focus-x="66" data-focus-y="74" data-shot-name="Итоговая ведомость" aria-label="Рассмотреть: Итоговая ведомость"><img src="assets/media/report.png" alt="Сводка с распределением оценок и средним баллом 4,19; ниже — строки оценённых работ с разными результатами и пояснениями." width="1520" height="1200" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>Среднее 4,19 вверху относится к этой ведомости. Ниже можно сверить отдельную строку, а не только общий показатель.</span><a class="tour-file" href="assets/media/report.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure>
+<div class="tour-chapter"><span>В руководстве</span><a href="checking.html#checking-score">Откуда берутся баллы и итоговая оценка <span aria-hidden="true">→</span></a></div></article>
+<article class="tour-panel" id="tour-journal" aria-labelledby="tour-tab-journal"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">04<small>/06</small></span><div><h3>Оценки и посещаемость: где разница?</h3><p>Для одной группы журнал хранит два разных вида записей. В первом виде столбцы соответствуют работам; во втором — датам занятий. Оценка за работу не подменяет отметку о присутствии.</p></div></header>
+<figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Журнал: успеваемость</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/journal.png" data-focus-x="61" data-focus-y="72" data-shot-name="Журнал: успеваемость" aria-label="Рассмотреть: Журнал: успеваемость"><img src="assets/media/journal.png" alt="Таблица группы с оценками за практические и тесты; над таблицей видны выбор группы, семестра и режима." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>Смотрите на заголовки столбцов с практическими и тестами. В ячейках находятся оценки за выбранный период.</span><a class="tour-file" href="assets/media/journal.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure><details class="tour-more"><summary>Сравнить с экраном посещаемости<span aria-hidden="true">+</span></summary><figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Журнал: посещаемость</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/attendance.png" data-focus-x="63" data-focus-y="69" data-shot-name="Журнал: посещаемость" aria-label="Рассмотреть: Журнал: посещаемость"><img src="assets/media/attendance.png" alt="Та же группа в режиме «Посещаемость»: даты занятий над столбцами, отметки по каждому студенту и легенда внизу." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>Теперь столбцы обозначают занятия. Расшифровка отметок находится под таблицей.</span><a class="tour-file" href="assets/media/attendance.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure></details>
+<div class="tour-chapter"><span>В руководстве</span><a href="journal.html#journal-attendance">Как журнал хранит посещаемость <span aria-hidden="true">→</span></a></div></article>
+<article class="tour-panel" id="tour-stats" aria-labelledby="tour-tab-stats"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">05<small>/06</small></span><div><h3>Как найти тех, кому нужна пересдача?</h3><p>Средний балл описывает группу в целом. Детализация по практическим показывает, кто уже сдал конкретную работу, у кого пока нет оценки, а кому нужно её исправить.</p></div></header>
+<figure class="tour-film"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▷</span><strong>Как раскрыть состав сегмента</strong><span class="tour-dim">00:09 · без звука</span></div>
+<video controls muted playsinline preload="none" width="1040" height="558" poster="assets/media/journal-practice-poster.webp" src="assets/media/journal-practice.webm" aria-label="Как раскрыть состав сегмента, короткая запись без звука" aria-describedby="tour-film-practice-desc">В браузере нет поддержки WebM. Кадры описаны ниже; можно также открыть исходный GIF.</video>
+<figcaption id="tour-film-practice-desc" class="tour-filmfoot"><span>Видеоверсия исходной GIF-демонстрации. Три кадра, по три секунды каждый.</span><a class="tour-play" href="assets/media/journal-practice.gif" target="_blank" rel="noopener">Исходный GIF ↗</a></figcaption>
+<ol class="tour-cues" aria-label="Содержание записи"><li><span class="tour-time">00:00</span><span>Выбран зелёный сегмент ПР 4: справа видны четыре студента, сдавшие работу.</span></li><li><span class="tour-time">00:03</span><span>Серый сегмент той же практической показывает двоих без оценки.</span></li><li><span class="tour-time">00:06</span><span>Оранжевый сегмент показывает двух студентов, которым нужно исправить оценку.</span></li></ol></figure><details class="tour-more"><summary>Посмотреть полную сводку группы<span aria-hidden="true">+</span></summary><figure class="tour-frame"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▣</span><strong>Сводка по группе</strong><span class="tour-dim">1480 × 1040</span></div>
+<a class="tour-zoom" href="assets/media/stats.png" data-focus-x="61" data-focus-y="45" data-shot-name="Сводка по группе" aria-label="Рассмотреть: Сводка по группе"><img src="assets/media/stats.png" alt="Окно статистики группы: фильтры, средний балл 4,22, распределение оценок и долги по темам." width="1480" height="1040" loading="lazy" decoding="async"><span class="tour-glass" aria-hidden="true">⤢ <b>Рассмотреть</b></span></a>
+<figcaption class="tour-foot"><span>В этой отдельной сводке средний балл равен 4,22. Сначала проверьте фильтры над цифрами: это не итог аттестации.</span><a class="tour-file" href="assets/media/stats.png" target="_blank" rel="noopener">Оригинал PNG ↗</a></figcaption></figure></details>
+<div class="tour-chapter"><span>В руководстве</span><a href="journal.html#journal-average">Что входит в расчёт среднего <span aria-hidden="true">→</span></a></div></article>
+<article class="tour-panel" id="tour-export" aria-labelledby="tour-tab-export"><header class="tour-scene-head"><span class="tour-index" aria-hidden="true">06<small>/06</small></span><div><h3>Что действительно попадёт в файл?</h3><p>До сохранения преподаватель может проверить состав таблицы и внешний вид ведомости. В записи одна учебная группа показана в представлениях Excel и Word.</p></div></header>
+<figure class="tour-film"><div class="tour-framebar"><span class="tour-exhibit-mark" aria-hidden="true">▷</span><strong>Три состояния предпросмотра</strong><span class="tour-dim">00:09 · без звука</span></div>
+<video controls muted playsinline preload="none" width="1342" height="854" poster="assets/media/journal-export-poster.webp" src="assets/media/journal-export.webm" aria-label="Три состояния предпросмотра, короткая запись без звука" aria-describedby="tour-film-export-desc">В браузере нет поддержки WebM. Кадры описаны ниже; можно также открыть исходный GIF.</video>
+<figcaption id="tour-film-export-desc" class="tour-filmfoot"><span>Видеоверсия исходной GIF-демонстрации. Три кадра, по три секунды каждый.</span><a class="tour-play" href="assets/media/journal-export.gif" target="_blank" rel="noopener">Исходный GIF ↗</a></figcaption>
+<ol class="tour-cues" aria-label="Содержание записи"><li><span class="tour-time">00:00</span><span>Макет Excel: видны оценки студентов, средние по работам и итог.</span></li><li><span class="tour-time">00:03</span><span>Включена посещаемость: под оценками появляется таблица занятий.</span></li><li><span class="tour-time">00:06</span><span>Макет Word показывает, как ведомость будет выглядеть при печати.</span></li></ol></figure>
+<div class="tour-chapter"><span>В руководстве</span><a href="journal.html#journal-export">Чем предпросмотр отличается от экспорта <span aria-hidden="true">→</span></a></div></article>
+<p class="tour-privacy" role="note">Все студенты на изображениях и в примерах вымышлены. Фамилии, группы, оценки и работы демонстрационные. Любые совпадения случайны.</p>
+<dialog class="tour-dialog" aria-labelledby="tour-dialog-title" aria-describedby="tour-dialog-caption"><header><div><small>Просмотр снимка</small><strong id="tour-dialog-title">Экран приложения</strong></div><form method="dialog"><button class="tour-close" type="submit" aria-label="Закрыть просмотр">Закрыть <span aria-hidden="true">×</span></button></form></header>
+<div class="tour-canvas" tabindex="0" role="region" aria-label="Область просмотра изображения; при масштабе 1:1 прокручивается стрелками или пальцем"></div>
+<footer><p id="tour-dialog-caption"></p><div class="tour-dialog-actions"><button type="button" class="tour-fit" aria-pressed="false">Целиком</button><button type="button" class="tour-native" aria-pressed="true">1:1</button><a class="tour-original" target="_blank" rel="noopener">Оригинал ↗</a></div></footer></dialog>
 </section>

@@ -40,6 +40,11 @@ def icon(name, cls=''):
     return '<svg class="icon '+cls+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+ICONS[name]+'</svg>'
 
 E = html.escape
+def topics(n):
+    if 11 <= n % 100 <= 14: return f'{n} тем'
+    form = 'тема' if n % 10 == 1 else 'темы' if n % 10 in (2,3,4) else 'тем'
+    return f'{n} {form}'
+
 def plain(s):
     return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', s)).split())
 def tpl(file, **kwargs):
@@ -114,11 +119,13 @@ def run(out):
     fonts=REPO/'ui'/'fonts'
     for f in ('golos-text-cyrillic-wght-normal.woff2','golos-text-latin-wght-normal.woff2','golos-text-OFL.txt'):
         shutil.copyfile(fonts/f,out/'assets'/f)
-    # Use checked-in screenshots, not external previews, telemetry, videos or CDN assets.
+    # Copy only explicitly approved local media, never student folders or arbitrary uploads.
     media_dir=out/'assets'/'media'
     media_dir.mkdir(exist_ok=True)
-    for folder,files in [('screenshots',('check.png','stats.png','journal.png')),('media',('journal-export.gif','journal-practice.gif'))]:
+    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','subject-checks.png','model.png','look.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
+    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp'):
+        shutil.copyfile(BASE/'assets'/'media'/filename,media_dir/filename)
     for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
         shutil.copyfile(fonts/filename,out/'assets'/filename)
     parts={}; records=[]; parsers={}
@@ -140,15 +147,16 @@ def run(out):
         return ''.join(rows)
     logo='<img class="brand-mark" src="assets/mark.svg" width="38" height="38" alt="">'
     def shell(title,description,body,current='',base_href=''):
-        addons=('media','lab') if current=='home' else ()
+        addons=('media','lab','demo') if current=='home' else ('chapter-media',) if current in parts else ()
         styles=''.join('<link rel="stylesheet" href="assets/'+x+'.css">' for x in addons)
+        if current=='home':styles+='<link rel="stylesheet" href="assets/home.css">'
         scripts=''.join('<script defer src="assets/'+x+'.js"></script>' for x in addons)
-        return tpl('shell.html',TITLE=E(title),BASE_HREF=base_href,DESCRIPTION=E(description,quote=True),BODY=body,NAV=nav(current),EXTRASTYLES=styles,EXTRASCRIPTS=scripts,ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
+        return tpl('shell.html',TITLE=E(title),BASE_HREF=base_href,DESCRIPTION=E(description,quote=True),BODY=body,COVERFLAG=(' data-cover' if current=='home' else ''),BODYCLASS=('scene-home product-home' if current=='home' else 'scene-doc'),READING=('<progress class="folio-read js-only" value="0" max="100" aria-hidden="true"></progress>' if current=='home' else ''),NAV=nav(current),EXTRASTYLES=styles,EXTRASCRIPTS=scripts,ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
     def write(name,s):(out/name).write_text(s,encoding='utf-8')
     deck=[]
     for i,(_,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         section_count=sum(r['tag']=='h2' for r in parts[slug][1].records)
-        deck.append(f'<a class="atlas-entry {tint}" href="{slug}.html"><span class="spine-id">0{i}</span><span class="spine-icon">{icon(ico)}</span><span class="spine-copy"><strong>{E(label)}</strong><small>{E(desc)}</small></span><span class="spine-count">{section_count:02d} тем</span><span class="spine-more">{icon("arrow")}</span></a>')
+        deck.append(f'<a class="atlas-entry {tint}" href="{slug}.html"><span class="spine-id">0{i}</span><span class="spine-icon">{icon(ico)}</span><span class="spine-copy"><strong>{E(label)}</strong><small>{E(desc)}</small></span><span class="spine-count">{topics(section_count)}</span><span class="spine-more">{icon("arrow")}</span></a>')
     steps=[
         ('Экран','app.js','Карточка работы','Интерфейс запрашивает подробности одной сдачи по её ID. Открытие карточки не запускает модель и не меняет отметку.','architecture.html#arch-read-one-request','grid'),
         ('Оболочка','Tauri IPC','Два пути в одно ядро','В Windows команда api передаёт метод и JSON в Rust через Tauri. На стенде тот же интерфейс отправляет запрос по локальному HTTP.','architecture.html#arch-map','branch'),
@@ -159,7 +167,7 @@ def run(out):
     for i,(name,code,title,desc,href,ico) in enumerate(steps,1):
         nodes.append(f'<a href="#trace-{i}" class="trace-node" data-node="{i}"'+(' aria-current="step"' if i==1 else '')+f'><span class="node-num">0{i}</span><span class="node-glyph">{icon(ico)}</span><strong>{name}</strong><code>{code}</code></a>')
         traces.append(f'<div class="trace-detail" id="trace-{i}"><span class="trace-step">УЗЕЛ 0{i} / 04</span><h3>{title}</h3><p>{desc}</p><a class="inline-cta" href="{href}">Разбор в главе {icon("arrow")}</a></div>')
-    body=tpl('home.html',DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=len(records)-len(BOOK),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
+    body=tpl('home.html',DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=topics(len(records)-len(BOOK)),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),DEMO=tpl('demo.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
     write('index.html',shell('Проверка заданий · Руководство разработчика','Интерактивный путеводитель: первый вклад, код проверки, предметные правила журнала и выпуск приложения.',body,'home'))
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         html_part,p=parts[slug]; toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')

@@ -73,14 +73,6 @@
    nodes link to their corresponding plain-text explanations, and all topics are visible. */
 (()=>{
  const qa=q=>Array.from(document.querySelectorAll(q));
- const shot=document.getElementById('cover-shot'),path=document.getElementById('screen-path');
- const views={check:['check.png','Проверка','Окно «Проверка»: очередь работ и этапы обработки','01'],journal:['journal.png','Журнал','Окно журнала группы: фильтры, студенты и оценки за работы','02']};
- qa('.view-pick').forEach(button=>button.addEventListener('click',()=>{
-   const selection=views[button.dataset.view];if(!shot||!selection||button.getAttribute('aria-pressed')==='true')return;
-   shot.src='assets/media/'+selection[0];shot.alt=selection[2];if(path)path.textContent=button.dataset.view==='check'?'Проверка: выбор условий и очередь работ.':'Журнал: сводная таблица группы по работам.';const full=document.getElementById('preview-full');if(full)full.href=shot.src;const index=document.querySelector('.wnd-index');if(index)index.textContent=selection[3]+' / 02';
-   qa('.view-pick').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
-   shot.classList.remove('switching');void shot.offsetWidth;shot.classList.add('switching');
- }));
  const nodes=qa('.trace-node'),panels=qa('.trace-detail'),line=document.querySelector('.trace-line');
  function show(id,animate=false){
    nodes.forEach(a=>{if(a.dataset.node===id)a.setAttribute('aria-current','step');else a.removeAttribute('aria-current')});
@@ -99,4 +91,23 @@
       const article=document.querySelector('.article-wrap');if(meter&&article){const r=article.getBoundingClientRect(), fraction=Math.max(0,Math.min(1,(innerHeight-r.top)/r.height));meter.style.transform='scaleX('+fraction+')'}};
    addEventListener('scroll',()=>{if(!pending){pending=true;requestAnimationFrame(sync)}},{passive:true});sync();
  }
+})();
+
+/* The cover's page markers follow actual navigation; animations never hide the text,
+   and no script changes the normal scrolling speed or intercepts a scroll gesture. */
+(()=>{
+ const stage=document.querySelector('.folio-stage');if(!stage)return;
+ const app=stage.querySelector('#demo');
+ if(app){app.tabIndex=-1;document.querySelector('.topnav a[href$="#demo"]')?.addEventListener('click',()=>app.focus({preventScroll:true}))}
+ const meter=document.querySelector('.folio-read'),sections=Array.from(document.querySelectorAll('.ac-jump-in a')).map(a=>[a,document.getElementById(a.hash.slice(1))]).filter(([,n])=>n);
+ let pending=false;
+ function update(){pending=false;const doc=document.documentElement;const max=doc.scrollHeight-doc.clientHeight;if(meter)meter.value=max>0?Math.max(0,Math.min(100,doc.scrollTop/max*100)):0;
+   let selected=null;for(const [a,s] of sections){if(s.getBoundingClientRect().top<=Math.min(230,innerHeight/3))selected=a}
+   sections.forEach(([a])=>{if(a===selected)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current')});
+ }
+ function request(){if(!pending){pending=true;requestAnimationFrame(update)}}
+ addEventListener('scroll',request,{passive:true});addEventListener('resize',request);update();
+ if(!('IntersectionObserver' in window)||matchMedia('(prefers-reduced-motion:reduce)').matches)return;
+ const observer=new IntersectionObserver(entries=>{for(const entry of entries){if(entry.isIntersecting){entry.target.classList.add('editor-enter');observer.unobserve(entry.target)}}},{rootMargin:'0px 0px -5% 0px'});
+ document.querySelectorAll('#media,#chapters,#system-map,#lab,.end-cover').forEach(section=>observer.observe(section));
 })();

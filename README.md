@@ -4,13 +4,13 @@
   <p><strong>Работы студентов, обратная связь и журнал группы в одном окне.</strong><br>
   Сравнивайте решения с эталоном и проверяйте замечания нейросети по исходному файлу.<br>
   Для журнала подключение модели не нужно.</p>
-  <p><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe"><strong>↓ Скачать оба модуля для Windows</strong></a> · <a href="#установка">Выбрать модули</a> · <a href="#быстрый-старт">Быстрый старт</a> · <a href="ИНСТРУКЦИЯ.md">Инструкция</a> · <a href="https://aspezio.github.io/Proverka-Zadaniy/"><strong>Документация для разработчиков</strong></a></p>
+  <p><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe"><strong>↓ Скачать оба модуля для Windows</strong></a> · <a href="#установка">Выбрать модули</a> · <a href="#быстрый-старт">Быстрый старт</a> · <a href="ИНСТРУКЦИЯ.md">Инструкция</a> · <a href="https://aspezio.github.io/Proverka-Zadaniy/"><strong>Документация для разработчиков</strong></a> · <a href="https://aspezio.github.io/Proverka-Zadaniy/#demo">Попробовать в браузере</a></p>
 </div>
 
 <p align="center">
   <a href="docs/media/journal-practice.gif"><img src="docs/media/journal-practice.gif" width="100%" alt="График по практическим группы ИС-21. При выборе сегмента ПР 4 справа появляются списки: четверо сдали, у двоих нет оценки, ещё двое получили двойку."></a><br>
   <sub><b>Кому напомнить о четвёртой практической?</b> На графике журнала выберите серый сегмент ПР 4. Здесь у двоих нет оценки, а ещё у двоих стоит двойка.</sub><br>
-  <sub>Все студенты и данные на иллюстрациях и в примерах вымышлены. Любые совпадения случайны.</sub>
+  <sub>Все студенты на фотографиях, скриншотах и в примерах вымышлены. Учебные данные демонстрационные. Любые совпадения случайны.</sub>
 </p>
 
 ## Установка

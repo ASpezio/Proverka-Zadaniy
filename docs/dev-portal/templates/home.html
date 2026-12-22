@@ -1,26 +1,29 @@
-<main id="main" class="wrap docs-home">
-<aside class="home-aside"><div class="side-stick"><p class="side-label">Документация</p><nav class="chapter-list" aria-label="Главы и темы"><a class="current-overview" href="index.html" aria-current="page">Обзор проекта</a>%%SIDE_NAV%%</nav>
-<nav class="in-page" aria-label="Материалы на главной"><p class="side-label">На этой странице</p><a href="#chapters">Содержание</a><a href="#system-map">Путь запроса</a><a href="#media">Скриншоты и записи</a><a href="#lab">Очередь проверки</a></nav></div></aside>
-<div class="home-body"><nav class="breadcrumbs" aria-label="Хлебные крошки"><span>Документация</span> %%ICON_CHEV%% <span>Обзор проекта</span></nav>
-<section class="doc-intro" aria-labelledby="cover-title"><div class="doc-intro-copy">
-<h1 id="cover-title">Руководство разработчика</h1>
-<p>«Проверка заданий» помогает преподавателю разобрать работы, проверить их по критериям и перенести подтверждённые оценки в журнал группы.</p>
-<p class="intro-secondary">Здесь разобраны интерфейс, ядро на Rust и правила журнала. Начните со стенда: для первого изменения не нужны ни модель, ни собранное Windows-приложение.</p>
-<div class="intro-actions"><a class="button" href="start.html#start-lab">Запустить стенд %%ICON_ARROW%%</a><a class="inline-cta" href="start.html#start-practice">Выбрать первую правку</a></div>
+<main id="main" class="fieldbook">
+<section class="folio" aria-labelledby="cover-title">
+<div class="wrap folio-grid">
+<div class="folio-intro">
+<div class="ac-sigil" aria-hidden="true"><svg viewBox="0 0 56 60" fill="none"><path d="M6 4h27l12 12v23M33 4v13h12M6 4v48h21M14 24h18m-18 7h15m-15 7h10" stroke="currentColor" stroke-width="2.7" stroke-linejoin="round"/><path d="m31 45 7 6 13-16" stroke="#ada1f3" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<h1 id="cover-title">Проверка<br>заданий</h1>
+<p class="folio-deck">Разберите работы студентов по&nbsp;критериям и перенесите оценки в&nbsp;журнал. Решение принимает преподаватель, не&nbsp;модель.</p>
+<div class="folio-actions"><a class="folio-primary" href="#chapters">Открыть справочник <span aria-hidden="true">→</span></a><a class="folio-minor" href="%%GH%%/releases/latest">Скачать для Windows <span aria-hidden="true"><svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M5 3h8v8" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></span></a></div>
 </div>
-<figure class="product-preview"><div class="preview-toolbar"><div class="preview-switch js-only" role="group" aria-label="Снимок окна приложения"><button type="button" class="view-pick" data-view="check" aria-pressed="true">Проверка</button><button type="button" class="view-pick" data-view="journal" aria-pressed="false">Журнал</button></div><span class="preview-plain">Окно приложения</span><a href="#media" title="Открыть аннотированные снимки и записи" aria-label="Подробнее в медиатеке">%%ICON_UP%%</a></div>
-<a id="preview-full" href="assets/media/check.png" title="Открыть исходный снимок"><img id="cover-shot" src="assets/media/check.png" alt="Окно «Проверка»: очередь работ и этапы обработки" width="1480" height="1040" fetchpriority="high" decoding="async"></a>
-<figcaption id="screen-path">Проверка: выбор условий и очередь работ.</figcaption></figure></section>
+<div class="folio-stage">
+<header class="folio-caption"><span class="ac-leader"></span> Попробуйте прямо здесь <span class="ac-arrow" aria-hidden="true"><svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M5 13h8V5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></span></header>
+%%DEMO%%
 
-<section id="chapters" class="atlas"><div class="catalog-head"><h2>Содержание</h2><a class="inline-cta" href="search.html">Все темы (%%COUNT%%) %%ICON_ARROW%%</a></div>
-<div class="chapter-stack">%%DECK%%</div></section>
-
-<section id="system-map" class="wrap system-map home-section"><div class="section-title"><div><h2 class="display">Как интерфейс получает карточку работы</h2></div><p class="home-text">Выберите узел, чтобы посмотреть, за что он отвечает и где найти его реализацию.</p></div>
+</div>
+</div>
+<div class="ac-jump"><nav class="wrap ac-jump-in" aria-label="Разделы страницы"><span>Внутри программы</span><a href="#media">Скриншоты и записи <svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M5 13h8V5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a><a href="#chapters">Справочник <svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M5 13h8V5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a><a href="#system-map">Как устроен запрос <svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M5 13h8V5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a><a href="#lab">Очередь двух моделей <svg class="ac-vect" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M5 13h8V5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></a></nav></div></section>
+<div class="ac-proof"><div class="wrap ac-proof-inner"><a href="#tour-tab-report"><div><span>Ведомость</span><small>За что поставлен балл</small></div><img width="1520" height="1200" loading="lazy" decoding="async" src="assets/media/report.png" alt="Фрагмент итоговой ведомости"></a><a href="#tour-tab-journal"><div><span>Журнал группы</span><small>Как выглядит семестр</small></div><img width="1480" height="1040" loading="lazy" decoding="async" src="assets/media/journal.png" alt="Фрагмент журнала группы"></a><a href="#tour-tab-stats"><div><span>Статистика</span><small>Что осталось сдать</small></div><img width="1480" height="1040" loading="lazy" decoding="async" src="assets/media/stats.png" alt="Фрагмент статистики журнала"></a></div></div><div class="wrap media-boundary">%%MEDIA%%</div>
+<section id="chapters" class="handbook-block"><div class="wrap handbook-grid">
+<div class="handbook-head"><p class="section-serial"><span>02</span> Разработка</p><h2>Справочник<br><em>разработчика</em></h2>
+<p>Чтобы изменить одно правило, не нужно сначала изучать весь проект. Выберите главу по тому, что хотите сделать.</p><a class="inline-cta" href="search.html">Указатель: %%COUNT%% %%ICON_ARROW%%</a>
+<div class="first-fix"><span class="fix-asterisk" aria-hidden="true">✳︎</span><div><strong>Первая правка?</strong><span>Поменяйте подсказку в интерфейсе и проверьте её на локальном стенде. Модель не нужна.</span><a href="start.html#start-practice-ui">Перейти к упражнению %%ICON_ARROW%%</a></div></div></div>
+<div class="handbook-entries">%%DECK%%</div></div></section>
+<section id="system-map" class="system-route wrap" aria-labelledby="system-title"><header class="route-heading"><p class="section-serial"><span>03</span> Разбор запроса</p><h2 id="system-title">Что происходит<br><em>после клика?</em></h2><p>Проследите один вызов: преподаватель открывает карточку работы. Выбирайте узлы схемы, чтобы увидеть код за каждым шагом.</p></header>
 <div class="trace-shell"><div class="trace-grid"><div class="trace-label">Вызов <code>api("work", { id })</code></div>
 <div class="trace-line" aria-label="Узлы маршрута запроса">%%NODES%%</div>
-<div class="trace-footer"><span>Операция чтения: содержимое сдачи не меняется.</span></div></div><div class="trace-info" aria-live="polite">%%TRACES%%</div></div></section>
-
-%%MEDIA%%
+<div class="trace-footer"><span>Только чтение: файл и оценка не меняются.</span></div></div><div class="trace-info" aria-live="polite">%%TRACES%%</div></div></section>
 %%LAB%%
-<nav class="next-reading" aria-label="Следующая глава"><span>Дальше по руководству</span><a href="start.html">Первый вклад: от запуска до pull request %%ICON_ARROW%%</a></nav></div>
+<nav class="wrap end-cover" aria-label="Следующая глава"><div><p class="section-serial"><span>↳</span> С чего начать</p><h2>Ваш первый вклад</h2><p>От пустого стенда до изменения, которое можно проверить.</p></div><a class="folio-primary" href="start.html">Открыть первую главу %%ICON_ARROW%%</a></nav>
 </main>
