@@ -145,6 +145,13 @@ const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 
 const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 pub fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    let out = inflate_bounded(data, expected)?;
+    if out.len() != expected { return Err("deflate: неверный размер записи".into()); }
+    Ok(out)
+}
+
+/// Raw DEFLATE without a size header (diagrams.net); never grow past the caller's budget.
+pub(super) fn inflate_bounded(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     if expected > MAX_ENTRY {
         return Err("ZIP: слишком большая запись".into());
     }
@@ -229,7 +236,7 @@ pub fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    if out.len() != expected || br.pos != data.len() {
+    if br.pos != data.len() {
         return Err("deflate: неверный размер записи".into());
     }
     Ok(out)

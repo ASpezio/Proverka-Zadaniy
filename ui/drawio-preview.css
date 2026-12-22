@@ -1,0 +1,28 @@
+/* The document's own palette is shown on white paper; chrome follows the app. */
+.dv-body:has(> .drawio-view), .wk-viewer .dv-body:has(> .drawio-view) { padding:0; overflow:auto; }
+.drawio-view { box-sizing:border-box; display:flex; flex-direction:column; height:100%; min-height:190px; min-width:0; color:var(--ink); background:var(--paper); }
+.drawio-bar { display:flex; align-items:center; flex-wrap:wrap; gap:5px; padding:7px 12px; background:var(--card); border-bottom:1px solid var(--line); }
+.drawio-pick { display:inline-flex; align-items:center; gap:8px; max-width:100%; margin-inline-end:auto; font-size:13px; font-weight:600; }
+.drawio-pick .drawio-pages { width:auto; max-width:min(42vw,24em); min-width:3rem; padding-block:4px; }
+.drawio-zoom { min-width:3.3em; text-align:center; font-variant-numeric:tabular-nums; font-size:12px; }
+.drawio-stage { flex:1 1 0; min-height:80px; position:relative; overflow:auto; background:#e8ebee; scrollbar-color:auto; overscroll-behavior:contain; }
+.drawio-stage:focus-visible, .drawio-info summary:focus-visible { outline:2px solid currentColor; outline-offset:-2px; }
+.drawio-stage.panning { cursor:grabbing; user-select:none; }
+.drawio-viewport { display:flex; width:max-content; height:max-content; min-width:100%; min-height:100%; box-sizing:border-box; align-items:center; justify-content:center; padding:8px; }
+.drawio-viewport svg { display:block; flex:none; background:#fff; font-family:Arial,sans-serif; box-shadow:0 1px 5px #1f29332b; }
+.drawio-empty { color:#354354; }
+.drawio-info { max-height:35%; overflow:auto; background:var(--card); border-top:1px solid var(--line); }
+.drawio-info summary { padding:8px 12px; cursor:pointer; font-size:13px; font-weight:600; }
+.drawio-index { padding:0 14px 12px; font-size:13px; overflow-wrap:anywhere; }
+.drawio-index h4 { margin:8px 0 3px; }
+.drawio-index ul { padding-inline-start:20px; margin:0; }
+.drawio-index li { white-space:pre-wrap; }
+.drawio-warning { margin:0; max-height:15%; overflow:auto; padding:4px 12px; color:var(--ink-2); background:var(--card); }
+.drawio-warning[hidden] { display:none; }
+.drawio-view { container-type:inline-size; }
+@container (max-width:500px) {
+  .drawio-bar { gap:3px 6px; }
+  .drawio-pick { flex-basis:100%; margin:0; }
+  .drawio-pick .drawio-pages { flex:1; max-width:100%; }
+  .drawio-bar [data-drawio="fit"] { margin-inline-start:auto; }
+}

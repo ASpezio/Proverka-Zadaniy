@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" compressed="false">
+  <diagram id="flow" name="Основной алгоритм">
+    <mxGraphModel dx="920" dy="520" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="827" pageHeight="1169">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <object id="input" label="&lt;b&gt;Принять заявку&lt;/b&gt;&lt;br&gt;Этап: ввод">
+          <mxCell style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+            <mxGeometry x="40" y="60" width="160" height="65" as="geometry"/>
+          </mxCell>
+        </object>
+        <mxCell id="decision" value="Есть ответ?" style="rhombus;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="290" y="42" width="120" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="route" value="Передать номер" style="edgeStyle=orthogonalEdgeStyle;endArrow=block;html=1;" edge="1" parent="1" source="input" target="decision">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points"><mxPoint x="240" y="92"/></Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="result" name="Результат">
+    <mxGraphModel page="1" pageScale="1" pageWidth="827" pageHeight="1169">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="receipt" value="Записать в журнал" style="ellipse;whiteSpace=wrap;html=1;" vertex="1" parent="1">
+          <mxGeometry x="75" y="30" width="200" height="95" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

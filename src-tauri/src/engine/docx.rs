@@ -103,6 +103,7 @@ pub fn hidden_of(marked: &str) -> Vec<String> {
 pub fn extract(path: &str, bytes: &[u8]) -> Extracted {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
     let mut r = match ext.as_str() {
+        "drawio" => super::drawio::extract(bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "docx" | "docm" | "dotx" => from_docx(bytes),
         "odt" => from_odt(bytes),
         "rtf" => from_rtf(bytes),

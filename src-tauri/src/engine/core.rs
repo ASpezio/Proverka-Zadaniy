@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub type Emitter = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub const SUPPORTED: &[&str] = &[
-    "mdb", "accdb", "sql", "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
+    "drawio", "mdb", "accdb", "sql", "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
     "xlsx", "xlsm", "xls", "pptx", "ppsx", "pptm", "ppt", // таблицы и презентации
     "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", // фото и скриншоты
 ];
@@ -1476,12 +1476,12 @@ pub(super) fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> Strin
 
 /// Разбор одного файла; паника в разборщике не роняет загрузку остальных.
 pub fn extract_safe(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
-    let p2 = p.to_string();
-    let b2 = bytes.to_vec();
-    std::panic::catch_unwind(move || docx::extract(&p2, &b2)).map_err(|e| {
+    std::panic::catch_unwind(|| {
+        if ext_of(p) == "drawio" { super::drawio::extract(bytes) } else { Ok(docx::extract(p, bytes)) }
+    }).map_err(|e| {
         let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
         format!("{}: не удалось прочитать файл{}", file_name(p), if msg.is_empty() { String::new() } else { format!(" ({})", msg) })
-    })
+    })?
 }
 
 /// Направление, если оно есть в пути к файлу: «…\СПО-9\Задания\…» → «СПО-9».
@@ -1857,7 +1857,7 @@ impl Core {
             w.select_assignment(p);
         }
         w.submitted = w.file_time(&self.data_dir);
-        // файлы в папке студента Moodle, которые не читаются (схема draw.io, архив…), — тоже сданы
+        // файлы в папке студента Moodle, которые не читаются (схема Visio, архив…), — тоже сданы
         for f in moodle_folder_files(p) {
             let k = detect::file_kind(&f);
             if !SUPPORTED.contains(&ext_of(&f).as_str()) && k != "other" {

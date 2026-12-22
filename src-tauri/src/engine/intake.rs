@@ -261,7 +261,7 @@ pub(super) fn plan(core: &Core, p: &Json) -> Result<Json, String> {
         }
     }
     // Сохраняем подбор фото/файлов с общим именем. Разные имена Word +
-    // Excel + Access объединяем лишь при однозначном совпадении и одном файле каждого вида.
+    // Excel + Access + Draw.io объединяем лишь при однозначном совпадении и одном файле каждого вида.
     let ready = rows
         .iter()
         .map(|r| r.get("path").str_or(""))
@@ -273,7 +273,7 @@ pub(super) fn plan(core: &Core, p: &Json) -> Result<Json, String> {
     let mut buckets: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         if row.get("warnings").as_arr().is_empty()
-            && matches!(row.get("kind").as_str(), Some("word" | "excel" | "access"))
+            && matches!(row.get("kind").as_str(), Some("word" | "excel" | "access" | "drawio"))
             && row.get("code").as_str() != Some("__free")
         {
             buckets.entry(ids(row)).or_default().push(i);
