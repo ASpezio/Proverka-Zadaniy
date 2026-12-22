@@ -4,7 +4,7 @@
   <p><strong>Работы студентов, обратная связь и журнал группы в одном окне.</strong><br>
   Сравнивайте решения с эталоном и проверяйте замечания нейросети по исходному файлу.<br>
   Для журнала подключение модели не нужно.</p>
-  <p><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe"><strong>↓ Скачать оба модуля для Windows</strong></a> · <a href="#установка">Выбрать модули</a> · <a href="#быстрый-старт">Быстрый старт</a> · <a href="ИНСТРУКЦИЯ.md">Инструкция</a></p>
+  <p><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe"><strong>↓ Скачать оба модуля для Windows</strong></a> · <a href="#установка">Выбрать модули</a> · <a href="#быстрый-старт">Быстрый старт</a> · <a href="ИНСТРУКЦИЯ.md">Инструкция</a> · <a href="https://aspezio.github.io/Proverka-Zadaniy/"><strong>Документация для разработчиков</strong></a></p>
 </div>
 
 <p align="center">

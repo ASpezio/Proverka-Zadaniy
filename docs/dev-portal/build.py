@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Build a static handbook with Python 3 (no third-party dependencies)."""
+import argparse
+import html
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import unicodedata
+from urllib.parse import urlsplit, unquote
+
+BASE = Path(__file__).resolve().parent
+REPO = BASE.parent.parent
+GH = "https://github.com/ASpezio/Proverka-Zadaniy"
+BASELINE = "576d867f6ad0fc4b5e17ea50895e989214109783"
+BASE_VERSION = "2.3.4"
+BOOK = [
+    ("10-architecture", "architecture", "Архитектура", "Из чего состоит приложение", "Проследите путь вызова от интерфейса до ядра Rust и мест, где хранятся данные.", "layers", "green"),
+    ("20-checking", "checking", "Проверка работ", "От файла до оценки", "Разберите импорт, рубрику, два прохода моделей и решение преподавателя.", "branch", "violet"),
+    ("30-journal", "journal", "Журнал", "Как считается результат", "Различайте оценки, долги и аттестацию. Найдите правило, отвечающее за конкретное число.", "grid", "sienna"),
+    ("40-platform", "platform", "Сборка и сопровождение", "От исходников до Windows", "Поднимите среду, выберите редакцию, запустите проверки и разберитесь со сбоями.", "terminal", "blue"),
+]
+ICONS = {
+    "arrow": '<path d="M5 12h14m-6-6 6 6-6 6"/>', "up": '<path d="m6 18 12-12M6 6h12v12"/>',
+    "left": '<path d="M19 12H5m7-7-7 7 7 7"/>', "menu": '<path d="M3 6h18M3 12h18M3 18h18"/>',
+    "search": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+    "close": '<path d="m6 6 12 12M18 6 6 18"/>', "theme": '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/>',
+    "layers": '<path d="m12 3 10 5-10 5L2 8l10-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>',
+    "branch": '<circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="19" r="2"/><path d="M5 8v1a7 7 0 0 0 7 7v1m7-9v1a7 7 0 0 1-7 7"/>',
+    "grid": '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M9 9v12m5-7 2 2 3-4"/>',
+    "terminal": '<rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/>',
+    "copy": '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/>',
+    "book": '<path d="M3 4h6a4 4 0 0 1 3 2 4 4 0 0 1 3-2h6v15h-6a4 4 0 0 0-3 2 4 4 0 0 0-3-2H3zM12 6v14"/>',
+    "git": '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-2-13-4 16"/>', "chev": '<path d="m8 5 7 7-7 7"/>',
+}
+def icon(name, cls=''):
+    return '<svg class="icon '+cls+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+ICONS[name]+'</svg>'
+
+E = html.escape
+def plain(s):
+    return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', s)).split())
+def tpl(file, **kwargs):
+    s = (BASE/'templates'/file).read_text(encoding='utf-8')
+    for k,v in kwargs.items():
+        s=s.replace('%%'+k+'%%',str(v))
+    if re.search(r'%%[A-Z_]+%%',s): raise ValueError(f'Unresolved template token in {file}')
+    return s
+class Parser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.records=[]; self.cur=None; self.heading=None; self.title=None; self.ids=set();self.links=[]
+        self.bad=[];self.skip=0
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        if any(k.lower().startswith('on') for k in a) or tag=='script':self.bad.append(tag)
+        if 'id' in a:
+            if a['id'] in self.ids:self.bad.append('duplicate ID: '+a['id'])
+            self.ids.add(a['id'])
+        if tag=='a' and 'href' in a:self.links.append(a['href'])
+        if tag in ('svg','style'):self.skip+=1
+        if tag in ('h1','h2'):
+            self.cur={'head':'','id':a.get('id',''),'txt':[], 'tag':tag}
+            self.records.append(self.cur)
+            self.heading=tag
+    def handle_endtag(self,tag):
+        if tag in ('svg','style') and self.skip:self.skip-=1
+        if self.heading==tag:
+            self.cur['head']=' '.join(self.cur['head'].split())
+            if tag=='h1':self.title=self.cur['head']
+            self.heading=None
+    def handle_data(self,data):
+        if self.skip or self.cur is None:return
+        if self.heading:self.cur['head']+=data
+        else:self.cur['txt'].append(data)
+def read_part(src):
+    f=BASE/'content'/(src+'.html')
+    text=f.read_text(encoding='utf-8')
+    def slugify(m):
+        attrs=m.group(1)
+        if re.search(r'\bid\s*=',attrs,re.I):return m.group(0)
+        slug=re.sub(r'[^\w-]+','-',unicodedata.normalize("NFC",plain(m.group(2))).lower()).strip('-') or 'section'
+        return f'<h2{attrs} id="{slug}">{m.group(2)}</h2>'
+    text=re.sub(r'<h2\b([^>]*)>(.*?)</h2>',slugify,text,flags=re.I|re.S)
+    p=Parser();p.feed(text)
+    if not p.title or not p.records or p.records[0]['tag']!='h1' or sum(x['tag']=='h1' for x in p.records)!=1 or p.bad:
+        raise ValueError(f'Invalid {f.name}: expected one h1; dangerous attributes or repeated IDs: {p.bad}')
+    if not any(x['tag']=='h2' for x in p.records):raise ValueError(f'No h2 sections: {f.name}')
+    return text,p
+def normalize_links(files,out):
+    for name,p in files.items():
+        for link in p.links:
+            u=urlsplit(link)
+            if u.scheme or u.netloc:continue
+            if u.path.startswith('/'):raise ValueError(f'{name}: needs a relative URL: {link}')
+            if not u.path and not u.fragment:continue
+            other=u.path or name
+            if other=='index.html' or other=='search.html':continue
+            if other not in files:
+                if not (out/other).is_file():raise ValueError(f'{name}: missing internal link {link}')
+                continue
+            if u.fragment and unquote(u.fragment) not in files[other].ids:
+                raise ValueError(f'{name}: missing anchor {link}')
+def run(out):
+    out.mkdir(parents=True,exist_ok=True)
+    (out/'assets').mkdir(exist_ok=True)
+    for f in (BASE/'assets').iterdir():
+        if f.is_file():shutil.copyfile(f,out/'assets'/f.name)
+    fonts=REPO/'ui'/'fonts'
+    for f in ('golos-text-cyrillic-wght-normal.woff2','golos-text-latin-wght-normal.woff2','golos-text-OFL.txt'):
+        shutil.copyfile(fonts/f,out/'assets'/f)
+    parts={}; records=[]; parsers={}
+    for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
+        content,p=read_part(src)
+        parts[slug]=(content,p);parsers[slug+'.html']=p
+        for r in p.records:
+            records.append(dict(h=r['head'],s=label,u=slug+'.html'+('#'+r['id'] if r['tag']=='h2' else ''),t=' '.join(' '.join(r['txt']).split()),n=i))
+    # Script, not a fetch, so search also works on disk. Built exclusively from this handbook.
+    (out/'assets'/'search-data.js').write_text('window.BOOK_SEARCH='+json.dumps(records,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c')+';\n',encoding='utf-8')
+    normalize_links(parsers,out)
+    def nav(current=''):
+        return ''.join(f'<a href="{slug}.html"'+(' aria-current="page"' if slug==current else '')+f'><span class="num">0{i}</span><span>{E(label)}</span></a>' for i,(_,slug,label,*_) in enumerate(BOOK,1))
+    logo='<img class="brand-mark" src="assets/mark.svg" width="36" height="36" alt="">'
+    def shell(title,description,body,current=''):
+        return tpl('shell.html',TITLE=E(title),DESCRIPTION=E(description,quote=True),BODY=body,NAV=nav(current),ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
+    def write(name,s):(out/name).write_text(s,encoding='utf-8')
+    deck=[];quick=[]
+    for i,(_,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
+        section_count=sum(r['tag']=='h2' for r in parts[slug][1].records)
+        deck.append(f'<a class="chapter-card {tint}" href="{slug}.html"><span class="card-top"><span class="card-icon">{icon(ico)}</span><span class="num">ГЛАВА 0{i}</span></span><strong>{E(label)}</strong><span class="card-desc">{E(desc)}</span><span class="card-end"><span>Тем в главе: {section_count}</span>{icon("arrow")}</span></a>')
+        quick.append(f'<li><span class="num">0{i}</span><a href="{slug}.html">{E(headline)}{icon("arrow")}</a></li>')
+    body=tpl('home.html',DECK=''.join(deck),QUICK=''.join(quick),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
+    write('index.html',shell('Проверка заданий · Руководство разработчика','Устройство приложения, проверка и журнал, сборка и реальные примеры для разработчиков.',body))
+    for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
+        html_part,p=parts[slug]; toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')
+        chapter_link=lambda direction,entry: f'<a class="turn" href="{entry[1]}.html"><span>{direction}</span><strong>{E(entry[2])} {icon("arrow")}</strong></a>'
+        prev=chapter_link('Предыдущая глава',BOOK[i-2]) if i>1 else '<a class="turn" href="index.html"><span>В начало</span><strong>Обзор справочника</strong></a>'
+        nxt=chapter_link('Следующая глава',BOOK[i]) if i<len(BOOK) else '<a class="turn" href="search.html"><span>Дальше</span><strong>Все темы '+icon('arrow')+'</strong></a>'
+        body=tpl('chapter.html',NAV=nav(slug),OL='0'+str(i),LABEL=E(label),HEADLINE=E(headline),TOC=toc,PART=html_part,PREV=prev,NEXT=nxt,ICON_CHEV=icon('chev'),ICON_BOOK=icon('book'),TINT=tint)
+        write(slug+'.html',shell(p.title+' · Проверка заданий',desc,body,slug))
+    groups=[]
+    for _,slug,label,*_ in BOOK:
+        groups.append('<section><h2>'+E(label)+'</h2><ul>'+''.join(f'<li><a href="{E(r["u"],quote=True)}">{E(r["h"])}</a></li>' for r in records if r['u'].startswith(slug+'.html#'))+'</ul></section>')
+    body='<main id="main" class="wrap search-page"><div class="overline"><span class="dot"></span> Навигация</div><h1>Указатель тем</h1><p class="lead">Все разделы по порядку. Введите название функции, файла или вопрос, чтобы отфильтровать список.</p><div class="search-panel js-only"><label for="full-q">Поиск по справочнику</label><input id="full-q" class="full-input" type="search" placeholder="Например, аттестация или cargo test"><div id="full-results" aria-live="polite"></div></div><div class="topic-index">'+''.join(groups)+'</div></main>'
+    write('search.html',shell('Указатель тем · Проверка заданий','Поиск по всем главам и список тем в документации.',body))
+    write('404.html',shell('Страница не найдена · Проверка заданий','Запрошенной страницы нет.','<main id="main" class="wrap search-page"><p class="overline">404 / Страница не найдена</p><h1>Такой главы нет</h1><p>Возможно, адрес изменился. Откройте справочник и найдите тему по названию.</p><a class="button" href="index.html">На главную</a></main>').replace('<head>','<head><base href="/Proverka-Zadaniy/">'))
+    write('.nojekyll','')
+    print(f'{len(BOOK)} chapters; {len(records)-len(BOOK)} indexed sections; {out}')
+if __name__=='__main__':
+    cli=argparse.ArgumentParser(description=__doc__);cli.add_argument('--out',type=Path,default=BASE/'site');cli.add_argument('--output',dest='out',type=Path,help=argparse.SUPPRESS)
+    run(cli.parse_args().out)
