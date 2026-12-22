@@ -1,0 +1,31 @@
+<section id="lab" class="pv-lab" aria-labelledby="pv-lab-title">
+  <div class="pv-lab-heading">
+    <div><p class="pv-lab-kicker"><span class="pv-lab-dot"></span> ИНТЕРАКТИВНАЯ ЛАБОРАТОРИЯ</p><h2 id="pv-lab-title">Проверить дважды.<br>Не загружать модель каждый раз.</h2><p>Запустите учебный пример и проследите, как пакетный режим последовательно проверяет работы двумя моделями, сохраняет промежуточный результат и показывает спорные оценки.</p></div>
+    <a class="pv-lab-doc" href="checking.html#checking-two-pass">Как это устроено в коде <span aria-hidden="true">↗︎</span></a>
+  </div>
+  <div class="pv-lab-window">
+    <div class="pv-lab-bar"><img class="pv-lab-mark" src="assets/mark.svg" width="22" height="22" alt=""><strong>Очередь проверки</strong><span class="pv-lab-badge"><span aria-hidden="true">◆</span> СИМУЛЯЦИЯ</span></div>
+    <div class="pv-lab-body">
+      <div class="pv-lab-overview">
+        <div class="pv-lab-phase" data-lab-phase="1"><span class="pv-lab-num">01</span><div><strong>Основная модель</strong><small>Проверить все работы</small></div><b data-lab-count="1">0/3</b></div>
+        <span class="pv-lab-join" aria-hidden="true"><span></span>›</span>
+        <div class="pv-lab-phase" data-lab-phase="2"><span class="pv-lab-num">02</span><div><strong>Вторая модель</strong><small>Независимая оценка</small></div><b data-lab-count="2">0/3</b></div>
+      </div>
+      <div class="pv-lab-progress"><label for="pv-lab-progress">Выполнено запросов</label><progress id="pv-lab-progress" max="6" value="0">0 из 6</progress><strong data-lab-percent>0%</strong></div>
+      <div class="pv-lab-grid">
+        <div class="pv-lab-table-wrap">
+          <table class="pv-lab-table"><thead><tr><th scope="col">Работа</th><th scope="col">Модель 1</th><th scope="col">Модель 2</th><th scope="col">Результат</th></tr></thead><tbody>
+            <tr data-lab-row="0"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа A<small>Текстовый отчёт</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
+            <tr data-lab-row="1"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа B<small>Электронная таблица</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
+            <tr data-lab-row="2"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа C<small>Комплект файлов</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
+          </tbody></table>
+        </div>
+        <div class="pv-lab-console"><div><span class="pv-lab-dot"></span><strong>События ядра</strong></div><ol data-lab-log aria-label="Последние события примера"><li><time>00:00</time> Очередь подготовлена</li><li><time>00:00</time> Ожидаю запуска</li></ol></div>
+      </div>
+      <div class="pv-lab-tools js-only"><button type="button" class="pv-lab-primary" data-lab-play><span aria-hidden="true">▶</span> Запустить пример</button><button type="button" data-lab-step>Следующий шаг <span aria-hidden="true">→</span></button><button type="button" data-lab-fail disabled>Имитировать сбой</button><button type="button" data-lab-reset aria-label="Сбросить пример">Сброс</button></div>
+      <noscript><p>Для интерактивного примера включите JavaScript. Описание и порядок проходов доступны в главе «Проверка работ».</p></noscript>
+      <p class="pv-lab-feedback" data-lab-feedback aria-live="polite">Пока ни одна модель не вызывалась. Нажмите «Запустить пример» или пройдите очередь вручную.</p>
+    </div>
+  </div>
+  <p class="pv-lab-note"><strong>Это учебная симуляция.</strong> Здесь нет модели, ваших файлов или реальных оценок; числа иллюстрируют порядок действий и не являются результатом вычислений ПО. Преподаватель принимает окончательное решение.</p>
+</section>

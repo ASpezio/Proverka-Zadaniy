@@ -1,0 +1,110 @@
+<h1>Первый вклад: от запуска до pull request</h1>
+<p>Представьте, что преподаватель просит: «Я не понимаю подсказку у кнопки “Оформление”». Чтобы исправить её, вам не нужны модель, журнал студентов, установщик и даже знание Rust. Ниже вы запустите программу на пустых данных, найдёте настоящую кнопку и проверите правку. Если ближе математика или тексты, вместо кнопки можно выбрать небольшой тест журнала или улучшение справочника.</p>
+
+<h2 id="start-route">С чего начать именно вам</h2>
+<p>«Проверка заданий» помогает преподавателю разобрать студенческие работы, сверить их с заданием и вести журнал. <strong>Ответ модели и выставленная оценка не одно и то же.</strong> Программа показывает основания и спорные места, а решение остаётся за человеком. По этой границе удобно выбирать, какую часть кода изучить.</p>
+<table><thead><tr><th scope="col">Что вы хотите сделать</th><th scope="col">Начните здесь</th><th scope="col">Когда можно двигаться дальше</th></tr></thead><tbody>
+<tr><td>Впервые увидеть программу</td><td><a href="#start-lab">Открыть стенд</a></td><td>Открывается свой локальный адрес; в профиле нет чужих работ.</td></tr>
+<tr><td>Изменить подпись, форму, карточку</td><td><a href="#start-practice-ui">Упражнение с кнопкой</a>, затем <a href="architecture.html#arch-read-one-request">одна карточка от клика до Rust</a></td><td>Вы отличаете HTML кнопки от кода, который получает данные.</td></tr>
+<tr><td>Поменять импорт или оценивание</td><td><a href="checking.html#checking-intake">Как собирается одна сдача</a> и <a href="checking.html#checking-score">когда оценку можно принять</a></td><td>Вы можете показать, к какой работе относится результат и кто его подтвердил.</td></tr>
+<tr><td>Объяснить расхождение баллов</td><td><a href="journal.html#journal-average">Разбор среднего</a> и <a href="#start-practice-rust">тест на границе округления</a></td><td>Различаете исходный балл, среднее, отображение и решение об аттестации.</td></tr>
+<tr><td>Починить Windows-сборку или проверять изменения коллеги</td><td><a href="platform.html#windows-build">Сборка окна</a>, <a href="platform.html#test-pyramid">выбор проверки</a>, <a href="#start-pr">список перед PR</a></td><td>Можете назвать, что проверено в браузере, а что требует настоящего EXE.</td></tr>
+</tbody></table>
+<figure class="flow">
+<svg viewBox="0 0 490 142" role="img" aria-labelledby="start-map-label start-map-desc" class="diagram-wide" xmlns="http://www.w3.org/2000/svg"><title id="start-map-label">Маршрут первого вклада</title><desc id="start-map-desc">Сначала воспроизводим ситуацию на пустом профиле, затем меняем один исходник, проверяем тот же пример и отправляем изменение на рассмотрение.</desc><g fill="none" stroke="#68827c" stroke-width="2.5"><path d="M47 48H440"/><path d="m435 42 7 6-7 6"/></g><g stroke="#206653" stroke-width="2" fill="#e1f3e7"><circle cx="49" cy="48" r="20"/><circle cx="179" cy="48" r="20"/><circle cx="309" cy="48" r="20"/><circle cx="439" cy="48" r="20"/></g><g text-anchor="middle" fill="#133f34" font-size="17" font-weight="700"><text x="49" y="54">1</text><text x="179" y="54">2</text><text x="309" y="54">3</text><text x="439" y="54">4</text></g><g text-anchor="middle" fill="currentColor" font-size="14"><text x="49" y="93">Повторить</text><text x="179" y="93">Изменить</text><text x="309" y="93">Проверить</text><text x="439" y="93">Отправить</text></g></svg>
+<figcaption>Сначала получите результат «до». Тогда скриншот или тест «после» покажет, что изменила именно ваша правка.</figcaption></figure>
+
+<h2 id="start-terms">Словарь: что имеется в виду в коде и переписке</h2>
+<dl>
+<dt><strong>Сдача и задание</strong></dt><dd>Задание описывает, что требовалось сделать; сдача объединяет то, что прислал студент. Два вложения одной сдачи не равны двум оценкам. Термины кода: <code>Work</code> и <code>sets</code>. <a href="architecture.html#arch-data">Пример с несколькими файлами</a>.</dd>
+<dt><strong>Рубрика</strong></dt><dd>Критерии и баллы, по которым разбирают работу. Ссылка на фрагмент ответа показывает основание; сама по себе цифра от модели не переносит результат в журнал.</dd>
+<dt><strong>Предмет, семестр и группа</strong></dt><dd>Вместе задают область, в которой ищут оценку. У двух предметов может быть практическая с видимой подписью «ПР1». Не используйте подпись как глобальный ключ. <a href="journal.html#journal-scope">Границы данных в журнале</a>.</dd>
+<dt><strong>UI, ядро и IPC</strong></dt><dd>UI (интерфейс) рисует экран. Ядро на Rust рассчитывает и сохраняет данные. Команда IPC передаёт запрос между интерфейсом и ядром нативного приложения. В браузере та же операция передаётся по локальному HTTP. <a href="architecture.html#arch-map">Схема двух путей</a>.</dd>
+<dt><strong>Стенд, профиль и редакция</strong></dt><dd>Стенд запускает код для проверки. Профиль данных здесь означает отдельный каталог для экспериментов. Редакция определяет, что вошло в сборку: проверка, журнал или оба модуля; каталог данных состав программы не меняет.</dd>
+<dt><strong>Форк, ветка, коммит, PR</strong></dt><dd>Форк — ваша копия проекта на GitHub; ветка — отдельная линия изменений внутри копии; коммит — зафиксированный набор правок. Pull request (PR) предлагает владельцу проекта принять эти правки. Открытый PR сам по себе ничего не меняет в программе пользователей.</dd>
+</dl>
+
+<h2 id="start-requirements">Что установить и что спокойно пропустить</h2>
+<table><thead><tr><th scope="col">Цель</th><th scope="col">Достаточно для старта</th><th scope="col">Проверка в терминале</th></tr></thead><tbody>
+<tr><td>Только документация</td><td>Git, Python 3.8 или новее, браузер. Не нужен пакетный менеджер сайта.</td><td><code>git --version</code>; Windows: <code>py -3 --version</code>, Linux: <code>python3 --version</code></td></tr>
+<tr><td>Интерфейс приложения и тесты ядра</td><td>Git, актуальный стабильный Rust с Cargo и системный линковщик. В Windows выберите Rust MSVC и Visual Studio Build Tools с нагрузкой «Разработка классических приложений на C++», средствами x64/x86 и Windows SDK. В Linux нужен компилятор/линковщик среды (например, пакет <code>build-essential</code> в Debian/Ubuntu). Для проверки состава UI пригодится Node.js 22.</td><td><code>rustc --version</code>, <code>cargo --version</code>, <code>node --version</code></td></tr>
+<tr><td>Нативное окно</td><td>Windows 10/11 x64 и WebView2 в дополнение к инструментам Rust/MSVC. Для упражнений ниже этот этап можно пропустить.</td><td><a href="platform.html#windows-build">Как проверить или собрать EXE, не устанавливая его</a></td></tr>
+</tbody></table>
+<p>Официальные установщики: <a href="https://git-scm.com/downloads">Git</a>, <a href="https://rustup.rs/">Rust через rustup</a>, <a href="https://www.python.org/downloads/">Python</a>, <a href="https://nodejs.org/en/download">Node.js</a>. После установки откройте новый терминал. У браузерного стенда нет внешних Rust-зависимостей; скачивать модель, покупать API-ключ или запускать <code>npm install</code> для этих упражнений не нужно.</p>
+
+<h2 id="start-clone">Копия проекта и отдельная ветка</h2>
+<ol><li>В <a href="https://github.com/ASpezio/Proverka-Zadaniy">репозитории проекта</a> нажмите <strong>Fork</strong>. Если будете только читать, можете клонировать оригинал; для первого PR удобнее работать в своей копии.</li><li>В форке нажмите <strong>Code → HTTPS</strong>. Ниже замените <code>YOUR_LOGIN</code> на имя владельца форка. Команды Git одинаковы в Windows PowerShell и в Linux-терминале.</li></ol>
+<pre><code>git clone https://github.com/YOUR_LOGIN/Proverka-Zadaniy.git
+cd Proverka-Zadaniy
+git remote add upstream https://github.com/ASpezio/Proverka-Zadaniy.git
+git fetch upstream
+git switch -c first-contribution upstream/main
+git status --short --branch</code></pre>
+<p>В последней строке вы должны увидеть <code>first-contribution</code>, а ниже не должно быть изменённых файлов. <code>origin</code> указывает на ваш форк, <code>upstream</code> на исходный проект. Проверьте это через <code>git remote -v</code>. Если форк уже клонирован и <code>upstream</code> указан правильно, повторно добавлять его не нужно. Дальше все команды вводятся <strong>из корня проекта</strong>, где рядом лежат <code>ui/</code>, <code>src-tauri/</code> и <code>tools/</code>.</p>
+
+<h2 id="start-lab">Запуск на вымышленных данных без модели</h2>
+<p>Не проверяйте изменения на текущем журнале преподавателя. Назначьте стенду новую временную папку <em>до</em> запуска. Команды ниже запускают браузерную версию, не устанавливают приложение и не меняют его настройки. Достаточно выполнить один блок для своей системы.</p>
+<h3 id="start-lab-windows">Windows · PowerShell</h3>
+<pre><code>$env:PROVERKA_DATA = Join-Path ([IO.Path]::GetTempPath()) ("proverka-lab-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $env:PROVERKA_DATA | Out-Null
+Write-Output $env:PROVERKA_DATA
+cargo run --locked --offline --manifest-path tools/devserver/Cargo.toml -- serve 8790 ui</code></pre>
+<h3 id="start-lab-linux">Linux · терминал</h3>
+<pre><code>export PROVERKA_DATA="$(mktemp -d)"
+printf '%s\n' "$PROVERKA_DATA"
+cargo run --locked --offline --manifest-path tools/devserver/Cargo.toml -- serve 8790 ui</code></pre>
+<p>На первом запуске Cargo сначала собирает программу. Дождитесь <code>devserver: http://127.0.0.1:8790</code> и откройте этот адрес. Терминал оставьте открытым. <strong>Контрольный шаг:</strong> найдите «Оформление», откройте панель и вернитесь к предыдущему экрану. Если не работает эта простая операция, настройте стенд до внесения изменений. Остановить его можно сочетанием <kbd>Ctrl</kbd>+<kbd>C</kbd>; в этом же терминале переменная с путём сохраняется. В новом терминале её нужно задать снова. Этот способ изоляции относится к devserver, а не к нативному EXE. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/tools/devserver/src/main.rs#L38-L54">Выбор папки в исходнике</a>.</p>
+<p><strong>Материал для учебного примера.</strong> Чтобы проверить импорт, подготовьте <em>вне репозитория</em> две папки: в «Задания» положите простой UTF-8-файл <code>ПР1.txt</code> с текстом «Приведите два устройства ввода»; в «Работы» положите <code>Ответ-01.txt</code> с текстом «Клавиатура и мышь». Выбирайте только эти файлы, а для привязки используйте вымышленную группу «Демо» и студента «Учебный 01». Не импортируйте папку «Загрузки» или коллекцию настоящих сдач. Для проверки внешнего протокола используйте <a href="platform.html#which-runtime">локальную заглушку</a>, не внешний аккаунт.</p>
+
+<h2 id="start-code">Как найти место в коде, если вы знаете только экран</h2>
+<p>Пример: в карточке работы что-то отображается неверно. Не начинайте с чтения всего <code>app.js</code>. Ищите место открытия карточки, имя команды и ответ обработчика. <code>git grep</code> ищет текст в файлах репозитория; <code>-n</code> добавляет номера строк, <code>-F</code> ищет буквально.</p>
+<pre><code>git grep -n -F 'async function openWork' -- ui/app.js
+git grep -n -F 'api("work", { id })' -- ui/app.js
+git grep -n -F '"work" =&gt;' -- src-tauri/src/engine/api.rs</code></pre>
+<p>В <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/ui/app.js#L3367-L3377">обработчике открытия карточки</a> есть запрос <code>api("work", { id })</code>. В <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/api.rs#L895-L902">ветке «work» в Rust</a> ядро ищет сдачу по <code>id</code> и формирует JSON. Поле уже вернулось правильным, но показано не там? Начните с UI. В ответе поля нет или оно неверно? Исследуйте <code>work_json</code> и источник данных. Ошибка «работа не найдена» говорит об идентификаторе сдачи, а не о необходимости заново настроить модель. Для других операций есть <a href="architecture.html#arch-ipc-index">указатель команд</a>.</p>
+
+<h2 id="start-practice">Три самостоятельных упражнения: выберите одно</h2>
+<h3 id="start-practice-ui">А. Уточнить подсказку у настоящей кнопки</h3>
+<p><strong>Задача:</strong> не открывая настройки, пользователь должен понять, что изменит кнопка. В <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/ui/index.html#L78-L82"><code>ui/index.html</code></a> найдите <code>id="lookBtn"</code>. Замените значение <code>title</code> с «Темы, цвета и шрифты приложения» на «Изменить тему, цвета и шрифты приложения». Сохраните кнопку, <code>id</code>, текст «Оформление» и метки редакций. Идентификатор нужен <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/ui/app.js#L11448">обработчику клика</a>.</p>
+<ol><li>Обновите вкладку стенда: наведите указатель и дождитесь новой подсказки. Затем найдите кнопку клавишей Tab и нажмите Enter. Панель должна по-прежнему открываться.</li><li>Запустите <code>node tools/test_edition_ui.js</code>. Тест собирает ресурсы специализированных редакций во временной папке и проверяет их состав. Он <strong>не</strong> читает вашу подсказку глазами пользователя: ручной шаг нужен отдельно.</li><li>Критерий готовности: изменился только текст подсказки, не число кнопок и не поведение. Для PR приложите короткое описание «до → после» или обрезанный скриншот пустого профиля.</li></ol>
+<h3 id="start-practice-rust">Б. Зафиксировать границу оценки тестом</h3>
+<p><strong>Задача:</strong> доказать, что значения чуть ниже порога и ровно на пороге дают разные оценки. У <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/calc.rs#L412-L428"><code>calc::grade_of</code></a> стандартные границы 2,5 / 3,5 / 4,5. Это преобразование среднего в оценку, а не настройка автомата конкретного предмета. Реализацию менять не требуется. В <code>src-tauri/src/engine/calc.rs</code> внутри <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/calc.rs#L645-L660"><code>mod tests</code></a> рядом с <code>fn formulas()</code> добавьте отдельный тест:</p>
+<pre><code>#[test]
+fn grade_of_thresholds() {
+    assert_eq!(grade_of(2.49), 2.0);
+    assert_eq!(grade_of(2.50), 3.0);
+    assert_eq!(grade_of(4.49), 4.0);
+    assert_eq!(grade_of(4.50), 5.0);
+}</code></pre>
+<pre><code>cargo test --locked --offline --manifest-path tools/devserver/Cargo.toml grade_of_thresholds
+cargo test --release --locked --offline --manifest-path tools/devserver/Cargo.toml</code></pre>
+<p>Первая команда должна показать ваш тест и <code>1 passed</code>. Если напечатано <code>0 passed</code>, проверьте фильтр и место вставки: команда может успешно завершиться, ничего не запустив. Вторая команда проверяет соседние правила без фильтра. Удобный эксперимент в своей копии: временно замените ожидаемое значение для 4,50 на 4,0, убедитесь, что тест красный, затем верните 5,0. Не отправляйте намеренно сломанный вариант.</p>
+<h3 id="start-practice-docs">В. Уточнить инструкцию, а не переписывать приложение</h3>
+<p><strong>Задача:</strong> объяснить человеку, который не знает Cargo, почему команда в корне не находит манифест. Откройте <code>docs/dev-portal/content/40-platform.html</code>, найдите <code>id="first-run"</code>. Около команды добавьте один наблюдаемый симптом и исправление. Например: «Если Cargo пишет, что не нашёл Cargo.toml, перейдите в каталог с папками ui и tools и повторите команду целиком, включая --manifest-path». Не меняйте <code>id</code>: по нему читатели уже открывают нужный раздел.</p>
+<pre><code>python3 docs/dev-portal/build.py
+python3 docs/dev-portal/check.py docs/dev-portal/site
+python3 -m http.server 8000 --bind 127.0.0.1 --directory docs/dev-portal/site</code></pre>
+<p>В Windows замените <code>python3</code> на <code>py -3</code>. В браузере откройте <code>http://127.0.0.1:8000/platform.html#first-run</code>; нужное пояснение должно быть видно у команды. Сузьте окно до ширины телефона и проверьте, что строку можно прочитать целиком. Меняйте исходную главу в <code>content</code>, а не итоговый файл в <code>site</code>: следующая сборка перезапишет его. Чтобы остановить сервер, нажмите Ctrl+C.</p>
+
+<h2 id="start-pr">Как отправить ровно одну готовую правку</h2>
+<p>Ниже пример для упражнения Б. Для А вместо <code>src-tauri/src/engine/calc.rs</code> укажите <code>ui/index.html</code>; для В — <code>docs/dev-portal/content/40-platform.html</code>. Текст коммита тоже замените на описание своего изменения.</p>
+<pre><code>git status --short
+git diff --check
+git diff -- src-tauri/src/engine/calc.rs
+git add -- src-tauri/src/engine/calc.rs
+git diff --cached
+git commit -m "Проверить оценку по обе стороны порога"
+git push -u origin first-contribution</code></pre>
+<p>На GitHub в своём форке нажмите <strong>Compare &amp; pull request</strong> или <strong>Pull requests → New pull request</strong>. Целевая ветка: <code>ASpezio/Proverka-Zadaniy:main</code>; источник: <code>YOUR_LOGIN/Proverka-Zadaniy:first-contribution</code>. На вкладке <strong>Files changed</strong> проверьте, что сравниваете свою ветку с оригиналом и туда не попали посторонние файлы. Укажите: что видел пользователь до правки; что должен видеть после; как воспроизвести на вымышленных данных; какая команда прошла; что не проверяли. Чтобы исправить замечание, сделайте ещё один коммит и <code>git push</code> в ту же ветку: он появится в том же PR.</p>
+<p class="callout"><strong>Последняя проверка перед отправкой:</strong> в diff, изображениях и логах нет имён студентов, настоящих сдач, журнала, ведомостей, копии профиля, ключей API, адресов закрытых серверов или путей с именем пользователя. Рассчитывать только на <code>.gitignore</code> нельзя. Если проверяли лишь стенд, так и напишите: «браузерный сценарий прошёл, нативное окно не проверял». Приложите команду и результат, а не весь локальный журнал.</p>
+
+<h2 id="start-debug">Если не получилось: симптом → следующий шаг</h2>
+<table><thead><tr><th scope="col">Что видно</th><th scope="col">Что проверить, не меняя рабочие данные</th></tr></thead><tbody>
+<tr><td><code>cargo</code> / <code>python3</code> не найдена</td><td>Перезапустите терминал после установки. На Windows попробуйте <code>py -3 --version</code>. Для исключительно документальной правки Rust не нужен.</td></tr>
+<tr><td>Нет <code>Cargo.toml</code> или «папка интерфейса»</td><td>В текущем каталоге должны быть <code>ui/index.html</code> и <code>tools/devserver/Cargo.toml</code>. Правильный манифест не исправляет неверный путь <code>ui</code>: оба пути отсчитываются от рабочего каталога команды.</td></tr>
+<tr><td>Ошибка <code>bind</code>, страница не открывается</td><td>Попробуйте незанятый порт: замените <code>8790</code> на <code>8791</code> и в команде, и в адресе. Не останавливайте неизвестный процесс. Для программы нужен адрес стенда, не двойной клик по <code>ui/index.html</code> и не порт <code>8000</code> документации.</td></tr>
+<tr><td>Вместо пустого списка показаны знакомые работы</td><td>Не нажимайте «Очистить». Остановите стенд, проверьте, что <code>PROVERKA_DATA</code> задана именно в терминале запуска, и повторите с новой папкой. Нативное окно Windows — другой процесс.</td></tr>
+<tr><td>Изменение не видно</td><td>Вкладку приложения после изменения HTML/JS обновите; после изменения Rust перезапустите <code>cargo run</code>; для документации сначала повторите <code>build.py</code>. Проверяйте адрес и порт текущего окна.</td></tr>
+<tr><td>В браузере всё работает, а в установщике иначе</td><td>Выясните редакцию. Стенд с полным <code>ui/</code> не воспроизводит упаковку специализированного EXE, системные диалоги или драйвер Access. Выберите <a href="platform.html#editions">проверку нужной редакции</a>.</td></tr>
+</tbody></table>
+<p>Если задаёте вопрос в PR, напишите имя экрана или команды, редакцию, тестовые входные данные, ожидаемый и фактический результат. Так другой разработчик сможет воспроизвести проблему, даже не имея вашей машины. <a href="platform.html#troubleshooting">Другие симптомы и диагностика</a>.</p>

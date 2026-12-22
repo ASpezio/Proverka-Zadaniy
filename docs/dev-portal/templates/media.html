@@ -1,0 +1,71 @@
+<section id="media" class="wrap tour" aria-labelledby="tour-heading">
+  <header class="tour-head">
+    <div><p class="tour-eyebrow"><span aria-hidden="true"></span> Визуальный атлас</p>
+    <h2 id="tour-heading">От экрана к коду</h2></div>
+    <p>Три окна программы на данных учебной группы. Посмотрите, что видит преподаватель, а затем перейдите к механизму, который отвечает за результат.</p>
+  </header>
+  <p class="tour-privacy" role="note">Все студенты, ФИО, группы, оценки и работы на скриншотах, в демонстрациях и примерах вымышлены. Любые совпадения с реальными людьми и данными случайны.</p>
+  <nav class="tour-tabs" aria-label="Сцены визуального атласа">
+    <a id="tour-tab-check" href="#tour-check"><span>01</span> Проверка</a>
+    <a id="tour-tab-stats" href="#tour-stats"><span>02</span> Статистика</a>
+    <a id="tour-tab-export" href="#tour-export"><span>03</span> Экспорт</a>
+  </nav>
+
+  <article class="tour-panel" id="tour-check" aria-labelledby="tour-tab-check">
+    <figure class="tour-frame">
+      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Рабочая область проверки <span class="tour-index">01 / 03</span></div>
+      <a class="tour-zoom" href="assets/media/check.png" aria-label="Увеличить экран проверки">
+        <img src="assets/media/check.png" alt="В окне проверки справа показана очередь из восьми учебных работ, сверху кнопка запуска и счётчик проверенных работ." width="1480" height="1040" loading="lazy" decoding="async">
+        <span class="tour-expand" aria-hidden="true">⛶</span>
+      </a>
+      <figcaption class="tour-foot"><span>Экран проверки • демонстрационная группа</span><span class="tour-kind">Снимок</span></figcaption>
+    </figure>
+    <div class="tour-notes"><p class="tour-kicker">01 <span>/</span> Проверка работ</p>
+      <h3>Что происходит после кнопки «Проверить»?</h3>
+      <p>Слева преподаватель задаёт правила, справа отслеживает работы по отдельности. Галочка завершённого запроса не означает, что оценку можно автоматически перенести в журнал.</p>
+      <dl><dt>Где проходит граница</dt><dd><code>check_privacy</code> показывает, какие материалы получит модель. Перед стартом <code>start_check</code> сверяет подтверждённый состав и маршрут.</dd>
+      <dt>Что проверить при правке</dt><dd>Если после предпросмотра меняется сервер или состав работ, старое подтверждение нельзя использовать для нового запуска.</dd></dl>
+      <a class="tour-read" href="checking.html#checking-providers">Разобрать запуск проверки <span aria-hidden="true">→</span></a>
+    </div>
+  </article>
+  <article class="tour-panel" id="tour-stats" aria-labelledby="tour-tab-stats">
+    <figure class="tour-frame">
+      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Аналитика журнала <span class="tour-index">02 / 03</span></div>
+      <a class="tour-zoom" href="assets/media/stats.png" aria-label="Увеличить сводку группы">
+        <img src="assets/media/stats.png" alt="Сводка группы с фильтрами, средним баллом 4,22, распределением оценок и отдельным графиком долгов по темам." width="1480" height="1040" loading="lazy" decoding="async">
+        <span class="tour-expand" aria-hidden="true">⛶</span>
+      </a>
+      <figcaption class="tour-foot"><span>Сводка и детализация практических</span>
+        <a class="tour-play" href="assets/media/journal-practice.gif" data-tour-caption="Практические работы: диаграмма по темам и список по выбранному сегменту." aria-label="Воспроизвести анимацию детализации практических работ"><span aria-hidden="true">▷</span> Смотреть GIF</a></figcaption>
+    </figure>
+    <div class="tour-notes"><p class="tour-kicker">02 <span>/</span> Статистика</p>
+      <h3>Откуда взялось 4,22?</h3>
+      <p>На снимке это средний балл по выбранным данным, а не процент успеваемости и не итог аттестации. Фильтры над сводкой меняют набор, по которому мы его считаем.</p>
+      <dl><dt>Как читать график</dt><dd>Столбцы оценок отвечают на вопрос «как сдали», график долгов&nbsp;— «что ещё не сдано». Один не заменяет другой. В анимации показана детализация по практическим работам.</dd>
+      <dt>Что проверить при правке</dt><dd>Сравните «Все», «Работы» и «Тесты» на одной группе. Отдельно проверьте случай без оценок: его нельзя подменять средним баллом ноль.</dd></dl>
+      <a class="tour-read" href="journal.html#journal-average">Разобрать расчёт среднего <span aria-hidden="true">→</span></a>
+    </div>
+  </article>
+  <article class="tour-panel" id="tour-export" aria-labelledby="tour-tab-export">
+    <figure class="tour-frame">
+      <div class="tour-framebar"><span class="tour-lamp" aria-hidden="true"></span> Журнал группы <span class="tour-index">03 / 03</span></div>
+      <a class="tour-zoom" href="assets/media/journal.png" aria-label="Увеличить экран журнала группы">
+        <img src="assets/media/journal.png" alt="Экран журнала: выбор группы и семестра, таблица студентов с оценками; кнопка экспорта находится над таблицей." width="1480" height="1040" loading="lazy" decoding="async">
+        <span class="tour-expand" aria-hidden="true">⛶</span>
+      </a>
+      <figcaption class="tour-foot"><span>Из журнала в Excel и Word</span>
+        <a class="tour-play" href="assets/media/journal-export.gif" data-tour-caption="Сначала макет Excel с оценками, затем посещаемость и ведомость Word: так можно сравнить содержимое до сохранения." aria-label="Воспроизвести анимацию предпросмотра выгрузки"><span aria-hidden="true">▷</span> Смотреть GIF</a></figcaption>
+    </figure>
+    <div class="tour-notes"><p class="tour-kicker">03 <span>/</span> Выгрузка</p>
+      <h3>Что именно попадёт в файл?</h3>
+      <p>Снимок показывает исходный журнал. Откройте анимацию: одна и та же группа превращается в таблицу Excel или в ведомость Word. До сохранения преподаватель видит её состав.</p>
+      <dl><dt>Один выбор для двух команд</dt><dd><code>journal_preview</code> возвращает снимок состояния. При вызове <code>journal_export</code> он связывает сохранение с просмотренной разметкой.</dd>
+      <dt>Что проверить при правке</dt><dd>Измените семестр после предпросмотра: не сохраняйте новый набор под видом уже просмотренного. Сначала покажите обновлённый макет.</dd></dl>
+      <a class="tour-read" href="journal.html#journal-export">Разобрать предпросмотр <span aria-hidden="true">→</span></a>
+    </div>
+  </article>
+  <dialog class="tour-dialog" aria-labelledby="tour-dialog-title" aria-describedby="tour-dialog-caption">
+    <header><span id="tour-dialog-title">Экран приложения</span><form method="dialog"><button class="tour-close" type="submit" aria-label="Закрыть просмотр">Закрыть <span aria-hidden="true">×</span></button></form></header>
+    <div class="tour-canvas"></div><footer><p id="tour-dialog-caption"></p><div class="tour-dialog-actions"><a class="tour-original" target="_blank" rel="noopener">Открыть оригинал ↗</a><button class="tour-toggle" type="button" hidden>Остановить GIF</button></div></footer>
+  </dialog>
+</section>

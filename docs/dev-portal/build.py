@@ -17,6 +17,7 @@ GH = "https://github.com/ASpezio/Proverka-Zadaniy"
 BASELINE = "576d867f6ad0fc4b5e17ea50895e989214109783"
 BASE_VERSION = "2.3.4"
 BOOK = [
+    ("05-start", "start", "Первый вклад", "С первого запуска до pull request", "Поднимите стенд, выберите первое изменение и подготовьте проверяемый pull request.", "book", "blue"),
     ("10-architecture", "architecture", "Архитектура", "Из чего состоит приложение", "Проследите путь вызова от интерфейса до ядра Rust и мест, где хранятся данные.", "layers", "green"),
     ("20-checking", "checking", "Проверка работ", "От файла до оценки", "Разберите импорт, рубрику, два прохода моделей и решение преподавателя.", "branch", "violet"),
     ("30-journal", "journal", "Журнал", "Как считается результат", "Различайте оценки, долги и аттестацию. Найдите правило, отвечающее за конкретное число.", "grid", "sienna"),
@@ -77,6 +78,9 @@ class Parser(HTMLParser):
 def read_part(src):
     f=BASE/'content'/(src+'.html')
     text=f.read_text(encoding='utf-8')
+    # Original source plates use two known widths; render them with external CSS under CSP.
+    for width,cls in ((34,'diagram-normal'),(38,'diagram-wide')):
+        text=text.replace('style="display:block;width:100%;max-width:'+str(width)+'rem;height:auto;margin:auto"', 'class="'+cls+'"')
     def slugify(m):
         attrs=m.group(1)
         if re.search(r'\bid\s*=',attrs,re.I):return m.group(0)
@@ -110,6 +114,13 @@ def run(out):
     fonts=REPO/'ui'/'fonts'
     for f in ('golos-text-cyrillic-wght-normal.woff2','golos-text-latin-wght-normal.woff2','golos-text-OFL.txt'):
         shutil.copyfile(fonts/f,out/'assets'/f)
+    # Use checked-in screenshots, not external previews, telemetry, videos or CDN assets.
+    media_dir=out/'assets'/'media'
+    media_dir.mkdir(exist_ok=True)
+    for folder,files in [('screenshots',('check.png','stats.png','journal.png')),('media',('journal-export.gif','journal-practice.gif'))]:
+        for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
+    for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
+        shutil.copyfile(fonts/filename,out/'assets'/filename)
     parts={}; records=[]; parsers={}
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         content,p=read_part(src)
@@ -121,30 +132,48 @@ def run(out):
     normalize_links(parsers,out)
     def nav(current=''):
         return ''.join(f'<a href="{slug}.html"'+(' aria-current="page"' if slug==current else '')+f'><span class="num">0{i}</span><span>{E(label)}</span></a>' for i,(_,slug,label,*_) in enumerate(BOOK,1))
-    logo='<img class="brand-mark" src="assets/mark.svg" width="36" height="36" alt="">'
-    def shell(title,description,body,current=''):
-        return tpl('shell.html',TITLE=E(title),DESCRIPTION=E(description,quote=True),BODY=body,NAV=nav(current),ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
+    def side_nav(current):
+        rows=[]
+        for i,(_,slug,label,_,_,ico,tint) in enumerate(BOOK,1):
+            options=parts[slug][1].records
+            rows.append('<details class="side-group '+tint+'"'+(' open' if slug==current else '')+'><summary><span class="side-symbol">'+icon(ico)+'</span><span>'+E(label)+'</span>'+icon('chev','carat')+'</summary><div class="side-links"><a class="side-lead" href="'+slug+'.html">Начало главы</a>'+''.join('<a href="'+slug+'.html#'+E(r['id'],quote=True)+'">'+E(re.sub(r'^\d+\.\s*','',r['head']))+'</a>' for r in options if r['tag']=='h2')+'</div></details>')
+        return ''.join(rows)
+    logo='<img class="brand-mark" src="assets/mark.svg" width="38" height="38" alt="">'
+    def shell(title,description,body,current='',base_href=''):
+        addons=('media','lab') if current=='home' else ()
+        styles=''.join('<link rel="stylesheet" href="assets/'+x+'.css">' for x in addons)
+        scripts=''.join('<script defer src="assets/'+x+'.js"></script>' for x in addons)
+        return tpl('shell.html',TITLE=E(title),BASE_HREF=base_href,DESCRIPTION=E(description,quote=True),BODY=body,NAV=nav(current),EXTRASTYLES=styles,EXTRASCRIPTS=scripts,ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
     def write(name,s):(out/name).write_text(s,encoding='utf-8')
-    deck=[];quick=[]
+    deck=[]
     for i,(_,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         section_count=sum(r['tag']=='h2' for r in parts[slug][1].records)
-        deck.append(f'<a class="chapter-card {tint}" href="{slug}.html"><span class="card-top"><span class="card-icon">{icon(ico)}</span><span class="num">ГЛАВА 0{i}</span></span><strong>{E(label)}</strong><span class="card-desc">{E(desc)}</span><span class="card-end"><span>Тем в главе: {section_count}</span>{icon("arrow")}</span></a>')
-        quick.append(f'<li><span class="num">0{i}</span><a href="{slug}.html">{E(headline)}{icon("arrow")}</a></li>')
-    body=tpl('home.html',DECK=''.join(deck),QUICK=''.join(quick),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
-    write('index.html',shell('Проверка заданий · Руководство разработчика','Устройство приложения, проверка и журнал, сборка и реальные примеры для разработчиков.',body))
+        deck.append(f'<a class="atlas-entry {tint}" href="{slug}.html"><span class="spine-id">0{i}</span><span class="spine-icon">{icon(ico)}</span><span class="spine-copy"><strong>{E(label)}</strong><small>{E(desc)}</small></span><span class="spine-count">{section_count:02d} тем</span><span class="spine-more">{icon("arrow")}</span></a>')
+    steps=[
+        ('Экран','app.js','Карточка работы','Интерфейс запрашивает подробности одной сдачи по её ID. Открытие карточки не запускает модель и не меняет отметку.','architecture.html#arch-read-one-request','grid'),
+        ('Оболочка','Tauri IPC','Два пути в одно ядро','В Windows команда api передаёт метод и JSON в Rust через Tauri. На стенде тот же интерфейс отправляет запрос по локальному HTTP.','architecture.html#arch-map','branch'),
+        ('Диспетчер','dispatch','Маршрутизация команды','Диспетчер проверяет контекст вызова и режим программы. Для команды work он возвращает карточку указанной сдачи, а не весь журнал.','architecture.html#arch-ipc-index','terminal'),
+        ('Состояние','Core','Одна сдача, несколько файлов','Объект Work связывает основной файл, вложения и авторов. Он относится к рабочей области; запись в журнале — отдельная сущность.','architecture.html#arch-data','layers'),
+    ]
+    nodes=[];traces=[]
+    for i,(name,code,title,desc,href,ico) in enumerate(steps,1):
+        nodes.append(f'<a href="#trace-{i}" class="trace-node" data-node="{i}"'+(' aria-current="step"' if i==1 else '')+f'><span class="node-num">0{i}</span><span class="node-glyph">{icon(ico)}</span><strong>{name}</strong><code>{code}</code></a>')
+        traces.append(f'<div class="trace-detail" id="trace-{i}"><span class="trace-step">УЗЕЛ 0{i} / 04</span><h3>{title}</h3><p>{desc}</p><a class="inline-cta" href="{href}">Разбор в главе {icon("arrow")}</a></div>')
+    body=tpl('home.html',DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=len(records)-len(BOOK),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
+    write('index.html',shell('Проверка заданий · Руководство разработчика','Интерактивный путеводитель: первый вклад, код проверки, предметные правила журнала и выпуск приложения.',body,'home'))
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         html_part,p=parts[slug]; toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')
         chapter_link=lambda direction,entry: f'<a class="turn" href="{entry[1]}.html"><span>{direction}</span><strong>{E(entry[2])} {icon("arrow")}</strong></a>'
-        prev=chapter_link('Предыдущая глава',BOOK[i-2]) if i>1 else '<a class="turn" href="index.html"><span>В начало</span><strong>Обзор справочника</strong></a>'
+        prev=chapter_link('Предыдущая глава',BOOK[i-2]) if i>1 else '<a class="turn" href="index.html"><span>В начало</span><strong>Обзор документации</strong></a>'
         nxt=chapter_link('Следующая глава',BOOK[i]) if i<len(BOOK) else '<a class="turn" href="search.html"><span>Дальше</span><strong>Все темы '+icon('arrow')+'</strong></a>'
-        body=tpl('chapter.html',NAV=nav(slug),OL='0'+str(i),LABEL=E(label),HEADLINE=E(headline),TOC=toc,PART=html_part,PREV=prev,NEXT=nxt,ICON_CHEV=icon('chev'),ICON_BOOK=icon('book'),TINT=tint)
+        body=tpl('chapter.html',SIDE_NAV=side_nav(slug),OL='0'+str(i),LABEL=E(label),HEADLINE=E(headline),TOC=toc,PART=html_part,PREV=prev,NEXT=nxt,ICON_CHEV=icon('chev'),ICON_BOOK=icon('book'),TINT=tint,SECTION_COUNT=sum(r['tag']=='h2' for r in p.records))
         write(slug+'.html',shell(p.title+' · Проверка заданий',desc,body,slug))
     groups=[]
     for _,slug,label,*_ in BOOK:
         groups.append('<section><h2>'+E(label)+'</h2><ul>'+''.join(f'<li><a href="{E(r["u"],quote=True)}">{E(r["h"])}</a></li>' for r in records if r['u'].startswith(slug+'.html#'))+'</ul></section>')
-    body='<main id="main" class="wrap search-page"><div class="overline"><span class="dot"></span> Навигация</div><h1>Указатель тем</h1><p class="lead">Все разделы по порядку. Введите название функции, файла или вопрос, чтобы отфильтровать список.</p><div class="search-panel js-only"><label for="full-q">Поиск по справочнику</label><input id="full-q" class="full-input" type="search" placeholder="Например, аттестация или cargo test"><div id="full-results" aria-live="polite"></div></div><div class="topic-index">'+''.join(groups)+'</div></main>'
+    body='<main id="main" class="wrap search-page"><div class="overline"><span class="dot"></span> Навигация</div><h1>Указатель тем</h1><p class="lead">Все разделы по порядку. Введите название функции, файла или вопрос, чтобы отфильтровать список.</p><div class="search-panel js-only"><label for="full-q">Поиск по справочнику</label><input id="full-q" maxlength="250" class="full-input" type="search" placeholder="Например, аттестация или cargo test"><div id="full-results" aria-live="polite"></div></div><div class="topic-index">'+''.join(groups)+'</div></main>'
     write('search.html',shell('Указатель тем · Проверка заданий','Поиск по всем главам и список тем в документации.',body))
-    write('404.html',shell('Страница не найдена · Проверка заданий','Запрошенной страницы нет.','<main id="main" class="wrap search-page"><p class="overline">404 / Страница не найдена</p><h1>Такой главы нет</h1><p>Возможно, адрес изменился. Откройте справочник и найдите тему по названию.</p><a class="button" href="index.html">На главную</a></main>').replace('<head>','<head><base href="/Proverka-Zadaniy/">'))
+    write('404.html',shell('Страница не найдена · Проверка заданий','Запрошенной страницы нет.','<main id="main" class="wrap search-page"><p class="overline">404 / Страница не найдена</p><h1>Такой главы нет</h1><p>Возможно, адрес изменился. Откройте справочник и найдите тему по названию.</p><a class="button" href="index.html">На главную</a></main>',base_href='<base href="/Proverka-Zadaniy/">'))
     write('.nojekyll','')
     print(f'{len(BOOK)} chapters; {len(records)-len(BOOK)} indexed sections; {out}')
 if __name__=='__main__':

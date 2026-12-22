@@ -27,7 +27,8 @@ for f in sorted(out.glob('*.html')):
     d=Doc();d.feed(f.read_text(encoding='utf-8'));pages[f.name]=d
     if d.lang!='ru' or d.h1!=1:issues.append(f'{f.name}: expected lang=ru and one h1 ({d.h1})')
     issues.extend(f'{f.name}: {s}' for s in d.errors)
-if len(pages)<7:issues.append('Expected home, four chapters, index and 404')
+required={'index.html','start.html','architecture.html','checking.html','journal.html','platform.html','search.html','404.html'}
+for name in required-pages.keys():issues.append(f'Missing expected HTML page: {name}')
 def check(name,url):
     parts=urlsplit(url)
     if parts.scheme in ('http','https','mailto'):return
