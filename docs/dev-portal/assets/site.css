@@ -1617,3 +1617,61 @@ a.skip { background:#43317f; }
  .prose .coverage-table td:nth-child(3){font-size:.84rem;margin-top:.18rem}
  .prose .coverage-table td:nth-child(3)::before{content:'Смотреть: ';color:var(--muted);font-weight:500}
 }
+
+/* Ink annotations: two deliberate strokes, then stillness. The untouched
+   screenshot stays underneath and has no animated filter or opacity. */
+.product-home .story .story-pencil .pencil-first {
+  stroke:var(--redink);stroke-width:2.55;stroke-dasharray:none;stroke-dashoffset:0;
+}
+.product-home .story .story-pencil .pencil-second {
+  stroke:var(--redink);stroke-width:.95;stroke-dasharray:none;stroke-dashoffset:0;opacity:.76;
+}
+.product-home .tool-status .pencil-replay {
+  appearance:none;border:1px solid var(--board-line);background:var(--board);color:var(--paper-muted);
+  font:530 .72rem/1.35 var(--sans);border-radius:3px;padding:.3rem .55rem;white-space:nowrap;cursor:pointer;
+}
+.product-home .tool-status .pencil-replay:hover,.product-home .tool-status .pencil-replay:focus-visible {
+  border-color:var(--pen);color:var(--pen);
+}
+@media(max-width:850px) {
+  .product-home .tool-status .pencil-replay {min-height:44px}
+  .product-home .tool-status>div {flex-wrap:wrap;gap:.45rem!important}
+}
+@media(prefers-reduced-motion:reduce),print {.product-home .tool-status .pencil-replay {display:none}}
+/* Focus follows the active selection rather than animating whole paragraphs.
+   These accents last under a second and never repeat in the background. */
+@media(prefers-reduced-motion:no-preference) {
+  .outline nav a[aria-current=location],.side-links a[aria-current=location] {
+    transition:background-color .22s ease,color .22s ease,border-color .22s ease;
+  }
+  .product-home .trace-node[aria-current=step] strong,
+  .product-home .tour-tabs a[aria-selected=true] > span:last-child {
+    background-image:linear-gradient(currentColor,currentColor),linear-gradient(currentColor,currentColor);
+    background-size:100% 1.5px,70% 1px;background-position:0 100%,0 calc(100% - 3px);
+    background-repeat:no-repeat;padding-bottom:5px;animation:selection-ink .74s cubic-bezier(.25,.55,.24,1) both;
+  }
+  @keyframes selection-ink {
+    0% {background-size:0 1.5px,0 1px}
+    60% {background-size:100% 1.5px,0 1px}
+    100% {background-size:100% 1.5px,70% 1px}
+  }
+}
+
+.product-home .story .story-guide {
+  display:inline-flex;align-items:center;gap:.45rem;min-height:32px;white-space:nowrap;
+  border:1px solid var(--board-line);border-radius:3px;background:var(--board);color:var(--paper-fg);
+  font:570 .77rem/1.35 var(--sans);padding:.32rem .62rem;cursor:pointer;
+}
+.product-home .story .story-guide[hidden] {display:none!important}
+.product-home .story .story-guide[aria-pressed=true] {
+  border-color:var(--pen);color:var(--pen);background:var(--tool-ghost)
+}
+.product-home .story .story-guide:hover,.product-home .story .story-guide:focus-visible {border-color:var(--pen)}
+@media(max-width:850px),(prefers-reduced-motion:reduce),(max-height:579px),print {
+ .product-home .story .story-guide {display:none!important}
+}
+.product-home .story .story-guide::before {
+  content:"";display:inline-block;width:.57rem;height:.68rem;background:currentColor;
+  clip-path:polygon(0 0,100% 50%,0 100%);flex:none;
+}
+.product-home .story .story-guide[aria-pressed=true]::before {width:.55rem;height:.55rem;clip-path:none}
