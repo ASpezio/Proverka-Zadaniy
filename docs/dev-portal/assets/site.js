@@ -489,10 +489,13 @@
    local app. Automatic emphasis yields permanently to the reader's selection. */
 (()=>{
  const root=document.querySelector('#proof-exhibit');if(!root)return;
+ const drawing=root.querySelector('.ex-drawing svg')||root.querySelector('svg.ex-drawing');
+ if(drawing){const original=drawing.getAttribute('viewBox');const small=matchMedia('(max-width: 610px)');const resize=()=>drawing.setAttribute('viewBox',small.matches?'84 26 605 505':original);small.addEventListener('change',resize);resize()}
+
  const scenes=[
   ['Файл варианта 4','В карточке указан исходный TXT-файл студента. Условное изображение листа выше передаёт его имя, а не содержимое работы.'],
   ['Три строки рубрики','В разборе видны баллы по каждому критерию: расчёт скидки 4 из 4, итоговая стоимость 4 из 4, проверка результата 2 из 2.'],
-  ['Цитата не подтвердилась','Модель сослалась на скидку в сорок пять процентов. В карточке этот довод помечен как не подтверждённый текстом.'],
+  ['Довод о скидке 45% не подтверждён','Модель сослалась на скидку 45%. В исходном условии варианта 4 указано 5%; в карточке этот довод помечен как не подтверждённый текстом.'],
   ['Решение остаётся за преподавателем','После сверки в разборе показана «5». Внизу карточки преподаватель выбирает оценку; само наличие рекомендации ещё не запись в журнале.']
  ];
  const tabs=[...root.querySelectorAll('button[data-target]')],play=root.querySelector('.ex-play'),details=root.querySelector('.ex-detail'),number=root.querySelector('.ex-id span');

@@ -1,0 +1,106 @@
+/* Живая строка. All selectors belong to the demonstration, not the global theme.
+   The palette comes from the application's paper, cover, and three grade statuses. */
+.living-hero{
+ --lh-ink:#1d2550;--lh-paper:#f6f8fc;--lh-muted:#525d7f;--lh-rule:#c7d2e6;
+ --lh-grid:#7497c81e;--lh-pen:#d62f2f;--lh-display:Bitter,Georgia,serif;
+ --lh-body:Golos,"Segoe UI",Arial,sans-serif;--lh-mono:AtlasMono,Consolas,monospace;
+ color-scheme:light;display:block;width:100%;margin:0;padding:0 0 32px;
+ color:var(--lh-ink);font:400 16px/1.45 var(--lh-body);letter-spacing:normal;
+ background-color:var(--lh-ink);
+ background-image:linear-gradient(180deg,#141b3738,transparent 9%,transparent 86%,#141a3550),repeating-linear-gradient(88deg,#d9e6ff07 0 1px,transparent 1px 3px),repeating-linear-gradient(2deg,#090e2b28 0 1px,transparent 1px 3px);
+}
+.living-hero *,.living-hero *::before,.living-hero *::after{box-sizing:border-box}
+.living-hero .lh-wrap{display:block;width:min(1360px,100%);margin:0 auto;padding-inline:clamp(20px,4.6vw,74px)}
+.living-hero .lh-heading{padding-top:27px;padding-bottom:29px;color:#fff}
+.living-hero .lh-file-tab,.living-hero .lh-paper-meta,.living-hero .lh-frame-meta,.living-hero .lh-foot,.living-hero .lh-note-label{display:flex;align-items:center;font:500 11px/1.35 var(--lh-mono);letter-spacing:.025em}
+.living-hero .lh-file-tab{color:#c6cdef;gap:10px}
+.living-hero .lh-file-tab i{display:inline-block;width:11px;height:11px;border:1px solid #aeb8df;box-shadow:3px -3px 0 -1px var(--lh-ink),3px -3px 0 0 #aeb8df}
+.living-hero .lh-file-tab span{color:#8d97c2}
+.living-hero .lh-title-row{display:flex;align-items:end;justify-content:space-between;gap:32px}
+.living-hero .lh-title-row h1{max-width:none;color:#fff;font:520 clamp(58px,6.6vw,100px)/1.04 var(--lh-display);letter-spacing:-.026em;word-spacing:.025em;margin:12px 0 4px;white-space:nowrap}
+.living-hero .lh-title-row h1 span{display:inline-block;position:relative;color:inherit;font:inherit;letter-spacing:inherit}
+.living-hero .lh-title-row h1 svg{position:absolute;inset:auto 0 -.03em;width:100%;height:.18em;overflow:visible}
+.living-hero .lh-title-row h1 path{fill:none;stroke:#ff8a80;stroke-width:2.7;stroke-linecap:round;stroke-dasharray:240;stroke-dashoffset:240;animation:lh-pencil-mark 1.15s .2s ease-out forwards}
+@keyframes lh-pencil-mark{to{stroke-dashoffset:0}}
+.living-hero .lh-title-row p{max-width:335px;font:400 15px/1.53 var(--lh-body);letter-spacing:normal;margin:0 0 4px;color:#d9def1}
+.living-hero .lh-folio{position:relative}
+.living-hero .lh-paper{position:relative;color:var(--lh-ink);background-color:var(--lh-paper);background-image:linear-gradient(90deg,transparent 22px,#db7f7f78 22px 23px,transparent 23px),linear-gradient(0deg,var(--lh-grid) 1px,transparent 1px),linear-gradient(90deg,var(--lh-grid) 1px,transparent 1px);background-size:auto,22px 22px,22px 22px;box-shadow:2px 3px #dce1ed,5px 6px #8491b7,5px 10px 24px #10142c66;border-radius:4px 13px 10px 3px;padding:16px 27px 10px 39px}
+.living-hero .lh-paper-meta{justify-content:space-between;color:#5a6688;font-size:10px}
+.living-hero .lh-paper-meta b{font-weight:650;color:#38446b;text-transform:uppercase;letter-spacing:.085em}
+.living-hero .lh-paper-meta i{font-style:normal;color:var(--lh-pen)}
+.living-hero .lh-paper-meta>span{display:inline-flex;align-items:center;gap:4px;color:#42547f}
+.living-hero .lh-paper-meta svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.55}
+.living-hero .lh-segments{display:grid;grid-template-columns:2fr 1fr 1fr;gap:4px;margin:12px 0 20px}
+.living-hero .lh-segment{display:flex;position:relative;align-items:center;justify-content:flex-start;text-align:left;background:transparent;border:0;border-bottom:1px solid #b5c3dd;color:var(--lh-ink);font-family:var(--lh-body);border-radius:0;box-shadow:none;padding:0 0 10px;cursor:pointer;min-height:44px}
+.living-hero .lh-values{display:flex;align-items:baseline;gap:14px;padding-left:1px}
+.living-hero .lh-values b{font:550 clamp(39px,4.1vw,68px)/1 var(--lh-display);letter-spacing:-.045em}
+.living-hero .lh-values>span{font-size:clamp(13px,1.26vw,19px);font-weight:560;letter-spacing:-.018em}
+.living-hero .lh-segment i{position:absolute;bottom:-1px;left:0;right:0;height:5px;transition:height .25s,opacity .25s;opacity:.72;background:var(--lh-tone)}
+.living-hero .lh-segment[aria-pressed=true] i,.living-hero .lh-segment:hover i{height:9px;opacity:1}
+.living-hero .lh-segment[aria-pressed=true]::after{content:'';position:absolute;left:calc(50% - 5px);top:100%;width:10px;height:7px;clip-path:polygon(0 0,100% 0,50% 100%);background:var(--lh-tone)}
+.living-hero .lh-segment:is(:hover,:focus-visible) .lh-values>span{text-decoration:underline;text-underline-offset:3px}
+.living-hero .lh-pass{--lh-tone:#19815d}.living-hero .lh-missing{--lh-tone:#8895ad}.living-hero .lh-review{--lh-tone:#ce7d13}
+.living-hero .lh-spread{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(190px,.75fr);gap:clamp(25px,3.8vw,63px);align-items:center}
+.living-hero .lh-frame{min-width:0;max-width:none;margin:0;padding:0;background:transparent;border:0;border-radius:0;box-shadow:none}
+.living-hero .lh-frame-meta{justify-content:space-between;margin-bottom:7px;color:#4b5982}
+.living-hero .lh-frame-meta b{font-size:11px;font-weight:550}.living-hero .lh-frame-meta span{font-size:10px}
+.living-hero .lh-capture{position:relative;background:#fff;border:1px solid #c0cce0;border-radius:9px 9px 6px 6px;overflow:hidden}
+.living-hero .lh-photo{display:block;position:relative}
+.living-hero .lh-shot{display:block;width:100%;height:auto;max-width:1040px;margin:0 auto;padding:0;border:0;border-radius:0;box-shadow:none;object-fit:initial;filter:none;transform:none}
+.living-hero .lh-hit-row{display:none}.living-hero.lh-interactive .lh-hit-row{display:block}
+.living-hero .lh-native{position:absolute;background:transparent;border:0;border-radius:2px;top:53.7%;height:4.7%;padding:0;min-width:0;min-height:0;cursor:pointer}
+.living-hero .lh-native:is(:hover,:focus-visible){box-shadow:0 0 0 2px var(--lh-ink);outline:0}
+.living-hero .lh-native-pass{left:18.55%;width:13.8%}.living-hero .lh-native-missing{left:32.35%;width:6.8%}.living-hero .lh-native-review{left:39.15%;width:6.9%}
+.living-hero .lh-caption{display:flex;align-items:center;justify-content:space-between;background:transparent;border:0;margin:0;padding:0;font:400 12px/1.4 var(--lh-body);letter-spacing:normal;color:#596683;gap:7px}
+.living-hero .lh-small{display:none}
+.living-hero .lh-original{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--lh-ink);padding:5px 0;min-height:36px;font:550 13px/1.3 var(--lh-body);text-decoration:underline;text-underline-offset:3px}
+.living-hero .lh-original svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.55;flex:none}
+.living-hero .lh-note{max-width:340px;align-self:center;position:relative;padding-left:18px;border-left:2px solid #d62f2f8a}
+.living-hero .lh-note-label{color:#8c2935;gap:8px;font-size:10px}
+.living-hero .lh-note-label svg{width:26px;height:23px;stroke:var(--lh-pen);fill:none;stroke-width:2.8;stroke-linecap:round;stroke-linejoin:round}
+.living-hero .lh-note h2{color:var(--lh-ink);font:550 clamp(24px,2.7vw,41px)/1.12 var(--lh-display);letter-spacing:-.018em;margin:15px 0 11px}
+.living-hero .lh-note-copy{max-width:none;color:var(--lh-ink);font:400 clamp(15px,1.19vw,18px)/1.46 var(--lh-body);letter-spacing:-.01em;margin:0}
+.living-hero .lh-note-rule{height:1px;background:#a5b1ca;width:38px;margin-block:18px}
+.living-hero .lh-next{font:500 14px/1.45 var(--lh-body);color:#35477c;text-decoration:underline;text-underline-offset:4px}
+.living-hero .lh-next span{display:inline-block;margin-left:3px}
+.living-hero .lh-foot{border-top:1px solid #b6c4df;justify-content:space-between;color:#53617c;padding-top:7px;font-size:9px}
+.living-hero .lh-dialog{border:1px solid #afbdd5;border-radius:8px;max-width:min(95vw,1080px);max-height:95vh;background:#f6f8fc;color:var(--lh-ink);padding:7px;margin:auto;overflow:auto;box-shadow:none}
+.living-hero .lh-dialog:not([open]){display:none}.living-hero .lh-dialog[open]{display:block}.living-hero .lh-dialog::backdrop{background:#131b3bea}
+.living-hero .lh-dialog-photo{display:block;width:auto;height:auto;max-width:100%;max-height:77vh;object-fit:contain;margin:auto}
+.living-hero .lh-dialog-bar{display:flex;gap:8px;justify-content:space-between;align-items:center;padding:0 1px 6px}
+.living-hero .lh-dialog-bar h2{margin:0;font:520 clamp(14px,2vw,21px)/1.18 var(--lh-display);color:var(--lh-ink)}
+.living-hero .lh-close{font:550 14px var(--lh-body);min-height:44px;padding:5px 12px;border:0;background:var(--lh-ink);color:#fff;border-radius:4px;cursor:pointer}
+.living-hero :is(a,button):focus-visible{outline:3px solid #8846f0;outline-offset:3px}
+@media(min-width:1650px){.living-hero .lh-heading{padding-top:35px;padding-bottom:36px}.living-hero .lh-paper{padding-block:23px 15px}}
+@media(max-width:970px){.living-hero .lh-title-row h1{font-size:65px}.living-hero .lh-title-row p{max-width:275px;font-size:14px}.living-hero .lh-paper{padding-right:17px}.living-hero .lh-values{gap:8px}.living-hero .lh-spread{grid-template-columns:1.6fr .8fr;gap:20px}.living-hero .lh-note{padding-left:11px}.living-hero .lh-note h2{font-size:26px}.living-hero .lh-values>span{font-size:14px}}
+@media(max-width:740px){
+ .living-hero{padding-bottom:20px}.living-hero .lh-wrap{padding-inline:16px}
+ .living-hero .lh-heading{padding-top:20px;padding-bottom:19px}.living-hero .lh-file-tab{font-size:10px}
+ .living-hero .lh-title-row{display:block}.living-hero .lh-title-row h1{font-size:clamp(39px,10vw,62px);white-space:normal;margin:9px 0 10px}
+ .living-hero .lh-title-row p{font-size:14px;max-width:470px;line-height:1.42}
+ .living-hero .lh-folio{padding-inline:9px 12px}
+ .living-hero .lh-paper{padding:12px 11px 8px 19px;border-radius:3px 8px 5px 3px;background-image:linear-gradient(90deg,transparent 10px,#db7f7f78 10px 11px,transparent 11px),linear-gradient(0deg,var(--lh-grid) 1px,transparent 1px),linear-gradient(90deg,var(--lh-grid) 1px,transparent 1px);background-size:auto,18px 18px,18px 18px}
+ .living-hero .lh-paper-meta{font-size:9px;gap:7px}.living-hero .lh-paper-meta b{font-size:9px;letter-spacing:.03em}
+ .living-hero .lh-segments{grid-template-columns:1fr .9fr 1.18fr;gap:3px;margin:10px 0 14px}
+ .living-hero .lh-segment{width:100%;min-height:61px;padding-bottom:9px}.living-hero .lh-values{flex-direction:column;align-items:start;gap:1px}
+ .living-hero .lh-values b{font-size:33px;line-height:.95}.living-hero .lh-values>span{font-size:12px;line-height:1.2}
+ .living-hero .lh-segment i{height:4px}.living-hero .lh-segment[aria-pressed=true] i{height:7px}
+ .living-hero .lh-spread{display:block}.living-hero .lh-frame-meta,.living-hero.lh-interactive .lh-hit-row,.living-hero .lh-wide{display:none}.living-hero .lh-small{display:inline}
+ .living-hero .lh-capture{min-height:115px;display:grid;align-content:center;justify-items:start;padding:5px 0 5px 9px;border-radius:5px}
+ /* Native-pixel mobile crop, identical to the comparison prototype. Origin: x622 y151.
+    Every state references the same original 1040x558 image; the full view is one click away. */
+ .living-hero .lh-photo{width:min(273px,100%);height:174px;overflow:hidden}
+ .living-hero[data-case="0"] .lh-photo{height:316px}
+ .living-hero .lh-shot{position:absolute;left:-622px;top:-151px;width:1040px;max-width:none;height:558px;margin:0;object-fit:fill}
+ .living-hero .lh-caption{font-size:11px;min-height:42px}
+ .living-hero .lh-original{min-height:44px;font-size:12px}
+ .living-hero .lh-note{margin:3px 0 10px;max-width:none;padding-left:9px}
+ .living-hero .lh-note-label{font-size:9px;gap:5px}.living-hero .lh-note-label svg{width:17px;height:15px}
+ .living-hero .lh-note h2{font-size:23px;margin:4px 0;line-height:1.1;word-spacing:.01em}
+ .living-hero .lh-note-copy{font-size:13px;line-height:1.45}
+ .living-hero .lh-note-rule{display:none}
+ .living-hero .lh-next{display:inline-flex;align-items:center;min-height:44px;font-size:12px}
+ .living-hero .lh-foot{font-size:8px}
+}
+@media(max-width:355px){.living-hero .lh-heading{padding-inline:13px}.living-hero .lh-paper-meta{font-size:8px}.living-hero .lh-title-row h1{font-size:39px}.living-hero .lh-segments{grid-template-columns:.85fr .85fr 1.1fr}.living-hero .lh-values>span{font-size:11px}.living-hero .lh-note h2{font-size:21px}}
+@media(prefers-reduced-motion:reduce){.living-hero *,.living-hero *::before,.living-hero *::after{animation:none!important;transition:none!important}.living-hero .lh-title-row h1 path{stroke-dashoffset:0}}

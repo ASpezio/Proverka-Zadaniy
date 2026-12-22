@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 # spreadsheets, a student submission, a temporary script or a credentials file.
 PAGES = {x + ".html" for x in ("index", "404", "search", "start", "architecture", "checking", "journal", "platform")}
 ASSETS = {"site.css", "home.css", "lab.css", "media.css", "demo.css", "chapter-media.css", "site.js", "theme.js",
-          "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg"}
+          "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg", "brand-book.css", "brand-book.js", "brand-home.css", "living-hero.css", "living-hero.js", "live-review.css", "live-review.js", "Lora.woff", "Lora-OFL.txt"}
 ASSETS.update(f"{family}-{script}-wght-normal.woff2"
               for family in ("bitter", "golos-text", "jetbrains-mono") for script in ("latin", "cyrillic"))
 ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt", "jetbrains-mono-OFL.txt",

@@ -117,7 +117,7 @@ def run(out):
     for f in (BASE/'assets').iterdir():
         if f.is_file():shutil.copyfile(f,out/'assets'/f.name)
     fonts=REPO/'ui'/'fonts'
-    for f in ('golos-text-cyrillic-wght-normal.woff2','golos-text-latin-wght-normal.woff2','golos-text-OFL.txt'):
+    for f in ('golos-text-cyrillic-wght-normal.woff2','golos-text-latin-wght-normal.woff2','golos-text-OFL.txt','Lora.woff'):
         shutil.copyfile(fonts/f,out/'assets'/f)
     # Copy only explicitly approved local media, never student folders or arbitrary uploads.
     media_dir=out/'assets'/'media'
@@ -150,8 +150,9 @@ def run(out):
     def shell(title,description,body,current='',base_href=''):
         addons=('media','lab','demo') if current=='home' else ('chapter-media',) if current in parts else ()
         styles=''.join('<link rel="stylesheet" href="assets/'+x+'.css">' for x in addons)
-        if current=='home':styles+='<link rel="stylesheet" href="assets/home.css">'
-        scripts=''.join('<script defer src="assets/'+x+'.js"></script>' for x in addons)
+        styles+='<link rel="stylesheet" href="assets/brand-book.css">'
+        if current=='home':styles+=''.join('<link rel="stylesheet" href="assets/'+x+'.css">' for x in ('home','brand-home','living-hero','live-review'))
+        scripts=''.join('<script defer src="assets/'+x+'.js"></script>' for x in addons)+('<script defer src="assets/living-hero.js"></script><script defer src="assets/live-review.js"></script>' if current=='home' else '')+'<script defer src="assets/brand-book.js"></script>'
         return tpl('shell.html',TITLE=E(title),BASE_HREF=base_href,DESCRIPTION=E(description,quote=True),BODY=body,COVERFLAG=(' data-cover' if current=='home' else ''),BODYCLASS=('scene-home product-home' if current=='home' else 'scene-doc'),READING=('<progress class="folio-read js-only" value="0" max="100" aria-hidden="true"></progress>' if current=='home' else ''),NAV=nav(current),EXTRASTYLES=styles,EXTRASCRIPTS=scripts,ICON_SEARCH=icon('search'),ICON_THEME=icon('theme'),ICON_MENU=icon('menu'),ICON_CLOSE=icon('close'),ICON_GIT=icon('git'),ICON_UP=icon('up'),ICON_BOOK=icon('book'),MARK=logo,GH=GH,VERSION=BASE_VERSION,BASELINE=BASELINE,SHORT=BASELINE[:7])
     def write(name,s):(out/name).write_text(s,encoding='utf-8')
     deck=[]
@@ -168,7 +169,7 @@ def run(out):
     for i,(name,code,title,desc,href,ico) in enumerate(steps,1):
         nodes.append(f'<a href="#trace-{i}" class="trace-node" data-node="{i}"'+(' aria-current="step"' if i==1 else '')+f'><span class="node-num">0{i}</span><span class="node-glyph">{icon(ico)}</span><strong>{name}</strong><code>{code}</code></a>')
         traces.append(f'<div class="trace-detail" id="trace-{i}"><span class="trace-step">УЗЕЛ 0{i} / 04</span><h3>{title}</h3><p>{desc}</p><a class="inline-cta" href="{href}">Разбор в главе {icon("arrow")}</a></div>')
-    body=tpl('home.html',DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=topics(len(records)-len(BOOK)),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),DEMO=tpl('demo.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
+    body=tpl('home.html',LIVING_HERO=tpl('living-hero.html'),LIVE_REVIEW=tpl('live-review.html'),DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=topics(len(records)-len(BOOK)),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),DEMO=tpl('demo.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
     write('index.html',shell('Проверка заданий · Руководство разработчика','Интерактивный путеводитель: первый вклад, код проверки, предметные правила журнала и выпуск приложения.',body,'home'))
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
         html_part,p=parts[slug]; toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')

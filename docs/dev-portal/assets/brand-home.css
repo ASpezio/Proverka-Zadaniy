@@ -1,0 +1,106 @@
+/* The selected journal cover is the visual source for this page.
+   Control colours describe actions; the pixels of the actual captures are untouched. */
+:root{--display:Bitter,Georgia,serif}
+:root body.product-home, :root[data-theme=light] body.product-home, :root[data-theme=dark] body.product-home {
+  --paper:#f6f8fc;--surface:#fff;--panel:var(--surface);--bg:var(--paper);--soft:#eaf0f9;
+  --ink:#1d2550;--muted:#4a5379;--hair:#dbe3f1;--line:#c9d2e6;
+  --accent:#b32231;--pale:#fce7eb;--flat:var(--soft);--head-bg:#192044;
+  --board:#192044;--board-line:#3c487b;--tool-navigation:#192044;--photo-board:#10162f;
+  --tool-ghost:#27315b;--tool-selected:#31406d;--paper-fg:#f6f8fc;--paper-muted:#d2d9f4;--tool-faint:#b7c3e6;
+  --atlas-paper:#f6f8fc;--atlas-paper-ink:#1d2550;--atlas-paper-muted:#4a5379;--atlas-rule:#c9d2e6;
+  --atlas-red:#b32231;--pen:#ff8587;
+  --sans:Golos,system-ui,sans-serif;--serif:Bitter,Georgia,serif;--display:Bitter,Georgia,serif;
+  background:var(--paper);color:var(--ink);accent-color:var(--accent)
+}
+:root[data-theme=dark] body.product-home{
+  --paper:#121530;--surface:#181c3d;--panel:var(--surface);--bg:var(--paper);--soft:#21294e;
+  --ink:#e9e8ff;--muted:#b4b5e0;--hair:#2a2f5c;--line:#3d497a;
+  --accent:#ff808b;--pale:#40213b;--flat:var(--soft);--head-bg:#141a36;
+  --board:#151b3b;--board-line:#404d82;--tool-navigation:#151b3b;--photo-board:#0e142b;
+  --tool-ghost:#252e55;--tool-selected:#303c67
+}
+.product-home .mast{background:#192044;border-color:#404b79}
+.product-home .brand{color:#fff}.product-home .brand strong{font-family:Bitter,Georgia,serif;font-weight:600;letter-spacing:0}
+.product-home .brand small{color:#c6cdef}
+.product-home .topnav a,.product-home .tools a,.product-home .tools button{color:#e5e9fb}
+.product-home .topnav a:hover,.product-home .tools a:hover,.product-home .tools button:hover{color:#fff}
+.product-home .handbook-block{border-top:1px solid var(--hair);padding-block:clamp(2rem,4vw,4rem)}
+.product-home .wrap.handbook-grid{gap:clamp(1.3rem,3vw,3rem)}
+.product-home .handbook-head h2,.product-home .pm-heading h2,.product-home #system-title,.product-home .story-native h2,.product-home #tour-heading{
+  font-family:var(--serif);font-weight:550;font-size:clamp(2rem,3.8vw,3.4rem);line-height:1.13;letter-spacing:-.026em}
+.product-home .handbook-entries .atlas-entry{border-color:var(--line)}
+.product-home .handbook-head .first-fix{background:var(--surface);border-inline-start:2px solid var(--accent);border-radius:0;padding:1rem}
+.product-home .spine-copy small{color:var(--muted)}
+.product-home .pm-rule i{background:var(--line)}
+.product-home .pm-rule,.product-home .pm-folio{color:var(--muted)}
+.product-home .pm-engraving-paper{
+ background-color:var(--surface);background-image:linear-gradient(0deg,#7898cb14 1px,transparent 1px),linear-gradient(90deg,#7898cb14 1px,transparent 1px);
+ background-size:20px 20px;border-color:var(--line);border-radius:6px
+}
+.product-home .pm-board{border-radius:8px}
+.product-home .pm-sheet{border-color:var(--line)}
+.product-home .pm-pick:has(input:checked){box-shadow:inset 3px 0 var(--accent)}
+.product-home .story-track{--route-sheet:#27315b;--route-guide:#4a598c}
+.product-home .story-note{border-top-color:#d62f2f}
+.product-home .story-screen,.product-home .pin .story-screen{border-color:#425280}
+.product-home .story-marginal h2{font-family:var(--serif);font-weight:550;letter-spacing:-.025em}
+.product-home .story-note .story-math-result strong{color:#b32231;border-color:#b32231}
+.product-home .story .route-stop{border-radius:3px}
+.product-home .story .route-stop[aria-current=step]{box-shadow:inset 3px 0 #ff8587}
+.product-home .ex{
+ --dark:#151b3a;--fg:#f6f8fc;--cool:#c2cbed;--rule:#43517e;--coral:#ff8587;
+ background:var(--dark)
+}
+.product-home .ex h2,.product-home .ex h2 span{font-family:var(--serif);font-size:clamp(2.2rem,4.1vw,3.65rem);font-weight:550;letter-spacing:-.02em;line-height:1.1}
+.product-home .ex h2 span{color:#d7deff}
+.product-home .ex .ex-id{font-family:var(--serif);font-weight:550}
+.product-home .ex .ex-over,.product-home .ex .ex-labcap,.product-home .ex .ex-id small,.product-home .ex .ex-origin{color:#b7c3e5}
+.product-home .ex .ex-deck,.product-home .ex .ex-detail span{color:#d4dcf6}
+.product-home .ex .ex-scene{background:radial-gradient(ellipse at 63% 46%,#283462 0,#1d284c 31%,transparent 66%)}
+.product-home .ex .ex-actions .ex-tour{color:#ffb5ad;border-color:#8f566d}
+.product-home .ex .ex-control .tab[aria-pressed=true]{color:#ffb3af;border-color:#ff8587}
+.product-home .journey-map{background:#192044;color:#f6f8fc;border-color:#3e4c80;border-radius:8px;overflow:hidden}
+.product-home .journey-caption,.product-home .journey-controls,.product-home .journey-support{border-color:#3e4c80}
+.product-home .journey-caption h3{color:#fff;font-family:var(--serif);font-size:clamp(1.45rem,2.7vw,2.4rem);letter-spacing:-.02em}
+.product-home .journey-caption p,.product-home .journey-status{color:#c5cfef}
+.product-home .journey-kicker{color:#ffb1b1}
+.product-home .journey-toggle{background:#192044;border-color:#6878ac}
+.product-home .journey-drawing{border-color:#435280;background-color:#202b54;background-image:linear-gradient(#8ca7e017 1px,transparent 1px),linear-gradient(90deg,#8ca7e017 1px,transparent 1px);background-size:20px 20px}
+.product-home .journey-drawing-head{color:#cdd7f9}
+.product-home .journey-index{background:#202b54;border-color:#8399d2;color:#edf1ff}
+.product-home .journey-track svg{color:#e6edff}.product-home .journey-track small{color:#c6d1ee}
+.product-home .journey-track li:not(:nth-child(4),:nth-child(7))::before{background:#a1b1dc}
+.product-home .journey-track li:nth-child(4)::before{border-color:#a1b1dc}
+.product-home .journey-track li:has(a[aria-current=step]):not(:nth-child(4))::before{background:#ff8587}
+.product-home .journey-track li:nth-child(4):has(a[aria-current=step])::before{border-color:#ff8587}
+.product-home .journey-drawing-note{border-color:#52638f;color:#f0f3ff}
+.product-home .journey-context{background:#f6f8fc;color:#1d2550;border-top-color:#d62f2f}
+.product-home .journey-context-kicker,.product-home .journey-context-panel p{color:#4a5379}
+.product-home .journey-context-photo{background:#e2e8f4;border-color:#c9d2e6}
+.product-home .journey-support>span{color:#c6d1ee}
+.product-home .packet-atlas{--packet-base:#202b54;--packet-white:#edf1ff;--packet-sub:#c6d0f0;--packet-rule:#586da0;--packet-ink:#ffaba9;border-radius:8px}
+.product-home .native-filmrail{background:#202b54;border-color:#435280}
+.product-home .native-filmstrip{scrollbar-color:#8194c7 #202b54}
+.product-home .native-viewport,.product-home .shot-thumb-pic{background:#17203f}
+.product-home .native-tour .native-filmstrip .shot-thumb{background:#293660;border-color:#536799}
+.product-home .native-tour .native-filmstrip .shot-thumb[aria-current=true]{background:#354579;border-color:#ff8587;box-shadow:inset 0 -3px #ff8587}
+.product-home #short-demos .tour-framebar,.product-home .end-cover{background:#202b54}
+.product-home .end-cover .folio-primary{background:#f6f8fc;color:#1d2550}
+.product-home .pass-study .pass-head h2{font-family:var(--serif);letter-spacing:-.025em}
+.product-home .pass-study .batch-line .is-call{background:#b32231;border-color:#b32231;color:#fff}
+.product-home footer{background:#192044;color:#d4dcf6;border-color:#435280}
+.product-home footer a,.product-home .footer-brand{color:#edf1ff}
+.product-home .footnote{color:#d4dcf6;border-color:#435280}
+@media(max-width:850px){
+ .product-home .handbook-head h2,.product-home .pm-heading h2,.product-home #system-title,.product-home .story-native h2,.product-home #tour-heading{font-size:clamp(1.9rem,6.6vw,2.75rem)}
+ .product-home .ex h2,.product-home .ex h2 span{font-size:clamp(1.9rem,6.4vw,2.65rem)}
+}
+@media(max-width:610px){
+ .product-home .ex .ex-text h2,.product-home .ex h2 span{font-size:clamp(1.9rem,8vw,2.6rem)}
+ .product-home .ex .ex-control{grid-template-columns:repeat(4,minmax(0,1fr)) 44px}
+ .product-home .ex .ex-drawing :is(.lbl0,.lbl1,.lbl2,.lbl3,.micro){display:none}
+ .product-home .ex .ex-scene{background:radial-gradient(ellipse at 50% 65%,#283462,transparent 68%)}
+ .product-home .ex .ex-detail b{font-size:1.07rem}
+ .product-home .story .tool-status .pencil-replay{min-height:44px}
+}
+@media print{.product-home .ex,.product-home .journey-map,.product-home .mast{background:#fff;color:#111;box-shadow:none}}
