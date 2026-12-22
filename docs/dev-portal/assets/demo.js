@@ -103,7 +103,7 @@
  function zoomCaption(){const s=byId.get(id);q('[data-native-zoom-caption]').textContent=(one?'Натуральный размер; прокручивайте снимок. ':'Снимок целиком. ')+s.w+' × '+s.h+' px.'}
  function setScale(value){one=value;port.classList.toggle('one-to-one',one);scale.setAttribute('aria-pressed',String(one));scale.textContent=one?'Вписать целиком':'Масштаб 1:1';zoomCaption()}
  q('[data-hot-guide]').addEventListener('click',e=>{const on=!root.classList.contains('show-links');root.classList.toggle('show-links',on);e.currentTarget.setAttribute('aria-pressed',String(on))});
- q('[data-enlarge]').addEventListener('click',()=>{stop();setScale(false);if(!dialog.open)dialog.showModal()});
+ q('[data-enlarge]').addEventListener('click',()=>{stop();if(!dialog.open)dialog.showModal();setScale(true);port.scrollLeft=Math.round((port.scrollWidth-port.clientWidth)/2);port.scrollTop=0;port.focus({preventScroll:true})});
  scale.addEventListener('click',()=>{setScale(!one);if(!one){port.scrollLeft=0;port.scrollTop=0}});
  dialog.addEventListener('close',()=>setScale(false));
  dialog.addEventListener('keydown',e=>{if(one||e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();step(e.key==='ArrowRight'?1:-1)});

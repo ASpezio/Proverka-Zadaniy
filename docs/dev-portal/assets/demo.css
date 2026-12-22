@@ -90,3 +90,8 @@
 }
 @media(prefers-reduced-motion:no-preference){.shot-thumb-pic img{transition:transform .28s cubic-bezier(.16,1,.3,1)}.shot-thumb:hover .shot-thumb-pic img{transform:scale(1.05)}.shot-thumb{transition:border-color .18s,background-color .18s}}
 @media(prefers-reduced-motion:reduce){.native-filmstrip{scroll-behavior:auto}.shot-thumb-pic img{transition:none}}
+
+/* Never stretch the original screenshot past its natural CSS-pixel size. */
+.native-viewport>.native-board[data-shot]{width:min(var(--shot-main-fit,100%),var(--shot-native,1480px))}
+.native-zoomport:not(.one-to-one)>.native-board[data-shot]{width:min(100%,var(--shot-native,1480px),calc((94dvh - 7.8rem)*var(--shot-ratio,1.423077)))}
+@media(max-width:620px){.native-viewport>.native-board[data-shot]{width:min(100%,var(--shot-native,1480px))}}

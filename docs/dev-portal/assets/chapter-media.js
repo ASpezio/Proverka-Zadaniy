@@ -13,6 +13,27 @@
   const title = node('h2','cg-title'), close = node('button','cg-close','Закрыть');
   const toggle = node('button','cg-zoom','Масштаб 1:1'), original = node('a','cg-original','PNG ↗');
   const stage = node('div','cg-scroll'), legend = node('p','cg-legend');
+  const key = node('span','cg-key','Рамка: фрагмент из главы.'), note = node('span','cg-note');
+  legend.append(key,note);
+  const svgns = 'http://www.w3.org/2000/svg';
+  function mapFor(image,crop) {
+    // Measured at click time: mobile and desktop may show different parts of the same PNG.
+    const r=image.getBoundingClientRect(), c=crop.getBoundingClientRect();
+    const w=image.naturalWidth,h=image.naturalHeight;
+    if (!r.width || !r.height || !w || !h) return null;
+    const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n));
+    const x=clamp((c.left-r.left)*w/r.width,0,w), y=clamp((c.top-r.top)*h/r.height,0,h);
+    const right=clamp((c.right-r.left)*w/r.width,x,w), bottom=clamp((c.bottom-r.top)*h/r.height,y,h);
+    const map=document.createElementNS(svgns,'svg');
+    map.setAttribute('class','cg-region'); map.setAttribute('viewBox','0 0 '+w+' '+h);
+    map.setAttribute('aria-hidden','true'); map.setAttribute('focusable','false');
+    for (const style of ['cg-outer','cg-inner']) {
+      const box=document.createElementNS(svgns,'rect');
+      for (const [k,v] of Object.entries({x,y,width:right-x,height:bottom-y,class:style})) box.setAttribute(k,String(v));
+      map.append(box);
+    }
+    return {map, x:(x+right)/2/w, y:(y+bottom)/2/h};
+  }
   title.id = 'cg-heading'; legend.id = 'cg-description';
   dialog.setAttribute('aria-labelledby',title.id);
   dialog.setAttribute('aria-describedby',legend.id);
@@ -25,6 +46,8 @@
   function paint() {
     toggle.setAttribute('aria-pressed',String(zoom));
     stage.classList.toggle('is-native',zoom);
+    key.hidden = zoom || !stage.querySelector('.cg-region');
+    toggle.textContent=zoom ? 'Вписать в окно' : 'Масштаб 1:1';
     if (!zoom) { stage.scrollTop = stage.scrollLeft = 0; return; }
     requestAnimationFrame(() => {
       if (!big || !dialog.open || !zoom) return;
@@ -42,11 +65,14 @@
       focusX = Number.parseFloat(view.getPropertyValue('--aim-x')) || .5;
       focusY = Number.parseFloat(view.getPropertyValue('--aim-y')) || .5;
       title.textContent = frame.querySelector('.specimen-title').textContent;
-      legend.textContent = thumb.alt;
+      note.textContent = thumb.alt;
       original.href = l.href; big = new Image(); big.alt = thumb.alt;
       big.width = Number(thumb.getAttribute('width')); big.height = Number(thumb.getAttribute('height'));
       big.addEventListener('load',paint,{once:true}); big.src = l.href;
-      stage.replaceChildren(big); zoom = false; paint(); dialog.showModal();
+      const sheet=node('div','cg-sheet');sheet.append(big);
+      const box=mapFor(thumb,thumb.parentElement);
+      if (box) {sheet.append(box.map);focusX=box.x;focusY=box.y;}
+      stage.replaceChildren(sheet); zoom = false; paint(); dialog.showModal();
       close.focus({preventScroll:true});
     });
   });

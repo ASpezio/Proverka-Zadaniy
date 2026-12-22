@@ -150,15 +150,16 @@
  let scheduled=false, active=-1, preview=-1, vh=0, head=0, travel=0, geom=[], locatorIndex=-1;
  const plan=(i,local)=>{
    const g=geom[i];if(!g||g.w<1||g.h<1)return;
-   const desktop=query.matches, base=Math.min(g.w/g.iw,g.h/g.ih),
+   const desktop=query.matches, base=Math.min(1,g.w/g.iw,g.h/g.ih),
      // Opening: a whole viewer grows into its page. Later beats start nearer their subject.
-     start=desktop?base*(i===0?.97:i===4?.94:1.04):base,
-     end=desktop?Math.min(Math.max(base*(i===4?1.26:1.69),.76),1.25):
-        Math.min(1.7,Math.max(g.w/([562,560,317,625,590][i]),g.h/g.ih)),
+     // The camera may move and crop, but never invent pixels above the original 1:1.
+     start=desktop?Math.min(1,base*(i===0?.97:i===4?.94:1.04)):base,
+     end=desktop?Math.min(Math.max(base*(i===4?1.26:1.69),.76),1):
+        Math.min(1,Math.max(g.w/([562,560,317,625,590][i]),g.h/g.ih)),
      t=desktop?smooth(clamp((local-(i===0?0:.03))/(i===0?.85:.78),0,1)):1,
      k=start+(end-start)*t, ax=.5+((!desktop&&i===4?.331:!desktop&&i===0?.479:g.fx)-.5)*t,ay=.5+((!desktop&&i===4?.535:g.fy)-.5)*t,iw=g.iw*k,ih=g.ih*k;
    const xy=(len,dim,pos)=>dim<=len?(len-dim)/2:clamp(len*.5-dim*pos,len-dim,0);
-   const tx=xy(g.w,iw,ax), ty=xy(g.h,ih,ay);
+   const tx=k>=.9999?Math.round(xy(g.w,iw,ax)):xy(g.w,iw,ax), ty=k>=.9999?Math.round(xy(g.h,ih,ay)):xy(g.h,ih,ay);
    g.cam.style.width=g.iw+'px';g.cam.style.transform='translate3d('+tx.toFixed(2)+'px,'+ty.toFixed(2)+'px,0) scale('+k.toFixed(5)+')';
    if(desktop && i===active && locatorImage && locatorBox && locatorValue){
     if(locatorIndex!==i){
