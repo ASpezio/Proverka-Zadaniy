@@ -1,33 +1,77 @@
 'use strict';
+// This is a walkthrough of checked-in, unmodified product captures, NOT an
+// emulated grading client. Never render fictional UI, scores or model responses.
 (()=>{
- const root=document.querySelector('#demo');if(!root)return;
+ const root=document.querySelector('#demo.native-tour');if(!root)return;
  const q=s=>root.querySelector(s),qa=s=>Array.from(root.querySelectorAll(s));
- const samples=[
-  {file:'Отчёт.docx',desc:'Отчёт с таблицей, расчётом и выводом.',grade:4,r:['3/3','1/1','0/1'],opinion:'Основные расчёты верны. Вывод стоит обосновать.'},
-  {file:'Расчёты.xlsx',desc:'Таблица с формулами и диаграммой.',grade:3,r:['2/3','1/1','0/1'],opinion:'Часть формул корректна, но не все задания выполнены.'},
-  {file:'Практика.docx',desc:'Отчёт и отдельный файл с расчётами.',grade:5,r:['3/3','1/1','1/1'],opinion:'Задание выполнено. Расчёты и вывод согласуются.'}
+ // The natural-pixel boxes refer only to navigation that is actually visible in
+ // the respective source PNG. Never make a grade/edit/export control "pretend" to run.
+ const screens=[
+  {id:'tasks',name:'Задания и ответы',alt:'ПР1 «Скидки и проценты»: наборы заданий, варианты, эталон ответов и рубрика.',caption:'Карточка ПР1 объединяет восемь вариантов, эталон ответов и рубрику. Следующий снимок показывает исходный документ задания.'},
+  {id:'docview',name:'Файл задания',alt:'Просмотр документа ПР1: условие задачи о скидке, таблица исходных цен и варианты.',caption:'Оригинальный DOCX открыт во встроенном просмотрщике. Это отдельный сохранённый снимок: нажмите крестик в правом верхнем углу, чтобы вернуться к заданиям.'},
+  {id:'works',name:'Работы студентов',alt:'Список присланных работ: файлы, группа, вариант и привязка к практической.',caption:'В одной строке видны файл, группа, вариант и задание. Переключитесь в раздел «Проверка» через настоящее левое меню на снимке.'},
+  {id:'model',name:'Нейросеть и MCP',alt:'Экран «Нейросеть и MCP»: выбор поставщика модели и параметры подключения.',caption:'Здесь в настольной программе выбирают поставщика модели. Настройки на снимке недоступны для редактирования, никаких подключений сайт не выполняет.'},
+  {id:'check',name:'Проверка',alt:'Раздел «Проверка»: слева шаги программы, справа условия проверки и очередь из восьми учебных работ.',caption:'Условия проверки и очередь работ видны в одном окне. Нажмите «Ведомость» в левом меню снимка, чтобы увидеть результат.'},
+  {id:'report',name:'Итоговая ведомость',w:1520,h:1200,alt:'Ведомость: восемь проверенных работ, предлагаемые отметки и текстовые обоснования.',caption:'В четвёртой строке есть пометка «Нужен ваш взгляд». Нажмите эту строку: откроется подлинный снимок разбора того же ответа в тёмной теме.'},
+  {id:'report-dark',name:'Разбор спорной работы',w:1460,h:875,alt:'Карточка спорной работы Пряничкова Тихона: рубрика, основания, ошибки и решение преподавателя.',caption:'В карточке того же варианта видны предложение модели, баллы рубрики и неподтверждённая цитата. Крестик справа вверху возвращает к ведомости.'},
+  {id:'journal',name:'Журнал группы',alt:'Журнал ИС-21 с оценками за практические работы, средними баллами и долгами.',caption:'На верхней панели нажмите «Статистика», а над таблицей выберите «Посещаемость». Обе области открывают подлинные снимки этих экранов.'},
+  {id:'attendance',name:'Посещаемость',alt:'Журнал группы: таблица присутствия по датам занятий с плюсами и пропусками.',caption:'Посещения распределены по занятиям. Чтобы вернуться к практическим работам, нажмите вкладку «Оценки» над таблицей.'},
+  {id:'stats',name:'Статистика журнала',alt:'Окно статистики учебной группы с распределением оценок, выводами и долгами по темам.',caption:'Это окно статистики той же учебной группы. Кнопка «Закрыть» внизу справа возвращает к журналу.'}
  ];
- const state=samples.map(()=>({checked:false,grade:null}));let selected=0,phase=0,timer=null,running=false,tab='intake',tour=false,tourTimer=null;
- const phases=['Читаем демонстрационную работу','Сопоставляем с критериями','Проверяем основания оценки','Сохраняем учебный результат'];
- const txt=(sel,v)=>{q(sel).textContent=v},note=v=>txt('[data-demo-notice]',v);
- function cancel(){if(timer!==null){clearTimeout(timer);timer=null}running=false}
- function setTour(active){tour=active;if(!tour&&tourTimer!==null){clearTimeout(tourTimer);tourTimer=null}q('[data-demo-tour]').setAttribute('aria-pressed',String(tour));q('[data-demo-tour]').textContent=tour?'Ⅱ Остановить':'Автопоказ'}
- function later(fn,ms){if(!tour)return;tourTimer=setTimeout(()=>{tourTimer=null;if(tour)fn()},ms)}
- function renderFiles(){qa('[data-demo-file]').forEach((b,i)=>{b.setAttribute('aria-pressed',String(i===selected));const s=b.querySelector('i');s.textContent=state[i].grade!==null?'В журнале':state[i].checked?'Проверено':'Ждёт';s.dataset.done=String(state[i].checked)});txt('[data-demo-selected-file]',samples[selected].file);txt('[data-demo-description]',samples[selected].desc)}
- function renderCheck(){txt('[data-demo-check-name]',samples[selected].file);const checked=state[selected].checked;const count=checked&&!running?4:phase;const percentage=count*25;txt('[data-demo-progress-value]',percentage+'%');const progress=q('.pv-demo-progress');progress.value=percentage;progress.textContent=percentage+'%';txt('[data-demo-step]',running?phases[Math.min(phase,3)]:checked?'Готово: рекомендация сохранена':'Подготовка запроса');txt('[data-demo-check-state]',running?'Выполняется':checked?'Проверено':'Готово к запуску');qa('[data-demo-phase]').forEach((el,i)=>{const status=i<count?'done':running&&i===count?'active':'waiting';el.dataset.phaseState=status;el.querySelector('i').textContent=status==='done'?'Готово':status==='active'?'В работе':'Ожидание'});q('[data-demo-run]').disabled=running;q('[data-demo-run]').textContent=checked?'Повторить проверку':'Запустить проверку';q('[data-demo-result]').disabled=!checked||running;txt('[data-demo-check-msg]',running?'Проверяется только вымышленная работа, без обращения к модели.':checked?'Результат сохранён. Перейдите в ведомость и примите решение.':'Это локальная симуляция: модель и ваши файлы не используются.')}
- function renderReport(){const s=state[selected],a=samples[selected];txt('[data-demo-report-name]',a.file);txt('[data-demo-report-status]',s.grade!==null?'Перенесено':s.checked?'На рассмотрении':'Не проверено');q('[data-demo-report-empty]').hidden=s.checked;q('[data-demo-report-body]').hidden=!s.checked;txt('[data-demo-score]',a.grade);txt('[data-demo-opinion]',a.opinion);a.r.forEach((v,i)=>txt('[data-demo-r'+(i+1)+']',v));q('#pv-demo-grade').value=String(s.grade??a.grade)}
- function renderJournal(){let done=0;state.forEach((s,i)=>{const el=q('[data-demo-jgrade="'+i+'"]');el.textContent=s.grade??'—';el.dataset.gradeSet=String(s.grade!==null);txt('[data-demo-jstatus="'+i+'"]',s.grade!==null?'Подтверждена':s.checked?'На рассмотрении':'Нет оценки');if(s.grade!==null)done++});txt('[data-demo-count]',String(state.filter(s=>s.checked).length).padStart(2,'0'));txt('[data-demo-approved]',done+' / 3');txt('[data-demo-journal-title]',done?'Оценки подтверждены: '+done:'Журнал пока пуст');txt('[data-demo-journal-msg]',done?'В журнал попали только оценки, которые подтвердили вы.':'Оценки появятся после решения преподавателя.')}
- function open(name){if(running&&name!=='check'){note('Дождитесь окончания демонстрационной проверки.');return}tab=name;qa('[data-demo-panel]').forEach(p=>p.hidden=p.dataset.demoPanel!==name);qa('[data-demo-tab]').forEach(b=>{if(b.dataset.demoTab===name)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});renderFiles();renderCheck();renderReport();renderJournal()}
- function tick(){timer=null;if(!running)return;phase++;renderCheck();if(phase>=4){running=false;state[selected].checked=true;renderCheck();renderFiles();renderJournal();note('Проверка завершена. Откройте ведомость: решение остаётся за преподавателем.');if(tour)later(()=>{open('report');note('Автопоказ: модель предложила оценку. Теперь решение за преподавателем.');later(()=>{state[selected].grade=samples[selected].grade;open('journal');note('Автопоказ: учебная оценка подтверждена и перенесена в журнал.');setTour(false)},1700)},700);return}timer=setTimeout(tick,650)}
- function start(){if(running)return;state[selected].checked=false;state[selected].grade=null;phase=0;running=true;open('check');note('Идёт учебная проверка: '+samples[selected].file);timer=setTimeout(tick,650)}
- qa('[data-demo-tab]').forEach(b=>b.addEventListener('click',()=>open(b.dataset.demoTab)));
- qa('[data-demo-file]').forEach((b,i)=>b.addEventListener('click',()=>{if(running)return;selected=i;phase=0;renderFiles();renderCheck();renderReport();note('Выбрана работа: '+samples[i].file)}));
- q('[data-demo-check-start]').addEventListener('click',start);q('[data-demo-run]').addEventListener('click',start);
- q('[data-demo-result]').addEventListener('click',()=>open('report'));q('[data-demo-back-check]').addEventListener('click',()=>open('check'));
- q('[data-demo-confirm]').addEventListener('click',()=>{if(!state[selected].checked)return;const value=Number(q('#pv-demo-grade').value);if(![2,3,4,5].includes(value))return;state[selected].grade=value;open('journal');note('Оценка '+value+' подтверждена и перенесена в учебный журнал.')});
- q('[data-demo-next]').addEventListener('click',()=>{const next=state.findIndex(s=>s.grade===null);selected=next>=0?next:(selected+1)%3;phase=0;open('intake');note('Выбрана работа: '+samples[selected].file)});
- q('[data-demo-reset]').addEventListener('click',()=>{setTour(false);cancel();selected=0;phase=0;state.forEach(s=>{s.checked=false;s.grade=null});open('intake');note('Учебный пример сброшен. Выберите работу.')});
- q('[data-demo-tour]').addEventListener('click',()=>{if(tour){setTour(false);cancel();open(tab);note('Автопоказ остановлен. Продолжайте вручную.');return}cancel();selected=0;phase=0;state.forEach(s=>{s.checked=false;s.grade=null});setTour(true);open('intake');note('Автопоказ: выбрана первая учебная сдача.');later(start,1200)});
- root.addEventListener('click',e=>{if(tour&&!e.target.closest('[data-demo-tour]'))setTour(false)},true);
- open('intake');
+ const byId=new Map(screens.map((s,i)=>[s.id,{w:1480,h:1040,...s,i}]));
+ const rail=['tasks','works','model','check','report','journal'];
+ // x, y, width, height in ORIGINAL PNG pixels; never applied relative to a crop.
+ const specials={
+  docview:[['tasks',1380,32,55,49,'Закрыть просмотр документа']],
+  report:[['report-dark',347,772,1114,122,'Разобрать четвёртую работу, отмеченную «Нужен ваш взгляд»']],
+  'report-dark':[['report',1397,19,38,43,'Закрыть карточку и вернуться к ведомости']],
+  journal:[['stats',820,124,120,49,'Открыть статистику журнала'],['attendance',426,351,142,40,'Открыть посещаемость']],
+  attendance:[['journal',346,350,77,40,'Вернуться к оценкам'],['stats',820,124,120,49,'Открыть статистику журнала']],
+  stats:[['journal',1215,924,98,57,'Закрыть статистику и вернуться к журналу']]
+ };
+ const boards=qa('[data-shot-board]'),list=q('[data-shot-select]'),play=q('[data-shot-play]'),dialog=q('[data-shot-dialog]'),port=q('.native-zoomport'),scale=q('[data-native-scale]');
+ let id='check',playing=false,timer,one=false;const stepMs=4600;
+ for(const s of screens){const option=document.createElement('option');option.value=s.id;option.textContent=s.name;list.append(option)}
+ q('[data-native-controls]').hidden=false;if(dialog?.showModal)q('[data-enlarge]').hidden=false;
+ function stop(){clearTimeout(timer);playing=false;play.setAttribute('aria-pressed','false');play.textContent='Автопоказ'}
+ function allLinks(s){
+  const res=[];if(!['docview','stats','report-dark'].includes(s.id)){
+   rail.forEach((dest,i)=>{if(s.id!==dest&&!(s.id==="attendance"&&dest==="journal"))res.push([dest,10,129+50*i,232,46,'Открыть раздел «'+byId.get(dest).name+'»'])})
+  }
+  return res.concat(specials[s.id]||[]);
+ }
+ function drawHotspots(board,s){
+  const layer=board.querySelector('[data-shot-hotspots]');layer.replaceChildren();
+  for(const [to,x,y,w,h,label] of allLinks(s)){
+   const a=document.createElement('button');a.type='button';a.className='capture-link';a.dataset.shotTo=to;a.title=label;a.setAttribute('aria-label',label);
+   a.style.left=(100*x/s.w)+'%';a.style.top=(100*y/s.h)+'%';a.style.width=(100*w/s.w)+'%';a.style.height=(100*h/s.h)+'%';
+   a.addEventListener('click',()=>{stop();show(to);const next=board.querySelector('[data-shot-hotspots] button');if(next&&document.activeElement===document.body)next.focus({preventScroll:true})});layer.append(a)
+  }
+ }
+ function show(target){
+  const changed=id!==target;
+  if(!byId.has(target))return;
+  const s=byId.get(target);id=target;list.value=id;
+  qa('[data-shot-title]').forEach(n=>n.textContent=s.name);
+  q('[data-shot-caption]').textContent=s.caption;
+  qa('[data-shot-original]').forEach(a=>a.href='assets/media/'+s.id+'.png');
+  for(const board of boards){const img=board.querySelector('img');board.dataset.shot=id;img.width=s.w;img.height=s.h;img.alt=s.alt;img.src='assets/media/'+s.id+'.png';drawHotspots(board,s)}
+  if(changed&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
+   const label=q('.native-head [data-shot-title]');if(label.animate)label.animate([{transform:'translateY(3px)',opacity:.6},{transform:'none',opacity:1}],{duration:170,easing:'ease-out'});
+  }
+  if(dialog.open&&one){port.scrollTop=0;port.scrollLeft=0}zoomCaption();
+ }
+ function step(delta){const n=screens.length;show(screens[(byId.get(id).i+delta+n)%n].id)}
+ function schedule(){timer=setTimeout(()=>{if(!playing)return;const i=byId.get(id).i;if(i===screens.length-1){stop();return}show(screens[i+1].id);schedule()},stepMs)}
+ list.addEventListener('change',()=>{stop();show(list.value)});q('[data-shot-prev]').addEventListener('click',()=>{stop();step(-1)});q('[data-shot-next]').addEventListener('click',()=>{stop();step(1)});
+ play.addEventListener('click',()=>{if(playing){stop();return}stop();playing=true;play.setAttribute('aria-pressed','true');play.textContent='Остановить';show(screens[0].id);schedule()});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
+ function zoomCaption(){const s=byId.get(id);q('[data-native-zoom-caption]').textContent=(one?'Натуральный размер; прокручивайте снимок. ':'Снимок целиком. ')+s.w+' × '+s.h+' px.'}
+ function setScale(value){one=value;port.classList.toggle('one-to-one',one);scale.setAttribute('aria-pressed',String(one));scale.textContent=one?'Вписать целиком':'Масштаб 1:1';zoomCaption()}
+ q('[data-hot-guide]').addEventListener('click',e=>{const on=!root.classList.contains('show-links');root.classList.toggle('show-links',on);e.currentTarget.setAttribute('aria-pressed',String(on))});
+ q('[data-enlarge]').addEventListener('click',()=>{stop();setScale(false);if(!dialog.open)dialog.showModal()});
+ scale.addEventListener('click',()=>{setScale(!one);if(!one){port.scrollLeft=0;port.scrollTop=0}});
+ dialog.addEventListener('close',()=>setScale(false));
+ dialog.addEventListener('keydown',e=>{if(one||e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();step(e.key==='ArrowRight'?1:-1)});
+ show(id);
 })();

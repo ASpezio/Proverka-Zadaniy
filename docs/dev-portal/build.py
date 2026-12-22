@@ -124,7 +124,7 @@ def run(out):
     media_dir.mkdir(exist_ok=True)
     for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','subject-checks.png','model.png','look.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
-    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp'):
+    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp'):
         shutil.copyfile(BASE/'assets'/'media'/filename,media_dir/filename)
     for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
         shutil.copyfile(fonts/filename,out/'assets'/filename)

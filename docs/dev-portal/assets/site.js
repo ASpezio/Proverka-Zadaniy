@@ -99,7 +99,7 @@
  const stage=document.querySelector('.folio-stage');if(!stage)return;
  const app=stage.querySelector('#demo');
  if(app){app.tabIndex=-1;document.querySelector('.topnav a[href$="#demo"]')?.addEventListener('click',()=>app.focus({preventScroll:true}))}
- const meter=document.querySelector('.folio-read'),sections=Array.from(document.querySelectorAll('.ac-jump-in a')).map(a=>[a,document.getElementById(a.hash.slice(1))]).filter(([,n])=>n);
+ const meter=document.querySelector('.folio-read'),sections=Array.from(document.querySelectorAll('.paper-tabs a')).map(a=>[a,document.getElementById(a.hash.slice(1))]).filter(([,n])=>n);
  let pending=false;
  function update(){pending=false;const doc=document.documentElement;const max=doc.scrollHeight-doc.clientHeight;if(meter)meter.value=max>0?Math.max(0,Math.min(100,doc.scrollTop/max*100)):0;
    let selected=null;for(const [a,s] of sections){if(s.getBoundingClientRect().top<=Math.min(230,innerHeight/3))selected=a}

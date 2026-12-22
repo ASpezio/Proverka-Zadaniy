@@ -1,58 +1,20 @@
-<div id="demo" class="pv-demo" aria-labelledby="pv-demo-title">
-  <div class="pv-demo-bar">
-    <img src="assets/mark.svg" alt="" width="24" height="24">
-    <div><strong id="pv-demo-title">Проверка заданий</strong><small>Учебная группа ИС-01</small></div>
-    <div class="pv-demo-mode"><span></span> Локальное демо</div>
-    <button type="button" class="pv-demo-tour" data-demo-tour aria-pressed="false" title="Автоматический пример начинается сначала">Автопоказ</button>
-    <button type="button" class="pv-demo-reset" data-demo-reset title="Сбросить демонстрацию" aria-label="Сбросить демонстрацию">↻</button>
+<section id="demo" class="native-tour" aria-label="Интерактивный обзор настоящих экранов программы">
+  <header class="native-head"><div><span class="native-kind">Оригинальный экран</span><strong data-shot-title>Проверка</strong></div><div class="native-head-tools">
+    <button type="button" class="native-enlarge" data-enlarge aria-haspopup="dialog" hidden><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/></svg> Увеличить</button>
+    <a class="native-raw" href="assets/media/check.png" data-shot-original target="_blank" rel="noopener">Исходник</a>
+  </div></header>
+  <div class="native-controls" data-native-controls hidden>
+    <label class="native-choice"><span>Экран</span><select data-shot-select aria-label="Выбрать настоящий экран программы"></select></label>
+    <div class="native-player"><button type="button" data-shot-prev aria-label="Предыдущий экран">←</button><button type="button" data-shot-next aria-label="Следующий экран">→</button><button type="button" data-hot-guide title="Показать области перехода поверх снимка" aria-pressed="false">Подсветка</button><button type="button" class="native-play" data-shot-play aria-pressed="false">Автопоказ</button></div>
   </div>
-  <div class="pv-demo-workspace">
-    <nav class="pv-demo-nav" aria-label="Разделы учебного стенда">
-      <button type="button" data-demo-tab="intake" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v12H3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Работы<span>03</span></button>
-      <button type="button" data-demo-tab="check"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM8 8h8M8 12h4m-3 5 2 2 5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Проверка</button>
-      <button type="button" data-demo-tab="report"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM8 8h8M8 12h8M8 16h6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Ведомость<span data-demo-count>00</span></button>
-      <button type="button" data-demo-tab="journal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM3 9h18M10 9v11M16 9v11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>Журнал</button>
-      <div class="pv-demo-nav-foot"><i></i> Учебные данные</div>
-    </nav>
-    <div class="pv-demo-main">
-      <div class="pv-demo-trail"><span>ПР 1 · Электронные таблицы</span><strong>ИС-01</strong></div>
-      <section data-demo-panel="intake" class="pv-demo-panel">
-        <h3>Работы студентов</h3>
-        <p>Выберите одну из трёх учебных сдач.</p>
-        <div class="pv-demo-filelist">
-          <button type="button" class="pv-demo-file" data-demo-file="0" aria-pressed="true"><span class="pv-demo-docx" aria-hidden="true">W</span><span><b>Отчёт.docx</b><small>Студент 01 · 1 файл</small></span><i data-demo-file-status="0">Ждёт</i></button>
-          <button type="button" class="pv-demo-file" data-demo-file="1" aria-pressed="false"><span class="pv-demo-xlsx" aria-hidden="true">X</span><span><b>Расчёты.xlsx</b><small>Студент 02 · 1 файл</small></span><i data-demo-file-status="1">Ждёт</i></button>
-          <button type="button" class="pv-demo-file" data-demo-file="2" aria-pressed="false"><span class="pv-demo-docx" aria-hidden="true">W</span><span><b>Практика.docx</b><small>Студент 03 · 2 файла</small></span><i data-demo-file-status="2">Ждёт</i></button>
-        </div>
-        <div class="pv-demo-file-detail"><span>Выбранная сдача</span><strong data-demo-selected-file>Отчёт.docx</strong><small data-demo-description>Отчёт с таблицей, расчётом и выводом.</small></div>
-        <button type="button" class="pv-demo-primary" data-demo-check-start><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 12 7-12 7z" fill="currentColor"/></svg> Проверить выбранную</button>
-      </section>
-      <section data-demo-panel="check" class="pv-demo-panel" hidden>
-        <div class="pv-demo-panel-head"><div><h3>Проверка</h3><p data-demo-check-name>Отчёт.docx</p></div><b class="pv-demo-chip" data-demo-check-state>Готово к запуску</b></div>
-        <div class="pv-demo-progress-label"><span data-demo-step>Подготовка запроса</span><b data-demo-progress-value>0%</b></div>
-        <progress class="pv-demo-progress" aria-label="Прогресс проверки" max="100" value="0">0%</progress>
-        <ol class="pv-demo-phases"><li data-demo-phase="0"><span>01</span>Чтение файла<i>Ожидание</i></li><li data-demo-phase="1"><span>02</span>Проверка рубрики<i>Ожидание</i></li><li data-demo-phase="2"><span>03</span>Сверка доказательств<i>Ожидание</i></li><li data-demo-phase="3"><span>04</span>Сохранение результата<i>Ожидание</i></li></ol>
-        <p class="pv-demo-feedback" data-demo-check-msg>Это локальная симуляция: модель и ваши файлы не используются.</p>
-        <div class="pv-demo-actions"><button type="button" class="pv-demo-primary" data-demo-run>Запустить проверку</button><button type="button" class="pv-demo-secondary" data-demo-result disabled>Открыть ведомость →</button></div>
-      </section>
-      <section data-demo-panel="report" class="pv-demo-panel" hidden>
-        <div class="pv-demo-panel-head"><div><h3>Ведомость</h3><p data-demo-report-name>Отчёт.docx</p></div><b class="pv-demo-chip" data-demo-report-status>Не проверено</b></div>
-        <div data-demo-report-empty class="pv-demo-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM8 8h8M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg><strong>Нет результата</strong><p>Сначала запустите учебную проверку выбранной работы.</p><button type="button" class="pv-demo-primary" data-demo-back-check>К проверке</button></div>
-        <div data-demo-report-body hidden>
-          <div class="pv-demo-gradecard"><div><small>Рекомендация модели</small><span><b data-demo-score>4</b> <em>/ 5</em></span></div><p data-demo-opinion>Работа выполнена, но вывод требует уточнения.</p></div>
-          <div class="pv-demo-rubric"><span>Критерии</span><div><span>Выполнение задания</span><b data-demo-r1>3/3</b></div><div><span>Расчёты / логика</span><b data-demo-r2>1/1</b></div><div><span>Обоснование</span><b data-demo-r3>0/1</b></div></div>
-          <div class="pv-demo-approve"><label for="pv-demo-grade">Оценка преподавателя</label><select id="pv-demo-grade" aria-label="Оценка преподавателя"><option value="5">5</option><option value="4" selected>4</option><option value="3">3</option><option value="2">2</option></select><button type="button" class="pv-demo-primary" data-demo-confirm>Подтвердить и перенести</button></div>
-          <p class="pv-demo-footnote">Рекомендация не переносится без подтверждения.</p>
-        </div>
-      </section>
-      <section data-demo-panel="journal" class="pv-demo-panel" hidden>
-        <div class="pv-demo-panel-head"><div><h3>Журнал группы</h3><p>ИС-01 · 1 семестр</p></div><b class="pv-demo-chip" data-demo-approved>0 / 3</b></div>
-        <div class="pv-demo-journal-wrap"><table class="pv-demo-journal"><thead><tr><th>Студент</th><th>ПР 1</th><th>Статус</th></tr></thead><tbody><tr><td>Студент 01</td><td><span data-demo-jgrade="0">—</span></td><td data-demo-jstatus="0">Нет оценки</td></tr><tr><td>Студент 02</td><td><span data-demo-jgrade="1">—</span></td><td data-demo-jstatus="1">Нет оценки</td></tr><tr><td>Студент 03</td><td><span data-demo-jgrade="2">—</span></td><td data-demo-jstatus="2">Нет оценки</td></tr></tbody></table></div>
-        <div class="pv-demo-journal-message"><span class="pv-demo-check-icon">✓</span><div><strong data-demo-journal-title>Журнал пока пуст</strong><p data-demo-journal-msg>Оценки появятся после решения преподавателя.</p></div></div>
-        <button type="button" class="pv-demo-primary" data-demo-next>Выбрать следующую работу →</button>
-      </section>
-    </div>
-  </div>
-  <div class="pv-demo-bottom"><span data-demo-notice aria-live="polite">Выберите работу и нажмите «Проверить выбранную».</span><a href="checking.html#checking-two-pass" title="Открыть описание проверки">Код →</a></div>
-  <noscript><p class="pv-demo-nojs">Для интерактивного примера включите JavaScript. Реальные снимки интерфейса доступны в медиатеке.</p></noscript>
-</div>
+  <div class="native-viewport"><div class="native-board" data-shot-board data-shot="check"><img data-shot-image src="assets/media/check.png" width="1480" height="1040" fetchpriority="high" decoding="async" alt="Раздел «Проверка»: слева шаги программы, справа условия проверки и очередь из восьми учебных работ."><div data-shot-hotspots></div></div></div>
+  <p class="native-note" data-shot-caption aria-live="polite">Параметры проверки и очередь работ видны в одном окне. Нажимайте пункты левого меню, чтобы перейти к другим снимкам.</p>
+  <p class="native-limit">Это оригинальные снимки приложения на вымышленных данных. Переключение экранов не запускает модель и не меняет оценки.</p>
+  <dialog class="native-dialog" data-shot-dialog aria-labelledby="native-dialog-title">
+    <div class="native-dialog-bar"><div><span class="native-kind">Исходный снимок</span><h2 id="native-dialog-title" data-shot-title>Проверка</h2></div>
+      <div class="native-dialog-tools"><button type="button" data-native-scale aria-pressed="false">Масштаб 1:1</button><form method="dialog"><button aria-label="Закрыть увеличенный снимок">Закрыть</button></form></div></div>
+    <div class="native-zoomport" tabindex="0" role="region" aria-label="Область снимка; в масштабе 1:1 можно прокручивать"><div class="native-board" data-shot-board data-shot="check"><img data-shot-image src="assets/media/check.png" width="1480" height="1040" alt="Окно программы «Проверка»"><div data-shot-hotspots></div></div></div>
+    <div class="native-dialog-foot"><span data-native-zoom-caption>Снимок целиком.</span><a class="native-raw" data-shot-original href="assets/media/check.png" target="_blank" rel="noopener">Открыть исходный PNG ↗︎</a></div>
+  </dialog>
+  <noscript><p class="native-note">Без JavaScript можно открыть оригиналы: <a href="assets/media/works.png">работы</a>, <a href="assets/media/report.png">ведомость</a>, <a href="assets/media/journal.png">журнал</a>.</p></noscript>
+</section>

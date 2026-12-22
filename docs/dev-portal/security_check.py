@@ -25,6 +25,7 @@ SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "
 CLIPS = {"journal-export", "journal-practice"}
 MEDIA_FILES = {"assets/media/" + name + ".png" for name in SCREENSHOTS}
 MEDIA_FILES.update("assets/media/" + name + ext for name in CLIPS for ext in (".gif", ".webm", "-poster.webp"))
+MEDIA_FILES.update({"assets/media/journal-practice-missing.webp", "assets/media/journal-practice-review.webp"})
 LOCAL_VIDEOS = {n for n in MEDIA_FILES if n.endswith(".webm")}
 LOCAL_POSTERS = {n for n in MEDIA_FILES if n.endswith((".png", ".webp"))}
 FILES = PAGES | MEDIA_FILES | {".nojekyll"} | {"assets/" + n for n in ASSETS}
