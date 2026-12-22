@@ -106,3 +106,46 @@
     root.classList.add('enhanced');
   }
 })();
+/* Printed drawings and texts remain complete without JS. Labels correspond to source-code fragments. */
+(() => {
+  const io = 'IntersectionObserver' in window ? new IntersectionObserver(items => {
+    items.forEach(item => {
+      if (!item.isIntersecting) return;
+      item.target.classList.add('md-seen');
+      io.unobserve(item.target);
+    });
+  }, {threshold:.12}) : null;
+  document.querySelectorAll('.micro-diagram').forEach(figure => {
+    const list = figure.querySelector('.md-choices');
+    if (!list) return;
+    const tabs = Array.from(list.querySelectorAll('a'));
+    const notes = Array.from(figure.querySelectorAll('.md-note'));
+    const zones = Array.from(figure.querySelectorAll('[data-md-zone]'));
+    if (!tabs.length || notes.length !== tabs.length || zones.length !== tabs.length ||
+        tabs.some((a,i)=>a.hash!=='#'+notes[i].id)) return;
+    list.setAttribute('role','tablist');
+    const activate = (index, focus=false) => {
+      for (let i=0;i<tabs.length;i++){
+        const active=i===index;
+        tabs[i].setAttribute('aria-selected',String(active)); tabs[i].tabIndex=active?0:-1;
+        notes[i].hidden=!active; zones[i].classList.toggle('md-zone-on',active);
+      }
+      if (focus) tabs[index].focus();
+    };
+    tabs.forEach((tab,i)=>{
+      tab.setAttribute('role','tab'); tab.setAttribute('aria-controls',notes[i].id);
+      notes[i].setAttribute('role','tabpanel');notes[i].setAttribute('aria-labelledby',tab.id);notes[i].tabIndex=0;
+      tab.addEventListener('click',e=>{
+        if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)return;
+        e.preventDefault();activate(i);
+      });
+      tab.addEventListener('keydown',e=>{
+        const next=({ArrowRight:(i+1)%tabs.length,ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowDown:(i+1)%tabs.length,ArrowUp:(i+tabs.length-1)%tabs.length,Home:0,End:tabs.length-1})[e.key];
+        if(next===undefined)return; e.preventDefault();activate(next,true);
+      });
+    });
+    const fromLocation=()=>{ const i=tabs.findIndex(a=>a.hash===location.hash);if(i>=0)activate(i); };
+    activate(0);fromLocation();window.addEventListener('hashchange',fromLocation);
+    if(io) io.observe(figure);else figure.classList.add('md-seen');
+  });
+})();

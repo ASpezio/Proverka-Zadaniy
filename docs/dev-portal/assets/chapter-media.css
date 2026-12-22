@@ -184,3 +184,82 @@
 
 .specimen-model-checkers{--crop-size:136.03%;--crop-left:-31.25%;--crop-top:-11.49%;--crop-shape:1088/507;--aim-x:.60;--aim-y:.37}
 @media(max-width:600px){.specimen-model-checkers{--crop-size:183%;--crop-left:-59%;--crop-top:-19%;--crop-shape:808/650;--aim-x:.60;--aim-y:.37}}
+
+/* Source plates. The drawing is keyed to the explanation; no animation runs in a loop. */
+.prose .micro-diagram{
+ --md-ink:var(--ink);--md-accent:var(--sienna);--md-sheet:var(--panel);
+ margin:2rem 0 2.4rem;padding:0;min-width:0;border:1px solid var(--line);border-radius:4px;
+ background:var(--panel);box-shadow:none;overflow:clip
+}
+.prose .micro-diagram figcaption{margin:0;padding:1.05rem clamp(.8rem,2vw,1.35rem) .9rem;border-bottom:1px solid var(--line);color:var(--ink);font:inherit}
+.md-folio{display:block;color:var(--md-accent);font:650 .7rem/1.5 var(--mono);letter-spacing:.045em}
+.prose .micro-diagram figcaption strong{display:block;margin:.4rem 0;font:650 clamp(1.16rem,2.1vw,1.65rem)/1.2 var(--serif);text-wrap:balance}
+.md-lede{display:block;max-width:65ch;color:var(--muted);font-size:.92rem;line-height:1.58}
+.md-layout{display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,1fr);align-items:stretch}
+.md-chart{display:grid;place-items:center;min-width:0;position:relative;padding:.25rem .4rem .8rem;min-height:8.5rem;
+ background-color:var(--soft);background-image:linear-gradient(to right,var(--hair) 1px,transparent 1px),linear-gradient(to bottom,var(--hair) 1px,transparent 1px);background-size:1.05rem 1.05rem}
+.prose .md-chart svg{width:100%;height:auto;max-width:20rem;display:block;margin:0;padding:.3rem;overflow:visible}
+.md-ruler{display:block;position:absolute;bottom:.15rem;right:.45rem;color:var(--muted);font:600 .55rem/1.4 var(--mono);letter-spacing:.14em}
+.md-art g{color:var(--md-ink)}
+.md-art .md-pen,.md-art .md-wire,.md-art .md-paper{stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.md-art .md-paper{fill:var(--md-sheet)}
+.md-art .md-wire{stroke-width:1.35}
+.md-art .md-key{fill:var(--md-ink);stroke:var(--md-sheet);stroke-width:1.3}
+.md-art .md-letter{font:bold 9px var(--mono);text-anchor:middle;fill:var(--md-sheet)}
+.md-art .md-t10{font:650 10px var(--mono);fill:currentColor}
+.md-art .md-t23{font:650 23px var(--serif);fill:currentColor}
+.md-art .md-zone-on{color:var(--md-accent)}
+.md-art .md-zone-on .md-key{fill:var(--md-accent)}
+.md-controls{padding:.75rem clamp(.7rem,2vw,1.25rem);align-self:center;min-width:0}
+.prose .md-controls p{margin:0 0 .45rem;font-size:.81rem;color:var(--muted)}
+.md-choices{display:grid}
+.prose a.md-choice{display:flex;align-items:center;gap:.6rem;min-height:2.55rem;padding:.38rem .3rem;color:var(--ink);background:var(--panel);border-top:1px solid var(--hair);font-weight:550;font-size:.94rem;text-decoration:none}
+.prose a.md-choice span{font:600 .78rem var(--mono);color:var(--muted)}
+.prose a.md-choice[aria-selected=true]{font-weight:690}
+.prose a.md-choice[aria-selected=true] span{background:var(--md-accent);color:var(--md-sheet)}
+.prose a.md-choice span{line-height:1.35rem;min-width:1.35rem;text-align:center;border-radius:50%}
+.prose a.md-choice:hover,.prose a.md-choice:focus-visible{text-decoration:underline;text-underline-offset:.2em}
+.prose .md-notes{margin:0;border-top:1px solid var(--line);padding:.1rem clamp(.8rem,2vw,1.35rem) .2rem}
+.prose .md-note{margin:0;padding:1rem 0;scroll-margin-top:6rem;min-width:0}
+.prose .md-note[hidden]{display:none}
+.prose .md-note h4{margin:0 0 .4rem;font:650 1.02rem/1.3 var(--sans);color:var(--ink)}
+.prose .md-note p{font-size:.95rem;line-height:1.6;margin:0 0 .6rem;color:var(--ink)}
+.md-example{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;border-left:2px solid var(--md-accent);padding:.35rem 0 .35rem .65rem}
+.md-example>span,.prose a.md-ref{color:var(--muted);font-size:.77rem}
+.prose .md-example code{border:0;padding:0;color:var(--ink);background:none;line-height:1.45;overflow-wrap:anywhere;white-space:normal}
+.prose a.md-ref{display:inline-block;margin-top:.4rem;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:.21em}
+.md-choice:focus-visible,.md-note:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@container specimen-page (max-width:28rem){
+ .md-layout{grid-template-columns:minmax(0,1fr)}
+ .prose .md-chart svg{max-width:15.5rem}
+ .md-controls{padding:.45rem .7rem .75rem}
+ .prose .md-controls p{margin:.2rem 0 .35rem}
+ .md-choices{grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}
+ .prose a.md-choice{flex-direction:column;justify-content:flex-start;align-items:flex-start;gap:.27rem;min-height:3.1rem;line-height:1.24;font-size:.8rem;overflow-wrap:anywhere}
+}
+@media (prefers-reduced-motion:no-preference){
+ .md-seen .md-zone-on .md-wire,.md-seen .md-zone-on .md-pen{animation:md-stroke .6s cubic-bezier(.22,.62,.34,1) both}
+ .md-seen .md-zone-on .md-key{transform-box:fill-box;transform-origin:center;animation:md-imprint .45s ease-out both}
+ @keyframes md-stroke{from{stroke-dasharray:210;stroke-dashoffset:210}to{stroke-dasharray:210;stroke-dashoffset:0}}
+ @keyframes md-imprint{from{transform:scale(.75)}to{transform:scale(1)}}
+}
+@media print{
+ .prose .micro-diagram{overflow:visible;break-inside:auto}
+ .micro-diagram .md-controls{display:none}
+ .micro-diagram .md-layout{display:block}
+ .micro-diagram .md-chart{background:none;min-height:0}
+ .micro-diagram .md-chart svg{width:45%;max-height:8rem}
+ .prose .micro-diagram .md-note,.prose .micro-diagram .md-note[hidden]{display:block!important;break-inside:avoid}
+}
+
+.prose .md-chart .md-art{background:transparent;border-radius:0}
+#figure-canvas svg.md-art{--md-ink:var(--ink);--md-sheet:var(--panel);--md-accent:var(--sienna);background:var(--md-sheet);max-width:45rem}
+.prose .micro-diagram .figure-btn{margin:.05rem .8rem .75rem}
+@container specimen-page (max-width:20.5rem){
+ .md-choices{grid-template-columns:1fr}
+ .prose a.md-choice{flex-direction:row;align-items:center;min-height:2.55rem;gap:.55rem}
+}
+@media (prefers-reduced-motion:no-preference){
+ #razbor-regulyator.md-seen .md-zone-on circle.md-paper{animation:md-knob .55s cubic-bezier(.15,.55,.3,1)}
+ @keyframes md-knob{from{transform:translateX(-22px)}to{transform:translateX(0)}}
+}

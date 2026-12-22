@@ -46,5 +46,25 @@
       <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора ↗︎</a></div>
     </div>
   </article>
+  <section class="pass-film" id="pass-film" aria-labelledby="pass-film-title">
+    <header class="pass-film-heading">
+      <div><p class="pass-key">Запись интерфейса · Нейросеть и MCP</p><h3 id="pass-film-title">Как оставить второй модели только спорные работы</h3></div>
+      <p>Одна непрерывная запись настройки на пустом тестовом профиле. Обратите внимание: добавление строки не запускает модель и не присваивает оценку.</p>
+    </header>
+    <div class="pass-film-grid">
+      <figure class="pass-film-frame">
+        <video id="pass-player" controls muted playsinline preload="none" width="1098" height="540" poster="assets/media/two-pass-setup-poster.webp" src="assets/media/two-pass-setup.webm" aria-label="Запись настройки повторной проверки; 17 секунд, без звука" aria-describedby="pass-recording-note">Ваш браузер не воспроизводит WebM. Откройте GIF или прочитайте шаги рядом.</video>
+        <figcaption id="pass-recording-note"><span>17 секунд · без звука. Модели не запускались.</span><span><a href="assets/media/two-pass-setup-poster.webp" target="_blank" rel="noopener">Итоговый кадр ↗︎</a><a href="assets/media/two-pass-setup.gif" target="_blank" rel="noopener">Открыть GIF ↗︎</a></span></figcaption>
+      </figure>
+      <div class="pass-film-sheet"><h4>По шагам</h4>
+        <ol class="pass-film-cues" aria-label="Фрагменты экранной записи">
+          <li><a href="#pass-player" data-pass-time="0"><time datetime="PT0S">0:00</time><span><b>Включить перепроверку</b><small>Переключатель активирует режим. Основная модель остаётся в первой строке.</small></span></a></li>
+          <li><a href="#pass-player" data-pass-time="4"><time datetime="PT4S">0:04</time><span><b>Добавить строку № 2</b><small>«Добавить модель» открывает выбор модели и её контекста. В записи имя оставлено пустым.</small></span></a></li>
+          <li><a href="#pass-player" data-pass-time="7"><time datetime="PT7S">0:07</time><span><b>Отобрать спорные работы</b><small>Вместо «каждую работу» выбираем «только спорные». Это меняет очередь, а не формулу оценки.</small></span></a></li>
+          <li><a href="#pass-player" data-pass-time="11"><time datetime="PT11S">0:11</time><span><b>Снизить порог с 2 баллов до 1</b><small>Теперь в разборе появится подробная пометка уже при разнице в один балл. «Итоговая оценка» остаётся «как у основной модели».</small></span></a></li>
+        </ol>
+      </div>
+    </div>
+  </section>
   <footer class="pass-foot"><p>Снимки сделаны в самой программе на вымышленных учебных данных.</p><a href="checking.html#checking-two-pass">Подробнее о пакетной проверке <span aria-hidden="true">→</span></a></footer>
 </section>

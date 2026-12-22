@@ -415,3 +415,101 @@
  {display:block}
 }
 @media print{.pm-select{display:none}.process-atlas .pm-board .pm-sheet{display:block;break-inside:avoid}.pm-sheet+.pm-sheet{margin-top:1.75rem}}
+
+/* Process plates. Each engraving is a separate drawing of the selected operation;
+   a branch is not a timeline. All explanations remain ordinary selectable text. */
+.pm-engraving{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);align-items:center;gap:clamp(.85rem,2.4vw,2rem);margin:1rem 0 0;padding:.6rem 0 1rem;border-bottom:1px solid var(--line);color:var(--ink)}
+.pm-engraving-paper{position:relative;padding:.4rem .8rem;min-width:0;background:var(--soft);border:1px solid var(--line);border-radius:2px}
+.pm-engraving-paper:before,.pm-engraving-paper:after{content:"";position:absolute;width:.48rem;height:.48rem;pointer-events:none;border-color:var(--muted);opacity:.7}
+.pm-engraving-paper:before{left:4px;top:4px;border-left:1px solid;border-top:1px solid}
+.pm-engraving-paper:after{right:4px;bottom:4px;border-right:1px solid;border-bottom:1px solid}
+.pm-engraving svg{display:block;width:100%;height:auto;max-height:8.1rem;overflow:visible}
+.pm-engraving figcaption{display:grid;gap:.32rem;font:.85rem/1.48 var(--sans);color:var(--muted)}
+.pm-engraving figcaption strong{font:630 1.02rem/1.18 var(--sans);letter-spacing:-.02em;color:var(--ink)}
+.pm-engraving svg :is(path,rect){fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round}
+.pm-engraving svg .ink-tile{fill:var(--soft)}
+.pm-engraving svg .ink-spot{fill:var(--surface);stroke:var(--pen);stroke-width:2}
+.pm-engraving svg .ink-route{stroke:var(--pen);stroke-width:2}
+.pm-engraving svg .ink-fine{stroke:var(--muted);stroke-width:1.05}
+.pm-engraving svg text{fill:currentColor;font:500 10px var(--sans)}
+.pm-engraving svg .ink-sign{font:620 13px var(--sans)}
+.pm-engraving svg .ink-big{fill:var(--pen);font:580 18px var(--mono)}
+.pm-engraving svg .ink-label{font:520 10.1px var(--sans)}
+.pm-engraving+ .pm-diagram{margin-top:1rem}
+@media(min-width:761px) and (prefers-reduced-motion:no-preference){
+ .pm-sheet .ink-route{animation:folio-stroke 950ms cubic-bezier(.27,.75,.22,1) both}
+ .pm-sheet .pm-nodes:not(.pm-branches) li:not(:last-child)::before{transform-origin:0 50%;animation:folio-join 660ms 160ms ease-out both}
+ .pm-sheet .pm-nodes:not(.pm-branches) li:nth-child(2)::before{animation-delay:450ms}
+ @keyframes folio-stroke{from{stroke-dasharray:310;stroke-dashoffset:310}to{stroke-dasharray:310;stroke-dashoffset:0}}
+ @keyframes folio-join{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+}
+@media(max-width:600px){.pm-engraving{grid-template-columns:1fr;gap:.6rem}.pm-engraving-paper{padding:.32rem .62rem}.pm-engraving svg{max-height:6.25rem}.pm-engraving figcaption{gap:.15rem}.pm-engraving figcaption strong{font-size:.94rem}}
+
+/* Isometric-free service drawing: a solid request travels out, the dashed
+   response returns to the caller. It only plays on explicit request. */
+.system-route .packet-atlas{--packet-base:#222627;--packet-white:#fbf4df;--packet-sub:#ccd1c6;--packet-rule:#59615c;--packet-ink:#ffd293;display:grid;grid-template-columns:minmax(0,1.8fr) minmax(15rem,.9fr);border-radius:3px;box-shadow:none;background:var(--surface)}
+.system-route .packet-atlas .trace-grid{grid-row:span 2;background:var(--packet-base);color:var(--packet-white);display:flex;justify-content:center;gap:1.3rem;padding:clamp(1rem,2.7vw,2.25rem);min-width:0}
+.packet-bar{display:flex;align-items:center;justify-content:space-between;gap:.7rem;flex-wrap:wrap}
+.packet-atlas .trace-label{display:grid;gap:.3rem;letter-spacing:0}
+.packet-atlas .trace-label span{font:510 .77rem/1.3 var(--sans);color:var(--packet-sub)}
+.packet-atlas .trace-label code{font:570 clamp(.88rem,1.6vw,1.15rem)/1.3 var(--mono);letter-spacing:-.025em;color:var(--packet-white);padding:0;background:none}
+.packet-run{display:inline-flex;gap:.65rem;align-items:center;justify-content:space-between;min-height:44px;background:transparent;color:var(--packet-white);font:550 .77rem var(--sans);border:1px solid var(--packet-rule);padding:.6rem .8rem;border-radius:2px;cursor:pointer}
+.packet-run[hidden]{display:none}
+.packet-run span{font-size:.66rem;color:var(--packet-ink)}
+.packet-run:hover,.packet-run:focus-visible{border-color:var(--packet-ink)}
+.packet-plate{border-block:1px solid var(--packet-rule);padding:1.05rem 0 .85rem}
+.packet-sketch{width:100%;height:auto;display:block;overflow:visible}
+.packet-sketch :is(path,circle){fill:none;stroke:var(--packet-sub);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+.packet-sketch .packet-lead{stroke:var(--packet-rule);stroke-dasharray:2 3}
+.packet-sketch text{fill:var(--packet-sub);font:600 9px var(--mono)}
+.packet-sketch .packet-links path{stroke:var(--packet-rule)}
+.packet-sketch .packet-links .packet-back{stroke:var(--packet-sub);stroke-dasharray:3 5}
+.packet-sketch .packet-stops circle{fill:var(--packet-base)}
+.packet-sketch .packet-return-ink{stroke:var(--packet-ink);stroke-width:2;stroke-dasharray:1;stroke-dashoffset:1;opacity:0}
+.packet-sketch .packet-dot{fill:var(--packet-ink);stroke:var(--packet-base);stroke-width:1.2}
+.packet-atlas[data-station="2"] .packet-dot{transform:translateX(130px)}
+.packet-atlas[data-station="3"] .packet-dot{transform:translateX(260px)}
+.packet-atlas[data-station="4"] .packet-dot{transform:translateX(390px)}
+.packet-atlas[data-station="1"] .s1,.packet-atlas[data-station="2"] .s2,.packet-atlas[data-station="3"] .s3,.packet-atlas[data-station="4"] .s4{--packet-sub:var(--packet-ink)}
+.packet-atlas .trace-line{grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
+.packet-atlas .trace-line:before,.packet-atlas .node-glyph,.packet-atlas .node-num{display:none}
+.packet-atlas .trace-node{display:grid;justify-items:center;align-content:center;justify-content:stretch;min-height:44px;min-width:0;gap:.22rem;padding:.3rem 0 .35rem;border:0;border-bottom:2px solid transparent;background:none;border-radius:0;box-shadow:none!important;text-align:center;transform:none!important;color:var(--packet-white)}
+.packet-atlas .trace-node[aria-current=step],.packet-atlas .trace-node:hover{background:none;border-bottom:2px solid var(--packet-ink);color:var(--packet-ink)}
+.packet-atlas .trace-node:focus-visible{outline:2px solid var(--packet-ink);outline-offset:-2px}
+.packet-atlas .trace-node strong{font:550 clamp(.71rem,1.1vw,.94rem) var(--sans)}
+.packet-atlas .trace-node code{margin:0;padding:0;color:var(--packet-sub);background:none;font:.68rem var(--mono)}
+.packet-atlas .trace-footer{justify-content:flex-start;align-items:center;gap:1.25rem;flex-wrap:wrap}
+.packet-atlas .trace-footer span{display:inline-flex;gap:.45rem;align-items:center;color:var(--packet-sub);font:480 .72rem/1.4 var(--sans);white-space:normal!important;text-align:left!important}
+.packet-atlas .trace-footer i{width:1.45rem;border-top:2px solid var(--packet-sub)}
+.packet-atlas .trace-footer .packet-key-back{border-top-style:dashed}
+.system-route .packet-atlas .trace-info{background:none;align-content:end;border:0;padding:1.5rem 1.35rem .7rem}
+.packet-atlas .trace-detail h3{margin:.5rem 0;font:600 clamp(1.3rem,2vw,1.72rem)/1.09 var(--sans);letter-spacing:-.035em}
+.packet-atlas .trace-detail p,.packet-notes p{font:440 .91rem/1.5 var(--sans);color:var(--muted)}
+.packet-atlas .trace-detail p{margin:0 0 .7rem}
+.packet-atlas .trace-step{font:520 .63rem var(--mono);letter-spacing:.065em;color:var(--muted)}
+.packet-notes{margin:0 1.35rem 1.35rem;padding-top:.82rem;border-top:1px solid var(--line);align-self:start}
+.packet-notes h4{margin:0 0 .34rem;font:600 .85rem/1.3 var(--sans);color:var(--ink)}
+.packet-notes p{margin:0;font-size:.81rem}
+.packet-notes [data-packet-note]+[data-packet-note]{margin-top:.65rem}
+.js .packet-notes [data-packet-note]+[data-packet-note]{margin-top:0}
+.packet-notes code{font:510 .88em var(--mono);overflow-wrap:anywhere}
+@media(prefers-reduced-motion:no-preference){
+ .packet-sketch .packet-dot{transition:transform .65s cubic-bezier(.44,.07,.17,1)}
+ .packet-atlas[data-station="4"] .packet-return-ink{animation:packet-return 1.3s .7s ease-out both}
+ @keyframes packet-return{0%{opacity:0;stroke-dashoffset:1}8%{opacity:1}84%{opacity:1;stroke-dashoffset:0}100%{opacity:0;stroke-dashoffset:0}}
+}
+@media(max-width:880px){.system-route .packet-atlas{grid-template-columns:minmax(0,1fr)}.system-route .packet-atlas .trace-grid{grid-row:auto;gap:.8rem}.system-route .packet-atlas .trace-info{padding:1.1rem 1rem .7rem}.packet-notes{margin:0 1rem 1rem}.packet-plate{padding:.8rem 0 .6rem}}
+@media(max-width:430px){.packet-bar{gap:.35rem}.packet-run{min-height:44px;font-size:.7rem;padding:.45rem}.packet-atlas .trace-grid{padding:.82rem}.packet-atlas .trace-node strong{font-size:clamp(.61rem,2.7vw,.74rem)}.packet-atlas .trace-node code{font-size:.58rem}.packet-atlas .trace-footer{gap:.5rem}.packet-atlas .trace-footer span{font-size:.67rem}}
+@media print{.packet-atlas .trace-grid{display:none!important}.packet-run{display:none}.packet-notes [hidden],.packet-atlas .trace-detail[hidden]{display:block!important}.pm-engraving-paper{break-inside:avoid}}
+/* Give the drawing a full plate, rather than shrinking four stations into
+   the old text-sidebar layout. */
+.product-home #system-map.system-route{display:block}
+#system-map .route-heading{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:clamp(2rem,4vw,4.5rem);align-items:end;margin:0 0 1.35rem}
+#system-map .route-heading h2{max-width:none;margin:0;line-height:1.04}
+#system-map .route-heading p{margin:0;max-width:62ch}
+#system-map .packet-sketch{max-height:12.6rem}
+@media(max-width:760px){#system-map .route-heading{display:block;margin-bottom:1rem}#system-map .route-heading p{margin-top:.65rem}}
+.packet-run span{display:inline-block;width:.58rem;height:.62rem;font-size:0;background:var(--packet-ink);clip-path:polygon(0 0,100% 50%,0 100%)}
+.packet-run[data-icon=stop] span{height:.49rem;width:.49rem;clip-path:none}
+.packet-run[data-icon=next] span{clip-path:polygon(0 38%,62% 38%,43% 13%,62% 5%,100% 50%,62% 95%,43% 87%,62% 62%,0 62%)}
+@media(forced-colors:active){.packet-run span{background:ButtonText;forced-color-adjust:none}}

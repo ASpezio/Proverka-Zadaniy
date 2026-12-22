@@ -81,14 +81,39 @@
    nodes link to their corresponding plain-text explanations, and all topics are visible. */
 (()=>{
  const qa=q=>Array.from(document.querySelectorAll(q));
- const nodes=qa('.trace-node'),panels=qa('.trace-detail'),line=document.querySelector('.trace-line');
+ const nodes=qa('.trace-node'),panels=qa('.trace-detail'), notes=qa('[data-packet-note]');
+ const atlas=document.querySelector('.packet-atlas'), play=atlas?.querySelector('.packet-run');
+ const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+ let routeTimer=null, station=1;
+ function control(running){
+   if(!play)return;
+   play.dataset.icon=running?'stop':reduced.matches?'next':'play';
+   play.replaceChildren(document.createTextNode(running?'Остановить':reduced.matches?'Следующий узел':'Показать маршрут'));
+   const mark=document.createElement('span');mark.setAttribute('aria-hidden','true');mark.textContent=running?'■':reduced.matches?'→':'▶︎';play.append(mark);
+ }
+ function halt(){clearTimeout(routeTimer);routeTimer=null;control(false)}
  function show(id,animate=false){
+   station=Number(id);if(atlas)atlas.dataset.station=id;
    nodes.forEach(a=>{if(a.dataset.node===id)a.setAttribute('aria-current','step');else a.removeAttribute('aria-current')});
    panels.forEach(p=>{p.hidden=p.id!=='trace-'+id;p.classList.toggle('showing',!p.hidden&&animate)});
-   if(line&&animate){line.classList.remove('is-moving');void line.offsetWidth;line.classList.add('is-moving')}
+   notes.forEach(p=>{p.hidden=p.dataset.packetNote!==id});
  }
- if(nodes.length){const target=location.hash.match(/^#trace-([1-4])$/);show(target?.[1]||'1');}
- nodes.forEach((a,i)=>{a.addEventListener('click',e=>{if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;e.preventDefault();show(a.dataset.node,true)});a.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const n=e.key==='Home'?0:e.key==='End'?nodes.length-1:(i+(e.key==='ArrowRight'?1:-1)+nodes.length)%nodes.length;nodes[n].focus();show(nodes[n].dataset.node,true)})});
+ if(nodes.length){
+   const target=location.hash.match(/^#trace-([1-4])$/);show(target?.[1]||'1');
+   if(play){
+     play.hidden=false;control(false);
+     play.addEventListener('click',()=>{
+       if(routeTimer!==null){halt();return}
+       if(reduced.matches){show(String(station%nodes.length+1));return}
+       show('1');control(true);
+       const advance=()=>{if(station>=nodes.length){halt();return}show(String(station+1),true);routeTimer=setTimeout(advance,station===nodes.length?2100:2200)};
+       routeTimer=setTimeout(advance,1800);
+     });
+     reduced.addEventListener('change',halt);
+     document.addEventListener('visibilitychange',()=>{if(document.hidden)halt()});
+   }
+ }
+ nodes.forEach((a,i)=>{a.addEventListener('click',e=>{if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;e.preventDefault();halt();show(a.dataset.node,true)});a.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();halt();const n=e.key==='Home'?0:e.key==='End'?nodes.length-1:(i+(e.key==='ArrowRight'?1:-1)+nodes.length)%nodes.length;nodes[n].focus();show(nodes[n].dataset.node,true)})});
  const heads=qa('.prose h2[id]'), links=qa('.side-links a[href*="#"]'), meter=document.querySelector('.read-meter i');
  if(heads.length){
    heads.forEach(h=>{const a=document.createElement('a');a.className='head-link';a.href='#'+h.id;a.textContent='#';a.setAttribute('aria-label','Постоянная ссылка: '+h.textContent);h.append(a)});

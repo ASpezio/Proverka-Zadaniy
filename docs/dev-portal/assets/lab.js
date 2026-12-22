@@ -46,3 +46,40 @@
     });
   });
 })();
+
+// Without scripting, cue links focus the native video controls; the transcript stays visible.
+(() => {
+  const film = document.querySelector('#pass-film');
+  if (!film) return;
+  const player = film.querySelector('video');
+  const cues = Array.from(film.querySelectorAll('a[data-pass-time]'));
+  if (!player || !cues.length) return;
+  const reflect = () => {
+    const active = cues.filter(link => Number(link.dataset.passTime) <= player.currentTime).pop();
+    cues.forEach(link => {
+      if (link === active && player.readyState > 0) link.setAttribute('aria-current', 'step');
+      else link.removeAttribute('aria-current');
+    });
+  };
+  let pending = null;
+  const seek = () => {
+    if (pending === null || player.readyState < 1) return;
+    if (!player.seekable.length) return;
+    const target = pending;
+    player.currentTime = target;
+    pending = null;
+  };
+  ['loadedmetadata','loadeddata','canplay','progress','playing'].forEach(name => player.addEventListener(name, seek));
+  cues.forEach(link => link.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (!player.canPlayType('video/webm') || player.error) return;
+    event.preventDefault();
+    const bounds = player.getBoundingClientRect();
+    if (bounds.bottom < 100 || bounds.top > window.innerHeight - 80) player.scrollIntoView({ block: 'center', behavior: 'instant' });
+    pending = Number(link.dataset.passTime);
+    seek();
+    player.play().catch(() => { /* Keep native controls and all transcripts available. */ });
+  }));
+  player.addEventListener('timeupdate', reflect);
+  player.addEventListener('loadedmetadata', reflect);
+})();

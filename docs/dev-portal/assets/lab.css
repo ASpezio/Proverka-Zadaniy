@@ -72,3 +72,28 @@
 }
 @media(prefers-reduced-motion:reduce){.pass-study *, .pass-study *::before{animation:none!important;transition:none!important}}
 @media print{.pass-study .pass-route{display:none}.pass-study .pass-panel[hidden]{display:grid}.pass-panel{margin-block:1rem;break-inside:avoid}.pass-head h2{max-width:none}.pass-study .pass-fragment{max-width:100%}}
+
+/* Annotated continuous capture, not a reconstruction of application controls. */
+.pass-film{border-block-start:1px solid var(--ink);margin-block-start:clamp(2.2rem,4.2vw,4.4rem);padding-block-start:1.15rem;scroll-margin-top:5rem}
+.pass-film-heading{display:grid;grid-template-columns:minmax(0,1.58fr) minmax(0,1fr);align-items:end;gap:clamp(1rem,4vw,4rem);margin-block-end:clamp(1.05rem,2.4vw,2rem)}
+.pass-film-heading h3{margin:.5rem 0 0;font:630 clamp(1.65rem,3.3vw,3.05rem)/1.07 var(--sans);letter-spacing:-.05em;max-width:23ch;text-wrap:balance}
+.pass-film-heading>p{font:450 1rem/1.53 var(--sans);color:var(--muted);max-width:48ch}
+.pass-film-grid{display:grid;grid-template-columns:minmax(0,1.86fr) minmax(16rem,1fr);gap:clamp(.9rem,2.1vw,2.2rem);align-items:start}
+.pass-film-frame{min-width:0}
+.pass-film-frame video{display:block;width:100%;height:auto;aspect-ratio:1098/540;background:#fafbff;border:1px solid var(--line);border-radius:3px}
+.pass-film-frame figcaption{display:flex;justify-content:space-between;align-items:baseline;gap:.22rem 1rem;flex-wrap:wrap;padding-top:.45rem;color:var(--muted);font:500 .78rem/1.55 var(--sans)}
+.pass-film-frame figcaption span:last-child{display:inline-flex;flex-wrap:wrap;gap:.22rem .8rem}
+.pass-film-frame figcaption a{color:var(--ink);text-underline-offset:.2em}
+.pass-film-sheet h4{margin:0 0 .4rem;color:var(--muted);font:550 .77rem/1.4 var(--sans)}
+.pass-film-cues{list-style:none;padding:0;border-bottom:1px solid var(--line)}
+.pass-film-cues li{border-top:1px solid var(--line)}
+.pass-film-cues a{display:grid;grid-template-columns:3rem 1fr;gap:.25rem;position:relative;padding:.58rem .2rem .65rem;color:var(--ink);text-decoration:none;transition:background .18s ease}
+.pass-film-cues a time{font:600 .85rem/1.45 var(--mono);font-variant-numeric:tabular-nums;color:var(--pen,var(--accent))}
+.pass-film-cues a b,.pass-film-cues a small{display:block}
+.pass-film-cues a b{font:630 .98rem/1.35 var(--sans)}
+.pass-film-cues a small{margin-top:.18rem;color:var(--muted);font:440 .85rem/1.43 var(--sans)}
+.pass-film-cues a:hover,.pass-film-cues a:focus-visible,.pass-film-cues a[aria-current=step]{background:var(--soft)}
+.pass-film-cues a[aria-current=step] time{text-decoration:underline;text-underline-offset:.3rem}
+.pass-film-cues a:focus-visible{outline:2px solid currentColor;outline-offset:2px;z-index:1}
+@media(max-width:820px){.pass-film-grid,.pass-film-heading{grid-template-columns:1fr}.pass-film-heading{align-items:start}.pass-film-heading h3{max-width:26ch}.pass-film-heading>p{max-width:62ch}.pass-film-frame figcaption a{display:inline-flex;align-items:center;min-height:44px}.pass-film-cues a{grid-template-columns:3.3rem 1fr;min-height:44px}}
+@media print{.pass-film{break-inside:avoid}.pass-film-cues a{color:#000}.pass-film-frame figcaption a{display:none}}

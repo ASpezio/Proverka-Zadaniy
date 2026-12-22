@@ -56,3 +56,37 @@
 .native-tour.show-links .native-board .capture-link {outline:1.5px dashed #7c66ce;outline-offset:-2px;background:#a69cfc15}
 .native-tour [data-hot-guide][aria-pressed=true] {border-color:var(--tour-accent);color:var(--tour-accent)}
 @media(prefers-reduced-motion:no-preference){.native-board .capture-link,.native-tour button{transition:background-color .16s,border-color .16s}}
+
+/* Filmstrip: contact sheet of the 18 source captures, with a reader-controlled playhead. */
+.native-filmrail{background:#242d63;color:#eaedf9;border-top:1px solid #242d63;padding:.65rem .77rem .5rem;overflow:hidden}
+.filmrail-heading{display:flex;align-items:center;justify-content:space-between;margin:0 0 .45rem;font:600 .79rem/1.3 var(--sans)}
+.filmrail-count{font:500 .78rem/1.3 var(--mono);font-variant-numeric:tabular-nums;color:#e4e6f4}
+.native-filmstrip{display:flex;gap:.55rem;position:relative;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:#959fc5 #242d63;padding:.14rem .1rem .5rem;overscroll-behavior-x:contain;touch-action:pan-x pan-y}
+.native-tour .native-filmstrip .shot-thumb{position:relative;display:grid;grid-template-rows:auto minmax(2.4em,auto);gap:.32rem;flex:0 0 clamp(108px,12vw,166px);align-items:start;min-width:0;background:#303b73;color:#dfe3f6;border:1px solid #556291;border-radius:4px;padding:.3rem;font:550 .75rem/1.32 var(--sans);text-align:left;overflow:hidden;cursor:pointer}
+.shot-thumb-pic{display:block;position:relative;overflow:hidden;aspect-ratio:1480/810;background:#171e44}
+.shot-thumb-pic img{display:block;width:100%;height:100%;max-width:100%;object-fit:contain;opacity:1;filter:none;margin:0;transform-origin:center}
+.shot-thumb-caption{display:flex;align-items:baseline;gap:.35rem;min-width:0}
+.shot-thumb-caption small{font:500 .65rem/1.3 var(--mono);font-variant-numeric:tabular-nums;color:#d1d7f0}
+.shot-thumb-caption>span{min-width:0;overflow-wrap:anywhere}
+.native-tour .native-filmstrip .shot-thumb[aria-current=true]{border-color:#ffab99;background:#3e4a86;color:#fff;box-shadow:inset 0 -3px 0 #f39d86}
+.native-tour .native-filmstrip .shot-thumb:focus-visible{outline:2px solid #fff;outline-offset:1px}
+.native-tour .native-filmstrip .shot-thumb:hover{border-color:#fff}
+.filmrail-progress{height:2px;background:#59638b;overflow:hidden;margin-top:.25rem}
+.filmrail-progress i{display:block;height:100%;background:#ffad98;transform:scaleX(0);transform-origin:left}
+.native-viewport>.native-board{width:var(--shot-main-fit,100%)}
+.native-viewport>.native-board[data-shot=report]{width:var(--shot-main-fit,89.009%)}
+.native-zoomport:not(.one-to-one)>.native-board[data-shot]{width:min(100%,calc((94dvh - 7.8rem)*var(--shot-ratio,1.423077)))}
+.native-zoomport.one-to-one>.native-board[data-shot]{width:var(--shot-native,1480px)}
+.native-readout{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:1.4rem;padding:.65rem .77rem .75rem;background:var(--tour-surface)}
+.native-readout .native-note{padding:0;margin:0;min-height:0;font:450 .9rem/1.65 var(--sans);max-width:86ch}
+.native-detail{display:inline-flex;align-items:baseline;gap:.45rem;color:var(--tour-accent);font:600 .82rem/1.45 var(--sans);text-decoration:underline;text-underline-offset:.2em}
+@media(min-width:741px){.native-readout{padding:1rem 1.15rem}}
+@media(max-width:620px){
+ .native-filmrail{padding:.52rem .55rem .4rem}.native-filmstrip{gap:.4rem}
+ .native-tour .native-filmstrip .shot-thumb{flex-basis:108px;padding:.27rem;font-size:.7rem}
+ .native-viewport{aspect-ratio:min(1.423077,var(--shot-ratio,1.423077));}
+ .native-viewport>.native-board,.native-viewport>.native-board[data-shot=report]{width:100%}
+ .native-readout{grid-template-columns:1fr;gap:.55rem;padding:.65rem .65rem .75rem}
+}
+@media(prefers-reduced-motion:no-preference){.shot-thumb-pic img{transition:transform .28s cubic-bezier(.16,1,.3,1)}.shot-thumb:hover .shot-thumb-pic img{transform:scale(1.05)}.shot-thumb{transition:border-color .18s,background-color .18s}}
+@media(prefers-reduced-motion:reduce){.native-filmstrip{scroll-behavior:auto}.shot-thumb-pic img{transition:none}}
