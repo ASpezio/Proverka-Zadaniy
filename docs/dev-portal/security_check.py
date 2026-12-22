@@ -21,8 +21,8 @@ ASSETS.update(f"{family}-{script}-wght-normal.woff2"
 ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt"})
 # Curated, already published screenshots of fictional data; no directory globs.
 SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "stats",
-               "competencies", "tasks", "report-dark", "subject-checks", "model", "look"}
-CLIPS = {"journal-export", "journal-practice"}
+               "competencies", "tasks", "report-dark", "subject-checks", "model", "look", "generator", "passport", "mcplog", "task-photo", "model-checkers"}
+CLIPS = {"journal-export", "journal-practice", "task-creation", "work-intake", "model-diagnostics"}
 MEDIA_FILES = {"assets/media/" + name + ".png" for name in SCREENSHOTS}
 MEDIA_FILES.update("assets/media/" + name + ext for name in CLIPS for ext in (".gif", ".webm", "-poster.webp"))
 MEDIA_FILES.update({"assets/media/journal-practice-missing.webp", "assets/media/journal-practice-review.webp"})

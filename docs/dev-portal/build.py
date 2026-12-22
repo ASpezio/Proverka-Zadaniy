@@ -122,9 +122,9 @@ def run(out):
     # Copy only explicitly approved local media, never student folders or arbitrary uploads.
     media_dir=out/'assets'/'media'
     media_dir.mkdir(exist_ok=True)
-    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','subject-checks.png','model.png','look.png')),('media',('journal-export.gif','journal-practice.gif'))]:
+    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','subject-checks.png','model.png','look.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
-    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp'):
+    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp','task-creation.gif','task-creation.webm','task-creation-poster.webp','work-intake.gif','work-intake.webm','work-intake-poster.webp','model-diagnostics.gif','model-diagnostics.webm','model-diagnostics-poster.webp'):
         shutil.copyfile(BASE/'assets'/'media'/filename,media_dir/filename)
     for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
         shutil.copyfile(fonts/filename,out/'assets'/filename)
@@ -179,10 +179,105 @@ def run(out):
         html_part = html_part.replace('<h2', mobile_toc + '<h2', 1)
         body=tpl('chapter.html',SIDE_NAV=side_nav(slug),OL='0'+str(i),LABEL=E(label),HEADLINE=E(headline),TOC=toc,PART=html_part,PREV=prev,NEXT=nxt,ICON_CHEV=icon('chev'),ICON_BOOK=icon('book'),TINT=tint,SECTION_COUNT=sum(r['tag']=='h2' for r in p.records))
         write(slug+'.html',shell(p.title+' · Проверка заданий',desc,body,slug))
-    groups=[]
-    for _,slug,label,*_ in BOOK:
-        groups.append('<section><h2>'+E(label)+'</h2><ul>'+''.join(f'<li><a href="{E(r["u"],quote=True)}">{E(r["h"])}</a></li>' for r in records if r['u'].startswith(slug+'.html#'))+'</ul></section>')
-    body='<main id="main" class="wrap search-page"><div class="overline"><span class="dot"></span> Навигация</div><h1>Указатель тем</h1><p class="lead">Все разделы по порядку. Введите название функции, файла или вопрос, чтобы отфильтровать список.</p><div class="search-panel js-only"><label for="full-q">Поиск по справочнику</label><input id="full-q" maxlength="250" class="full-input" type="search" placeholder="Например, аттестация или cargo test"><div id="full-results" aria-live="polite"></div></div><div class="topic-index">'+''.join(groups)+'</div></main>'
+    # The index can be browsed with scripts turned off. Full-text filtering only
+    # refines links already present in HTML; the guide remains the single source.
+    notes = {
+        'start-route':'С чего начать преподавателю, разработчику и тому, кто впервые собирает проект.',
+        'start-terms':'Задание, сдача, результат, журнал: какой объект искать, когда автор прислал несколько файлов.',
+        'start-requirements':'Какие инструменты нужны для документации, стенда и оконной сборки.',
+        'start-clone':'Как получить свою копию проекта и завести ветку для отдельной правки.',
+        'start-lab':'Как открыть интерфейс с учебной группой, не меняя рабочий журнал.',
+        'start-code':'Путь от знакомой кнопки до обработчика интерфейса и команды ядра.',
+        'start-practice':'Три небольшие правки с конкретным местом в коде и способом проверить результат.',
+        'start-pr':'Что добавить в коммит, какие проверки приложить и как описать изменение.',
+        'start-debug':'Куда смотреть, если команда не найдена, стенд не запускается или правка не видна.',
+        'arch-map':'Как версии для Windows и локального стенда вызывают одно и то же ядро Rust.',
+        'arch-read-one-request':'Проследите вызов work по ID: от открытия карточки до ответа ядра.',
+        'arch-data':'Где хранится файл, кому принадлежит результат модели и как он связан с журналом.',
+        'arch-files':'Какие сведения остаются на диске после закрытия приложения.',
+        'arch-events':'Почему запуск возвращается раньше окончания проверки и откуда берутся события прогресса.',
+        'arch-editions':'Что доступно в полной версии и что остаётся в отдельных сборках проверки и журнала.',
+        'arch-extension':'Как решить, куда добавить поле: в данные работы, результат проверки или журнал.',
+        'arch-find':'Где искать причину, если оценка есть в карточке, но её нет в журнале.',
+        'arch-modules':'Предметная карта файлов ядра: импорт, проверка, журнал, расчёты и хранение.',
+        'arch-ipc-index':'Найдите команду по имени и откройте её обработчик в исходниках.',
+        'checking-intake':'Как из папки получается план импорта и где исправить автора, группу или вариант.',
+        'checking-formats':'Что извлекается из текста, таблицы и вложений, а что останется за пределами проверки.',
+        'checking-scope':'Чем проверка по условию и ключу отличается от режима без задания.',
+        'checking-providers':'Как сервер, протокол и выбранная модель определяют маршрут студенческой работы.',
+        'checking-direct-agent':'Когда ядро готовит материалы само, а когда модель запрашивает их инструментами.',
+        'checking-two-pass':'Чем пакет из двух последовательных проходов отличается от смены модели на каждом файле.',
+        'checking-score':'Что означают баллы рубрики и почему цитату из ответа модели сверяют с исходником.',
+        'checking-recovery':'Что остаётся в очереди после паузы и как продолжить с сохранённого состояния.',
+        'checking-dev-tests':'Как проверить правила оценки на небольшом стенде, без настоящей группы и внешней модели.',
+        'journal-route':'Как подтверждённая оценка попадает к нужному студенту, предмету и практической работе.',
+        'journal-model':'За какие данные отвечает journal.json и чем он отличается от сессии проверяющей модели.',
+        'journal-scope':'Почему две колонки «ПР1» могут относиться к разным предметам и семестрам.',
+        'journal-grade':'Чем отсутствие записи отличается от нуля, выставленной двойки и долга.',
+        'journal-average':'Один набор оценок, разные способы усреднения: разбор расчёта перед аттестацией.',
+        'journal-attestation':'Какие условия проверяются вместе со средним баллом перед выставлением зачёта.',
+        'journal-attendance':'Как журнал различает пустую ячейку, отметку о присутствии и отработку.',
+        'journal-import':'Как просмотреть результат сопоставления до применения данных XLSX.',
+        'journal-export':'Как настройки предмета и семестра влияют на предпросмотр ведомости и выгрузку.',
+        'journal-operations':'Как найти метод ядра по нужному действию в журнале.',
+        'journal-recovery':'Что делать с отсутствующим или нечитаемым файлом, не подменяя его пустыми данными.',
+        'journal-extension':'Как добавить расчётный столбец и проверить его область действия.',
+        'journal-faq':'Что проверить при совпадающих названиях практических и расхождениях в расчёте.',
+        'first-run':'Какие команды запускать для ядра и как не перепутать рабочие каталоги.',
+        'which-runtime':'Когда хватит теста на Rust, когда понадобится стенд, а когда Windows.',
+        'windows-build':'Инструменты Windows, WebView2 и сборка приложения из исходников.',
+        'editions':'Какие исполняемые файлы и функции входят в каждую редакцию.',
+        'data':'Как через app_info определить используемый каталог профиля.',
+        'backups':'Как устроена атомарная запись и что сохранить перед изменением формата.',
+        'privacy':'Какие данные остаются локально, а какие могут быть отправлены выбранному провайдеру.',
+        'test-pyramid':'Как выбрать тест по типу правки и что проверить после исправления.',
+        'ci-release':'Какие задания CI собирают релиз и какие результаты проверять.',
+        'speed':'Какие длительности и числа токенов используются при расчёте скорости.',
+        'troubleshooting':'С чего начать диагностику старого интерфейса, ошибок запуска и неверного профиля.',
+        'source-map':'Куда перейти в исходниках и что проверить перед отправкой pull request.',
+    }
+    # The plate points to a real example in the selected chapter; it isn't
+    # presented as a running Windows session or a mockup of application UI.
+    plates = {
+        'all':('report-dark','Разбор оценки в ведомости','Почему программа пометила цитату?','checking.html#proof-source'),
+        'start':('look','Настройки оформления программы','Упражнение: изменить подсказку','start.html#start-practice-ui'),
+        'architecture':('works','Список работ студентов','Что происходит при открытии карточки?','architecture.html#arch-read-one-request'),
+        'checking':('check','Очередь студенческих работ','Зачем проверять одну очередь дважды?','checking.html#checking-two-pass'),
+        'journal':('journal','Журнал успеваемости группы','В какую ячейку попадёт оценка?','journal.html#journal-route'),
+        'platform':('model','Настройка провайдера модели','Какие данные получит провайдер?','platform.html#privacy'),
+    }
+    plates_html=[]
+    for key,(shot,alt,caption,href) in plates.items():
+        hidden='' if key=='all' else ' hidden'
+        w,h=(1460,875) if shot=='report-dark' else (1480,1040)
+        plates_html.append(f'<a class="ix-plate ix-plate-{key}" data-plate="{key}" href="{href}"{hidden}><span class="ix-picture"><img src="assets/media/{shot}.png" width="{w}" height="{h}" alt="{E(alt)}" decoding="async"'+(' fetchpriority="high"' if key=='all' else ' loading="lazy"')+'></span><span class="ix-caption"><span>'+E(caption)+'</span>'+icon('arrow')+'</span></a>')
+    groups=[]; choices=[]; opts=[]; total=len(records)-len(BOOK)
+    for i,(_,slug,label,_,desc,ico,_) in enumerate(BOOK,1):
+        subset=[r for r in records if r['u'].startswith(slug+'.html#')]
+        choices.append(f'<a href="#ix-{slug}" data-filter="{slug}">{icon(ico)}<span>{E(label)}</span><small>{len(subset)}</small></a>')
+        opts.append(f'<option value="{slug}">{E(label)} ({len(subset)})</option>')
+        rows=[]
+        for j,r in enumerate(subset,1):
+            anchor=r['u'].split('#',1)[1]
+            title=re.sub(r'^\d+\.\s*','',r['h'])
+            note=notes.get(anchor, '')
+            # New sections remain discoverable even before an editor writes a précis.
+            if not note: note=(r['t'][:135].rsplit(' ',1)[0]+'…') if len(r['t'])>135 else r['t']
+            rows.append(f'<li class="ix-row"><a href="{E(r["u"],quote=True)}"><span class="ix-folio" aria-hidden="true">{i}.{j:02}</span><span class="ix-text"><strong>{E(title)}</strong><span class="ix-note">{E(note)}</span></span>{icon("arrow","ix-go")}</a></li>')
+        groups.append(f'<section class="ix-group" id="ix-{slug}" data-group="{slug}" aria-labelledby="ix-label-{slug}"><header><span class="ix-chapter-symbol">{icon(ico)}</span><h2 id="ix-label-{slug}">{E(label)}</h2><p>{E(desc)}</p><a class="ix-chapter-link" href="{slug}.html">Открыть главу {icon("arrow")}</a></header><ol class="ix-rows">'+''.join(rows)+'</ol></section>')
+    body=(
+        '<main id="main" class="ix-book"><div class="ix-banner"><div class="wrap ix-spread"><div class="ix-desk">'
+        '<a class="ix-return" href="index.html#chapters">'+icon('left')+'Справочник разработчика</a>'
+        '<h1>Указатель тем</h1><p class="ix-lead">Найдите нужное место по задаче, команде или имени файла.</p>'
+        '<div class="ix-search js-only"><label class="sr" for="topic-q">Найти тему</label>'+icon('search')+
+        '<input type="search" id="topic-q" name="q" maxlength="250" placeholder="Найти в справочнике" autocomplete="off" spellcheck="false"><button type="button" class="ix-clear" aria-label="Очистить запрос" hidden>'+icon('close')+'</button></div>'
+        '<div class="ix-hints js-only"><span>Например:</span><button type="button" data-query="аттестация">аттестация</button><button type="button" data-query="intake_plan">intake_plan</button><button type="button" data-query="cargo test">cargo test</button></div>'
+        '</div><div class="ix-proof">'+''.join(plates_html)+'</div></div></div>'
+        '<div class="wrap ix-body"><div class="ix-toolbar"><nav class="ix-tabs" aria-label="Отбор тем по главе"><a href="#ix-list" data-filter="all" aria-current="true"><span>Все главы</span><small>'+str(total)+'</small></a>'+''.join(choices)+'</nav>'
+        '<label class="ix-mobile js-only">Глава<select id="ix-select"><option value="all">Все главы ('+str(total)+')</option>'+''.join(opts)+'</select></label></div>'
+        '<div class="ix-tally"><span id="ix-count" role="status">'+topics(total)+'</span><span class="ix-tally-line" aria-hidden="true"></span><button type="button" class="ix-reset" hidden>Сбросить фильтры</button></div>'
+        '<div class="ix-contents" id="ix-list">'+''.join(groups)+'</div><p class="ix-empty" hidden><strong>Такой темы не нашлось.</strong> Попробуйте часть слова, имя команды или другую главу.</p></div></main>'
+    )
     write('search.html',shell('Указатель тем · Проверка заданий','Поиск по всем главам и список тем в документации.',body))
     write('404.html',shell('Страница не найдена · Проверка заданий','Запрошенной страницы нет.','<main id="main" class="wrap search-page"><p class="overline">404 / Страница не найдена</p><h1>Такой главы нет</h1><p>Возможно, адрес изменился. Откройте справочник и найдите тему по названию.</p><a class="button" href="index.html">На главную</a></main>',base_href='<base href="/Proverka-Zadaniy/">'))
     write('.nojekyll','')

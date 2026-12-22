@@ -1,31 +1,50 @@
-<section id="lab" class="pv-lab" aria-labelledby="pv-lab-title">
-  <div class="pv-lab-heading">
-    <div><h2 id="pv-lab-title">Как две модели проверяют одну очередь</h2><p>В примере три работы. Первая модель проверит все три, затем вторая выставит свои баллы. Можно пройти по одному шагу или посмотреть, что сохранится при сбое.</p></div>
-    <a class="pv-lab-doc" href="checking.html#checking-two-pass">Как это устроено в коде <span aria-hidden="true">↗︎</span></a>
-  </div>
-  <div class="pv-lab-window">
-    <div class="pv-lab-bar"><img class="pv-lab-mark" src="assets/mark.svg" width="22" height="22" alt=""><strong>Очередь проверки</strong><span class="pv-lab-badge"><span aria-hidden="true">◆</span> СИМУЛЯЦИЯ</span></div>
-    <div class="pv-lab-body">
-      <div class="pv-lab-overview">
-        <div class="pv-lab-phase" data-lab-phase="1"><span class="pv-lab-num">01</span><div><strong>Основная модель</strong><small>Проверить все работы</small></div><b data-lab-count="1">0/3</b></div>
-        <span class="pv-lab-join" aria-hidden="true"><span></span>›</span>
-        <div class="pv-lab-phase" data-lab-phase="2"><span class="pv-lab-num">02</span><div><strong>Вторая модель</strong><small>Независимая оценка</small></div><b data-lab-count="2">0/3</b></div>
-      </div>
-      <div class="pv-lab-progress"><label for="pv-lab-progress">Выполнено запросов</label><progress id="pv-lab-progress" max="6" value="0">0 из 6</progress><strong data-lab-percent>0%</strong></div>
-      <div class="pv-lab-grid">
-        <div class="pv-lab-table-wrap">
-          <table class="pv-lab-table"><thead><tr><th scope="col">Работа</th><th scope="col">Модель 1</th><th scope="col">Модель 2</th><th scope="col">Результат</th></tr></thead><tbody>
-            <tr data-lab-row="0"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа A<small>Текстовый отчёт</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
-            <tr data-lab-row="1"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа B<small>Электронная таблица</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
-            <tr data-lab-row="2"><th scope="row"><span class="pv-lab-file" aria-hidden="true">▤</span> <span>Работа C<small>Комплект файлов</small></span></th><td><span class="pv-lab-score" data-lab-a>—</span></td><td><span class="pv-lab-score" data-lab-b>—</span></td><td><span class="pv-lab-status" data-lab-status>Ожидание</span></td></tr>
-          </tbody></table>
-        </div>
-        <div class="pv-lab-console"><div><span class="pv-lab-dot"></span><strong>События ядра</strong></div><ol data-lab-log aria-label="Последние события примера"><li><time>00:00</time> Очередь подготовлена</li><li><time>00:00</time> Ожидаю запуска</li></ol></div>
-      </div>
-      <div class="pv-lab-tools js-only"><button type="button" class="pv-lab-primary" data-lab-play><span aria-hidden="true">▶</span> Запустить пример</button><button type="button" data-lab-step>Следующий шаг <span aria-hidden="true">→</span></button><button type="button" data-lab-fail disabled>Имитировать сбой</button><button type="button" data-lab-reset aria-label="Сбросить пример">Сброс</button></div>
-      <noscript><p>Для интерактивного примера включите JavaScript. Описание и порядок проходов доступны в главе «Проверка работ».</p></noscript>
-      <p class="pv-lab-feedback" data-lab-feedback aria-live="polite">Пока ни одна модель не вызывалась. Нажмите «Запустить пример» или пройдите очередь вручную.</p>
+<section id="lab" class="pass-study wrap" aria-labelledby="pass-title">
+  <header class="pass-head">
+    <div><p class="pass-eyebrow"><span aria-hidden="true"></span> Проверка работ / Разбор механизма</p><h2 id="pass-title">Одна очередь, два прохода</h2></div>
+    <p>Программа не чередует модели после каждого файла: сначала одна проверяет всю очередь, затем вторая получает работы для перепроверки. Выберите шаг, чтобы увидеть его в интерфейсе и найти в коде.</p>
+  </header>
+  <nav class="pass-route" aria-label="Шаги пакетной проверки">
+    <a id="pass-nav-first" href="#pass-first" data-pass-link><span class="pass-number">01</span><span>Первый проход</span><span class="pass-arrow" aria-hidden="true">→</span></a>
+    <a id="pass-nav-second" href="#pass-second" data-pass-link><span class="pass-number">02</span><span>Второе мнение</span><span class="pass-arrow" aria-hidden="true">→</span></a>
+    <a id="pass-nav-review" href="#pass-review" data-pass-link><span class="pass-number">03</span><span>Сверка</span><span class="pass-arrow" aria-hidden="true">↳</span></a>
+  </nav>
+
+  <article id="pass-first" class="pass-panel pass-first" data-pass-panel>
+    <figure class="pass-figure">
+      <a class="pass-fragment" href="assets/media/check.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок экрана «Проверка» в новой вкладке"><img src="assets/media/check.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Раздел «Проверка»: над очередью есть фильтры, ниже видны имена файлов и оценки."></a>
+      <figcaption><span><strong>Проверка</strong> · фрагмент списка работ</span><a href="assets/media/check.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
+    </figure>
+    <div class="pass-text">
+      <p class="pass-key">Проход 1 / Основная модель</p><h3>Сначала вся очередь</h3>
+      <p>На снимке видно «8 из 8» и список файлов. Это экран очереди. Счётчик сам по себе не говорит, сколько моделей проверило каждую работу.</p>
+      <p>В пакетном режиме ядро сначала выбирает модель, а затем перебирает подходящие работы. Оно не переключает модель после каждого файла.</p>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L944-L986"><code>run_batch</code>: порядок циклов ↗︎</a></div>
     </div>
-  </div>
-  <p class="pv-lab-note"><strong>Это учебная симуляция.</strong> Здесь нет модели, ваших файлов или реальных оценок; числа иллюстрируют порядок действий и не являются результатом вычислений ПО. Преподаватель принимает окончательное решение.</p>
+  </article>
+  <article id="pass-second" class="pass-panel pass-second" data-pass-panel>
+    <figure class="pass-figure">
+      <a class="pass-fragment" href="assets/media/model-checkers.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок экрана «Нейросеть и MCP» в новой вкладке"><img src="assets/media/model-checkers.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Настройки проверки несколькими моделями. Есть строки для основной и дополнительной модели; для повторной проверки выбраны только спорные работы."></a>
+      <figcaption><span><strong>Нейросеть и MCP</strong> · настройки перепроверки</span><a href="assets/media/model-checkers.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
+    </figure>
+    <div class="pass-text">
+      <p class="pass-key">Проход 2 / Дополнительная модель</p><h3>Без подсказки от первой</h3>
+      <p>Дополнительная модель читает ту же работу, но не видит оценки и замечаний первой. В поле «Какие работы проверять ещё раз» преподаватель выбирает всю очередь или только спорные работы. На снимке тестового стенда выбран второй вариант; модели ещё не назначены.</p>
+      <div class="pass-sequence"><span>Порядок вызовов в тесте на двух работах</span><ol><li><b>Основная</b>Работа 1 → Работа 2</li><li><b>Дополнительная</b>Работа 1 → Работа 2</li></ol></div>
+      <details class="pass-recovery"><summary>Что будет при обрыве связи?</summary><p>Первый разбор хранится в <code>checkpoint.batch</code>. После восстановления того же прогона ядро повторяет незавершённый проход, а не вызывает первую модель заново. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2741-L2768">Тест восстановления ↗︎</a></p></details>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2711-L2740">Тест порядка и независимости ↗︎</a></div>
+    </div>
+  </article>
+  <article id="pass-review" class="pass-panel pass-review" data-pass-panel>
+    <figure class="pass-figure">
+      <a class="pass-fragment" href="assets/media/report-dark.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок карточки работы в новой вкладке"><img src="assets/media/report-dark.png" width="1460" height="875" loading="lazy" decoding="async" alt="Раскрытая работа в итоговой ведомости: баллы по критериям и замечание, у которого не подтвердилась цитата."></a>
+      <figcaption><span><strong>Итоговая ведомость</strong> · разбор одной работы</span><a href="assets/media/report-dark.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
+    </figure>
+    <div class="pass-text">
+      <p class="pass-key">После проходов / Преподаватель</p><h3>Готово не значит «зачтено»</h3>
+      <p>Если мнения разошлись, расчёт для работы может завершиться, но оценка в журнал ещё не попадёт. Преподаватель открывает разбор и решает, какую оценку принять.</p>
+      <p>На этом снимке показан другой повод для ручной проверки: программа не нашла в работе цитату из замечания. Это карточка разбора, не пример расхождения двух моделей.</p>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора ↗︎</a></div>
+    </div>
+  </article>
+  <footer class="pass-foot"><p>Снимки сделаны в самой программе на вымышленных учебных данных.</p><a href="checking.html#checking-two-pass">Подробнее о пакетной проверке <span aria-hidden="true">→</span></a></footer>
 </section>

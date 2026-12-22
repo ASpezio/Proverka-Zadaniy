@@ -114,3 +114,16 @@
 @media(forced-colors:active){.pr4-choice{forced-color-adjust:auto}.pr4-swatch{border:1px solid currentColor}}
 @media(max-width:640px){.pr4-frame-missing .pr4-panel-crop,.pr4-frame-review .pr4-panel-crop{aspect-ratio:396/215}}
 @media(max-width:440px){.pr4-picker{grid-template-columns:repeat(2,minmax(0,1fr))}.pr4-picker .pr4-review{grid-column:1/-1}}
+
+/* Documentary clips. The screen keeps its full aspect ratio; captions sit outside it. */
+.clip-library{margin:clamp(3rem,7vw,6rem) 0 2rem;scroll-margin-top:6rem}
+.clip-library>header{max-width:76ch;margin:0 0 1.6rem}
+.clip-library>header h2{color:var(--ink);font:650 clamp(1.7rem,3.8vw,3rem)/1.12 var(--sans);letter-spacing:-.03em;margin:0 0 .55rem}
+.clip-library>header p,.clip-head p{color:var(--muted);font:450 1rem/1.6 var(--sans);margin:0}
+.clip-entry{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,2.4fr);gap:clamp(1.15rem,4vw,3rem);align-items:start;border-top:1px solid var(--line);padding:clamp(1.3rem,4vw,2.7rem) 0}
+.clip-head{padding:.35rem 0}.clip-head h3{margin:0 0 .6rem;color:var(--ink);font:650 clamp(1.25rem,2.2vw,2rem)/1.22 var(--sans);letter-spacing:-.025em}
+.clip-head a{display:inline-block;margin:1.05rem 0 0;color:var(--accent);font-weight:600;text-decoration:underline;text-underline-offset:.2em}
+.clip-player .tour-cues strong{font-weight:650;color:var(--ink)}.clip-player .tour-cues p{margin:.25rem 0 .45rem;font-size:.81rem;line-height:1.5;color:var(--muted)}.clip-player .tour-cues a{font-size:.77rem;color:var(--accent);text-decoration:underline;text-underline-offset:.15em}
+@media(max-width:850px){.clip-entry{grid-template-columns:1fr;gap:.9rem}.clip-head{padding:0}.clip-head a{margin:.65rem 0 0}}
+
+.tour-head .tour-shortcut{margin:.75rem 0 0}.tour-shortcut a{color:var(--accent);font-weight:600;text-decoration:underline;text-underline-offset:.2em}

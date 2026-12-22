@@ -147,3 +147,40 @@
 @media(prefers-reduced-motion:reduce){.review-proof.enhanced .proof-panel:not([hidden]) .proof-pen path{animation:none}}
 @media print{.proof-tools,.proof-caption a{display:none}.review-proof.enhanced .proof-panel[hidden]{display:block!important}.review-proof .proof-footer{border-top:0}}
 .prose .review-proof .proof-view{max-width:none}.prose .review-proof .proof-footer{background:none}.prose .review-proof :is(.proof-head h3,.proof-caption strong){font-family:var(--sans)}
+
+/* Reading plates: the desktop drawing has a reflowed text equivalent on phones.
+   The four photographs crop their original app PNG, which stays available 1:1. */
+.prose .visual-drawing,.prose .chapter-film{padding:0;margin:1.8rem 0 2.35rem;box-shadow:none;background:var(--panel);border:1px solid var(--hair);border-radius:8px;overflow:hidden}
+.prose .visual-drawing figcaption,.prose .chapter-film figcaption{padding:1rem clamp(.8rem,2.4vw,1.35rem) .55rem;margin:0;color:var(--ink);font:650 clamp(1.05rem,2.2vw,1.36rem)/1.28 "Golos Text",sans-serif}
+.visual-drawing-surface{padding:.35rem .7rem .45rem}
+.prose .visual-drawing-surface svg{display:block;width:100%;height:auto;margin:0;color:var(--ink)}
+.vd-box{fill:var(--panel);stroke:var(--hair);stroke-width:1.5}.vd-tint{fill:var(--soft);stroke:var(--hair);stroke-width:1.5}
+.vd-line{stroke:var(--muted);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.visual-drawing-surface text{fill:var(--ink);font:500 17px "Golos Text",sans-serif}
+.visual-drawing-surface .vd-head{font-weight:680}
+.visual-drawing-surface .vd-small{fill:var(--muted);font:520 15px "Golos Text",sans-serif}
+.visual-drawing-surface .vd-mono{font:500 17px var(--mono)}
+.visual-drawing-surface .vd-value{fill:var(--accent);font:660 47px "Golos Text",sans-serif;font-variant-numeric:tabular-nums}
+.prose .visual-drawing-list{display:none}
+.prose .visual-drawing-note,.prose .chapter-film>p{margin:0;padding:.85rem clamp(.8rem,2.4vw,1.35rem) 1rem;border-top:1px solid var(--hair);font-size:.92rem;line-height:1.55;color:var(--muted)}
+.prose .chapter-film video{display:block;width:100%;height:auto;margin:.5rem 0 0;background:#171c32}
+.prose .chapter-film-cues{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem;list-style:none;padding:.9rem clamp(.8rem,2.4vw,1.35rem);margin:0}
+.prose .chapter-film-cues li{margin:0;font-size:.88rem;line-height:1.5}.chapter-film-cues b{display:block;font-variant-numeric:tabular-nums;color:var(--accent);margin-bottom:.22rem}
+@container specimen-page (max-width:36rem){
+ .visual-drawing-surface{display:none}.prose .visual-drawing-list{display:grid;gap:.65rem;margin:0;padding:.55rem .85rem 1rem}
+ .visual-drawing-list>div{display:block}.visual-drawing-list dt{font-weight:650;color:var(--ink)}.visual-drawing-list dd{margin:.12rem 0 0;font-size:.96rem;line-height:1.48}
+ .prose .chapter-film-cues{grid-template-columns:1fr;gap:.55rem}.prose .chapter-film-cues li{display:grid;grid-template-columns:3rem 1fr}.chapter-film-cues b{margin:0}
+}
+.specimen-generator{--crop-size:208.451%;--crop-left:-54.225%;--crop-top:-48.043%;--crop-shape:710/460;--aim-x:0.5000;--aim-y:0.4337}
+.specimen-task-photo{--crop-size:191.214%;--crop-left:-44.574%;--crop-top:-33.628%;--crop-shape:774/565;--aim-x:0.4946;--aim-y:0.4543}
+.specimen-mcplog{--crop-size:133.937%;--crop-left:-28.959%;--crop-top:-9.722%;--crop-shape:1105/432;--aim-x:0.5895;--aim-y:0.2481}
+.specimen-passport{--crop-size:102.286%;--crop-left:-0.857%;--crop-top:-84.000%;--crop-shape:1050/250;--aim-x:0.4972;--aim-y:0.3571}
+@container specimen-page (max-width:34rem){
+.specimen-generator{--crop-size:394.667%;--crop-left:-102.667%;--crop-top:-108.400%;--crop-shape:375/250;--aim-x:0.3868;--aim-y:0.3808}
+.specimen-task-photo{--crop-size:325.275%;--crop-left:-76.703%;--crop-top:-162.397%;--crop-shape:455/242;--aim-x:0.3895;--aim-y:0.4942}
+.specimen-mcplog{--crop-size:260.563%;--crop-left:-133.627%;--crop-top:-91.589%;--crop-shape:568/214;--aim-x:0.7047;--aim-y:0.2913}
+.specimen-passport{--crop-size:236.044%;--crop-left:-2.198%;--crop-top:-185.526%;--crop-shape:455/152;--aim-x:0.2211;--aim-y:0.3817}
+}
+
+.specimen-model-checkers{--crop-size:136.03%;--crop-left:-31.25%;--crop-top:-11.49%;--crop-shape:1088/507;--aim-x:.60;--aim-y:.37}
+@media(max-width:600px){.specimen-model-checkers{--crop-size:183%;--crop-left:-59%;--crop-top:-19%;--crop-shape:808/650;--aim-x:.60;--aim-y:.37}}
