@@ -54,6 +54,46 @@
   const player = film.querySelector('video');
   const cues = Array.from(film.querySelectorAll('a[data-pass-time]'));
   if (!player || !cues.length) return;
+  // Keep the poster on first paint. Only the visible recording can start
+  // automatically; once the viewer takes the controls, the page lets go.
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  let visible = false, manual = false, automatic = false, ourPauses = 0;
+  const takeControl = () => { manual = true; automatic = false; player.loop = false; };
+  const syncAuto = () => {
+    if (manual) return;
+    if (!visible || reduced.matches || document.hidden) {
+      player.loop = false;
+      if (automatic && !player.paused) { ourPauses++; player.pause(); }
+      automatic = false;
+      return;
+    }
+    if (automatic || player.error) return;
+    automatic = true;
+    player.loop = true;
+    player.play().catch(() => { /* Browser autoplay policy: keep native controls. */ });
+  };
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting && entry.intersectionRatio >= .35;
+      syncAuto();
+    }, {threshold:[0,.35]});
+    observer.observe(player);
+    document.addEventListener('visibilitychange', syncAuto);
+    reduced.addEventListener('change', syncAuto);
+    player.addEventListener('pointerdown', takeControl);
+    player.addEventListener('keydown', event => {
+      if ([' ', 'Enter', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'k', 'j', 'l'].includes(event.key)) takeControl();
+    });
+    player.addEventListener('pause', () => {
+      if (ourPauses > 0) ourPauses--;
+      else if (automatic && !document.hidden && !player.ended) takeControl();
+    });
+    player.addEventListener('seeking', () => {
+      // The browser's native loop also seeks, from the end back to zero.
+      const wrap = player.loop && player.currentTime < .15;
+      if (automatic && !wrap) takeControl();
+    });
+  }
   const reflect = () => {
     const active = cues.filter(link => Number(link.dataset.passTime) <= player.currentTime).pop();
     cues.forEach(link => {
@@ -74,6 +114,7 @@
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!player.canPlayType('video/webm') || player.error) return;
     event.preventDefault();
+    takeControl();
     const bounds = player.getBoundingClientRect();
     if (bounds.bottom < 100 || bounds.top > window.innerHeight - 80) player.scrollIntoView({ block: 'center', behavior: 'instant' });
     pending = Number(link.dataset.passTime);

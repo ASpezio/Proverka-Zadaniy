@@ -7,6 +7,7 @@
   const panels = tabs.map(t => document.getElementById(t.hash.substring(1)));
   if (!tabs.length || panels.some(p => !p)) return;
 
+  let selectedScene=-1, sceneChanged=()=>{}, reelChanged=()=>{}, reel=null;
   function select(index, focus) {
     tabs.forEach((tab,i) => {
       const current = i === index;
@@ -15,6 +16,7 @@
       if (!current) panels[i].querySelectorAll('video').forEach(v => v.pause());
       panels[i].hidden = !current;
     });
+    if(selectedScene!==index){selectedScene=index;sceneChanged();}
     if (focus) tabs[index].focus();
   }
   list.setAttribute('role','tablist');
@@ -82,7 +84,7 @@
   section.querySelectorAll('.tour-film').forEach(f=>wireFilm(f,f.querySelector('video')));
 
   // The anchors remain usable without JS. Deep links open the corresponding
-  // cut; opening the time sheet or switching clips never starts playback.
+  // cut; manual selection and seeking do not restart the rotation.
   const desk=section.querySelector('.cut-desk');
   if(desk){
     const choices=Array.from(desk.querySelectorAll('.cut-index-link'));
@@ -100,7 +102,8 @@
       function choose(id){
         const index=films.findIndex(x=>x.id===id);if(index<0)return false;
         const chosen=films[index];selectFilm.value=id;
-        if(activeFilm!==chosen){activeFilm?.querySelector('video')?.pause();activeFilm=chosen}
+        const changed=activeFilm!==chosen;
+        if(changed){activeFilm?.querySelector('video')?.pause();activeFilm=chosen}
         films.forEach(f=>{f.hidden=f!==chosen});
         choices.forEach((a,i)=>i===index?a.setAttribute('aria-current','true'):a.removeAttribute('aria-current'));
         const link=chosen.querySelector('.cut-source:not([hidden])');
@@ -115,8 +118,10 @@
           const item=choices[index],rail=item.closest('ol');
           if(rail)rail.scrollLeft=Math.max(0,item.parentElement.offsetLeft-rail.offsetLeft);
         }
+        if(changed)reelChanged();
         return true;
       }
+      reel={films,choose,current:()=>activeFilm};
       const currentHash=()=>location.hash.slice(1);
       choose(currentHash())||choose(films[0].id);
       choices.forEach((a,i)=>{a.addEventListener('click',e=>{
@@ -129,6 +134,103 @@
     }
   }
 
+
+  // The reader owns both viewers after their first choice. Returning to the viewport
+  // is never a reason to undo that choice; only an explicit button starts the cycle again.
+  if(reel && 'IntersectionObserver' in window){
+    const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+    const initialHash=location.hash.slice(1);
+    let automatic=!reduced.matches && ![...reel.films,...panels,...tabs].some(el=>el.id===initialHash);
+    let sceneTimer=0, roll=null, sceneFrame=null, rollVisible=false, sceneVisible=false;
+    const controls=[],bound=new WeakSet(),systemPause=new WeakSet(),resetting=new WeakSet();
+    function stopRoll(){
+      if(roll&&!roll.paused){systemPause.add(roll);roll.pause();}
+    }
+    function setAutomatic(value,stop=false){
+      automatic=Boolean(value&&!reduced.matches);
+      controls.forEach(({button,state})=>{
+        button.disabled=reduced.matches;
+        button.setAttribute('aria-pressed',String(automatic));
+        button.textContent=reduced.matches?'Автопоказ недоступен':automatic?'Остановить автопоказ':'Включить автопоказ';
+        state.textContent=reduced.matches?'Уменьшение движения':automatic?'По кругу':'Ручной режим';
+      });
+      if(!automatic){clearTimeout(sceneTimer);if(stop)stopRoll();}
+      else sync();
+    }
+    function addSwitch(after,hint){
+      const tools=document.createElement('div'),button=document.createElement('button'),state=document.createElement('span');
+      tools.className='tour-cycle';state.className='tour-cycle-state';state.setAttribute('aria-hidden','true');
+      button.type='button';button.className='tour-cycle-button';button.title=hint;tools.append(button,state);after.after(tools);
+      controls.push({button,state});button.addEventListener('click',()=>setAutomatic(!automatic,true));
+    }
+    function sync(){
+      clearTimeout(sceneTimer);
+      if(!automatic||document.hidden){if(document.hidden)stopRoll();return;}
+      if(rollVisible && roll && roll.paused){
+        const v=roll;
+        // A replay of an ended HTML video seeks back to zero. This single seek belongs to the player.
+        if(v.ended)resetting.add(v);
+        v.play().catch(err=>{
+          if(automatic&&v===roll&&rollVisible&&err.name!=='AbortError')setAutomatic(false,true);
+        });
+      }
+      if(sceneVisible)sceneTimer=setTimeout(()=>{
+        if(automatic&&sceneVisible&&!document.hidden)select((selectedScene+1)%panels.length,false);
+      },5500);
+    }
+    const observer=new IntersectionObserver(entries=>{
+      for(const entry of entries){
+        const seen=entry.isIntersecting&&entry.intersectionRatio>=.18;
+        if(entry.target===roll){rollVisible=seen;if(!seen)stopRoll();}
+        if(entry.target===sceneFrame)sceneVisible=seen;
+      }
+      sync();
+    },{threshold:[0,.18],rootMargin:'-4% 0px -3% 0px'});
+    reelChanged=()=>{
+      if(roll)observer.unobserve(roll);
+      roll=reel.current()?.querySelector('video')||null;rollVisible=false;
+      if(!roll)return;
+      const v=roll;
+      if(!bound.has(v)){
+        bound.add(v);
+        v.addEventListener('ended',()=>{
+          if(automatic&&v===roll&&rollVisible&&!document.hidden){
+            reel.choose(reel.films[(reel.films.indexOf(reel.current())+1)%reel.films.length].id);
+          }
+        });
+        v.addEventListener('pause',()=>{
+          if(systemPause.delete(v)||v!==roll||v.ended||document.hidden||!rollVisible)return;
+          if(automatic)setAutomatic(false);
+        });
+        v.addEventListener('seeking',()=>{
+          if(resetting.delete(v)&&v.currentTime<.2)return;
+          if(v===roll&&automatic)setAutomatic(false);
+        });
+        v.addEventListener('playing',()=>{resetting.delete(v);if(v===roll&&automatic&&(!rollVisible||document.hidden))stopRoll();});
+        v.addEventListener('volumechange',()=>{if(v===roll&&automatic&&!v.muted)setAutomatic(false);});
+      }
+      observer.observe(v);
+    };
+    sceneChanged=()=>{
+      clearTimeout(sceneTimer);if(sceneFrame)observer.unobserve(sceneFrame);
+      sceneVisible=false;sceneFrame=panels[selectedScene]?.querySelector('.tour-frame')||null;
+      if(sceneFrame)observer.observe(sceneFrame);
+    };
+    const manual=e=>{
+      if(!e.target.closest?.('.tour-cycle-button')&&automatic)setAutomatic(false);
+    };
+    section.addEventListener('click',manual,true);
+    section.addEventListener('change',manual,true);
+    section.addEventListener('keydown',e=>{if(['Enter',' ','Home','End','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))manual(e);},true);
+    // Reaching an interactive item with Tab should not make it vanish before activation.
+    section.addEventListener('focusin',e=>{if(e.target.matches?.(':focus-visible')&&!e.target.closest('.tour-cycle-button'))manual(e);});
+    addEventListener('hashchange',()=>{if(reel.films.some(f=>'#'+f.id===location.hash)||fromHash()>=0)setAutomatic(false);});
+    document.addEventListener('visibilitychange',sync);
+    reduced.addEventListener('change',()=>{setAutomatic(false,true);});
+    addSwitch(desk.querySelector('.cut-intro'),'Следующая запись начнётся, когда закончится текущая.');
+    addSwitch(list,'Следующий экран появится через пять с половиной секунд.');
+    setAutomatic(automatic);reelChanged();sceneChanged();
+  }
 
   const dialog = section.querySelector('.tour-dialog');
   if (!dialog || typeof dialog.showModal !== 'function') return;

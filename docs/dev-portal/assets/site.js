@@ -412,22 +412,73 @@
 })();
 
 /* The overview and detailed selector refer to the same ten real process
-   plates. Links still lead to the relevant chapters without JavaScript. */
+   plates. The seven primary handoffs form an optional guided sequence;
+   the other three are independent processes, not the next steps. */
 (()=>{
  const map=document.querySelector('.journey-map'),board=document.querySelector('.pm-board');
  if(!map||!board)return;
  const links=[...map.querySelectorAll('a[data-process]')];
  const radios=[...board.querySelectorAll('input[name=process-sheet]')];
+ const sequence=[...map.querySelectorAll('.journey-track a[data-process]')];
+ const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+ const controls=document.createElement('div');controls.className='journey-controls';
+ const status=document.createElement('span');status.className='journey-status';
+ const button=document.createElement('button');button.type='button';button.className='journey-toggle';
+ controls.append(status,button);map.querySelector('.journey-caption')?.append(controls);
+ let timer=null,visible=false,wanted=true;
  const sync=()=>{const key=radios.find(r=>r.checked)?.id;
-   links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'))};
- radios.forEach(r=>r.addEventListener('change',sync));sync();
+   links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'));
+   const current=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
+   status.textContent=current>=0?'Этап '+(current+1)+' из '+sequence.length:'Отдельный процесс';
+ };
+ const reflect=()=>{
+   button.setAttribute('aria-pressed',String(timer!==null));
+   button.textContent=reduced.matches?'Следующий этап':timer!==null?'Пауза':'Автопоказ';
+   map.classList.toggle('journey-playing',timer!==null);
+ };
+ function stop(manual=false){
+   if(manual)wanted=false;
+   clearTimeout(timer);timer=null;reflect();
+ }
+ function choose(link){const radio=radios.find(r=>r.id==='pm-'+link.dataset.process);
+   if(!radio)return false;radio.checked=true;sync();return true}
+ function advance(){
+   const key=radios.find(r=>r.checked)?.id;
+   const index=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
+   choose(sequence[(index+1)%sequence.length]);
+ }
+ function start(){
+   if(timer!==null||!visible||!wanted||reduced.matches||document.hidden)return;
+   timer=setTimeout(function tick(){
+     if(!visible||!wanted||reduced.matches||document.hidden){stop();return}
+     advance();timer=setTimeout(tick,4200);
+   },4200);
+   reflect();
+ }
+ // Any deliberate selection or reading interaction holds the chosen plate,
+ // including clicking the already-selected radio. Nothing resumes on scroll.
+ radios.forEach(r=>{r.addEventListener('change',()=>{stop(true);sync()});r.addEventListener('click',()=>stop(true))});
  links.forEach(l=>l.addEventListener('click',e=>{
+   stop(true);
    if(e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
    const radio=radios.find(r=>r.id==='pm-'+l.dataset.process);
-   if(!radio)return;e.preventDefault();radio.checked=true;radio.dispatchEvent(new Event('change'));
+   if(!radio)return;e.preventDefault();choose(l);
    board.scrollIntoView({block:'start',behavior:'instant'});radio.focus({preventScroll:true});
  }));
+ board.addEventListener('pointerdown',()=>stop(true));
+ board.addEventListener('focusin',()=>stop(true));
+ map.addEventListener('focusin',e=>{if(e.target!==button)stop(true)});
+ button.addEventListener('click',()=>{
+   if(reduced.matches){stop(true);advance();return}
+   if(timer!==null){stop(true);return}
+   wanted=true;start();
+ });
  if('IntersectionObserver' in window){
-   const io=new IntersectionObserver(items=>{if(items.some(e=>e.isIntersecting)){map.classList.add('journey-visible');io.disconnect()}},{threshold:.2});io.observe(map);
- }
+   const io=new IntersectionObserver(items=>{for(const entry of items){
+     visible=entry.isIntersecting; if(visible){map.classList.add('journey-visible');start()}else stop();
+   }},{threshold:.2});io.observe(map);
+ }else{visible=true;wanted=false;map.classList.add('journey-visible')}
+ reduced.addEventListener('change',()=>{stop();start()});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();else start()});
+ sync();reflect();
 })();

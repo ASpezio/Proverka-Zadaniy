@@ -587,3 +587,14 @@
  .product-home .route-stop .tool-step-word b{font-size:clamp(.65rem,2.6vw,.78rem)}
  .product-home .route-strip{padding-block:0}
 }
+
+/* Map transport belongs to the figure, not to the app being documented. */
+.journey-controls{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:.7rem;min-height:32px;margin-top:-.6rem}
+.journey-status{color:var(--muted);font:500 .72rem/1.35 var(--mono);font-variant-numeric:tabular-nums}
+.journey-toggle{display:inline-flex;align-items:center;gap:.45rem;min-height:32px;padding:.3rem .6rem;border:1px solid var(--line);border-radius:3px;background:var(--surface);color:var(--ink);font:560 .76rem/1.3 var(--sans);cursor:pointer}
+.journey-toggle::before{content:"";width:.55rem;height:.66rem;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.journey-toggle[aria-pressed=true]::before{width:.56rem;height:.66rem;clip-path:polygon(0 0,35% 0,35% 100%,0 100%,0 0,65% 0,100% 0,100% 100%,65% 100%,65% 0)}
+.journey-toggle:hover,.journey-toggle:focus-visible{border-color:var(--accent);color:var(--accent)}
+@media(prefers-reduced-motion:no-preference){.journey-track .journey-index,.journey-track strong{transition:background-color .2s,color .2s,border-color .2s}.journey-playing .journey-track a[aria-current=step] .journey-ink{stroke-dasharray:60;animation:journey-rule .56s ease-out both}}
+@media(max-width:760px){.journey-controls{margin-top:0}.journey-toggle{min-height:44px}}
+@media print{.journey-controls{display:none}}
