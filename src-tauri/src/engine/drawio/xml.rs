@@ -8,6 +8,8 @@ pub(super) struct El {
     attrs: BTreeMap<String, String>,
     pub kids: Vec<El>,
     pub text: String,
+    pub child_offsets: Vec<usize>, // positions in direct text, preserving mixed XML content
+
 }
 impl El {
     pub fn a(&self, k: &str) -> &str {
@@ -62,6 +64,7 @@ fn take_name<'a>(s: &mut &'a str) -> Result<&'a str, String> {
 }
 fn add(el: El, stack: &mut [El], root: &mut Option<El>) -> Result<(), String> {
     if let Some(p) = stack.last_mut() {
+        p.child_offsets.push(p.text.len());
         p.kids.push(el);
     } else if root.replace(el).is_some() {
         return Err(BAD.into());

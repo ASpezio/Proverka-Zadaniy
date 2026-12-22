@@ -1,0 +1,1 @@
+digraph process { rankdir=LR; node [shape=box]; "Принять заявку снова" -> "В архив" [label="Записать"]; }

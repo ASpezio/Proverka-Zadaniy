@@ -475,7 +475,7 @@
  }
  if('ResizeObserver'in window){const ro=new ResizeObserver(measure);ro.observe(track);ro.observe(drawing)}
  window.addEventListener('resize',measure);document.fonts?.ready.then(measure);
- function sync(){const key=radios.find(r=>r.checked)?.id;
+ function sync(key=radios.find(r=>r.checked)?.id){
    links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'));
    current=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
    status.textContent=current>=0?'Этап '+(current+1)+' из '+sequence.length:'Отдельный процесс';
@@ -492,15 +492,16 @@
    if(playing){const ms=clock();playing=false;if(ms>=PERIOD)advance();else{elapsed=ms;paint(ms)}}
    clearTimeout(alarm);cancelAnimationFrame(frame);alarm=frame=0;reflect();
  }
- function choose(link){const radio=radios.find(r=>r.id==='pm-'+link.dataset.process);
-   if(!radio)return false;radio.checked=true;sync();return true}
- function advance(){choose(sequence[(current+1)%sequence.length])}
+ function choose(link,selectPlate=true){const radio=radios.find(r=>r.id==='pm-'+link.dataset.process);
+   if(!radio)return false;if(selectPlate)radio.checked=true;sync(radio.id);return true}
+ // The animated overview is independent of the detailed manual reading pane.
+ function advance(selectPlate=false){choose(sequence[(current+1)%sequence.length],selectPlate)}
  function tick(){
    if(!playing)return;
    if(!visible||!wanted||reduced.matches||document.hidden){stop();return}
    let ms=clock();elapsed=ms;since=performance.now();
    if(ms>=PERIOD){
-     // The final endpoint, active badge, counter, radio and card change in the
+     // The final endpoint, active badge, counter and context card change in the
      // same paint. After 07 the next pass starts at 01; it is not an eighth edge.
      advance();ms=0;
    }
@@ -528,7 +529,7 @@
  map.addEventListener('focusin',e=>{if(e.target!==button)stop(true)});
  map.querySelector('.journey-context')?.addEventListener('pointerdown',()=>stop(true));
  button.addEventListener('click',()=>{
-   if(reduced.matches){stop(true);advance();return}
+   if(reduced.matches){stop(true);advance(true);return}
    if(playing){stop(true);return}
    wanted=true;start();
  });

@@ -107,9 +107,10 @@ function journalPreview(form, readOptions, closeForm) {
     try {
       const path=await pickSave(`Журнал_${(options.group||"все группы").replace(/[\\/:*?"<>|]/g,"")}.${format}`,format);
       if(!path || !panel.isConnected)return;
-      await api("journal_export",{...options,path});
-      await JournalInsights.refreshGrade(options);
-      toast("Журнал сохранён: "+path);
+      const saved = await withProgress(`Журнал в ${format === "docx" ? "Word" : "Excel"}`,
+        () => api("journal_export",{...options,path}), path);
+      if (saved) await JournalInsights.refreshGrade(options);
+      else if (panel.isConnected) await refresh();
     } catch(e){await refresh();info.textContent=String(e);}
   });
   refresh();

@@ -250,7 +250,10 @@ pub fn build_sets(docs: &[TaskDoc], custom_markers: &[String]) -> Vec<Assignment
             set.notes.push(format!("{}: ожидается извлечение текста из PDF", d.name));
             continue;
         }
-        let (pre, parts) = split_variants(&d.marked);
+        let ext = super::core::ext_of(&d.name);
+        let source = super::source::supported(&ext) && !matches!(ext.as_str(), "html" | "htm");
+        let project_visible = |s: &str| if source { s.to_owned() } else { visible_of(s) };
+        let (pre, parts) = if source { (d.marked.clone(), Vec::new()) } else { split_variants(&d.marked) };
         match d.kind {
             DocKind::Task => {
                 if set.title.is_empty() {
@@ -260,7 +263,7 @@ pub fn build_sets(docs: &[TaskDoc], custom_markers: &[String]) -> Vec<Assignment
                     // файл без деления на варианты (или файл одного варианта: «Задание_В0»)
                     let vid = text::find_variant(&d.name).unwrap_or_else(|| "*".into());
                     let v = set.variants.entry(vid.clone()).or_insert_with(|| Variant { id: vid.clone(), ..Default::default() });
-                    v.task_visible = visible_of(&d.marked);
+                    v.task_visible = project_visible(&d.marked);
                     v.hidden = hidden_of(&d.marked);
                 } else {
                     for (vid, body) in parts {
@@ -277,10 +280,10 @@ pub fn build_sets(docs: &[TaskDoc], custom_markers: &[String]) -> Vec<Assignment
                     match vid {
                         Some(vid) => {
                             let v = set.variants.entry(vid.clone()).or_insert_with(|| Variant { id: vid.clone(), ..Default::default() });
-                            v.key = visible_of(&d.marked);
+                            v.key = project_visible(&d.marked);
                             v.ai_row = ai_row_of(&v.key);
                         }
-                        None => set.general_key = visible_of(&d.marked),
+                        None => set.general_key = project_visible(&d.marked),
                     }
                 } else {
                     set.general_key = visible_of(&pre);
@@ -295,7 +298,7 @@ pub fn build_sets(docs: &[TaskDoc], custom_markers: &[String]) -> Vec<Assignment
                 if !set.example.is_empty() {
                     set.example.push_str("\n\n");
                 }
-                set.example.push_str(&text::clip(&visible_of(&d.marked), 6000));
+                set.example.push_str(&text::clip(&project_visible(&d.marked), 6000));
             }
         }
     }

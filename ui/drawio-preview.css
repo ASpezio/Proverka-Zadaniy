@@ -9,7 +9,7 @@
 .drawio-stage:focus-visible, .drawio-info summary:focus-visible { outline:2px solid currentColor; outline-offset:-2px; }
 .drawio-stage.panning { cursor:grabbing; user-select:none; }
 .drawio-viewport { display:flex; width:max-content; height:max-content; min-width:100%; min-height:100%; box-sizing:border-box; align-items:center; justify-content:center; padding:8px; }
-.drawio-viewport svg { display:block; flex:none; background:#fff; font-family:Arial,sans-serif; box-shadow:0 1px 5px #1f29332b; }
+.drawio-viewport svg, .drawio-viewport .drawio-vector { display:block; flex:none; background:#fff; font-family:Arial,sans-serif; box-shadow:0 1px 5px #1f29332b; }
 .drawio-empty { color:#354354; }
 .drawio-info { max-height:35%; overflow:auto; background:var(--card); border-top:1px solid var(--line); }
 .drawio-info summary { padding:8px 12px; cursor:pointer; font-size:13px; font-weight:600; }

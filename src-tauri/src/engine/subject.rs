@@ -395,8 +395,8 @@ pub fn run(core: &Core, wid: &str, allow_python: bool) -> Json {
     if !scenarios.is_empty() {
         let rows = match document(&w, "xlsx") {
             Ok(data) => excel::check(&data, &scenarios, config.get("tolerance").f64_or(1e-6)),
-            Err(e) => vec![review(if std::iter::once(&w.path).chain(w.sources.iter()).any(|p| core::ext_of(p) == "xls") {
-                "Книга XLS прочитана, но контрольные подстановки поддерживаются только для XLSX. Сохраните копию в XLSX или сверьте расчёт вручную.".into()
+            Err(e) => vec![review(if std::iter::once(&w.path).chain(w.sources.iter()).any(|p| matches!(core::ext_of(p).as_str(), "xls" | "ods")) {
+                "Книга прочитана, но контрольные подстановки поддерживаются только для XLSX. Сохраните копию в XLSX или сверьте расчёт вручную.".into()
             } else { e })],
         };
         report.set("excel", rows);

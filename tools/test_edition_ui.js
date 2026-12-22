@@ -42,6 +42,7 @@ function inspect(edition,present,absent) {
   assert.equal(names.length,built.files);
   assert.ok(built.bytes<size(ui));
   const html=read(dist,"index.html");
+  assert.ok(html.includes('id="docsBtn"') && read(dist,"app.js").includes('url: "https://aspezio.github.io/Proverka-Zadaniy/"'),edition+": нет документации");
   const script=names.filter(s=>!s.includes("/") && s.endsWith(".js")).map(s=>read(dist,s)).join("\n");
   const css=names.filter(s=>s.endsWith(".css")).map(s=>read(dist,s)).join("\n");
   assert.doesNotMatch(html+script+css,/@edition|@end|@fixed|set_app_mode|id="sMode"|id="toJournal"|id="jAdd"|function transferGrades\(|finish_checkpoint|moodle_ws_grades|moodle_ws_push/);

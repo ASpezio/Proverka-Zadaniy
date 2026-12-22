@@ -8,11 +8,14 @@ use super::super::{
 use super::cfb::Cfb;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "ppt_visual.rs"]
+mod visual;
+
 type R<T> = Result<T, String>;
 const BAD: &str = "Повреждена структура презентации PowerPoint 97–2003";
 const BIG: &str = "Презентация превышает предел безопасного чтения PPT";
 const ENC: &str = "Презентация защищена паролем; сохраните незашифрованную копию";
-const NOTE: &str = "Показан текст слайдов. Положение текстовых блоков взято из файла, где оно доступно. Иллюстрации, оформление, анимации, вложения и заметки докладчика не воспроизводятся.";
+const NOTE: &str = "Показаны текст, расположение блоков, простые фигуры и встроенные PNG/JPEG. Шрифты и оформление приблизительные. Сложная графика, анимация, заметки и вложенные объекты не воспроизводятся. Модель получает текст. Встроенные рисунки видимых слайдов доступны для распознавания в работах, если разрешена обработка изображений. Полный слайд фотографией не отправляется.";
 const DOC: u16 = 1000;
 const SLIDE: u16 = 1006;
 const SLIDE_PERSIST: u16 = 1011;
@@ -108,6 +111,8 @@ impl Budget {
 #[derive(Default)]
 struct Block {
     typ: u32,
+    style_seen: bool,
+    style: Option<visual::TextStyle>,
     text: String,
     rect: Option<[f64; 4]>,
 }
@@ -115,9 +120,12 @@ struct Block {
 struct Slide {
     blocks: Vec<Block>,
     hidden: bool,
+    art: Vec<visual::Art>,
 }
 struct Deck {
     ratio: f64,
+    wpt: f64,
+    media: BTreeMap<u32, Vec<u8>>,
     slides: Vec<Slide>,
 }
 
@@ -198,6 +206,12 @@ fn add_atom(block: &mut Block, r: Rec<'_>, lim: &mut Budget) -> R<()> {
     block.text.push_str(&lim.text(r)?);
     Ok(())
 }
+fn set_style(b: &mut Block, d: &[u8]) {
+    if !b.style_seen {
+        b.style_seen = true;
+        b.style = visual::uniform_style(d, &b.text);
+    }
+}
 fn shape(
     mut d: &[u8],
     outline: &mut [Option<Block>],
@@ -205,17 +219,22 @@ fn shape(
     size: (f64, f64),
     lim: &mut Budget,
 ) -> R<()> {
-    let (mut rect, mut textbox, mut flags) = (None, None, 0);
+    let (mut rect, mut textbox, mut flags, mut typ) = (None, None, 0, 0);
+    let mut props = visual::Props::default();
     while let Some(r) = lim.next(&mut d)? {
         match r.t {
             0xf010 => rect = anchor(r.b, size),
             0xf00d => textbox = Some(r.b),
-            0xf00a => flags = word(r.b, 4)?,
+            0xf00a => {
+                flags = word(r.b, 4)?;
+                typ = r.vi >> 4;
+            }
+            0xf00b | 0xf121 | 0xf122 => props.read(r)?,
             _ => (),
         }
     }
-    let Some(mut tb) = textbox else { return Ok(()) };
-    let deleted = flags & 0x8 != 0;
+    let mut tb = textbox.unwrap_or(&[]);
+    let deleted = flags & 0x8 != 0 || props.hide();
     let mut blocks = Vec::<Block>::new();
     while let Some(r) = lim.next(&mut tb)? {
         match r.t {
@@ -230,6 +249,11 @@ fn shape(
                 typ: word(r.b, 0)?,
                 ..Default::default()
             }),
+            4001 if !deleted => {
+                if let Some(b) = blocks.last_mut() {
+                    set_style(b, r.b);
+                }
+            }
             TEXT_BYTES | TEXT_CHARS if !deleted => {
                 let b = blocks.last_mut().ok_or(BAD)?;
                 add_atom(b, r, lim)?;
@@ -238,12 +262,27 @@ fn shape(
         }
     }
     if !deleted {
+        let first = slide.blocks.len();
         for mut b in blocks {
             if !b.text.trim().is_empty() {
                 if flags & 2 == 0 {
                     b.rect = rect
                 }
                 slide.blocks.push(b);
+            }
+        }
+        // Group-local anchors and master/background shapes are not slide-space geometry.
+        if flags & (0x400 | 0x1 | 0x2) == 0 {
+            if let Some(rect) = rect {
+                if slide.art.len() >= 4096 {
+                    return Err(BIG.into());
+                }
+                slide.art.push(visual::Art {
+                    rect,
+                    typ,
+                    props,
+                    blocks: first..slide.blocks.len(),
+                });
             }
         }
     }
@@ -294,11 +333,12 @@ fn slide(
     );
     Ok(s)
 }
-fn parse_streams(data: &[u8], user: &[u8]) -> R<Deck> {
+fn parse_streams(data: &[u8], user: &[u8], pictures: Option<&[u8]>) -> R<Deck> {
     let mut lim = Budget::new();
     let (root, map) = directory(data, user, &mut lim)?;
     let mut doc = expect(DOC, data, *map.get(&root).ok_or(BAD)?)?.b;
     let (mut size, mut slide_list) = (None, None);
+    let mut drawing_group: &[u8] = &[];
     while let Some(r) = lim.next(&mut doc)? {
         match r.t {
             1001 => {
@@ -308,6 +348,7 @@ fn parse_streams(data: &[u8], user: &[u8]) -> R<Deck> {
                 }
                 size = Some((w as f64, h as f64));
             }
+            1035 => drawing_group = r.b,
             SLIDE_LIST if r.vi >> 4 == 0 => {
                 if slide_list.replace(r.b).is_some() {
                     return Err(BAD.into());
@@ -338,6 +379,15 @@ fn parse_streams(data: &[u8], user: &[u8]) -> R<Deck> {
                     ..Default::default()
                 }));
             }
+            4001 => {
+                if let Some(b) = live
+                    .last_mut()
+                    .and_then(|s| s.1.last_mut())
+                    .and_then(Option::as_mut)
+                {
+                    set_style(b, r.b);
+                }
+            }
             TEXT_BYTES | TEXT_CHARS => {
                 let b = live
                     .last_mut()
@@ -358,10 +408,15 @@ fn parse_streams(data: &[u8], user: &[u8]) -> R<Deck> {
     }
     Ok(Deck {
         ratio: size.1 / size.0,
+        wpt: size.0 / 8.,
+        media: match pictures {
+            Some(p) => visual::media(drawing_group, p, &slides, &mut lim)?,
+            None => BTreeMap::new(),
+        },
         slides,
     })
 }
-fn parse(bytes: &[u8]) -> R<Deck> {
+fn parse(bytes: &[u8], with_media: bool) -> R<Deck> {
     let f = Cfb::open(bytes)?;
     if f.has_stream("EncryptedPackage") || f.has_stream("EncryptionInfo") {
         return Err(ENC.into());
@@ -369,13 +424,28 @@ fn parse(bytes: &[u8]) -> R<Deck> {
     if !f.has_stream("Current User") || !f.has_stream("PowerPoint Document") {
         return Err("Это не презентация PowerPoint 97–2003".into());
     }
+    let pics = if with_media && f.has_stream("Pictures") {
+        f.stream("Pictures")?
+    } else {
+        Vec::new()
+    };
     parse_streams(
         &f.stream("PowerPoint Document")?,
         &f.stream("Current User")?,
+        with_media.then_some(pics.as_slice()),
     )
 }
 pub(super) fn model(bytes: &[u8]) -> R<Json> {
-    let deck = parse(bytes)?;
+    let deck = parse(bytes, true)?;
+    let pictures: BTreeMap<String, Json> = deck
+        .media
+        .iter()
+        .filter_map(|(id, data)| {
+            super::super::docview::raster_url(data)
+                .ok()
+                .map(|u| (id.to_string(), Json::from(u)))
+        })
+        .collect();
     let slides = deck
         .slides
         .into_iter()
@@ -400,7 +470,9 @@ pub(super) fn model(bytes: &[u8]) -> R<Json> {
                     })
                 })
                 .collect::<Vec<_>>();
+            let shapes = s.art.iter().map(|a| a.model(&s.blocks)).collect::<Vec<_>>();
             let mut v = Json::obj()
+                .with("shapes", shapes)
                 .with("title", title)
                 .with("boxes", boxes)
                 .with("hidden", s.hidden);
@@ -415,12 +487,35 @@ pub(super) fn model(bytes: &[u8]) -> R<Json> {
         .with("kind", "legacy-ppt")
         .with("slides", slides)
         .with("ratio", deck.ratio)
+        .with("wpt", deck.wpt)
+        .with("pictures", pictures)
         .with("note", NOTE)
         .with("editable", false))
 }
+fn visible_picture_ids(deck: &Deck) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    deck.slides
+        .iter()
+        .filter(|s| !s.hidden)
+        .flat_map(|s| s.art.iter())
+        .map(|a| a.props.visible_picture())
+        .filter(|id| deck.media.contains_key(id) && seen.insert(*id))
+        .take(60)
+        .collect()
+}
+// Preserve slide order, without sending duplicate pictures, cropped originals,
+// hidden slides, linked pictures or other historic objects out for recognition.
+pub(super) fn work_pictures(bytes: &[u8]) -> R<Vec<Vec<u8>>> {
+    let mut deck = parse(bytes, true)?;
+    Ok(visible_picture_ids(&deck)
+        .iter()
+        .filter_map(|id| deck.media.remove(id))
+        .collect())
+}
 pub(super) fn extract(bytes: &[u8]) -> R<Extracted> {
-    let deck = parse(bytes)?;
+    let deck = parse(bytes, true)?;
     let mut e = Extracted {
+        images: visible_picture_ids(&deck).len(),
         notes: vec![NOTE.into()],
         ..Default::default()
     };
@@ -440,7 +535,7 @@ pub(super) fn extract(bytes: &[u8]) -> R<Extracted> {
         }
         e.marked.push('\n');
     }
-    if !nonempty {
+    if !nonempty && e.images == 0 {
         return Err("На видимых слайдах PPT нет извлекаемого текста. Для проверки иллюстраций приложите PDF или изображения слайдов.".into());
     }
     Ok(e)
@@ -544,7 +639,7 @@ mod tests {
         put(&mut ue, 20, 32);
         data.extend(atom(4085, 0, &ue));
         put(&mut cur, 16, edit);
-        let d = parse_streams(&data, &cur).unwrap();
+        let d = parse_streams(&data, &cur, None).unwrap();
         assert_eq!(d.slides.len(), 2);
         assert!(d.slides[0].blocks.iter().any(|b| b.text == "Выводы"));
         assert!(!d.slides[0].blocks.iter().any(|b| b.text == "Наблюдение"));
@@ -558,10 +653,10 @@ mod tests {
         let data = f.stream("PowerPoint Document").unwrap();
         let mut c = f.stream("Current User").unwrap();
         put(&mut c, 12, 0xf3d1c4df);
-        assert_eq!(parse_streams(&data, &c).err().as_deref(), Some(ENC));
+        assert_eq!(parse_streams(&data, &c, None).err().as_deref(), Some(ENC));
         put(&mut c, 12, 0xe391c05f);
         put(&mut c, 16, u32::MAX);
-        assert!(parse_streams(&data, &c).is_err());
+        assert!(parse_streams(&data, &c, None).is_err());
     }
     #[test]
     fn protects_hidden_markers_and_refuses_partial_utf16() {

@@ -258,9 +258,9 @@ window.JournalInsights = (() => {
       if (!verify.checked || !list.length) return;
       const closed = () => !root.classList.contains("on") || !!window.BlindReview?.active();
       for (const el of [...boxes, verify, save]) el.disabled = true;
-      let saved = 0;
+      let saved = 0, dir = "";
       try {
-        const [dir] = await pickFiles({directory:true, multiple:false, title:"Локальная папка для персональных PDF"});
+        [dir] = await pickFiles({directory:true, multiple:false, title:"Локальная папка для персональных PDF"});
         if (!dir || closed()) return;
         for (const b of list) {
           if (closed()) break;
@@ -276,10 +276,11 @@ window.JournalInsights = (() => {
         }
         const msg = `Сохранено PDF: ${saved} из ${list.length} · ${dir}`;
         status.textContent = msg;
-        toast(msg, "ok");
+        if (saved && !closed()) showSavedResult("Персональные отзывы PDF", dir, msg, {folder:true, warning:saved !== list.length});
       } catch(e) {
         status.textContent = `Сохранено: ${saved} из ${list.length}. ${e.message || e}`;
-        toast(status.textContent,"err");
+        if (saved && !closed()) showSavedResult("Персональные отзывы PDF", dir, status.textContent, {folder:true, warning:true});
+        else toast(status.textContent,"err");
       } finally {
         boxes.forEach(b=>b.disabled=!!b.dataset.saved);
         verify.checked=false;

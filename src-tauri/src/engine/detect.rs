@@ -846,15 +846,15 @@ mod plag_tests {
 pub fn file_kind(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
         "docx" | "docm" | "doc" | "odt" | "rtf" | "dotx" => "word",
-        "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "xltx" => "excel",
+        "xlsx" | "xlsm" | "xls" | "ods" | "csv" | "tsv" | "xltx" => "excel",
         "pptx" | "ppsx" | "pptm" | "ppt" | "odp" | "potx" => "powerpoint",
         "pdf" => "pdf",
-        "drawio" | "vsdx" | "vsd" => "drawio",
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "heic" | "heif" => "image",
+        "drawio" | "vsdx" | "vsd" | "svg" | "odg" | "xmind" => "drawio",
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "heic" | "heif" | "tif" | "tiff" | "avif" => "image",
         "zip" | "rar" | "7z" => "archive",
         "txt" | "md" => "text",
         "html" | "htm" => "html",
-        "py" | "cpp" | "c" | "cs" | "java" | "js" | "pas" | "sql" | "ipynb" => "code",
+        "py" | "cpp" | "c" | "cs" | "java" | "js" | "ts" | "h" | "hpp" | "css" | "xml" | "json" | "pas" | "sql" | "ipynb" => "code",
         _ => "other",
     }
 }
@@ -865,7 +865,7 @@ pub fn kind_label(k: &str) -> &'static str {
         "excel" => "Excel (xlsx)",
         "powerpoint" => "PowerPoint (pptx)",
         "pdf" => "PDF",
-        "drawio" => "схема (файл draw.io, фигуры, SmartArt или рисунок в документе)",
+        "drawio" => "схема (файл диаграммы, фигуры, SmartArt или рисунок в документе)",
         "image" => "изображение",
         "archive" => "архив",
         "text" => "текстовый файл",
@@ -896,7 +896,7 @@ pub fn required_files(task: &str) -> Vec<Vec<&'static str>> {
                 "xlsx" | "xls" | "excel" | "эксель" | "ods" => Some("excel"),
                 "pptx" | "ppt" | "powerpoint" | "презентацию" | "презентация" | "презентации" | "odp" => Some("powerpoint"),
                 "pdf" => Some("pdf"),
-                "drawio" | "vsdx" => Some("drawio"),
+                "drawio" | "vsdx" | "svg" | "odg" | "xmind" => Some("drawio"),
                 "draw" if words.get(i + 1) == Some(&"io") => Some("drawio"),
                 _ => None,
             };

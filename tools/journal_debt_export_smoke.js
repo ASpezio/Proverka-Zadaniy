@@ -37,6 +37,12 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), os = requ
       page.once("dialog", d => d.accept(file));
       await dlg.getByRole("button",{name:"Сохранить…"}).click();
       await dlg.waitFor({state:"detached"});
+      const result = page.getByRole("dialog",{name:"Долги по группе"});
+      await result.getByText(file,{exact:true}).waitFor();
+      await result.getByRole("button",{name:"Показать в папке"}).waitFor();
+      await result.getByRole("button",{name:"Открыть",exact:true}).waitFor();
+      await result.getByRole("button",{name:"Закрыть"}).click();
+      await result.waitFor({state:"detached"});
       assert.ok(fs.statSync(file).size > 200);
     }
     assert.deepEqual(errors,[]);

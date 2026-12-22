@@ -13,7 +13,7 @@ pub const HID_START: char = '\u{E000}';
 pub const HID_END: char = '\u{E001}';
 
 /// Изображения, которые принимаются как работы (фото тетради, скриншоты, сканы).
-pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "avif"];
 
 pub fn image_mime(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
@@ -21,6 +21,8 @@ pub fn image_mime(path: &str) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
         _ => "image/jpeg",
     }
 }
@@ -103,13 +105,17 @@ pub fn hidden_of(marked: &str) -> Vec<String> {
 pub fn extract(path: &str, bytes: &[u8]) -> Extracted {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
     let mut r = match ext.as_str() {
+        "svg" | "odg" | "vsdx" | "xmind" => super::drawio::external_extract(path, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "drawio" => super::drawio::extract(bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "docx" | "docm" | "dotx" => from_docx(bytes),
         "odt" => from_odt(bytes),
-        "rtf" => from_rtf(bytes),
+        "csv" | "tsv" => super::docview::csv_extract(path, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
+        "rtf" => super::rtf::extract(bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
+        "ods" | "odp" => super::open_formats::extract(&ext, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "doc" | "xls" | "ppt" => super::legacy::extract(path, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "pdf" => Extracted { needs_pdf: true, ..Default::default() },
         "html" | "htm" => from_html(&text::decode_bytes(bytes)),
+        e if super::source::supported(e) => super::source::extract(e, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "mdb" | "accdb" => super::office::access_document(),
         "xlsx" | "xlsm" | "xltx" => super::office::from_xlsx(bytes),
         "pptx" | "ppsx" | "pptm" | "potx" => super::office::from_pptx(bytes),
@@ -692,208 +698,6 @@ pub fn from_odt(bytes: &[u8]) -> Extracted {
 }
 
 // ------------------------------------------------------------------ RTF
-
-pub fn from_rtf(bytes: &[u8]) -> Extracted {
-    let s: Vec<u8> = bytes.to_vec();
-    let mut out = String::new();
-    let mut i = 0;
-    // состояние группы
-    #[derive(Clone)]
-    struct G {
-        skip: bool,
-        hidden: bool,
-        color: usize,
-        fs: u32,
-        uc: usize,
-    }
-    let mut stack: Vec<G> = vec![G { skip: false, hidden: false, color: 0, fs: 24, uc: 1 }];
-    let mut colors: Vec<bool> = Vec::new(); // true = белый
-    let mut in_colortbl = false;
-    let mut cur_rgb = [0u32; 3];
-    let mut pending_skip = 0usize;
-    let mut codepage = 1251u32;
-    let mut images = 0;
-
-    let push = |out: &mut String, g: &G, colors: &Vec<bool>, txt: &str| {
-        let white = g.color > 0 && colors.get(g.color).copied().unwrap_or(false);
-        let hid = g.hidden || white || g.fs <= 4;
-        if hid {
-            out.push(HID_START);
-            out.push_str(txt);
-            out.push(HID_END);
-        } else {
-            out.push_str(txt);
-        }
-    };
-
-    while i < s.len() {
-        let c = s[i];
-        match c {
-            b'{' => {
-                let top = stack.last().cloned().unwrap();
-                stack.push(top);
-                i += 1;
-            }
-            b'}' => {
-                if in_colortbl && stack.len() <= 3 {
-                    in_colortbl = false;
-                }
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-                i += 1;
-            }
-            b'\\' => {
-                i += 1;
-                if i >= s.len() {
-                    break;
-                }
-                let n = s[i];
-                if n == b'\'' {
-                    // \'hh
-                    let hex = std::str::from_utf8(&s[i + 1..(i + 3).min(s.len())]).unwrap_or("00");
-                    let b = u8::from_str_radix(hex, 16).unwrap_or(b'?');
-                    i += 3;
-                    if pending_skip > 0 {
-                        pending_skip -= 1;
-                        continue;
-                    }
-                    let g = stack.last().unwrap().clone();
-                    if !g.skip {
-                        let ch = text::decode_single_byte(b, codepage);
-                        push(&mut out, &g, &colors, &ch.to_string());
-                    }
-                    continue;
-                }
-                if !n.is_ascii_alphabetic() {
-                    // управляющий символ
-                    i += 1;
-                    let g = stack.last().unwrap().clone();
-                    match n {
-                        b'*' => {
-                            stack.last_mut().unwrap().skip = true;
-                        }
-                        b'~' if !g.skip => push(&mut out, &g, &colors, " "),
-                        b'-' | b'_' if !g.skip => push(&mut out, &g, &colors, "-"),
-                        b'\\' | b'{' | b'}' if !g.skip => push(&mut out, &g, &colors, &(n as char).to_string()),
-                        b'\n' | b'\r' if !g.skip => out.push('\n'),
-                        _ => {}
-                    }
-                    continue;
-                }
-                let st = i;
-                while i < s.len() && s[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                let word = std::str::from_utf8(&s[st..i]).unwrap_or("");
-                let nst = i;
-                if i < s.len() && (s[i] == b'-' || s[i].is_ascii_digit()) {
-                    i += 1;
-                    while i < s.len() && s[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                let param: Option<i64> = std::str::from_utf8(&s[nst..i]).ok().and_then(|x| x.parse().ok());
-                if i < s.len() && s[i] == b' ' {
-                    i += 1;
-                }
-                let g = stack.last_mut().unwrap();
-                match word {
-                    "fonttbl" | "stylesheet" | "info" | "header" | "footer" | "headerl" | "headerr" | "footerl" | "footerr" | "xmlnstbl" | "listtable" | "listoverridetable" | "rsidtbl" | "generator" | "datastore" | "themedata" | "colorschememapping" | "latentstyles" | "fldinst" | "bkmkstart" | "bkmkend" => g.skip = true,
-                    "pict" | "shppict" | "nonshppict" => {
-                        g.skip = true;
-                        if word == "pict" {
-                            images += 1;
-                        }
-                    }
-                    "colortbl" => {
-                        in_colortbl = true;
-                        colors.clear();
-                        colors.push(false); // индекс 0 = auto
-                        g.skip = true;
-                    }
-                    "red" if in_colortbl => cur_rgb[0] = param.unwrap_or(0) as u32,
-                    "green" if in_colortbl => cur_rgb[1] = param.unwrap_or(0) as u32,
-                    "blue" if in_colortbl => cur_rgb[2] = param.unwrap_or(0) as u32,
-                    "ansicpg" => codepage = param.unwrap_or(1251) as u32,
-                    "uc" => g.uc = param.unwrap_or(1).max(0) as usize,
-                    "u" => {
-                        let mut v = param.unwrap_or(63);
-                        if v < 0 {
-                            v += 65536;
-                        }
-                        let gg = g.clone();
-                        if !gg.skip {
-                            if let Some(ch) = char::from_u32(v as u32) {
-                                push(&mut out, &gg, &colors, &ch.to_string());
-                            }
-                        }
-                        pending_skip = gg.uc;
-                    }
-                    "par" | "line" | "sect" | "page" => {
-                        if !g.skip {
-                            out.push('\n');
-                        }
-                    }
-                    "tab" => {
-                        if !g.skip {
-                            out.push('\t');
-                        }
-                    }
-                    "cell" => {
-                        if !g.skip {
-                            out.push_str(" | ");
-                        }
-                    }
-                    "row" => {
-                        if !g.skip {
-                            out.push('\n');
-                        }
-                    }
-                    "v" => g.hidden = param.map(|p| p != 0).unwrap_or(true),
-                    "cf" => g.color = param.unwrap_or(0).max(0) as usize,
-                    "fs" => g.fs = param.unwrap_or(24).max(0) as u32,
-                    "plain" => {
-                        g.hidden = false;
-                        g.color = 0;
-                        g.fs = 24;
-                    }
-                    "bin" => {
-                        i += param.unwrap_or(0).max(0) as usize;
-                    }
-                    _ => {}
-                }
-            }
-            b';' if in_colortbl => {
-                let white = cur_rgb.iter().all(|&x| x >= 0xF0);
-                colors.push(white);
-                cur_rgb = [0; 3];
-                i += 1;
-            }
-            b'\r' | b'\n' => i += 1,
-            _ => {
-                if pending_skip > 0 {
-                    pending_skip -= 1;
-                    i += 1;
-                    continue;
-                }
-                let g = stack.last().unwrap().clone();
-                // последовательность обычных символов
-                let st = i;
-                while i < s.len() && !matches!(s[i], b'\\' | b'{' | b'}' | b'\r' | b'\n') {
-                    i += 1;
-                }
-                if !g.skip {
-                    let chunk: String = s[st..i].iter().map(|&b| text::decode_single_byte(b, codepage)).collect();
-                    push(&mut out, &g, &colors, &chunk);
-                }
-            }
-        }
-    }
-    // табличные строки RTF заканчиваются «| » перед \row — подчистим
-    let cleaned = out.replace(" | \n", "\n");
-    Extracted { marked: text::tidy_keep_markers(&cleaned), images, notes: vec![], needs_pdf: false, needs_images: false }
-}
 
 // ------------------------------------------------------------------ HTML
 

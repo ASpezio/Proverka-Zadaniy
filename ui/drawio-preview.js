@@ -119,6 +119,12 @@
     const g=svg("svg",{xmlns:SVG,role:"img","aria-label":page.name || "Схема",preserveAspectRatio:"xMidYMid meet"});
     const nodes=(page.nodes || []).map(n=>({...n,x:num(n.x,0),y:num(n.y,0),w:Math.max(1,num(n.w,80)),h:Math.max(1,num(n.h,40))}));
     const ids=new Map(nodes.map(n=>[n.id,n]));
+    if (typeof page.vector === "string" && page.vector) {
+      // Only the inert SVG subset rebuilt by the backend, loaded as an image, not DOM.
+      const img=html("img","drawio-vector");img.alt=page.name || "Рисунок SVG";img.draggable=false;
+      img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(page.vector);
+      return {svg:img,w:Math.max(1,num(page.vectorWidth,300)),h:Math.max(1,num(page.vectorHeight,150)),ids};
+    }
     const all=page.edges || [];
     const defs=svg("defs"), mark=svg("marker",{id:uid,viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:7,markerHeight:7,orient:"auto-start-reverse"});
     mark.append(svg("path",{d:"M0 0 L10 5 L0 10 Z",fill:"#445166"}));defs.append(mark);

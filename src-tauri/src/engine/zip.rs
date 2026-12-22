@@ -532,6 +532,13 @@ impl<'a> ZipArchive<'a> {
         self.read_entry(e)
     }
 
+    /// Read a specific entry only if its advertised size fits the caller's budget.
+    pub fn read_exact_bounded(&self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        let entry = self.find_exact(name)?;
+        if entry.usize_ > limit { return None; }
+        self.read_entry(entry)
+    }
+
     pub fn read_exact(&self, name: &str) -> Option<Vec<u8>> {
         self.read_entry(self.find_exact(name)?)
     }

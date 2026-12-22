@@ -309,7 +309,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             core.backup_local(true)?;
             // и в свою папку — заново, даже если сегодня копия уже была
             let ext = core.backup_external(true);
-            Ok(Json::obj().with("list", core.backups()).with("external", match &ext { Ok(Some(p)) => Json::from(p.as_str()), _ => Json::Null }).with("external_error", match &ext { Err(e) => Json::from(e.as_str()), _ => Json::Null }))
+            Ok(Json::obj().with("list", core.backups()).with("dir", core.data_dir.join("backups").to_string_lossy().to_string()).with("external", match &ext { Ok(Some(p)) => Json::from(p.as_str()), _ => Json::Null }).with("external_error", match &ext { Err(e) => Json::from(e.as_str()), _ => Json::Null }))
         }
 
         #[cfg(not(feature = "journal-only"))]
@@ -783,6 +783,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let w = ws.works.iter_mut().find(|w| w.id == id).ok_or("работа не найдена")?;
             core.set_page_image(w, idx, if data.is_empty() { None } else { Some(&data) });
+            let failed = w.pages.get(idx).is_some_and(|pg| super::raster_import::is_avif(&pg.src) && !pg.ready);
+            drop(ws);
+            if failed { return Err("Не удалось подготовить JPEG для проверки AVIF".into()); }
             Ok(Json::obj().with("ok", true))
         }
 
@@ -883,7 +886,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let path = {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 match page {
-                    Some(i) => ws.works.iter().find(|w| w.id == id).and_then(|w| w.pages.get(i.max(0) as usize)).map(|pg| pg.file.clone()),
+                    Some(i) => ws.works.iter().find(|w| w.id == id).and_then(|w| w.pages.get(i.max(0) as usize)).map(|pg| if !pg.ready && super::raster_import::is_avif(&pg.src) {pg.original.clone().unwrap_or_else(|| pg.src.clone())} else {pg.file.clone()}),
                     None => ws.works.iter().find(|w| w.id == id).map(|w| w.path.clone()).or_else(|| ws.tasks.iter().find(|t| t.id == id).map(|t| t.path.clone())),
                 }
             }
@@ -3058,6 +3061,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 return Err("Это не изображение".into());
             }
             let b = super::vault::read_document(&path).map_err(|e| e.to_string())?;
+            if super::raster_import::is_tiff(&path) {
+                let frames = super::raster_import::tiff_pages(&b)?.iter().enumerate().map(|(i,img)|
+                    Json::obj().with("b64",b64(img)).with("mime","image/png").with("name",format!("{} · {}.png",super::core::file_name(&path),i+1))).collect();
+                return Ok(Json::obj().with("pages",Json::Arr(frames)));
+            }
+            if super::raster_import::is_avif(&path) { super::raster_import::avif_dimensions(&b)?; }
             Ok(Json::obj().with("b64", b64(&b)).with("mime", super::docx::image_mime(&path)).with("name", super::core::file_name(&path).as_str()))
         }
         #[cfg(not(feature = "checking-only"))]
@@ -3421,7 +3430,12 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     return Err("Выберите файл со списком".into());
                 }
                 let bytes = super::vault::read_document(&path).map_err(|e| format!("Не удалось открыть файл: {}", e))?;
-                if super::docx::is_image(&path) {
+                if super::raster_import::is_tiff(&path) {
+                    let imgs:Vec<_> = super::raster_import::tiff_pages(&bytes)?.iter().map(|b| ("image/png".to_string(),b64(b))).collect();
+                    (grader::vision_text(core,super::roster::SYSTEM_VISION_ROSTER,"Перепиши список студентов со страниц TIFF.",&imgs,true)?,"фото".to_string())
+                } else if super::raster_import::is_avif(&path) {
+                    return Err("Для импорта списка сохраните AVIF как PNG или JPEG.".into());
+                } else if super::docx::is_image(&path) {
                     let mime = super::docx::image_mime(&path).to_string();
                     (grader::vision_text(core, super::roster::SYSTEM_VISION_ROSTER, "Перепиши список студентов с этого изображения.", &[(mime, b64(&bytes))], true)?, "фото".to_string())
                 } else {
@@ -5041,10 +5055,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &url]).spawn();
+                std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &url])
+                    .spawn().map_err(|e| format!("Не удалось открыть ссылку в браузере: {e}"))?;
             }
             #[cfg(not(target_os = "windows"))]
-            open_in_os(&url, false);
+            open_in_os(&url, false)?;
             Ok(Json::obj().with("ok", true))
         }
 
@@ -5461,7 +5476,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let path = p.get("path").str_or("");
             let out = p.get("out").str_or("");
             let bytes = super::vault::read_document(&path).map_err(|e| e.to_string())?;
-            if super::docview::kind_of(&path) == "drawio" { return Err("Схема Draw.io открыта только для просмотра".into()); }
+            if matches!(super::docview::kind_of(&path), "ods" | "odp" | "rtf") { return Err("Этот файл открыт только для просмотра".into()); }
+            if super::docview::kind_of(&path) == "drawio" { return Err("Схема открыта только для просмотра".into()); }
+            if super::docview::kind_of(&path) == "notebook" { return Err("IPYNB открыт только для просмотра".into()); }
             if super::legacy::is_legacy(&path) { return Err("Старый формат Office открыт только для просмотра".into()); }
             // PDF правится в интерфейсе (pdf-lib) и приходит готовым файлом
             let given = p.get("b64").str_or("");
@@ -5506,7 +5523,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let select = p.get("select").bool_or(false);
             // зашифрованный файл (из папки данных) открывается расшифрованной копией
             let real = if select { path.clone() } else { super::vault::plain_path(&path)? };
-            open_in_os(&real, select);
+            open_in_os(&real, select)?;
             Ok(Json::obj().with("ok", true).with("copy", real != path))
         }
 
@@ -6428,47 +6445,67 @@ fn pack_code(core: &Core, p: &Json) -> Result<String, String> {
     Ok(super::vault::recovery_code_in(&core.data_dir).unwrap_or_default())
 }
 
-pub fn open_in_os(path: &str, select: bool) {
+pub fn open_in_os(path: &str, select: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        if select {
-            // проводник понимает только «\\» (пути из архивов Moodle бывают с «/»), а несуществующий
-            // путь он молча заменяет рабочим столом — тогда открываем ближайшую существующую папку
-            let norm = path.replace('/', "\\");
-            let norm = match norm.strip_prefix("\\\\?\\") {
-                Some(x) => x.to_string(),
-                None => norm.clone(),
-            };
-            let p = std::path::Path::new(&norm);
-            // очень длинный путь (папки ответов Moodle) проводник выделить не может — открываем папку файла
-            if p.exists() && norm.chars().count() < 250 {
-                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", norm)).spawn();
-            } else {
-                let mut d = p.parent();
-                while let Some(x) = d {
-                    if x.is_dir() {
-                        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", x.display())).spawn();
-                        break;
-                    }
-                    d = x.parent();
-                }
-            }
+        use std::{os::windows::process::CommandExt, path::Path};
+        let norm = path.replace('/', "\\");
+        if norm.is_empty() || norm.contains(['"', '\0']) {
+            return Err("Некорректное имя файла".into());
+        }
+        let norm = if let Some(unc) = norm.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
         } else {
-            let _ = std::process::Command::new("cmd").args(["/C", "start", "", path]).creation_flags(CREATE_NO_WINDOW).spawn();
+            norm.strip_prefix(r"\\?\").unwrap_or(&norm).to_string()
+        };
+        let p = Path::new(&norm);
+        if select {
+            // Выделить файл; длинный или перемещённый путь — открыть ближайшую доступную папку.
+            let mut explorer = std::process::Command::new("explorer.exe");
+            if p.exists() && norm.chars().count() < 250 {
+                explorer.raw_arg(format!("/select,\"{norm}\""));
+            } else {
+                let parent = p.ancestors().skip(1).find(|d| d.is_dir())
+                    .ok_or("Не найдена папка сохранённого файла")?;
+                explorer.arg(parent);
+            }
+            explorer.spawn().map_err(|e| format!("Не удалось открыть Проводник: {e}"))?;
+        } else {
+            // ShellExecuteW получает имя файла отдельной UTF-16 строкой: без cmd и его подстановок.
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(hwnd: isize, operation: *const u16, file: *const u16, parameters: *const u16, dir: *const u16, show: i32) -> isize;
+            }
+            let file: Vec<u16> = norm.encode_utf16().chain(Some(0)).collect();
+            let null = std::ptr::null();
+            // Все указатели действительны до возврата функции. SW_SHOWNORMAL = 1.
+            let result = unsafe { ShellExecuteW(0, null, file.as_ptr(), null, null, 1) };
+            if result <= 32 {
+                return Err(match result {
+                    2 | 3 => "Файл или папка больше не найдены".into(),
+                    5 => "Недостаточно прав для открытия файла".into(),
+                    31 => "В Windows не выбрана программа для этого формата".into(),
+                    n => format!("Не удалось открыть файл (код Windows: {n})"),
+                });
+            }
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
-        let _ = select;
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        #[cfg(target_os = "macos")]
+        {
+            let mut open = std::process::Command::new("open");
+            if select { open.arg("-R"); }
+            open.arg(path).spawn().map_err(|e| format!("Не удалось открыть: {e}"))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let target = std::path::Path::new(path);
+            let target = if select { target.parent().unwrap_or(target) } else { target };
+            std::process::Command::new("xdg-open").arg(target).spawn().map_err(|e| format!("Не удалось открыть: {e}"))?;
+        }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = select;
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
+    Ok(())
 }
 
 /// base64 → байты (допускается префикс «data:…;base64,»).

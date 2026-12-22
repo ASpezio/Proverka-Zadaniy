@@ -105,6 +105,12 @@ const { chromium } = require("playwright");
     ]);
     assert.ok(response.ok(), await response.text());
     assert.equal(fs.readFileSync(target).toString("ascii", 0, 2), "PK");
+    const done = page.getByRole("dialog").filter({has:page.locator("#pgOk")});
+    await done.getByText(target, {exact:true}).waitFor();
+    await done.getByRole("button",{name:"Открыть",exact:true}).waitFor();
+    await done.getByRole("button",{name:"Показать в папке"}).waitFor();
+    await done.getByRole("button",{name:"Закрыть"}).click();
+    await done.waitFor({state:"detached"});
   }
   try {
     assert.ok([2, 5].includes(process.argv.length), "Нужны три пути: полный, проверка, журнал");

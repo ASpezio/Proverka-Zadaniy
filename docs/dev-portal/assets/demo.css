@@ -16,7 +16,6 @@
 .native-head-tools .native-raw{padding:.38rem .12rem .38rem .4rem}
 .native-viewport{width:100%;aspect-ratio:1480/1040;display:grid;place-items:center;line-height:0;background:#191e3a;border-block:1px solid var(--tour-edge)}
 .native-board{position:relative;width:100%;max-width:100%;overflow:clip;line-height:0}
-.native-viewport>.native-board[data-shot=report]{width:89.009%}
 .native-board>img{display:block;width:100%;height:auto;max-width:100%;padding:0;margin:0;opacity:1;filter:none;object-fit:contain}
 .native-board .capture-link{position:absolute;margin:0;padding:0;border:0;border-radius:4px;background:transparent;color:transparent;cursor:pointer;min-width:0;min-height:0;font:inherit;appearance:none}
 .native-board .capture-link:hover,.native-board .capture-link:focus-visible{outline:2px solid #9580ef;outline-offset:-2px;background:#a9a0ff20}
@@ -73,8 +72,6 @@
 .native-tour .native-filmstrip .shot-thumb:hover{border-color:#fff}
 .filmrail-progress{height:2px;background:#59638b;overflow:hidden;margin-top:.25rem}
 .filmrail-progress i{display:block;height:100%;background:#ffad98;transform:scaleX(0);transform-origin:left}
-.native-viewport>.native-board{width:var(--shot-main-fit,100%)}
-.native-viewport>.native-board[data-shot=report]{width:var(--shot-main-fit,89.009%)}
 .native-zoomport:not(.one-to-one)>.native-board[data-shot]{width:min(100%,calc((94dvh - 7.8rem)*var(--shot-ratio,1.423077)))}
 .native-zoomport.one-to-one>.native-board[data-shot]{width:var(--shot-native,1480px)}
 .native-readout{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:1.4rem;padding:.65rem .77rem .75rem;background:var(--tour-surface)}
@@ -84,14 +81,35 @@
 @media(max-width:620px){
  .native-filmrail{padding:.52rem .55rem .4rem}.native-filmstrip{gap:.4rem}
  .native-tour .native-filmstrip .shot-thumb{flex-basis:108px;padding:.27rem;font-size:.7rem}
- .native-viewport{aspect-ratio:min(1.423077,var(--shot-ratio,1.423077));}
- .native-viewport>.native-board,.native-viewport>.native-board[data-shot=report]{width:100%}
  .native-readout{grid-template-columns:1fr;gap:.55rem;padding:.65rem .65rem .75rem}
 }
 @media(prefers-reduced-motion:no-preference){.shot-thumb-pic img{transition:transform .28s cubic-bezier(.16,1,.3,1)}.shot-thumb:hover .shot-thumb-pic img{transform:scale(1.05)}.shot-thumb{transition:border-color .18s,background-color .18s}}
 @media(prefers-reduced-motion:reduce){.native-filmstrip{scroll-behavior:auto}.shot-thumb-pic img{transition:none}}
 
 /* Never stretch the original screenshot past its natural CSS-pixel size. */
-.native-viewport>.native-board[data-shot]{width:min(var(--shot-main-fit,100%),var(--shot-native,1480px))}
 .native-zoomport:not(.one-to-one)>.native-board[data-shot]{width:min(100%,var(--shot-native,1480px),calc((94dvh - 7.8rem)*var(--shot-ratio,1.423077)))}
-@media(max-width:620px){.native-viewport>.native-board[data-shot]{width:min(100%,var(--shot-native,1480px))}}
+
+
+/* Keep the browser-sized aperture fixed. Long captures scroll at the same width
+   as the neighbouring screen; “Снимок целиком” fits the entire original instead.
+   The natural-size modal has its own sizing and is deliberately untouched. */
+.native-tour .native-viewport{position:relative;display:block;aspect-ratio:1480/1040;overflow:hidden}
+.native-scroll{position:absolute;inset:0;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;line-height:0}
+.native-scroll>.native-board{width:var(--shot-width,100%);max-width:100%;margin-inline:auto}
+.native-scroll:focus-visible{outline:2px solid var(--tour-accent);outline-offset:-2px}
+.native-shortcuts:not([hidden]){display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;padding:.1rem .77rem .55rem}
+.native-shortcuts>span{font:500 .75rem/1.3 var(--sans);color:var(--tour-sub)}
+.native-shortcuts button{font-size:.77rem}
+.native-shortcuts button[aria-pressed=true]{font-weight:700;box-shadow:inset 0 -2px 0 currentColor}
+.native-shortcuts [data-fit-sheet]{margin-inline-start:auto}
+
+.native-transition{position:absolute;display:block;margin:0;padding:0;max-width:none;pointer-events:none;z-index:1;object-fit:contain}
+.native-shortcuts [data-fit-sheet]{min-inline-size:9.5em}
+.native-shortcuts [data-fit-sheet]:disabled{opacity:.55;cursor:default}
+@media(max-width:620px){
+ .native-head>div:first-child{min-height:3.85em;align-content:center}
+}
+@media(max-width:360px){
+ .native-tour>.native-head{display:block}
+ .native-tour>.native-head .native-head-tools{justify-content:flex-start;margin-top:.15rem}
+}

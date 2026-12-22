@@ -19,9 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub type Emitter = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub const SUPPORTED: &[&str] = &[
-    "drawio", "mdb", "accdb", "sql", "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
-    "xlsx", "xlsm", "xls", "pptx", "ppsx", "pptm", "ppt", // таблицы и презентации
-    "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", // фото и скриншоты
+    "drawio", "svg", "odg", "vsdx", "xmind", "mdb", "accdb", "sql", "py", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "pdf", "html", "htm", // документы
+    "js", "ts", "c", "cpp", "h", "hpp", "cs", "java", "pas", "json", "xml", "css", "ipynb", // исходники, данные и Jupyter
+    "ods", "odp", "csv", "tsv", "xlsx", "xlsm", "xls", "pptx", "ppsx", "pptm", "ppt", // таблицы и презентации
+    "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", "tif", "tiff", "avif", // фото и скриншоты
 ];
 
 /// Фото больше этого размера уменьшаются в интерфейсе перед отправкой модели.
@@ -1469,15 +1470,40 @@ fn skip_dir(name: &str) -> bool {
         || l == "old"
 }
 
-/// Отступы определяют структуру Python. Для исходного кода не сворачиваем пробелы.
+/// Для программ и ячеек ноутбука отступы, пустые строки и разметка являются частью работы.
 pub(super) fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> String {
-    if ext_of(path) == "py" { text::decode_bytes(bytes) } else { ex.visible() }
+    let ext = ext_of(path);
+    if matches!(ext.as_str(), "html" | "htm") {
+        // Preserve the rendered task text and make submitted HTML markup inspectable as data.
+        let raw = text::decode_bytes(bytes);
+        format!("{}\n\nИсходный HTML (код не выполнялся):\n{}", ex.visible(), raw)
+    } else if super::source::supported(&ext) { ex.marked.clone() } else { ex.visible() }
+}
+
+fn work_has_partial_visuals(w: &Work) -> bool {
+    super::legacy::work_has_legacy(w) || std::iter::once(&w.path).chain(w.sources.iter()).any(|p| matches!(ext_of(p).as_str(), "ods" | "odp" | "odt" | "rtf" | "svg" | "odg" | "vsdx" | "xmind" | "ipynb"))
 }
 
 /// Разбор одного файла; паника в разборщике не роняет загрузку остальных.
 pub fn extract_safe(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
+    if super::raster_import::is_tiff(p) {
+        let pages = super::raster_import::tiff_dimensions(bytes)?.len();
+        return Ok(docx::Extracted { images:pages, needs_images:true, ..Default::default() });
+    }
+    if super::raster_import::is_avif(p) { super::raster_import::avif_dimensions(bytes)?; }
     std::panic::catch_unwind(|| {
-        if ext_of(p) == "drawio" { super::drawio::extract(bytes) } else if super::legacy::is_legacy(p) { super::legacy::extract(p, bytes) } else { Ok(docx::extract(p, bytes)) }
+        let ext = ext_of(p);
+        if matches!(ext.as_str(), "html" | "htm") { return Ok(docx::from_html(&super::source::checked_text(bytes)?)); }
+        if super::source::supported(&ext) { return super::source::extract(&ext, bytes); }
+        match ext.as_str() {
+            "drawio" => super::drawio::extract(bytes),
+            "svg" | "odg" | "vsdx" | "xmind" => super::drawio::external_extract(p, bytes),
+            "rtf" => super::rtf::extract(bytes),
+            "csv" | "tsv" => super::docview::csv_extract(p, bytes),
+            t @ ("ods" | "odp") => super::open_formats::extract(t, bytes),
+            "doc" | "xls" | "ppt" => super::legacy::extract(p, bytes),
+            _ => Ok(docx::extract(p, bytes)),
+        }
     }).map_err(|e| {
         let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
         format!("{}: не удалось прочитать файл{}", file_name(p), if msg.is_empty() { String::new() } else { format!(" ({})", msg) })
@@ -1865,11 +1891,12 @@ impl Core {
             }
         }
         if ex.needs_images {
-            w.pages.push(self.page_for(p, bytes));
+            w.pages = self.standalone_pages(p, bytes)?;
+            w.images = w.pages.len();
         }
         // картинки внутри Word, PowerPoint, Excel: фото тетради, скриншоты, схемы —
         // их распознаёт модель с поддержкой изображений (решение — при проверке)
-        if !ex.needs_images && !w.needs_pdf && bytes.starts_with(b"PK") {
+        if !ex.needs_images && !w.needs_pdf && (bytes.starts_with(b"PK") || (ex.images > 0 && ext_of(p) == "ppt")) {
             w.pages = self.media_pages(&w.path, bytes);
         }
         if w.needs_pdf {
@@ -1902,12 +1929,32 @@ impl Core {
         d
     }
 
+    fn standalone_pages(&self, path: &str, bytes: &[u8]) -> Result<Vec<Page>, String> {
+        if super::raster_import::is_tiff(path) {
+            let source_hash = fnv(bytes);
+            let dir = self.pages_dir();
+            return super::raster_import::tiff_pages(bytes)?.into_iter().enumerate().map(|(i,b)| {
+                let hash = fnv(&b);
+                let file = dir.join(format!("{hash:016x}-tiff-{source_hash:016x}-{i}.png"));
+                super::vault::write(&file,&b).map_err(|e|format!("Не удалось сохранить страницу TIFF: {e}"))?;
+                Ok(Page {src:path.to_owned(), file:file.to_string_lossy().into_owned(), hash, original:None, ready:true})
+            }).collect();
+        }
+        if super::raster_import::is_avif(path) { super::raster_import::avif_dimensions(bytes)?; }
+        Ok(vec![self.page_for(path,bytes)])
+    }
+
     /// Страница-изображение из файла; большое фото помечается для уменьшения в интерфейсе.
     pub fn page_for(&self, path: &str, bytes: &[u8]) -> Page {
         let hash = fnv(bytes);
         let cache = self.pages_dir().join(format!("{:016x}.jpg", hash));
         if cache.is_file() {
             return Page { src: path.to_string(), file: cache.to_string_lossy().to_string(), original: Some(path.to_string()), hash, ready: true };
+        }
+        if super::raster_import::is_avif(path) {
+            // Vision APIs accept JPEG, not necessarily AVIF. Even before WebView
+            // has prepared the cache, do not point model input at the raw AVIF.
+            return Page { src:path.into(), file:cache.to_string_lossy().into_owned(), original:Some(path.into()), hash, ready:false };
         }
         let ext = ext_of(path);
         let ready = bytes.len() as u64 <= PAGE_MAX_BYTES && ["jpg", "jpeg", "png", "webp"].contains(&ext.as_str());
@@ -1916,11 +1963,22 @@ impl Core {
 
     /// Картинки, вставленные в документ (word/media, ppt/media, Pictures в .odt).
     fn media_pages(&self, source: &str, bytes: &[u8]) -> Vec<Page> {
+        if ext_of(source) == "ppt" && !bytes.starts_with(b"PK") {
+            let dir = self.pages_dir();
+            return super::legacy::ppt_work_pictures(bytes).unwrap_or_default().into_iter().filter_map(|img| {
+                let ext = if img.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+                let f = dir.join(format!("{:016x}-m.{ext}", fnv(&img)));
+                if !f.is_file() { super::vault::write(&f, &img).ok()?; }
+                let mut pg = self.page_for(&f.to_string_lossy(), &img);
+                pg.src = source.to_string();
+                Some(pg)
+            }).collect();
+        }
         let Ok(zip) = super::zip::ZipArchive::open(bytes) else { return Vec::new() };
         let mut names: Vec<String> = zip
             .names()
             .into_iter()
-            .filter(|n| (n.starts_with("word/media/") || n.starts_with("ppt/media/") || n.starts_with("xl/media/") || n.starts_with("Pictures/")) && docx::is_image(n))
+            .filter(|n| (n.starts_with("word/media/") || n.starts_with("ppt/media/") || n.starts_with("xl/media/") || n.starts_with("Pictures/")) && docx::is_image(n) && !super::raster_import::is_tiff(n) && !super::raster_import::is_avif(n))
             .map(|n| n.to_string())
             .collect();
         names.sort_by_key(|n| natural_key(n));
@@ -1958,7 +2016,9 @@ impl Core {
             let src = super::docview::raster_url(&bytes)?;
             let mut out = Json::obj().with("src", src);
             if !preview {
-                out.set("path", path);
+                // The gallery displays a decoded TIFF page, but "open original"
+                // must still target the submitted scan, not its private cache.
+                out.set("path", if super::raster_import::is_tiff(&page.src) { &page.src } else { path });
                 let text = super::vault::read_to_string(self.transcript_cache(page.hash)).unwrap_or_default();
                 out.set("transcript", text);
             }
@@ -2038,6 +2098,14 @@ impl Core {
     pub fn set_page_image(&self, w: &mut Work, idx: usize, jpeg: Option<&[u8]>) {
         let dir = self.pages_dir();
         if let Some(pg) = w.pages.get_mut(idx) {
+            if super::raster_import::is_avif(&pg.src) {
+                let note = format!("{}: WebView не подготовил JPEG для модели. Пересохраните изображение как PNG или JPEG.",file_name(&pg.src));
+                let valid = jpeg.filter(|b| b.starts_with(&[0xff,0xd8,0xff]) && b.ends_with(&[0xff,0xd9]) && b.len() <= 8 << 20 && super::imgfit::dims(b).is_some_and(|(x,y)|x>0 && y>0 && x.max(y)<=2000));
+                pg.ready = valid.is_some_and(|b| super::vault::write(&pg.file,b).is_ok());
+                if !pg.ready && !w.notes.contains(&note) { w.notes.push(note); }
+                else if pg.ready { w.notes.retain(|n| n!=&note); }
+                return;
+            }
             if let Some(b) = jpeg {
                 let f = dir.join(format!("{:016x}.jpg", pg.hash));
                 if super::vault::write(&f, b).is_ok() {
@@ -2097,8 +2165,9 @@ impl Core {
             w.xlsx.push((file_name(p), f));
         }
         if docx::is_image(p) {
-            w.pages.push(self.page_for(p, bytes));
-            w.images += 1;
+            let pages = self.standalone_pages(p, bytes)?;
+            w.images += pages.len();
+            w.pages.extend(pages);
             return Ok(());
         }
         let ex = extract_safe(p, bytes)?;
@@ -2107,7 +2176,7 @@ impl Core {
             w.pending_pdf.push(p.clone());
             return Ok(());
         }
-        if bytes.starts_with(b"PK") {
+        if bytes.starts_with(b"PK") || (ex.images > 0 && ext_of(p) == "ppt") {
             w.pages.extend(self.media_pages(p, bytes));
         }
         for u in super::links::find_in_file(p, bytes, "") {
@@ -2409,7 +2478,7 @@ impl Core {
         sc.submitted_files = have
             .iter()
             .filter(|(_, n)| !n.ends_with("в документе") && n != "вставлен в документ")
-            .map(|(k, n)| format!("{} — {}", n, if k == "drawio" { "схема draw.io" } else { detect::kind_label(k) }))
+            .map(|(k, n)| format!("{} — {}", n, if k == "drawio" { "схема" } else { detect::kind_label(k) }))
             .collect();
         // где формулы в Excel — и без загруженного задания
         if set.is_none() {
@@ -2497,8 +2566,8 @@ impl Core {
             kinds.dedup();
             let has_any = !kinds.is_empty() || w.visible.contains("Диаграмма: ") || pic;
             if !has_any {
-                if super::legacy::work_has_legacy(w) {
-                    sc.format_review.push("Старая версия Office: диаграмма не распознана автоматически. Проверьте её в исходнике, отсутствие не доказано.".into());
+                if work_has_partial_visuals(w) {
+                    sc.format_review.push("В этом формате диаграмма не распознана автоматически. Проверьте её в исходнике, отсутствие не доказано.".into());
                 } else if has_xlsx || w.visible.trim().len() > 0 {
                     sc.excel_findings.push("по условию нужна диаграмма, а в работе её нет".into());
                 }
@@ -2517,8 +2586,8 @@ impl Core {
                             x => x,
                         })
                         .collect();
-                    if super::legacy::work_has_legacy(w) {
-                        sc.format_review.push(format!("Нужно сверить тип диаграммы «{}» в исходном старом файле Office; доступные данные могут быть неполными.", names.join(" / ")));
+                    if work_has_partial_visuals(w) {
+                        sc.format_review.push(format!("Нужно сверить тип диаграммы «{}» в исходном файле; доступные данные могут быть неполными.", names.join(" / ")));
                     } else {
                         sc.excel_findings.push(format!("нужна диаграмма вида «{}», а построена: {}", names.join(" / "), if kinds.is_empty() { "вид не определён".to_string() } else { kinds.join(", ") }));
                     }
@@ -2799,8 +2868,8 @@ impl Core {
         }
         let ss = rules.get("screenshots");
         if ss.get("enabled").bool_or(false) && scan.task_needs_images && w.images == 0 {
-            if super::legacy::work_has_legacy(w) {
-                review.push("Скриншоты в старом файле Office автоматически не распознаются. Проверьте исходник, отсутствие не доказано.".into());
+            if work_has_partial_visuals(w) {
+                review.push("Скриншоты в этом формате автоматически не распознаются. Проверьте исходник, отсутствие не доказано.".into());
             } else {
                 let m = ss.get("max").f64_or(4.0);
                 cap(m, format!("В условии нужны скриншоты, а в работе нет ни одного изображения — максимум «{}»", g(m)), &mut grade, &mut reasons);
@@ -4868,6 +4937,13 @@ mod legacy_evidence_tests {
         assert_eq!(verdict.grade, 5.0);
         assert!(verdict.review.iter().any(|r| r.contains("диаграмма")));
         assert!(verdict.review.iter().any(|r| r.contains("Скриншоты")));
+        for ext in ["ods", "odp", "odt", "rtf", "svg", "odg", "vsdx", "xmind", "ipynb"] {
+            work.path = format!("test.{ext}");
+            let mut partial = Scan { task_needs_images: true, ..Default::default() };
+            core.excel_checks(&work, "Постройте круговую диаграмму долей", &mut partial);
+            assert!(partial.excel_findings.is_empty(), "{ext}");
+            assert_eq!(partial.format_review.len(), 1, "{ext}");
+        }
         work.path = "test.xlsx".to_owned();
         let mut modern = Scan::default();
         core.excel_checks(&work, "Постройте круговую диаграмму долей", &mut modern);

@@ -127,6 +127,11 @@ module.exports = async function journalInsights(browser, base) {
     await clickSave();
     // На загруженной машине растеризация нескольких страниц занимает дольше обычного действия.
     await page.locator("#jiStatus").filter({hasText:"Сохранено PDF: 2 из 2"}).waitFor({timeout:45000});
+    const savedBatch = page.getByRole("dialog",{name:"Персональные отзывы PDF"});
+    await savedBatch.getByRole("button",{name:"Открыть папку",exact:true}).waitFor();
+    assert.equal(await savedBatch.getByRole("button",{name:"Открыть",exact:true}).count(),0);
+    await savedBatch.getByRole("button",{name:"Закрыть"}).click();
+    await savedBatch.waitFor({state:"detached"});
     const outputs=fs.readdirSync(root).filter(x=>x.endsWith(".pdf"));
     assert.equal(outputs.length,2);
     const original=outputs.map(file=>fs.readFileSync(path.join(root,file)));

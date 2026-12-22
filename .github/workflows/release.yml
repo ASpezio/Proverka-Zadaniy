@@ -29,6 +29,15 @@ jobs:
         with:
           workspaces: tools/devserver
 
+      # Linux devserver uses ImageMagick; the shipped Windows app uses built-in WIC.
+      - name: Декодер TIFF для стенда Linux
+        run: |
+          if ! command -v convert >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends imagemagick
+          fi
+          convert -version
+
       - name: Тесты ядра
         working-directory: tools/devserver
         env:

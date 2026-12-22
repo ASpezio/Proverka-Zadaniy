@@ -41,7 +41,11 @@ function fakeProvider(calls) {
     let body = "";
     req.setEncoding("utf8");
     for await (const chunk of req) body += chunk;
-    calls.push(JSON.parse(body));
+    const request = JSON.parse(body);
+    calls.push(request);
+    if(request.messages?.some(m=>Array.isArray(m.content)&&m.content.some(part=>part.type==="image_url"))) {
+      return res.end(JSON.stringify({choices:[{finish_reason:"stop",message:{role:"assistant",content:"На рисунке синий прямоугольник и оранжевый круг."}}]}));
+    }
     const result = {grade:5,completeness:100,summary:"Комплект проверен.",
       tasks:[{n:"1",status:"верно",comment:"Расчёт выполнен"}],
       ai_detected:false,ai_confidence:0,ai_evidence:[],errors:[],rubric:[],variant:""};
@@ -76,7 +80,7 @@ function fakeProvider(calls) {
     for (const view of views) { assert.equal(view.legacy,true); assert.equal(view.editable,false); assert.ok(view.note); }
     assert.match(xls.note,/сохранённый результат, без пересчёта/u);
     assert.match(doc.note,/Вёрстка, рисунки/u);
-    assert.match(ppt.note,/Иллюстрации, оформление/u);
+    assert.match(ppt.note,/PNG\/JPEG/u);
     ordered(doc.paragraphs.join("\n"),docText,"Просмотр DOC");
     assert.deepEqual(xls.sheets.map(s=>s.name),["Расчёт","Сверка"]);
     const cells = xls.sheets[0].cells;
@@ -180,11 +184,78 @@ function fakeProvider(calls) {
     await page.locator('.q-item[data-id="'+id+'"] .q-name').click();
     await page.locator("#drawer.on #wkFile").selectOption("1");
     const drawer=page.locator("#drawer.on");
-    await drawer.locator(".lo-paper").waitFor();
-    ordered(await drawer.locator(".lo-paper").innerText(),slideText.slice(0,3),"Вложенный слайд 1");
-    await drawer.getByRole("button",{name:"Следующий слайд"}).click();
-    ordered(await drawer.locator(".lo-paper").innerText(),slideText.slice(3),"Вложенный слайд 2");
+    await drawer.locator(".dv-slide").waitFor();
+    ordered(await drawer.locator(".dv-slide").innerText(),slideText.slice(0,3),"Вложенный слайд 1");
+    await drawer.locator('[data-sl="1"]').click();
+    ordered(await drawer.locator(".dv-slide").innerText(),slideText.slice(3),"Вложенный слайд 2");
+    await drawer.locator("#dvPptText").click();
+    ordered(await drawer.locator(".lo-slide-text").innerText(),slideText.slice(3),"Текст слайда 2");
     await page.keyboard.press("Escape"); await drawer.waitFor({state:"hidden"});
+    // Same synthetic deck, saved in the two real formats. Inspect actual rendered pixels and
+    // element placement in the application's modal, not a reconstruction in a test page.
+    const readings=[];
+    for(const extension of ["ppt","pptx"]) {
+      const file=path.resolve(__dirname,"fixtures","ppt-layout","layout."+extension);
+      const model=await api("doc_view",{path:file});
+      assert.equal(model.slides.length,2);
+      if (extension==="ppt") assert.equal(model.slides[0].shapes[0].paras[0].sz,32,"Заголовок сохраняет явные 32 пт");
+      assert.equal(model.slides[0].shapes.length,4,extension+" has 4 authored shapes");
+      await page.evaluate(f=>{void openDocView(f);},file);
+      const dlg=page.getByRole("dialog",{name:path.basename(file)});
+      const stage=dlg.locator(".dv-slide");
+      await stage.waitFor(); await stage.locator("img").evaluate(i=>i.decode());
+      assert.match(await stage.innerText(),/Две фигуры/u);
+      const reading=await stage.evaluate(el=>{
+        const rect=el.getBoundingClientRect();
+        const pic=el.querySelector("img");
+        const cv=document.createElement("canvas");cv.width=pic.naturalWidth;cv.height=pic.naturalHeight;
+        const ctx=cv.getContext("2d");ctx.drawImage(pic,0,0);
+        const pixel=(x,y)=>Array.from(ctx.getImageData(x,y,1,1).data).slice(0,3);
+        return {size:[pic.naturalWidth,pic.naturalHeight],pixels:[pixel(40,40),pixel(132,45)],
+          shapes:[...el.querySelectorAll(".dv-shape")].map(e=>{
+            const b=e.getBoundingClientRect();return {x:(b.x-rect.x)/rect.width,y:(b.y-rect.y)/rect.height,
+            w:b.width/rect.width,h:b.height/rect.height,color:getComputedStyle(e).backgroundColor};
+          })};
+      });
+      assert.deepEqual(reading.size,[192,96]); assert.deepEqual(reading.pixels,[[21,61,99],[233,154,70]]);
+      assert.equal(reading.shapes[1].color,"rgb(36, 99, 138)");assert.equal(reading.shapes[2].color,"rgb(233, 150, 68)");
+      readings.push(reading);
+      if(process.env.PV_PPT_SCREENSHOTS) {await page.waitForFunction(()=>!document.querySelector("#toasts .toast"));fs.mkdirSync(process.env.PV_PPT_SCREENSHOTS,{recursive:true});await dlg.screenshot({path:path.join(process.env.PV_PPT_SCREENSHOTS,"layout-"+extension+".png")});}
+      await dlg.locator('[data-sl="0"]').focus();await page.keyboard.press("ArrowRight");
+      assert.match(await stage.innerText(),/Второй слайд/u);
+      assert.equal(await dlg.locator('[data-sl="1"]').getAttribute("aria-pressed"),"true");
+      if(extension==="ppt"){
+        await page.setViewportSize({width:430,height:800});
+        await dlg.locator(".dv-compact-deck").waitFor();
+        const rect=await stage.boundingBox();
+        assert.ok(rect.x>=0 && rect.x+rect.width<=431,"Слайд не должен уходить за край экрана");
+        if(process.env.PV_PPT_SCREENSHOTS) await dlg.screenshot({path:path.join(process.env.PV_PPT_SCREENSHOTS,"layout-mobile-ppt.png")});
+        await page.setViewportSize({width:950,height:760});
+      }
+      await page.keyboard.press("Escape");await dlg.waitFor({state:"detached"});
+    }
+    for (let i=0;i<4;i++) for (const prop of ["x","y","w","h"]) {
+      assert.ok(Math.abs(readings[0].shapes[i][prop]-readings[1].shapes[i][prop])<0.003,"Расхождение координат PPT/PPTX: "+i+" "+prop);
+    }
+    const illustrated=path.resolve(__dirname,"fixtures","ppt-layout","layout.ppt");
+    const addPic=await api("add_paths",{kind:"works",paths:[illustrated],group,code:set,free_check:true});
+    const picId=addPic.added_ids[0];assert.ok(picId);
+    const oldPic=await api("work_image",{id:picId,page:0,preview:true});
+    assert.match(oldPic.src,/^data:image\/png;base64,/u);
+    await assert.rejects(api("work_image",{id:picId,page:1,preview:true}),/не найдено/iu);
+    const planBefore=await api("check_privacy",{action:"start_check",ids:[picId]});
+    assert.equal(planBefore.image_access,false,"Профиль API облачного типа по умолчанию не получает изображения");
+    const settings=(await api("state")).settings;
+    const providers=settings.providers.map(p=>p.id==="office"?{...p,kind:"llamacpp"}:p);
+    await api("set_settings",{settings:{...settings,providers}});
+    const localPlan=await api("check_privacy",{action:"start_check",ids:[picId]});
+    assert.equal(localPlan.image_access,true);
+    await api("start_check",{ids:[picId],privacy_proof:localPlan.proof});
+    await page.waitForFunction(async id=>(await api("state")).works.find(w=>w.id===id)?.outcome.status==="done",picId);
+    const rasterCalls=calls.flatMap(r=>(r.messages||[]).flatMap(m=>Array.isArray(m.content)?m.content.filter(p=>p.type==="image_url"):[]));
+    assert.deepEqual(rasterCalls.map(p=>p.image_url.url),[oldPic.src],"Один используемый PNG, два слайда: штатный vision-канал видит исходные байты один раз");
+    const graded=calls.flatMap(r=>(r.messages||[])).some(m=>typeof m.content==="string"&&m.content.includes("Две фигуры")&&m.content.includes("оранжевый круг"));
+    assert.ok(graded,"Результат штатного распознавания вместе с текстом PPT должен дойти до проверяющей модели");
     for (const [file,original] of originals) assert.deepEqual(fs.readFileSync(file),original,"Изменён оригинал "+path.basename(file));
     assert.deepEqual(errors,[]);
     console.log("Legacy Office OK: настоящие DOC/XLS/PPT, фрагменты DOC, листы и сохранённая формула XLS, слайды PPT, условие + работа + вложение, реальный запрос с ограничениями, отказ от защищённых/битых файлов, Escape, оригиналы не изменены.");

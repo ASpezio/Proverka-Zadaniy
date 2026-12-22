@@ -175,7 +175,7 @@ fn rank(path: &str) -> i32 {
         "doc" => 2,
         "rtf" => 3,
         "pdf" => 4,
-        "xlsx" | "xlsm" | "pptx" | "ppsx" | "pptm" => 5,
+        "ods" | "odp" | "xlsx" | "xlsm" | "pptx" | "ppsx" | "pptm" => 5,
         "txt" | "md" => 6,
         "html" | "htm" => 7,
         "jpg" | "jpeg" | "png" | "webp" => 8,

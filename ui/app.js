@@ -158,7 +158,8 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
       title: title || (directory ? "Выберите папку" : "Выберите файлы"),
       filters: directory || !filters ? undefined : only || [
         /* @edition checking */
-        { name: "Работы: документы, таблицы, презентации, фото, Access, Python, Draw.io", extensions: ["accdb","mdb","sql","py","drawio", "docx", "doc", "odt", "rtf", "pdf", "txt", "md", "html", "xlsx", "xlsm", "xls", "pptx", "ppsx", "ppt", "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"] },
+        { name: "Работы: документы, таблицы, презентации, фото, Access, исходники и схемы", extensions: ["accdb","mdb","sql","py","js","ts","c","cpp","h","hpp","cs","java","pas","json","xml","css","ipynb","htm","drawio","svg","odg","vsdx","xmind", "docx", "docm", "doc", "odt", "ods", "odp", "csv", "tsv", "rtf", "pdf", "txt", "md", "html", "xlsx", "xlsm", "xls", "pptx", "ppsx", "ppt", "jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "avif", "heic"] },
+        { name: "Исходники, данные и Jupyter", extensions: ["py","js","ts","c","cpp","h","hpp","cs","java","pas","sql","json","xml","html","htm","css","ipynb"] },
         /* @end */
         { name: "Все файлы", extensions: ["*"] },
       ],
@@ -1275,15 +1276,18 @@ async function pdfFigures(pdfjs, doc, limit = 20) {
 
 async function shrinkImage(bytes, name) {
   const ext = (name.split(".").pop() || "").toLowerCase();
-  const type = { png: "image/png", webp: "image/webp", gif: "image/gif", bmp: "image/bmp" }[ext] || "image/jpeg";
+  const type = { png: "image/png", webp: "image/webp", gif: "image/gif", bmp: "image/bmp", avif: "image/avif" }[ext] || "image/jpeg";
   const bmp = await createImageBitmap(new Blob([bytes], { type }));
+  try {
+  if (ext === "avif" && (bmp.width * bmp.height > 20000000 || Math.max(bmp.width, bmp.height)>16000)) throw Error("Слишком большое изображение AVIF");
   const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas");
-  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.width = Math.max(1,Math.round(bmp.width * k)); c.height = Math.max(1,Math.round(bmp.height * k));
   const ctx = c.getContext("2d");
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(bmp, 0, 0, c.width, c.height);
   return jpegB64(c);
+  } finally { bmp.close(); }
 }
 
 async function prepareFiles() {
@@ -1365,6 +1369,7 @@ async function prepareFiles() {
         await api("set_page_image", { id: w.id, i: pg.i, b64: await shrinkImage(b64ToBytes(b64), pg.name) });
       } catch (e) {
         try { await api("set_page_image", { id: w.id, i: pg.i }); } catch (_) {}
+        if (/\.avif$/i.test(pg.name)) toast(`Не удалось подготовить «${pg.name}» для модели. Пересохраните файл как PNG или JPEG.`, "err");
       }
     }
   }
@@ -1621,7 +1626,7 @@ VIEWS.tasks = (v, opts = {}) => {
       <h1 class="page-title">Задания и ответы</h1>
       <p class="page-lead">Загрузите задания всех вариантов и файл ответов и укажите, для кого они: для направления (СПО-9, СПО-11, Специалитет, Бакалавриат…) или для конкретной группы. Скрытые приписки против нейросетей приложение найдёт само.</p>
     </div><div class="head-actions"><button class="btn" id="photoTaskBtn" title="Нейросеть перепишет задание с фото или скана — любой предмет">${ICON.plus}Задание с фото…</button><button class="btn" id="genAllBtn" ${st.sets.length ? "" : "disabled"} title="Новые варианты для одного или всех заданий">Генератор вариантов…</button><button class="btn" id="grpBtn">Группы и направления</button>${st.tasks.length ? `<button class="btn ghost danger" id="clearTasks">${ICON.trash}Очистить</button>` : ""}</div></div>
-    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "Word (.doc, .docx), Excel (.xls, .xlsx), PowerPoint (.ppt, .pptx), PDF, ODT, RTF, TXT и Draw.io. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Перед загрузкой выберите семестр и для кого задания. Одинаковые номера ПР в разных семестрах не объединяются.")}
+    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "Word (.doc, .docx), Excel (.xls, .xlsx), PowerPoint (.ppt, .pptx), PDF, ODT/ODS/ODP, RTF, CSV/TSV, TXT и Draw.io. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Перед загрузкой выберите семестр и для кого задания. Одинаковые номера ПР в разных семестрах не объединяются.")}
     ${terms.length > 1 ? `<div class="toolbar" style="margin-top:14px"><span class="small muted">Семестр:</span><div class="fchips">
       <button class="chip ${S.filters.taskTerm == null ? "on" : ""}" data-term-filter>Все</button>
       ${terms.map((n,i) => `<button class="chip ${S.filters.taskTerm === n ? "on" : ""}" data-term-filter="${i}">${esc(n || "Без семестра")}</button>`).join("")}</div></div>` : ""}
@@ -1767,8 +1772,11 @@ async function exportDebtors(group) {
       if (!path) return;
       const r = await api("journal_debtors", { ...p, path });
       md.close();
-      if (p.exclude_submitted_twos !== saved) await saveSettings({journal_opts: {debt_export_skip_twos: p.exclude_submitted_twos}});
-      toast(r.students ? `Сохранено: должников ${r.students}` : "Сохранено: задолженностей нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
+      if (p.exclude_submitted_twos !== saved) {
+        try { await saveSettings({journal_opts: {debt_export_skip_twos: p.exclude_submitted_twos}}); }
+        catch (e) { toast("Файл сохранён, но выбор фильтра не запомнился: " + e, "err"); }
+      }
+      showSavedResult("Долги по группе", r.path, r.students ? `Должников: ${r.students}` : "Задолженностей нет.");
     } catch (e) { toast(String(e), "err"); }
     finally { if (!el.inert) btn.disabled = false; }
   };
@@ -1793,7 +1801,8 @@ async function exportDefensePlan(group, set = S.filters.rSet || "") {
   if (!path) return;
   try {
     const r = await api("defense_plan", { path, group, set });
-    toast(r.students ? `План защиты: студентов ${r.students}` : "Защита не нужна — работ с признаками нет", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
+    const note = r.students ? `Студентов: ${r.students}.${r.no_questions ? ` Без составленных вопросов: ${r.no_questions}.` : ""}` : "Защита не нужна: работ с признаками нет.";
+    showSavedResult("План устной защиты", r.path, note, {warning:!!r.no_questions});
   } catch (e) { toast(String(e), "err"); }
 }
 /* @end */
@@ -2522,7 +2531,7 @@ async function openPhotoWork() {
   const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#pwNo", m).onclick = close;
   $("#pwPick", m).onclick = async () => {
-    const picked = await pickFiles({ multiple: true, title: "Фото страниц работы", only: [{ name: "Фото и сканы", extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "pdf"] }] });
+    const picked = await pickFiles({ multiple: true, title: "Фото страниц работы", only: [{ name: "Фото и сканы", extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "pdf"] }] });
     if (!picked.length) return;
     photos = picked.sort((a, b) => a.localeCompare(b, "ru", { numeric: true }));
     $("#pwN", m).textContent = `выбрано: ${photos.length} — порядок страниц по имени файла`;
@@ -2740,13 +2749,14 @@ function highlightWork(raw, ev, llm, o) {
 /** Генератор вариантов: нейросеть по образцу составляет N новых вариантов с ответами и ловушками. */
 /** Выбрать фото и уменьшить их (в нейросеть уходят картинки до 2000 px). */
 async function pickPhotos(title) {
-  const picked = await pickFiles({ multiple: true, title, only: [{ name: "Фото и сканы", extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif"] }] });
+  const picked = await pickFiles({ multiple: true, title, only: [{ name: "Фото и сканы", extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "avif"] }] });
   const out = [];
   for (const path of picked) {
     try {
       const r = await api("read_path_b64", { path });
+      if (r.pages) { out.push(...r.pages); continue; }
       let b64 = r.b64, mime = r.mime;
-      try { b64 = await shrinkImage(b64ToBytes(r.b64), r.name); mime = "image/jpeg"; } catch (e) { /* отправим как есть */ }
+      try { b64 = await shrinkImage(b64ToBytes(r.b64), r.name); mime = "image/jpeg"; } catch (e) { if (r.mime === "image/avif") throw Error("WebView не прочитал AVIF. Пересохраните файл как PNG или JPEG."); }
       out.push({ b64, mime, name: r.name });
     } catch (e) { toast(String(e), "err"); }
   }
@@ -3070,7 +3080,11 @@ function openGenerator(setId, many = false, focus = "") {
       } catch (e) { toast(String(e), "err"); }
     });
     $("#gnDir", m)?.addEventListener("click", () => api("open_path", { path: dir[0] }));
-    if (ok.length) SND.play("stamp");
+    if (ok.length && m.isConnected && m.classList.contains("on")) {
+      SND.play("stamp");
+      showSavedResult("Файлы вариантов", dir[0], `Готово заданий: ${ok.length} из ${jobs.length}. Условия и ответы сохранены отдельно. Перед выдачей проверьте их.`,
+        {folder:true, warning:ok.length !== jobs.length});
+    }
     $("#gnGo", m).disabled = false;
   };
 }
@@ -3625,7 +3639,7 @@ function bindOral(id, w, box = $("#oralBox")) {
   if (word) word.onclick = async () => {
     const path = await pickSave(`Защита_${(w.student || w.name).replace(/[\\/:*?"<>|]/g, "")}.docx`, "docx");
     if (!path || !active()) return;
-    try { await api("export_oral", { id, path }); toast("Вопросы сохранены", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); }
+    try { await api("export_oral", { id, path }); showSavedResult("Вопросы для защиты", path); }
     catch (e) { toast(String(e), "err"); }
   };
 }
@@ -3690,7 +3704,7 @@ async function showFeedback(id, w, box) {
       w.review_token = reply.review_token;
       if (exportWord) {
         await api("export_feedback", { path, ids: [id], review_token: w.review_token });
-        toast("Отзыв сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path }) });
+        showSavedResult("Отзыв в Word", path);
       } else if (text === field.value) toast("Отзыв сохранён");
     } catch (e) { if (active()) toast(String(e), "err"); }
     finally { save.disabled = word.disabled = false; }
@@ -3994,7 +4008,7 @@ async function initValidation(root) {
     if(get("#labModel"))get("#labModel").oninput=e=>model=e.target.value;
     bind("#labDoc",async()=>{
       const path=await pickSave("Валидация_"+run.id+".docx","docx");
-      if(path){await api("validation_export",{id:run.id,path});toast("Отчёт сохранён","ok");}
+      if(path){await api("validation_export",{id:run.id,path});showSavedResult("Отчёт о валидации",path);}
     });
     bind("#labStart",async()=>{
       const chosen=$$("[data-exam]:checked",root).map(b=>({id:b.dataset.exam,topic:$(".input",b.closest(".lab-fields")).value}));
@@ -5325,7 +5339,7 @@ VIEWS.mcplog = (v) => {
   $("#mlSave").onclick = async () => {
     const path = await pickSave(`Журнал_MCP_${new Date().toISOString().slice(0, 10)}.txt`, "txt");
     if (!path) return;
-    try { await api("save_text", { path, text: plain(), bom: true }); toast("Журнал сохранён"); } catch (e) { toast(String(e), "err"); }
+    try { await api("save_text", { path, text: plain(), bom: true }); showSavedResult("Журнал MCP", path); } catch (e) { toast(String(e), "err"); }
   };
   $("#mlClear").onclick = () => { S.mcpLog = []; S.speed.list = []; renderConsole(); renderSpeed(); toast("Журнал очищен"); };
 };
@@ -6067,7 +6081,7 @@ VIEWS.report = async (v) => {
     const rg1 = S.filters.rGroup === "all" ? "" : S.filters.rGroup;
     const ids = rg1 || S.filters.rSet ? works().filter((w) => (!rg1 || w.group === rg1 || w.program === rg1) && scopeMatches(w, S.filters.rSet)).map((w) => w.id) : [];
     if ((rg1 || S.filters.rSet) && !ids.length) { toast("Нет работ для отзывов", "err"); return; }
-    try { const r = await api("export_feedback", { path, ids }); toast(`Отзывы сохранены: ${r.count}`, "ok", { label: "Открыть", run: () => api("open_path", { path }) }); }
+    try { const r = await api("export_feedback", { path, ids }); showSavedResult("Отзывы в Word", path, `Отзывов: ${r.count}`); }
     catch (e) { toast(String(e), "err"); }
   };
   $("#aiOpenRep")?.addEventListener("click", () => openAiDecide());
@@ -6157,8 +6171,10 @@ VIEWS.report = async (v) => {
     const path = await pickSave(`Проверки_${new Date().toISOString().slice(0, 10)}.${format}`, format);
     if (!path) return;
     try {
-      const result = await api("export_research", { path, format, ids: rows.map((r) => r.id) });
-      toast(`Сохранено проверок — ${result.count}`, "ok");
+      await withProgress("Обезличенная выгрузка ведомости", async () => {
+        const result = await api("export_research", { path, format, ids: rows.map((r) => r.id) });
+        return { path, note: `Сохранено проверок: ${result.count}` };
+      }, path);
     } catch (e) { toast(String(e), "err"); }
   });
   $$(".filters [data-f]").forEach((c) => (c.onclick = () => { S.reportFilter = c.dataset.f; VIEWS.report(v); }));
@@ -6173,8 +6189,8 @@ async function exportReport(fmt) {
   const path = await pickSave(name, fmt);
   if (!path) return;
   try {
-    await api("export", { format: fmt, path, group: S.filters.rGroup === "all" ? "" : S.filters.rGroup, set: S.filters.rSet || "" });
-    toast("Ведомость сохранена", "ok", { label: "Открыть", run: () => api("open_path", { path }) });
+    await withProgress(`Ведомость в ${({docx:"Word",xlsx:"Excel",csv:"CSV"})[fmt]}`, () =>
+      api("export", { format: fmt, path, group: S.filters.rGroup === "all" ? "" : S.filters.rGroup, set: S.filters.rSet || "" }), path);
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -6495,7 +6511,7 @@ async function moodleGrades() {
   if (!picked.length) return;
   try {
     const r = await api("moodle_grades", { path: picked[0], group: S.filters.rGroup === "all" ? "" : S.filters.rGroup, set: S.filters.rSet || "", feedback: true });
-    toast(`Заполнено оценок: ${r.filled}${r.not_found.length ? `. Не найдены в таблице Moodle: ${r.not_found.slice(0, 4).join(", ")}${r.not_found.length > 4 ? "…" : ""}` : ""}`, r.filled ? "ok" : "err", { label: "Открыть папку", run: () => api("open_path", { path: r.path.replace(/[\\/][^\\/]+$/, "") }) });
+    showSavedResult("Таблица оценок Moodle", r.path, `Заполнено оценок: ${r.filled}${r.not_found.length ? `. Не найдены в таблице Moodle: ${r.not_found.slice(0, 4).join(", ")}${r.not_found.length > 4 ? "…" : ""}` : ""}`, {warning:!r.filled || r.not_found.length > 0});
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -6800,7 +6816,7 @@ function openMoodleJournal() {
     if (!path) return;
     try {
       const r = await api("moodle_export_gradebook", { path, group: g, feedback: $("#mjFb", m).checked, moodle_names: $("#mjNames", m).checked, encoding: $("#mjEnc", m).value, sep: $("#mjSep", m).value });
-      toast(`Сохранено: работы ${r.codes.join(", ")}${r.no_email ? `. У ${r.no_email} студентов нет почты из Moodle — загрузите сначала оценки или ответы из Moodle` : ""}`, r.no_email ? "err" : "ok", { label: "Открыть папку", run: () => api("open_path", { path: r.path.replace(/[\\/][^\\/]+$/, "") }) });
+      showSavedResult("Таблица оценок Moodle", r.path, `Работы: ${r.codes.join(", ")}${r.no_email ? `. У ${r.no_email} студентов нет почты из Moodle — загрузите сначала оценки или ответы из Moodle` : ""}`, {warning:!!r.no_email});
     } catch (e) { toast(String(e), "err"); }
   };
   $("#mjSheet", m).onclick = async () => {
@@ -6811,7 +6827,7 @@ function openMoodleJournal() {
     if (!picked.length) return;
     try {
       const r = await api("moodle_grades", { path: picked[0], group: g, source: "journal", code, feedback: $("#mjFb", m).checked, encoding: $("#mjEnc", m).value });
-      toast(`Заполнено оценок: ${r.filled}${r.not_found.length ? `. Не найдены в таблице: ${r.not_found.slice(0, 4).join(", ")}${r.not_found.length > 4 ? "…" : ""}` : ""}`, r.filled ? "ok" : "err", { label: "Открыть папку", run: () => api("open_path", { path: r.path.replace(/[\\/][^\\/]+$/, "") }) });
+      showSavedResult("Таблица оценок Moodle", r.path, `Заполнено оценок: ${r.filled}${r.not_found.length ? `. Не найдены в таблице: ${r.not_found.slice(0, 4).join(", ")}${r.not_found.length > 4 ? "…" : ""}` : ""}`, {warning:!r.filled || r.not_found.length > 0});
     } catch (e) { toast(String(e), "err"); }
   };
   $("#mjDeal", m).onclick = async () => {
@@ -8051,7 +8067,7 @@ function openSchedule(tab = "load") {
     $$("[data-tpl]", el).forEach((b) => (b.onclick = async () => {
       const path = await pickSave(`Шаблон графика занятий.${b.dataset.tpl}`, b.dataset.tpl);
       if (!path) return;
-      try { await api("schedule_template", { path, format: b.dataset.tpl }); toast("Шаблон сохранён — заполните и загрузите", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
+      try { await api("schedule_template", { path, format: b.dataset.tpl }); showSavedResult("Шаблон графика занятий", path, "Заполните шаблон и загрузите его в приложение."); } catch (e) { toast(String(e), "err"); }
     }));
     if (!st.sched) return;
     $("#scProg", el)?.addEventListener("change", (e) => { st.prog = e.target.value; renderLoad(); });
@@ -8242,7 +8258,7 @@ function openSchedule(tab = "load") {
       if (split) {
         const dir = (await pickFiles({ directory: true, title: "Папка для графиков" }))[0];
         if (!dir) return;
-        await withProgress("Сохраняю графики", async (step) => { step("Создаю файлы по группам…", null); const r = await api("schedule_export", { dir, format: fmt, sched: sc }); return { path: dir, note: `Файлов: ${r.files}` }; });
+        await withProgress("Сохраняю графики", async (step) => { step("Создаю файлы по группам…", null); const r = await api("schedule_export", { dir, format: fmt, sched: sc }); return { path: dir, folder:true, note: `Файлов: ${r.files}` }; });
       } else {
         const path = await pickSave(`График занятий.${fmt}`, fmt);
         if (!path) return;
@@ -9096,7 +9112,7 @@ async function loadJournalStats() {
       const c = charts.find((x) => x.id === b.dataset.png);
       const path = await pickSave(`${c.title.replace(/[\\/:*?"<>|«»]/g, "").slice(0, 60)}.png`, "png");
       if (!path) return;
-      try { const r = await svgToPng(c.svg); await api("save_b64", { path, data: r.png }); toast("График сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path }) }); } catch (e) { toast(String(e), "err"); }
+      try { const r = await svgToPng(c.svg); await api("save_b64", { path, data: r.png }); showSavedResult("График в PNG", path); } catch (e) { toast(String(e), "err"); }
     }));
   };
   const riskWhy = (x) => [x.avg != null && x.avg < 3 ? `средний ${f2(x.avg)} — ниже «3»` : "", x.debts >= 2 ? `долгов ${x.debts}` : "", x.viol ? `нарушений ${x.viol}` : ""].filter(Boolean).join("; ");
@@ -9553,7 +9569,7 @@ async function exportVariants(group, ext, order) {
   if (!path) return;
   try {
     const r = await api("journal_variants_export", { path, group, order });
-    toast(`Список сохранён: ${r.students} чел., с вариантом ${r.given}`, "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
+    showSavedResult("Список вариантов", r.path, `Студентов: ${r.students}. С вариантом: ${r.given}.`);
   } catch (e) { toast(String(e), "err"); }
 }
 
@@ -9720,16 +9736,26 @@ function editRoster(group) {
   const busy = (t) => (($("#rgStatus") || {}).innerHTML = `<div class="thinking"><div class="spinner"></div><span>${esc(t)}</span></div>`);
   const fail = (e) => (($("#rgStatus") || {}).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`);
   $("#rgFile").onclick = async () => {
-    const picked = await pickFiles({ multiple: false, title: "Список группы", only: [{ name: AppModules.checking() ? "Список: Excel, Word, фото, текст" : "Список: Excel, Word, текст", extensions: ["xlsx", "xlsm", "xls", "docx", "doc", "odt", "rtf", "txt", "csv", ...(AppModules.checking() ? ["jpg", "jpeg", "png", "webp", "bmp"] : [])] }] });
+    const picked = await pickFiles({ multiple: false, title: "Список группы", only: [{ name: AppModules.checking() ? "Список: Excel, Word, фото, текст" : "Список: Excel, Word, текст", extensions: ["xlsx", "xlsm", "xls", "docx", "doc", "odt", "rtf", "txt", "csv", ...(AppModules.checking() ? ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "avif"] : [])] }] });
     if (!picked.length) return;
-    const img = /\.(jpe?g|png|webp|bmp)$/i.test(picked[0]);
+    const img = /\.(jpe?g|png|webp|bmp|tiff?|avif)$/i.test(picked[0]);
     busy(img ? "Нейросеть читает фото списка…" : "Читаю файл…");
-    try { const r = await api("roster_import", { path: picked[0] }); merge(r.rows, r.from === "фото" ? "фото" : `файла «${r.from}»`); } catch (e) { fail(e); }
+    try {
+      let payload = {path:picked[0]};
+      /* @edition checking */
+      if (/\.avif$/i.test(picked[0])) {
+        const image = await api("read_path_b64",payload);
+        payload = { image:await shrinkImage(b64ToBytes(image.b64),image.name), mime:"image/jpeg" };
+      }
+      /* @end */
+      const r = await api("roster_import", payload); merge(r.rows, r.from === "фото" ? "фото" : `файла «${r.from}»`);
+    } catch (e) { fail(e); }
   };
   /* @edition checking */
   const fromImage = async (blob) => {
     busy("Нейросеть читает фото списка…");
     try {
+      if (["image/avif","image/tiff"].includes(blob.type)) throw Error("Выберите этот файл через «Из файла»: приложение проверит размеры и подготовит страницы для модели.");
       const b64 = await new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(",")[1]); fr.onerror = no; fr.readAsDataURL(blob); });
       const r = await api("roster_import", { image: b64, mime: blob.type || "image/png" });
       merge(r.rows, "фото");
@@ -9828,7 +9854,7 @@ function openCompetencies(group, rows = null) {
     if (!path) return;
     try {
       await api("learning_export",{...p,path,format});
-      toast("Матрица сохранена","ok",{label:"Открыть",run:()=>api("open_path",{path})});
+      showSavedResult("Матрица компетенций", path);
     } catch(e) {toast(String(e),"err");}
   });
   draw();
@@ -9913,7 +9939,7 @@ function editStudent(group, student) {
     if (!path) return;
     try {
       const r = await api("journal_student_report", { path, group, student, f_semester: S.jFilter?.semester || "", f_subject: S.jFilter?.subject || "" });
-      toast("Отчёт сохранён", "ok", { label: "Открыть", run: () => api("open_path", { path: r.path }) });
+      showSavedResult("Отчёт по студенту", r.path);
     } catch (e) { toast(String(e), "err"); }
   };
   $("#esSave").onclick = async () => {
@@ -10578,8 +10604,8 @@ async function exportJournal(fmt) {
       try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
       Object.assign(payload, {path,format:fmt});
       close();
-      await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
-      await JournalInsights.refreshGrade(payload);
+      const saved = await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
+      if (saved) await JournalInsights.refreshGrade(payload);
     } catch (e) { toast(String(e), "err"); }
   };
 }
@@ -10901,6 +10927,53 @@ function splashDone() {
   setTimeout(() => { s.classList.add("done"); setTimeout(() => s.remove(), 450); }, 120);
 }
 
+// Единый результат явной выгрузки. Не перехватывает вызовы API и фоновые сохранения.
+function renderSavedResult(m, close, r, status) {
+  const {path, folder, revealOnly, warning} = r;
+  $("#pgBody", m).innerHTML = `<div class="pg-done${warning ? " err" : ""}"><span class="w">${warning ? "!" : "✓"}</span><span>${esc(status)}</span></div>${path ? `<p class="small muted" style="word-break:break-all;margin:8px 0 0">${esc(path)}</p>` : ""}${r && r.note ? `<p class="small" style="margin:8px 0 0">${esc(r.note)}</p>` : ""}`;
+  $("#pgFoot", m).innerHTML = `${path && !folder ? '<button class="btn ghost" id="pgDir">Показать в папке</button>' : ""}${path && !revealOnly ? `<button class="btn" id="pgOpen">${folder ? "Открыть папку" : "Открыть"}</button>` : ""}<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
+  if (r?.packageCode) {
+    $("#pgBody", m).insertAdjacentHTML("beforeend", `<p>Сохраните код пакета отдельно от файла. Он понадобится при импорте.</p>
+      <div class="wt-text" style="font-family:var(--mono,monospace)">${esc(r.packageCode)}</div>`);
+    $("#pgFoot", m).insertAdjacentHTML("afterbegin", '<button class="btn" id="pgCopyCode">Копировать код</button>');
+    $("#pgCopyCode", m).onclick = () => copyText(r.packageCode);
+  }
+  $("#pgOk", m).onclick = close;
+  async function openSaved(select) {
+    try {
+      await api("open_path", select ? { path, select:true } : { path });
+      close();
+    } catch (e) {
+      let error = m.querySelector('[data-open-error]');
+      if (!error) {
+        error = document.createElement("p"); error.dataset.openError = "";
+        error.className = "small bad-t"; error.setAttribute("role","alert");
+        $("#pgBody", m).appendChild(error);
+      }
+      error.textContent = String(e);
+    }
+  }
+  $("#pgOpen", m)?.addEventListener("click", () => openSaved(false));
+  $("#pgDir", m)?.addEventListener("click", () => openSaved(true));
+}
+
+// Для обработчиков, где файл уже записан и подтверждён ядром. Отдельно от
+// индикатора текущей операции: не сбрасываем S.busyStep и не придумываем длительность.
+function showSavedResult(title, path, note = "", options = {}) {
+  const m = document.createElement("div"); m.className = "modal-veil pg-veil";
+  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="modal-head"><h2>${esc(title)}</h2></div><div class="modal-body" id="pgBody"></div>
+    <div class="modal-foot" id="pgFoot"></div></div>`;
+  const close = mountKeyboardDialog(m, {onEscape: () => close()});
+  renderSavedResult(m, close, {path, note, ...options}, options.warning ? "Сохранено с предупреждением" : "Сохранено");
+  $("#pgOk", m).focus({preventScroll:true});
+}
+
+function showSavedKey(path, note = "Храните файл ключа в надёжном месте отдельно от компьютера.") {
+  // Не передаём ключ сторонним программам. Можно увидеть его расположение без просмотра содержимого.
+  showSavedResult("Файл ключа", path, note, {revealOnly:true});
+}
+
 /** Окно хода долгой операции: что делается, полоса, время; в конце — «Открыть» / ошибка.
  *  fn(step) — step(сообщение, доля 0–1 или null). События ядра «busy» тоже двигают полосу. */
 async function withProgress(title, fn, openPath) {
@@ -10909,8 +10982,8 @@ async function withProgress(title, fn, openPath) {
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-live="polite"><div class="modal-head"><h2>${esc(title)}</h2></div>
     <div class="modal-body"><div id="pgBody"><div class="pg-msg" id="pgMsg">Начинаю…</div><div class="pg-bar ind" id="pgBar"><i></i></div><div class="pg-time" id="pgTime">0 с</div></div></div>
     <div class="modal-foot" id="pgFoot"><span style="flex:1"></span></div></div>`;
-  document.body.appendChild(m);
-  requestAnimationFrame(() => m.classList.add("on"));
+  let finished = false;
+  const close = mountKeyboardDialog(m, {onEscape: () => close(), canEscape: () => finished});
   const t0 = Date.now();
   const tick = setInterval(() => { const s = Math.round((Date.now() - t0) / 1000); const x = $("#pgTime", m); if (x) x.textContent = s < 60 ? `${s} с` : `${Math.floor(s / 60)} мин ${s % 60} с`; }, 500);
   const step = (msg, frac) => {
@@ -10919,23 +10992,13 @@ async function withProgress(title, fn, openPath) {
     if (frac == null) bar.classList.add("ind"); else { bar.classList.remove("ind"); bar.querySelector("i").style.width = `${Math.round(Math.max(0.02, Math.min(1, frac)) * 100)}%`; }
   };
   S.busyStep = (b) => step(b.msg, b.total ? b.done / b.total : null);
-  const close = () => { clearInterval(tick); m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
+
   try {
     const r = await fn(step);
     clearInterval(tick);
     const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
     const path = (r && r.path) || openPath;
-    $("#pgBody", m).innerHTML = `<div class="pg-done"><span class="w">✓</span><span>Готово за ${secs} с</span></div>${path ? `<p class="small muted" style="word-break:break-all;margin:8px 0 0">${esc(path)}</p>` : ""}${r && r.note ? `<p class="small" style="margin:8px 0 0">${esc(r.note)}</p>` : ""}`;
-    $("#pgFoot", m).innerHTML = `${path ? `<button class="btn ghost" id="pgDir">Показать в папке</button><button class="btn" id="pgOpen">Открыть</button>` : ""}<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
-    if (r?.packageCode) {
-      $("#pgBody", m).insertAdjacentHTML("beforeend", `<p>Сохраните код пакета отдельно от файла. Он понадобится при импорте.</p>
-        <div class="wt-text" style="font-family:var(--mono,monospace)">${esc(r.packageCode)}</div>`);
-      $("#pgFoot", m).insertAdjacentHTML("afterbegin", '<button class="btn" id="pgCopyCode">Копировать код</button>');
-      $("#pgCopyCode", m).onclick = () => copyText(r.packageCode);
-    }
-    $("#pgOk", m).onclick = close;
-    $("#pgOpen", m)?.addEventListener("click", () => { api("open_path", { path }).catch((e) => toast(String(e), "err")); close(); });
-    $("#pgDir", m)?.addEventListener("click", () => { api("open_path", { path, select: true }).catch((e) => toast(String(e), "err")); close(); });
+    renderSavedResult(m, close, { ...r, path }, `Готово за ${secs} с`);
     SND.play("done");
     return r;
   } catch (e) {
@@ -10944,7 +11007,10 @@ async function withProgress(title, fn, openPath) {
     $("#pgFoot", m).innerHTML = `<span style="flex:1"></span><button class="btn primary" id="pgOk">Закрыть</button>`;
     $("#pgOk", m).onclick = close;
     return null;
-  } finally { S.busyStep = null; }
+  } finally {
+    finished = true; S.busyStep = null;
+    $("#pgOk", m)?.focus({ preventScroll:true });
+  }
 }
 onEvent("busy", (b) => { try { S.busyStep?.(typeof b === "string" ? JSON.parse(b) : b); } catch (e) { /* не наше событие */ } });
 // новые окна поверх приложения получают тот же стиль (кроме «Оформления» с превью)
@@ -11081,7 +11147,7 @@ async function exportStyle(c) {
   const out = { type: "proverka-look", version: 1, created: new Date().toISOString(), name: c.name, style: c.base, custom_style: c };
   const path = await pickSave(`${c.name.replace(/[\\/:*?"<>|]/g, "_")}.json`, "json");
   if (!path) return;
-  try { await api("save_text", { path, text: JSON.stringify(out, null, 1) }); toast("Стиль сохранён в файл"); } catch (e) { toast(String(e), "err"); }
+  try { await api("save_text", { path, text: JSON.stringify(out, null, 1) }); showSavedResult("Стиль оформления", path); } catch (e) { toast(String(e), "err"); }
 }
 
 /** Редактор своего стиля: основа + настройки; всё приложение сразу показывает результат. */
@@ -11169,7 +11235,7 @@ async function exportLook(onlyTheme = null) {
   const safe = (out.name || "Оформление").replace(/[\\/:*?"<>|]/g, "_");
   const path = await pickSave(`${safe}.json`, "json");
   if (!path) return;
-  try { await api("save_text", { path, text: JSON.stringify(out, null, 1) }); toast("Оформление сохранено в файл"); } catch (e) { toast(String(e), "err"); }
+  try { await api("save_text", { path, text: JSON.stringify(out, null, 1) }); showSavedResult("Экспорт оформления", path); } catch (e) { toast(String(e), "err"); }
 }
 /** Пример файла оформления: все поля, какие понимает импорт, с пояснениями. */
 const LOOK_SAMPLE = {
@@ -11203,7 +11269,7 @@ function showLookSample() {
   $("#lsSave", md.el).onclick = async () => {
     const path = await pickSave("Пример_оформления.json", "json");
     if (!path) return;
-    try { await api("save_text", { path, text }); toast("Пример сохранён — откройте его в Блокноте, поправьте и загрузите кнопкой «Импорт оформления»"); } catch (e) { toast(String(e), "err"); }
+    try { await api("save_text", { path, text }); showSavedResult("Пример оформления", path, "Отредактируйте JSON в Блокноте и загрузите его кнопкой «Импорт оформления»."); } catch (e) { toast(String(e), "err"); }
   };
 }
 
@@ -11434,7 +11500,7 @@ function openLook() {
   $$("[data-cf-exp]", m).forEach((b) => (b.onclick = async () => {
     const to = await pickSave(b.dataset.cfExp, b.dataset.cfExp.split(".").pop());
     if (!to) return;
-    try { await api("copy_file", { font: b.dataset.cfExp, to }); toast("Шрифт сохранён"); } catch (e) { toast(String(e), "err"); }
+    try { await api("copy_file", { font: b.dataset.cfExp, to }); showSavedResult("Экспорт шрифта", to); } catch (e) { toast(String(e), "err"); }
   }));
   $("#lkExport", m).onclick = () => exportLook();
   $("#lkImport", m).onclick = async () => { if (await importLook()) reopen(); };
@@ -11446,6 +11512,7 @@ function openLook() {
   };
 }
 $("#lookBtn").onclick = () => { SND.play("pop"); openLook(); };
+$("#docsBtn").onclick = () => api("open_url", { url: "https://aspezio.github.io/Proverka-Zadaniy/" }).catch(e => toast(String(e), "err"));
 $("#creditBtn").onclick = () => api("open_url", { url: "https://t.me/ASpezio" }).catch(() => window.open("https://t.me/ASpezio", "_blank"));
 
 // ---------------------------------------------------------------- уведомления, обновления, перенос
@@ -12032,7 +12099,7 @@ function vaultEnabledModal(code, after) {
           <p class="small muted">Вместо кода можно хранить файл ключа (например, на флешке) — кнопка ниже. Код и файл ключа всегда можно снова посмотреть и сохранить здесь, в настройках.</p>`,
           { width: 580, foot: `<button class="btn" id="enCopy">Копировать</button><button class="btn" id="enSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
   $("#enCopy", md.el).onclick = () => copyText(code);
-  $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); } };
+  $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); showSavedKey(path); } catch (e) { toast(String(e), "err"); } };
   $("[data-close2]", md.el).onclick = () => { md.close(); after && after(); };
 }
 
@@ -12103,7 +12170,7 @@ async function renderVault(box) {
     if (password == null) return;
     const path = await pickSave(v.key_file_name, "pvkey");
     if (!path) return;
-    try { await api("vault_save_key", { path, password }); toast("Файл ключа сохранён. Уберите его в надёжное место (флешка, сейф)", "ok"); renderVault(box); } catch (e) { toast(String(e), "err"); }
+    try { await api("vault_save_key", { path, password }); showSavedKey(path); renderVault(box); } catch (e) { toast(String(e), "err"); }
   });
   $("#vCode", box)?.addEventListener("click", async () => {
     try {
@@ -12125,7 +12192,7 @@ async function renderVault(box) {
         const path = await pickSave(v.key_file_name, "pvkey");
         if (!path) { e.target.value = "account"; return; }
         await api("vault_mode", { mode, path, password });
-        toast("Теперь данные открываются только файлом ключа", "ok");
+        showSavedKey(path, "Теперь данные открываются только файлом ключа или кодом восстановления. Храните их отдельно.");
       } else {
         const password = await pw("");
         if (password == null) { e.target.value = "file"; return; }
@@ -12208,7 +12275,7 @@ async function showNewRecovery(pw, removed) {
   $("#nrSave", md.el).onclick = async () => {
     const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey");
     if (!path) return;
-    try { await api("vault_save_key", { path, password: pw }); toast("Файл ключа сохранён", "ok"); } catch (e) { toast(String(e), "err"); }
+    try { await api("vault_save_key", { path, password: pw }); showSavedKey(path); } catch (e) { toast(String(e), "err"); }
   };
   await new Promise((r) => { $("[data-close2]", md.el).onclick = () => { md.close(); r(); }; });
 }
@@ -12564,7 +12631,17 @@ async function loadSettings({ installSubject = false } = {}) {
   let bkDir = "";
   Batch.history();
   api("backups").then((r) => { bkDir = r.dir; bkRender(r.list); }).catch(() => (($("#bkList") || {}).innerHTML = ""));
-  $("#bkNow").onclick = async () => { try { const r = await api("backup_now"); bkRender(r.list); toast(r.external_error ? `Внешняя копия не создана: ${r.external_error}. Сохранён только локальный снимок без исходников.` : r.external ? "Локальная и внешняя копии сохранены" : "Локальный снимок сохранён без исходников", r.external_error ? "err" : "ok"); } catch (e) { toast(String(e), "err"); } };
+  const manualBackup = async () => {
+    try {
+      const r = await api("backup_now");
+      bkRender(r.list);
+      const note = r.external_error ? `Внешняя копия не создана: ${r.external_error}. Сохранён только локальный снимок без исходных файлов.`
+        : r.external ? "Локальный снимок и внешний файл резервной копии сохранены." : "Локальный снимок сохранён без исходных файлов.";
+      // Ни путь к каталогу, ни имя файла не угадываем: ядро возвращает их после записи.
+      showSavedResult("Резервная копия", r.external || r.dir || bkDir, note, {folder:!r.external, warning:!!r.external_error});
+    } catch (e) { toast(String(e), "err"); }
+  };
+  $("#bkNow").onclick = manualBackup;
   const moveData = async (dir, reset = false, use_existing = false) => {
     try {
       const r = await api("data_dir_move", { dir, reset, use_existing });
@@ -12604,7 +12681,7 @@ async function loadSettings({ installSubject = false } = {}) {
     if (!d.length) return;
     await bkSet({ dir: d[0] });
     $("#bkExt").value = d[0];
-    try { const r = await api("backup_now"); toast(r.external_error ? String(r.external_error) : "Первая копия уже в этой папке", r.external_error ? "err" : "ok"); } catch (e) { toast(String(e), "err"); }
+    await manualBackup();
   };
   $("#bkExtOff")?.addEventListener("click", async () => { await bkSet({ dir: "" }); $("#bkExt").value = ""; toast("Копии в свою папку выключены"); });
   $("#bkKeep").onchange = (e) => bkSet({ keep: +e.target.value });
@@ -13036,6 +13113,9 @@ function dvSlide(s, M, width) {
   const scale = width / (M.wpt || 960);
   const shapes = s.shapes.map((sh) => {
     const box = `left:${sh.x}%;top:${sh.y}%;width:${sh.w}%;height:${sh.h}%`;
+    if (sh.t === "pic" && M.kind === "legacy-ppt" && Number.isInteger(sh.pictureRef) && M.pictures?.[sh.pictureRef])
+      return `<img class="dv-shape" data-ppt-img="${sh.pictureRef}" style="${box};object-fit:fill" alt="Встроенный рисунок">`;
+    if (sh.t === "obj" && M.kind === "legacy-ppt") return `<div class="dv-shape dv-obj" style="${box}">Объект PPT</div>`;
     if (sh.t === "pic") return sh.src ? `<img class="dv-shape" src="${esc(sh.src)}" style="${box};object-fit:fill" alt="">` : `<div class="dv-shape dv-obj" style="${box}">рисунок</div>`;
     if (sh.t === "obj") return `<div class="dv-shape dv-obj" style="${box}">объект (диаграмма, SmartArt)</div>`;
     if (sh.t === "tbl") {
@@ -13055,7 +13135,7 @@ function dvSlide(s, M, width) {
 
 // Фото, сканы PDF и изображения из документов. В src попадают только данные
 // из ядра, пути остаются для явно запрошенного открытия внешней программой.
-const photoPath = path => /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(path);
+const photoPath = path => /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(path);
 
 async function loadPicture(w, page, preview = false) {
   const data = w.id
@@ -13369,7 +13449,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       openPictures({name, text:sourceText, page_list:[{src:path, name}]});
     }
   }
-  if (!inline && !criterion && photoPath(path)) return gallery();
+  if (!inline && !criterion && (photoPath(path) || (owner && /\.tiff?$/i.test(path)))) return gallery();
   const m = document.createElement("div");
   const heading = `<div class="dv-title">${inline ? "" : `<h2>${esc(title || path.split(/[\\/]/).pop())}</h2>`}<span class="small muted" id="dvSub"></span></div>
       <div class="dv-tools" id="dvTools"></div>`;
@@ -13434,7 +13514,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     document.addEventListener("keydown", key, true);
     $("#dvClose", m).onclick = close;
     $("#dvGallery", m)?.addEventListener("click", gallery);
-    $("#dvExt", m).hidden=/\.(mdb|accdb)$/i.test(path);
+    // Do not hand executable student source to the system file association.
+    $("#dvExt", m).hidden=/\.(mdb|accdb|py|js|ts|sql|html?|ipynb)$/i.test(path);
     $("#dvExt", m).onclick = () => api("open_path", { path }).catch((e) => toast(String(e), "err"));
     m.addEventListener("mousedown", (e) => { if (e.target === m) close(); });
   }
@@ -13467,8 +13548,8 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     const M = st.M;
     const old = LegacyOfficeView.active(M);
     const notice = $(".lo-notice", m);
-    notice.hidden = !old;
-    if (old) {
+    notice.hidden = !(old || M.sourceLabel);
+    if (old || M.sourceLabel) {
       M.editable = false; st.edit = false;
       const badge = document.createElement("b");
       badge.textContent = "Только чтение";
@@ -13477,7 +13558,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (M.kind === "pdf") releasePdf(); // После сохранения или отката читаем новую версию файла.
     if (inline && M.kind === "docx" && M.page?.w > 0) st.zoom = Math.max(.4,Math.min(1,(body.clientWidth - 32) / M.page.w));
     st.codeText = null;
-    $("#dvSub", m).textContent = [old ? LegacyOfficeView.label(M) : { drawio:"Схема Draw.io · только чтение", access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
+    $("#dvSub", m).textContent = [M.sourceLabel || (old ? LegacyOfficeView.label(M) : { notebook:"Ноутбук Jupyter · только чтение", drawio:`Схема ${M.format || "Draw.io"} · только чтение`, access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind]), M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
     if (targetCell) {
       const cell = targetCell;
       targetCell = null;
@@ -13485,7 +13566,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     }
     if (criterion) {
       // Показ цитаты только для чтения. Разметка никогда не попадёт в редактор.
-      if (old || ["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
+      if (old || M.sourceLabel || ["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
       jumpToCriterion();
     } else draw();
   };
@@ -13541,15 +13622,71 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     body.classList.toggle("dv-showhid", st.hid);
     body.classList.toggle("dv-editing", st.edit);
     if (M.kind === "access") st.access = accessViewer(body,M);
+    else if (M.kind === "rtf" || M.kind === "odp") drawOpenContent();
     else if (M.kind === "drawio") { st.drawio?.stop(); st.drawio = DrawioPreview.mount(body,M); }
-    else if (M.kind === "image") body.innerHTML = `<img class="wk-image" alt="Изображение работы" style="width:${st.zoom*100}%" src="${esc(M.src)}">`;
-    else if (M.kind === "legacy-doc" || M.kind === "legacy-ppt") LegacyOfficeView.draw(body,st);
+    else if (M.kind === "image") {
+      const frames = M.frames || [M.src], i = st.rasterPage || 0;
+      const nav = frames.length > 1 ? `<div class="section-actions"><button class="btn sm" data-frame-prev ${i ? "" : "disabled"}>Назад</button><span>Страница ${i+1} из ${frames.length}</span><button class="btn sm" data-frame-next ${i+1 === frames.length ? "disabled" : ""}>Далее</button></div>` : "";
+      body.innerHTML = nav + `<img class="wk-image" alt="Страница ${i+1}" style="width:${st.zoom*100}%" src="${esc(frames[i])}">`;
+      $("[data-frame-prev]",body)?.addEventListener("click",()=>{st.rasterPage=i-1;draw();});
+      $("[data-frame-next]",body)?.addEventListener("click",()=>{st.rasterPage=i+1;draw();});
+    }
+    else if (M.kind === "legacy-doc") LegacyOfficeView.draw(body,st);
     else if (M.kind === "docx") dvDrawWord(body, st, markDirty);
-    else if (M.kind === "pptx") drawSlides();
+    else if (M.kind === "pptx" || M.kind === "legacy-ppt") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
+    else if (M.kind === "notebook") drawNotebook();
     else if (M.kind === "code" || M.kind === "html") drawCode();
     else if (M.kind === "pdf") drawPdf();
     else body.innerHTML = `<div class="dv-paper" style="width:${800 * st.zoom}px"><div class="dv-page dv-plain" style="font-size:${15 * st.zoom}px">${esc(M.text || "").replace(/\n/g, "<br>") || `<p class="muted">Текста нет.</p>`}${(M.hidden || []).length ? `<h4>Скрытый текст</h4>${M.hidden.map((h) => `<p class="dv-hid">${esc(h)}</p>`).join("")}` : ""}</div></div>`;
+  };
+
+  // RTF presents only validated, escaped text runs; ODP is an explicitly
+  // labelled text view per slide, not a reconstruction of Impress layout.
+  const drawOpenContent = () => {
+    const M = st.M;
+    const run = r => {
+      let text = esc(String(r.text || "")).replace(/\n/g,"<br>");
+      for (const [bit, tag] of [[1,"b"],[2,"i"],[4,"u"],[8,"s"]]) if (r.fmt & bit) text = "<"+tag+">"+text+"</"+tag+">";
+      return text;
+    };
+    let html = "", inTable = false;
+    const nav = M.kind === "odp";
+    if (nav) {
+      const slide = M.slides[st.slide] || { paragraphs:[] };
+      html = '<h3>Слайд '+(st.slide+1)+(slide.title ? ": "+esc(slide.title) : "")+"</h3>"+(slide.paragraphs.map(p=>"<p>"+esc(p)+"</p>").join("") || "<p>На слайде нет доступного текста.</p>");
+    } else {
+      for (const block of M.blocks || []) {
+        if (block.cells) {
+          if (!inTable) html+='<table class="dv-tbl"><tbody>';
+          inTable=true; html+="<tr>"+block.cells.map(c=>"<td>"+c.map(run).join("")+"</td>").join("")+"</tr>";
+        } else {
+          if (inTable) { html+="</tbody></table>"; inTable=false; }
+          html+="<p>"+(block.runs.map(run).join("") || "<br>")+"</p>";
+        }
+      }
+      if (inTable) html+="</tbody></table>";
+    }
+    const picker = nav ? '<label>Слайд <select class="select input sm lock-ok" aria-label="Выбрать слайд">'+M.slides.map((s,i)=>'<option value="'+i+'"'+(i===st.slide?" selected":"")+'>'+(i+1)+(s.title?" · "+esc(s.title):"")+(s.hidden?" (скрыт)":"")+"</option>").join("")+"</select></label>" : "";
+    body.innerHTML = '<div class="lo-view">'+picker+'<article class="lo-paper dv-page" style="font-size:'+Math.round(16*st.zoom)+'px;white-space:pre-wrap">'+(html || "<p>Нет доступного текста.</p>")+"</article></div>";
+    const selector = body.querySelector("select");
+    if (selector) selector.onchange=()=>{st.slide=Number(selector.value); drawOpenContent();body.querySelector("select")?.focus();};
+  };
+
+  const drawNotebook = () => {
+    const cells = st.M.cells || [], i = Math.max(0, Math.min(st.nbCell || 0, cells.length-1)), cell=cells[i];
+    body.innerHTML = '<div class="dv-paper dv-notebook"><div class="dv-page"><div class="dv-nb-nav"></div><p class="small muted dv-nb-note"></p><h3 class="dv-nb-title"></h3><div class="dv-nb-content"></div></div></div>';
+    const page=$(".dv-page",body), nav=$(".dv-nb-nav",page), note=$(".dv-nb-note",page), dest=$(".dv-nb-content",page);
+    page.style.fontSize=(14*st.zoom)+"px";
+    note.textContent="Режим чтения. Код не запускается. Вывод сохранён автором."+(st.M.omitted ? " Графический и интерактивный вывод пропущен." : "");
+    const labels={markdown:"Markdown",code:"Код",raw:"Текст"};
+    $(".dv-nb-title",page).textContent=cell ? "Ячейка "+(i+1)+" · "+labels[cell.type] : "В ноутбуке нет ячеек";
+    if(!cell) return;
+    const select=document.createElement("select"); select.setAttribute("aria-label","Перейти к ячейке");
+    cells.forEach((v,n)=>select.add(new Option((n+1)+" / "+cells.length+" · "+labels[v.type],n)));
+    select.value=String(i); select.onchange=()=>{st.nbCell=Number(select.value);drawNotebook();$(".dv-nb-nav select",body).focus();}; nav.append(select);
+    function block(s){const pre=document.createElement("pre");pre.style.whiteSpace="pre-wrap";pre.style.overflowWrap="anywhere";pre.textContent=s;dest.append(pre);}
+    block(cell.source); (cell.outputs||[]).forEach(s=>{const h=document.createElement("h4");h.textContent="Сохранённый текстовый вывод";dest.append(h);block(s);});
   };
 
   const drawCode = () => {
@@ -13562,18 +13699,41 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     const encName = { utf8bom: "UTF-8 с BOM", utf8: "UTF-8", cp1251: "Windows-1251", utf16le: "UTF-16", utf16be: "UTF-16 BE" }[M.enc] || M.enc;
     const fs = (14 * st.zoom).toFixed(1);
     body.innerHTML = `<div class="dv-codewrap">
-      ${canView ? `<div class="seg dv-ctabs"><button class="${st.codeTab === "view" ? "on" : ""}" data-ctab="view">Просмотр</button><button class="${st.codeTab === "code" ? "on" : ""}" data-ctab="code">${isHtml ? "Код" : "Текст"}</button></div>` : ""}
+      ${canView ? `<div class="seg dv-ctabs"><button class="${st.codeTab === "view" ? "on" : ""}" data-ctab="view">${isHtml ? "Читаемый вид" : "Просмотр"}</button><button class="${st.codeTab === "code" ? "on" : ""}" data-ctab="code">${isHtml ? "Код" : "Текст"}</button></div>` : ""}
       ${st.codeTab === "view" ? (isHtml ? `<iframe class="dv-frame" sandbox="" title="Просмотр страницы"></iframe>` : `<div class="dv-paper" style="width:${Math.round(820 * st.zoom)}px"><div class="dv-page dv-md" style="font-size:${fs}px">${mdToHtml(st.codeText)}</div></div>`)
         : `<div class="dv-code" style="font-size:${fs}px"><pre class="dv-ln" aria-hidden="true"></pre><textarea class="dv-ta" spellcheck="${isMd || M.ext === "txt" ? "true" : "false"}" ${st.edit ? "" : "readonly"} wrap="${isMd || M.ext === "txt" ? "soft" : "off"}"></textarea></div>`}
       <div class="dv-cstat small muted"><span id="dvCs"></span>${isJson && st.edit ? ` <button class="btn sm ghost" id="dvJfmt">Выровнять JSON</button>` : ""}</div></div>`;
     $$("[data-ctab]", body).forEach((b) => (b.onclick = () => { st.codeTab = b.dataset.ctab; drawCode(); }));
     const stat = () => {
       const t = st.codeText;
-      let extra = "";
+      let extra = isHtml && st.codeTab==="view" ? " · Без скриптов, внешних ресурсов и авторских стилей" : "";
       if (isJson) { try { JSON.parse(t); extra = " · JSON без ошибок"; } catch (e) { extra = ` · ошибка JSON: ${e.message}`; } }
       $("#dvCs", body).textContent = `строк ${t.split("\n").length} · символов ${t.length} · ${encName}, ${M.eol === "crlf" ? "Windows (CRLF)" : "LF"}${extra}`;
     };
-    if (st.codeTab === "view" && isHtml) $(".dv-frame", body).srcdoc = st.codeText;
+    if (st.codeTab === "view" && isHtml) {
+      // Parse into an inert template, then reconstruct a passive fragment. No URLs,
+      // styles, handlers, frames, or other active content from the submitted page.
+      const input=document.createElement("template"), safe=document.createElement("div");
+      input.innerHTML=st.codeText;
+      const tags=new Set("article aside section header footer main nav h1 h2 h3 h4 h5 h6 p br hr ol ul li table thead tbody tfoot tr td th caption div span b i u em strong s small sub sup code pre blockquote dl dt dd figure figcaption".split(" "));
+      const omit=new Set("head title script style link meta base object embed iframe svg math template noscript".split(" "));
+      let inspected=0;
+      function copy(src,to,depth) {
+        if(depth>64 || inspected>32000) return;
+        for(const node of src.childNodes) {
+          if(++inspected>32000) break;
+          if(node.nodeType===3) {to.append(document.createTextNode(node.textContent));continue;}
+          if(node.nodeType!==1) continue;
+          const name=node.localName.toLowerCase(); if(omit.has(name)) continue;
+          if(name==="img"){if(node.alt)to.append(document.createTextNode("["+node.alt+"]"));continue;}
+          const dest=tags.has(name)?document.createElement(name):to;
+          if(dest!==to)to.append(dest);
+          copy(node,dest,depth+1);
+        }
+      }
+      copy(input.content,safe,0);
+      $(".dv-frame", body).srcdoc='<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; base-uri \'none\'; form-action \'none\'"><title>Читаемая версия</title>'+safe.innerHTML;
+    }
     const ta = $(".dv-ta", body);
     if (ta) {
       ta.value = st.codeText;
@@ -13598,18 +13758,48 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
 
   const drawSlides = () => {
     const M = st.M;
-    const avail = Math.max(480, body.clientWidth - 210);
-    // слайд целиком в окне: по ширине и по высоте
-    const W = Math.round(Math.min(avail, 1100, Math.max(360, (body.clientHeight - 60) / (M.ratio || 0.5625))) * st.zoom);
+    const legacy = M.kind === "legacy-ppt", narrow = body.clientWidth < 760;
+    const inset = parseFloat(getComputedStyle(body).paddingLeft) + parseFloat(getComputedStyle(body).paddingRight);
+    const avail = Math.max(120, body.clientWidth - inset - (narrow ? 2 : 200));
+    const W = Math.round(Math.min(avail, 1100, Math.max(200, (body.clientHeight - (narrow ? 105 : 60)) / (M.ratio || .5625))) * st.zoom);
     const s = M.slides[st.slide];
-    body.innerHTML = `<div class="dv-deck"><div class="dv-thumbs">${M.slides.map((x, i) => {
+    // Full text stays selectable even if a huge outline would generate too many DOM nodes.
+    const denseText = legacy && !!s && (s.paragraphs.reduce((n,t)=>n+t.length,0)>65536 ||
+      s.paragraphs.reduce((n,t)=>n+t.split("\n",513).length,0)>512);
+    const hasLayout = !!s?.shapes.length && !denseText;
+    const textMode = legacy && (st.pptText === true || !hasLayout);
+    body.innerHTML = `<div class="dv-deck${narrow ? " dv-compact-deck" : ""}"><div class="dv-thumbs" role="group" aria-label="Слайды">${M.slides.map((x, i) => {
       const first = (x.shapes.find((sh) => sh.paras?.some((p) => p.runs?.some((r) => trimText((r.t || ""))))) || {}).paras;
-      const t = first ? trimText(first.map((p) => (p.runs || []).map((r) => r.t).join("")).join(" ")).slice(0, 60) : "";
-      return `<button class="dv-thumb ${i === st.slide ? "on" : ""}" data-sl="${i}"><b>${i + 1}</b><span>${esc(t || "без текста")}</span>${x.hidden ? `<small class="muted">скрыт</small>` : ""}</button>`;
+      const t = (x.title || (first ? trimText(first.slice(0,4).map((p) => (p.runs || []).slice(0,4).map((r) => (r.t || "").slice(0,60)).join("")).join(" ")) : "")).slice(0, 60);
+      return `<button class="dv-thumb ${i === st.slide ? "on" : ""}" data-sl="${i}" aria-pressed="${i === st.slide}"><b>${i + 1}</b><span>${esc(t || "без текста")}</span>${x.hidden ? `<small class="muted">скрыт</small>` : ""}</button>`;
     }).join("")}</div>
-      <div class="dv-stage">${s ? dvSlide(s, M, W) : `<p class="muted">В презентации нет слайдов.</p>`}
+      <div class="dv-stage">${s && legacy ? `<div class="lo-slide-status"><span>Слайд ${st.slide+1} из ${M.slides.length}</span>${hasLayout ? `<button class="btn sm ghost lock-ok" id="dvPptText" aria-pressed="${textMode}">${textMode ? "К макету слайда" : "Текст слайда"}</button>` : ""}</div>` : ""}
+        ${!s ? `<p class="muted">В презентации нет слайдов.</p>` : textMode ? `<article class="lo-paper dv-page lo-slide-text" aria-label="Содержание слайда" style="--lo-size:${st.zoom}"></article>` : dvSlide(s, M, W)}
         ${s?.notes ? `<div class="dv-notes"><b>Заметки докладчика</b><div>${esc(s.notes).replace(/\n/g, "<br>")}</div></div>` : ""}</div></div>`;
-    $$("[data-sl]", body).forEach((b) => (b.onclick = () => { if (st.edit) collectSlide(); st.slide = +b.dataset.sl; drawSlides(); }));
+    if (legacy && s) {
+      if (textMode) {
+        const page = $(".lo-slide-text",body);
+        page.textContent = s.paragraphs.join("\n\n") || "На слайде нет доступного текста.";
+      } else {
+        for (const img of $$("[data-ppt-img]",body)) img.src = M.pictures[img.dataset.pptImg];
+      }
+      $("#dvPptText",body)?.addEventListener("click",()=>{st.pptText=!textMode;drawSlides();$("#dvPptText",body)?.focus({preventScroll:true});});
+    }
+    const changeSlide = i => {
+      if (st.edit) collectSlide();
+      st.slide = i; drawSlides();
+      const thumb = $(`[data-sl="${i}"]`,body);
+      thumb?.focus({preventScroll:true}); thumb?.scrollIntoView({block:"nearest",inline:"nearest"});
+    };
+    $$("[data-sl]", body).forEach((b) => {
+      b.onclick = () => changeSlide(+b.dataset.sl);
+      b.onkeydown = e => {
+        if (!["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End"].includes(e.key)) return;
+        e.preventDefault();
+        const i=e.key==="Home"?0:e.key==="End"?M.slides.length-1:Math.max(0,Math.min(M.slides.length-1,st.slide+(/Right|Down/.test(e.key)?1:-1)));
+        changeSlide(i);
+      };
+    });
     if (st.edit) $$(".dv-slide .dv-txt", body).forEach((t) => { t.contentEditable = "true"; t.addEventListener("input", markDirty); });
     // правки этого слайда, сделанные раньше, — на месте (DOM перерисован из модели)
     const sl = $(".dv-slide", body);
@@ -13679,7 +13869,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       <div class="dv-tabs">${M.sheets.map((x, i) => `<button class="dv-tab ${i === st.sheet ? "on" : ""}${x.hidden ? " muted" : ""}" data-sh="${i}">${esc(x.name)}${x.hidden ? " (скрыт)" : ""}${st.cells[i] && Object.keys(st.cells[i]).length ? " •" : ""}</button>`).join("")}</div>
       ${st.edit ? `<p class="small muted dv-xnote">Excel пересчитает формулы при открытии файла; здесь у изменённых ячеек видно введённое значение. Двойной щелчок или ввод с клавиатуры — правка ячейки, Enter — записать, Esc — отменить.</p>` : ""}</div>`;
     placeDrawings(sh, body, st.M.sheets || []);
-    const inspect = M.kind === "xlsx" && !M.legacy && !criterion ? ExcelReview.attach(body, st, drawSheet) : null;
+    const inspect = M.kind === "xlsx" && !M.legacy && !M.sourceLabel && !criterion ? ExcelReview.attach(body, st, drawSheet) : null;
     $("#dvMore", body)?.addEventListener("click", () => { st.rowsShown = Math.min(sh.rows, limit + 1000); drawSheet(); });
     $$("[data-sh]", body).forEach((b) => (b.onclick = () => { st.sheet = +b.dataset.sh; st.sel = null; st.rowsShown = 0; drawSheet(); }));
     const fx = $("#dvFx", body);
@@ -14010,7 +14200,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     try {
       const r = await api("doc_save", { path, out, edits, b64 });
       SND.play("done");
-      if (out) toast(`Сохранено: ${out.split(/[\\/]/).pop()}`, "ok", { label: "Открыть папку", run: () => api("open_path", { path: out, select: true }) });
+      if (out) showSavedResult("Сохранить как", r.path || out);
       else {
         const reloadWork = async () => {
           await refresh();
@@ -14047,7 +14237,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     }
   };
 
-  const resize = () => { if (!criterion && m.isConnected && st.M?.kind === "pptx") { if (st.edit) collectSlide(); drawSlides(); } };
+  const resize = () => { if (!criterion && m.isConnected && ["pptx","legacy-ppt"].includes(st.M?.kind)) { if (st.edit) collectSlide(); drawSlides(); } };
   window.addEventListener("resize", resize);
   if (inline) inline.jump = target => {
     if (target.cell) openRemarkCell(st,body,target.cell,draw);

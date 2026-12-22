@@ -318,7 +318,8 @@
 @media print{.product-home .story-track{display:none}}
 
 /* Process sheets: real workflows, chapter anchors, pinned source files. */
-.process-atlas{padding-block:clamp(2.6rem,6.1vw,6.5rem);color:var(--ink);scroll-margin-top:1rem}
+.process-atlas{padding-top:clamp(2.6rem,6.1vw,6.5rem);padding-bottom:0;color:var(--ink);scroll-margin-top:1rem}
+.product-home #system-map.system-route{margin-top:clamp(2rem,4vw,3.8rem)}
 .pm-heading{max-width:63rem;margin-bottom:clamp(1.3rem,3vw,2.4rem)}
 .pm-rule{display:flex;align-items:center;gap:.8rem;margin:0 0 .76rem;color:var(--muted);font:540 .76rem/1.35 var(--sans)}
 .pm-rule i{height:1px;flex:auto;background:var(--hair);max-width:11rem}

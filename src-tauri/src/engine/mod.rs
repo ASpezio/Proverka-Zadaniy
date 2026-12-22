@@ -42,7 +42,10 @@ mod subject_windows;
 pub mod docx;
 pub mod docview;
 mod drawio;
+mod source;
 mod legacy;
+mod open_formats;
+mod rtf;
 #[cfg(not(feature = "journal-only"))]
 pub mod extras;
 #[cfg(not(feature = "journal-only"))]
@@ -53,6 +56,7 @@ mod recovery;
 mod revision;
 pub mod history;
 pub mod imgfit;
+pub mod raster_import;
 pub mod lessons;
 pub mod meta;
 pub mod crypto;

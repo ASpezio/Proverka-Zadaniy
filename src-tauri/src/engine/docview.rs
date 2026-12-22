@@ -180,6 +180,7 @@ fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
         [b'B', b'M', ..] => Some("image/bmp"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ if bytes.get(4..8)==Some(b"ftyp") && super::raster_import::avif_dimensions(bytes).is_ok() => Some("image/avif"),
         _ => None,
     }
 }
@@ -2819,13 +2820,17 @@ pub fn pptx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
 
 /// Текстовые форматы, которые правятся как текст (код, разметка, конфигурации).
 const TEXT_EXT: &[&str] = &[
-    "txt", "text", "md", "markdown", "log", "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "toml", "properties", "env", "py", "pyw", "ipynb", "js", "mjs", "ts", "jsx", "tsx", "css", "scss", "less", "c", "h", "cpp", "hpp", "cc", "cs", "java", "kt", "swift", "go", "rs", "php", "rb", "pl", "lua", "r", "m", "sql", "sh", "bash", "bat", "cmd", "ps1", "pas", "dpr", "bas", "vb", "vbs", "asm", "s", "tex", "bib", "svg", "dot", "puml", "gitignore", "dockerfile", "makefile", "srt", "vtt",
+    "txt", "text", "md", "markdown", "log", "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "toml", "properties", "env", "py", "pyw", "js", "mjs", "ts", "jsx", "tsx", "css", "scss", "less", "c", "h", "cpp", "hpp", "cc", "cs", "java", "kt", "swift", "go", "rs", "php", "rb", "pl", "lua", "r", "m", "sql", "sh", "bash", "bat", "cmd", "ps1", "pas", "dpr", "bas", "vb", "vbs", "asm", "s", "tex", "bib", "svg", "dot", "puml", "gitignore", "dockerfile", "makefile", "srt", "vtt",
 ];
 
 pub fn kind_of(path: &str) -> &'static str {
     let e = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match e.as_str() {
-        "drawio" => "drawio",
+        "rtf" => "rtf",
+        "ods" => "ods",
+        "odp" => "odp",
+        "ipynb" => "notebook",
+        "drawio" | "svg" | "odg" | "vsdx" | "xmind" => "drawio",
         "doc" => "legacy-doc",
         "xls" => "legacy-xls",
         "ppt" => "legacy-ppt",
@@ -2882,23 +2887,72 @@ pub fn text_encode(s: &str, enc: &str, eol: &str) -> Vec<u8> {
     }
 }
 
-fn csv_rows(text: &str, tsv: bool) -> (Vec<Vec<String>>, char) {
-    if tsv {
-        (text.lines().map(|l| l.split('\t').map(|c| c.to_string()).collect()).collect(), '\t')
-    } else {
-        super::moodle::parse_csv(text)
+/// Keep the same cells in the viewer, in local edits and in the grading payload.
+/// Preserve empty columns and quoted newlines rather than folding whitespace.
+fn csv_rows(text: &str, tsv: bool) -> Result<(Vec<Vec<String>>, char), String> {
+    let bad = "Некорректные кавычки в CSV/TSV";
+    let large = "Таблица CSV/TSV превышает лимит встроенного чтения";
+    if text.len() > 8 << 20 { return Err(large.into()); }
+    let mut quoted = false;
+    let mut commas = 0;
+    let mut semis = 0;
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => semis += 1,
+            ',' if !quoted => commas += 1,
+            '\n' | '\r' if !quoted => break,
+            _ => {}
+        }
     }
+    let sep = if tsv { '\t' } else if semis > commas {';'} else {','};
+    let mut rows = vec![]; let mut row = vec![]; let mut field = String::new();
+    let mut quoted = false; let mut closed = false; let mut cells = 0;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if quoted {
+            if c != '"' { field.push(c); }
+            else if it.peek() == Some(&'"') { field.push('"'); it.next(); }
+            else { quoted = false; closed = true; }
+        } else if c == sep || matches!(c, '\n'|'\r') {
+            row.push(std::mem::take(&mut field)); cells += 1; closed = false;
+            if c != sep {
+                if c == '\r' && it.peek() == Some(&'\n') { it.next(); }
+                rows.push(std::mem::take(&mut row));
+            }
+        } else if c == '"' && field.is_empty() && !closed { quoted = true; }
+        else if closed { return Err(bad.into()); }
+        else { field.push(c); }
+        if cells >= 120_000 || row.len() > 4096 || rows.len() > 30000 || field.len() > 262144 { return Err(large.into()); }
+    }
+    if quoted { return Err(bad.into()); }
+    if closed || !field.is_empty() || !row.is_empty() { row.push(field); rows.push(row); }
+    Ok((rows, sep))
+}
+pub(super) fn csv_extract(path: &str, bytes: &[u8]) -> Result<super::docx::Extracted,String> {
+    use std::fmt::Write;
+    if bytes.len() > 8 << 20 { return Err("CSV/TSV больше 8 МиБ".into()); }
+    let (text,_,_) = text_decode(bytes);
+    let (rows,_) = csv_rows(&text, path.to_lowercase().ends_with(".tsv"))?;
+    let mut marked = String::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c,v) in row.iter().enumerate() {
+            if !v.is_empty() { let _ = writeln!(marked, "{}{}: {}", col_letters(c), r+1, v.replace([super::docx::HID_START,super::docx::HID_END],"�")); }
+        }
+    }
+    Ok(super::docx::Extracted {marked, ..Default::default()})
 }
 
-pub fn csv_model(path: &str, bytes: &[u8]) -> Json {
+pub fn csv_model(path: &str, bytes: &[u8]) -> Result<Json,String> {
+    if bytes.len() > 8 << 20 {return Err("CSV/TSV больше 8 МиБ".into());}
     let (text, enc, _) = text_decode(bytes);
-    let (rows, sep) = csv_rows(&text, path.to_lowercase().ends_with(".tsv"));
-    let mut cells = Json::obj();
+    let (rows, sep) = csv_rows(&text, path.to_lowercase().ends_with(".tsv"))?;
+    let mut cells = Vec::new();
     let mut max_c = 0;
     for (r, row) in rows.iter().enumerate().take(X_MAX_ROWS) {
         for (c, v) in row.iter().enumerate().take(X_MAX_COLS) {
             if !v.is_empty() {
-                cells.set(&format!("{}{}", col_letters(c), r + 1), Json::obj().with("v", v.as_str()).with("raw", v.as_str()));
+                cells.push((format!("{}{}", col_letters(c), r + 1), Json::obj().with("v", v.as_str()).with("raw", v.as_str())));
             }
             max_c = max_c.max(c + 1);
         }
@@ -2918,21 +2972,23 @@ pub fn csv_model(path: &str, bytes: &[u8]) -> Json {
         .with("cols", ncols)
         .with("widths", Json::Arr(widths))
         .with("heights", Json::obj())
-        .with("cells", cells)
+        .with("cells", Json::Obj(cells))
         .with("merges", Json::arr())
         .with("freeze", Json::Null)
-        .with("truncated", rows.len() > X_MAX_ROWS);
-    Json::obj().with("kind", "csv").with("sheets", Json::Arr(vec![sheet])).with("styles", Json::arr()).with("enc", enc).with("sep", sep.to_string())
+        .with("truncated", rows.len() > X_MAX_ROWS || rows.iter().any(|r| r.len() > X_MAX_COLS));
+    Ok(Json::obj().with("kind", "csv").with("sheets", Json::Arr(vec![sheet])).with("styles", Json::arr()).with("enc", enc).with("sep", sep.to_string()))
 }
 
-pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Vec<u8> {
+pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Result<Vec<u8>,String> {
+    if bytes.len() > 8 << 20 {return Err("CSV/TSV больше 8 МиБ".into());}
     let (text, enc, eol) = text_decode(bytes);
     let tsv = path.to_lowercase().ends_with(".tsv");
-    let (mut rows, sep) = csv_rows(&text, tsv);
+    let (mut rows, sep) = csv_rows(&text, tsv)?;
     for e in edits.as_arr() {
         if let Json::Obj(m) = e.get("cells") {
             for (r, v) in m {
                 if let Some((c, row)) = cell_pos(r) {
+                    if row == 0 || row > X_MAX_ROWS || c >= X_MAX_COLS {return Err("Ячейка вне редактируемой области".into());}
                     while rows.len() < row {
                         rows.push(Vec::new());
                     }
@@ -2954,13 +3010,13 @@ pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Vec<u8> {
     while rows.last().map(|r| r.is_empty()).unwrap_or(false) {
         rows.pop();
     }
-    let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+
     let mut out = String::new();
     for r in &rows {
-        let line: Vec<String> = (0..width)
+        let line: Vec<String> = (0..r.len())
             .map(|i| {
                 let c = r.get(i).cloned().unwrap_or_default();
-                if !tsv && (c.contains(sep) || c.contains('"') || c.contains('\n') || c.contains('\r')) {
+                if c.contains(sep) || c.contains('"') || c.contains('\n') || c.contains('\r') {
                     format!("\"{}\"", c.replace('"', "\"\""))
                 } else {
                     c
@@ -2970,24 +3026,36 @@ pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Vec<u8> {
         out.push_str(&line.join(&sep.to_string()));
         out.push('\n');
     }
-    text_encode(&out, enc, eol)
+    Ok(text_encode(&out, enc, eol))
 }
 
 pub fn model(path: &str, bytes: &[u8]) -> Result<Json, String> {
     match kind_of(path) {
-        "drawio" => super::drawio::model(bytes),
+        "rtf" => super::rtf::model(bytes),
+        t @ ("ods" | "odp") => super::open_formats::model(t, bytes),
+        "notebook" => super::source::model(bytes),
+        "drawio" if path.rsplit('.').next().is_some_and(|ext| ext.eq_ignore_ascii_case("drawio")) => super::drawio::model(bytes),
+        "drawio" => super::drawio::external_model(path, bytes),
         "legacy-doc" | "legacy-xls" | "legacy-ppt" => super::legacy::model(path, bytes),
         "docx" => docx_model(bytes),
         "xlsx" => xlsx_model(bytes),
         "pptx" => pptx_model(bytes),
         "pdf" => Ok(Json::obj().with("kind", "pdf").with("b64", super::api::b64(bytes))),
-        "csv" => Ok(csv_model(path, bytes)),
+        "csv" => csv_model(path, bytes),
         "code" | "html" => {
-            let (text, enc, eol) = text_decode(bytes);
             let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+            if super::source::supported(&ext) { super::source::checked_text(bytes)?; }
+            let (text, enc, eol) = text_decode(bytes);
             Ok(Json::obj().with("kind", kind_of(path)).with("text", text).with("enc", enc).with("eol", if eol == "\r\n" { "crlf" } else { "lf" }).with("ext", ext))
         }
-        "image" => Ok(Json::obj().with("kind", "image").with("src", raster_url(bytes)?)),
+        "image" if super::raster_import::is_tiff(path) => {
+            let frames = super::raster_import::tiff_pages(bytes)?.iter().map(|b| raster_url(b)).collect::<Result<Vec<_>,_>>()?;
+            Ok(Json::obj().with("kind","image").with("src",frames[0].as_str()).with("frames",frames))
+        }
+        "image" => {
+            if super::raster_import::is_avif(path) {super::raster_import::avif_dimensions(bytes)?;}
+            Ok(Json::obj().with("kind", "image").with("src", raster_url(bytes)?))
+        },
         _ => {
             let ex = super::docx::extract(path, bytes);
             Ok(Json::obj().with("kind", "text").with("text", ex.visible()).with("hidden", ex.hidden()))
@@ -3000,7 +3068,7 @@ pub fn save(path: &str, bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
         "docx" => docx_save(bytes, edits),
         "xlsx" => xlsx_save(bytes, edits),
         "pptx" => pptx_save(bytes, edits),
-        "csv" => Ok(csv_save(path, bytes, edits)),
+        "csv" => csv_save(path, bytes, edits),
         "code" | "html" => {
             let (_, enc, eol) = text_decode(bytes);
             let t = edits.as_arr().first().map(|e| e.get("text").str_or("")).unwrap_or_default();
@@ -3219,12 +3287,12 @@ mod tests {
     #[test]
     fn text_and_csv() {
         let src = super::super::text::encode_cp1251("Студент;Балл\r\nГромобоев Тихон;4\r\n\"Лесовикова; Марфа\";5\r\n");
-        let m = csv_model("оценки.csv", &src);
+        let m = csv_model("оценки.csv", &src).unwrap();
         assert_eq!(m.get("enc").str_or(""), "cp1251");
         let c = m.get("sheets").as_arr()[0].get("cells").clone();
         assert_eq!(c.get("A3").get("v").str_or(""), "Лесовикова; Марфа");
         let e = super::super::json::parse(r#"[{"sheet":0,"cells":{"B2":"5","A4":"Медовиков Савва","B4":"3"}}]"#).unwrap();
-        let out = csv_save("оценки.csv", &src, &e);
+        let out = csv_save("оценки.csv", &src, &e).unwrap();
         let (t, enc, eol) = text_decode(&out);
         assert_eq!((enc, eol), ("cp1251", "\r\n"));
         assert_eq!(t, "Студент;Балл\nГромобоев Тихон;5\n\"Лесовикова; Марфа\";5\nМедовиков Савва;3\n");

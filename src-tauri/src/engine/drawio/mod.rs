@@ -1,6 +1,8 @@
 //! Offline, read-only diagrams.net import. Both the viewer and the grader use
 //! the same graph; no SVG/HTML, embedded images, links or styles are executed.
 mod xml;
+mod diagrams;
+pub(super) use diagrams::{external_extract, external_model};
 use super::{docx::Extracted, json::Json, zip};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

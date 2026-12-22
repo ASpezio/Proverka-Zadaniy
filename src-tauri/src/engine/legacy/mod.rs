@@ -11,6 +11,9 @@ pub(super) fn is_legacy(path: &str) -> bool {
     matches!(super::core::ext_of(path).as_str(), "doc" | "xls" | "ppt")
 }
 
+/// Only images belonging to active visible PPT slides enter the regular, privacy-gated OCR path.
+pub(super) fn ppt_work_pictures(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> { ppt::work_pictures(bytes) }
+
 pub(super) fn work_has_legacy(w: &super::core::Work) -> bool {
     std::iter::once(&w.path).chain(w.sources.iter()).any(|p| is_legacy(p))
 }
@@ -35,7 +38,7 @@ pub(super) fn detect_cfb(bytes: &[u8]) -> Result<&'static str, String> {
 pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Extracted, String> {
     let ext = super::core::ext_of(path);
     let result = match ext.as_str() {
-        "doc" if bytes.starts_with(b"{\\rtf") => Ok(docx::from_rtf(bytes)),
+        "doc" if bytes.starts_with(b"{\\rtf") => super::rtf::extract(bytes),
         "doc" if bytes.starts_with(b"PK") => Ok(docx::from_docx(bytes)),
         "xls" if bytes.starts_with(b"PK") => Ok(super::office::from_xlsx(bytes)),
         "ppt" if bytes.starts_with(b"PK") => Ok(super::office::from_pptx(bytes)),
@@ -50,13 +53,7 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Extracted, String> {
 pub(super) fn model(path: &str, bytes: &[u8]) -> Result<Json, String> {
     let ext = super::core::ext_of(path);
     let mut m = match ext.as_str() {
-        "doc" if bytes.starts_with(b"{\\rtf") => {
-            let ex = docx::from_rtf(bytes);
-            let text = ex.visible();
-            Json::obj().with("kind", "legacy-doc").with("text", &text)
-                .with("paragraphs", text.lines().map(str::to_owned).collect::<Vec<_>>())
-                .with("note", "Документ RTF с расширением DOC. Показан текст без исходной вёрстки.")
-        }
+        "doc" if bytes.starts_with(b"{\\rtf") => super::rtf::model(bytes)?,
         "doc" if bytes.starts_with(b"PK") => docview::docx_model(bytes)?,
         "xls" if bytes.starts_with(b"PK") => docview::xlsx_model(bytes)?,
         "ppt" if bytes.starts_with(b"PK") => docview::pptx_model(bytes)?,
