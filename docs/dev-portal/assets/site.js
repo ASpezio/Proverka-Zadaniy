@@ -71,7 +71,12 @@
  });figureView.addEventListener('close',()=>figureCanvas.replaceChildren());}
  const headings=$$('.prose h2[id]'), outline=$$('.outline nav a');
  if(headings.length&&outline.length){
-   const active=id=>{outline.forEach(a=>{let key;try{key=decodeURIComponent(a.hash.slice(1))}catch{key=a.hash.slice(1)}if(key===id)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current')})};
+   let currentId=null;
+   const active=id=>{
+     let selected=null;outline.forEach(a=>{let key;try{key=decodeURIComponent(a.hash.slice(1))}catch{key=a.hash.slice(1)}if(key===id){a.setAttribute('aria-current','location');selected=a}else a.removeAttribute('aria-current')});
+     if(currentId!==id&&selected){const box=selected.closest('.outline-stick');if(box&&!box.contains(document.activeElement)){const b=selected.getBoundingClientRect(),r=box.getBoundingClientRect();const margin=12;if(b.bottom>r.bottom-margin)box.scrollTop+=b.bottom-r.bottom+margin;else if(b.top<r.top+margin)box.scrollTop+=b.top-r.top-margin}}
+     currentId=id;
+   };
    let queued=false;const refresh=()=>{queued=false;let h=headings[0];for(const x of headings){if(x.getBoundingClientRect().top<=128)h=x;else break}active(h.id)};
    window.addEventListener('scroll',()=>{if(!queued){queued=true;requestAnimationFrame(refresh)}},{passive:true});refresh();
  }

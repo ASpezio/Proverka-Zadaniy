@@ -124,7 +124,7 @@ def run(out):
     media_dir.mkdir(exist_ok=True)
     for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','subject-checks.png','model.png','look.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
-    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp','task-creation.gif','task-creation.webm','task-creation-poster.webp','work-intake.gif','work-intake.webm','work-intake-poster.webp','model-diagnostics.gif','model-diagnostics.webm','model-diagnostics-poster.webp','two-pass-setup.gif','two-pass-setup.webm','two-pass-setup-poster.webp'):
+    for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp','task-creation.gif','task-creation.webm','task-creation-poster.webp','work-intake.gif','work-intake.webm','work-intake-poster.webp','model-diagnostics.gif','model-diagnostics.webm','model-diagnostics-poster.webp','two-pass-setup.gif','two-pass-setup.webm','two-pass-setup-poster.webp','task-editor-live.gif','task-editor-live.webm','task-editor-live-poster.webp','journal-entry-live.gif','journal-entry-live.webm','journal-entry-live-poster.webp'):
         shutil.copyfile(BASE/'assets'/'media'/filename,media_dir/filename)
     for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
         shutil.copyfile(fonts/filename,out/'assets'/filename)
@@ -182,6 +182,22 @@ def run(out):
     # The index can be browsed with scripts turned off. Full-text filtering only
     # refines links already present in HTML; the guide remains the single source.
     notes = {
+        'start-install':'Выберите одну из трёх редакций Windows, скачайте установщик или EXE, сохраните данные при обновлении.',
+        'start-capabilities':'Карта основных функций: проверка, журнал, модели, экспорт, данные и разработка с иллюстрациями.',
+        'arch-ui-modules':'Как связаны пятнадцать JavaScript-модулей и соответствующие обработчики ядра.',
+        'arch-command-boundaries':'Граница запроса: режим редакции, блокировки, актуальность версии, ошибки и сохранение.',
+        'checking-authoring':'Как создать условие, эталон, варианты и распределить задания.',
+        'checking-integrity':'Как программа обнаруживает и объясняет ловушки, совпадения и признаки ИИ.',
+        'checking-subject-lab':'Предметные проверки Excel, Access, SymPy и Python: возможности и границы расчётов.',
+        'checking-moodle':'Входящие выгрузки Moodle, веб-службы и обратный перенос оценок.',
+        'checking-feedback':'Как из результата сформировать адресный отзыв, PDF и материалы защиты.',
+        'checking-validation':'Золотой набор, паспорт модели, A/B, экзамен и повторные прогоны.',
+        'checking-research':'Исследовательские выгрузки, CTT и ограничения интерпретации обезличенных данных.',
+        'journal-schedule':'Как график занятий задаёт даты выдачи, сроки и одноимённые работы.',
+        'journal-statistics':'Как читать среднее, успеваемость, качество, СОУ, сценарии долгов и риски.',
+        'journal-outcomes':'Как связаны РПД, критерии, доказательства, компетенции и отработка.',
+        'journal-moodle':'Что импортируется через ZIP, таблицы и календарь, и когда результаты уходят на сервер.',
+        'platform-workplace':'Настройки оформления, звука, уведомлений и трея без изменения правил оценивания.',
         'start-route':'С чего начать преподавателю, разработчику и тому, кто впервые собирает проект.',
         'start-terms':'Задание, сдача, результат, журнал: какой объект искать, когда автор прислал несколько файлов.',
         'start-requirements':'Какие инструменты нужны для документации, стенда и оконной сборки.',

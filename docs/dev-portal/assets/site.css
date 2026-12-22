@@ -1604,3 +1604,16 @@ a.skip { background:#43317f; }
  .ix-group>header {position:static}
  .ix-toolbar,.ix-proof,.ix-return,.ix-tally,.ix-banner .js-only {display:none!important}
 }
+
+/* On a phone, the capability matrix becomes readable paired rows instead of three narrow cells. */
+@media(max-width:680px){
+ .prose .coverage-table{display:block;width:100%;overflow:visible;border:1px solid var(--hair);border-radius:8px;box-shadow:none;background:var(--panel)}
+ .prose .coverage-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+ .prose .coverage-table tbody{display:block;width:100%}
+ .prose .coverage-table tr{display:grid;grid-template-columns:1fr;gap:.32rem;padding:.8rem .85rem;border-bottom:1px solid var(--hair)}
+ .prose .coverage-table tr:last-child{border-bottom:0}
+ .prose .coverage-table td{display:block;border:0;padding:0!important;min-width:0;background:transparent!important;overflow-wrap:normal;word-break:normal;font-size:.92rem;line-height:1.55}
+ .prose .coverage-table td:first-child{font-weight:650;font-size:1rem}
+ .prose .coverage-table td:nth-child(3){font-size:.84rem;margin-top:.18rem}
+ .prose .coverage-table td:nth-child(3)::before{content:'Смотреть: ';color:var(--muted);font-weight:500}
+}

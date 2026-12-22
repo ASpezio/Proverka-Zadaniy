@@ -513,3 +513,5 @@
 .packet-run[data-icon=stop] span{height:.49rem;width:.49rem;clip-path:none}
 .packet-run[data-icon=next] span{clip-path:polygon(0 38%,62% 38%,43% 13%,62% 5%,100% 50%,62% 95%,43% 87%,62% 62%,0 62%)}
 @media(forced-colors:active){.packet-run span{background:ButtonText;forced-color-adjust:none}}
+
+.handbook-head .coverage-link{margin:.75rem 0 0}.coverage-link a{color:var(--ink);font-weight:600;text-underline-offset:.2em}

@@ -15,6 +15,55 @@
 <ol class="plate-mobile" aria-label="Маршрут первого вклада"><li><strong>Повторить</strong><span>Зафиксировать результат на отдельном профиле.</span></li><li><strong>Изменить</strong><span>Внести одну правку, связанную с симптомом.</span></li><li><strong>Проверить</strong><span>Повторить тот же пример и запустить подходящий тест.</span></li><li><strong>Отправить</strong><span>Показать исходный симптом, правку и результат в pull request.</span></li></ol>
 <figcaption>Сначала получите результат «до». Тогда скриншот или тест «после» покажет, что изменила именно ваша правка.</figcaption></figure>
 
+<h2 id="start-install">Установка или обновление для работы в Windows</h2>
+<p>Программа рассчитана на Windows 10 и 11 (x64) с WebView2. Если вам нужен только журнал или только проверка, используйте отдельную сборку; её нельзя переключить в полную через настройки.</p>
+<table><thead><tr><th scope="col">Что нужно</th><th scope="col">С установкой</th><th scope="col">Без установки</th></tr></thead><tbody>
+<tr><td>Проверка + журнал: обе функции и перенос оценок между ними</td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe">Proverka-Setup.exe</a></td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/ProverkaZadaniy.exe">ProverkaZadaniy.exe</a></td></tr>
+<tr><td>Только проверка: задания, модели, результаты; без записи в журнал</td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Checking-Setup.exe">Proverka-Checking-Setup.exe</a></td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Checking.exe">Proverka-Checking.exe</a></td></tr>
+<tr><td>Только журнал: ведение и экспорт без модели</td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Journal-Setup.exe">Proverka-Journal-Setup.exe</a></td><td><a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Journal.exe">Proverka-Journal.exe</a></td></tr>
+</tbody></table>
+<ol><li>Скачайте файл нужной редакции только из <a href="https://github.com/ASpezio/Proverka-Zadaniy/releases/latest">официального релиза проекта</a>. Установщик проведёт по шагам; отдельный EXE запускается без установки. Переносной режим хранения данных включается отдельно.</li><li>При обновлении сделайте резервную копию и закройте приложение, в том числе в области уведомлений.</li><li>Установите нужную редакцию поверх прежней с той же папкой и областью установки. В полной сборке нужный модуль выбирают в «Настройки → Модули». Данные проверяются по фактическому каталогу профиля, а не по названию EXE.</li><li>После запуска проверьте, открываются ли старый журнал и настройки. Если они не показались, не создавайте поверх них новый профиль — сначала <a href="platform.html#data">определите каталог данных</a>.</li></ol>
+<p><strong>Что делать дальше:</strong> для проверки откройте <a href="checking.html#checking-intake">приём работ</a>, для ручного журнала — <a href="journal.html#journal-route">путь оценки</a>; модель для ручного заполнения журнала не нужна. Подробнее о сборках: <a href="platform.html#editions">различия редакций</a>.</p>
+
+<h2 id="start-capabilities">Полный маршрут по возможностям программы</h2>
+<p>Здесь собраны основные пользовательские и разработческие области проекта. Для каждой есть вход в объяснение и ссылка на ближайший визуальный материал. Не каждый внутренний метод требует отдельного видео: для таких методов предусмотрен <a href="architecture.html#arch-ipc-index">указатель IPC</a> и ссылки на исходники. Подлинные видео показывают действия в программе; монтажи и схемы показывают иллюстрацию процесса, а не новый запуск модели.</p>
+<h3 id="capabilities-1">Установка и начало работы</h3><table class="coverage-table"><thead><tr><th scope="col">Возможность</th><th scope="col">Что объяснено</th><th scope="col">Что посмотреть</th></tr></thead><tbody>
+<tr><td><a href="start.html#start-install">Выбор редакции, установка, обновление</a></td><td>Три сборки, правила сохранения данных</td><td><a href="platform.html#editions">Схема редакций</a></td></tr>
+<tr><td><a href="start.html#start-lab">Учебный запуск без реальных данных</a></td><td>Подготовка профиля, повторение ошибки</td><td><a href="start.html#razbor-regulyator">Разбор элемента UI</a></td></tr>
+<tr><td><a href="platform.html#platform-workplace">Оформление, уведомления, звук</a></td><td>Настройки рабочего места и границы расчёта</td><td><a href="assets/media/look.png">Оригинальный экран</a></td></tr>
+</tbody></table>
+<h3 id="capabilities-2">Проверка работ</h3><table class="coverage-table"><thead><tr><th scope="col">Возможность</th><th scope="col">Что объяснено</th><th scope="col">Что посмотреть</th></tr></thead><tbody>
+<tr><td><a href="checking.html#checking-authoring">Создание задания, эталона и вариантов</a></td><td>Как связаны условие, ответы, область действия и генератор</td><td><a href="index.html#task-editor-live">Непрерывная запись создания</a></td></tr>
+<tr><td><a href="checking.html#checking-intake">Импорт, папка, архив, группировка файлов</a></td><td>План, привязка автора и варианта, отмена</td><td><a href="checking.html#razbor-komplekt-faylov">Интерактивный рисунок</a></td></tr>
+<tr><td><a href="checking.html#checking-formats">Чтение Word, PDF, фото и таблиц</a></td><td>Что именно извлекается, где просмотреть исходник</td><td><a href="index.html#work-intake">Монтаж из исходных экранов</a></td></tr>
+<tr><td><a href="checking.html#checking-subject-lab">Предметные проверки Excel, Access, Python</a></td><td>Доступные проверки и границы безопасного просмотра</td><td><a href="assets/media/subject-checks.png">Оригинальные настройки</a></td></tr>
+<tr><td><a href="checking.html#checking-scope">Обычная и свободная рубрика</a></td><td>Что меняется при отсутствии условия</td><td><a href="checking.html#checking-score">Рисунок и разбор оценки</a></td></tr>
+<tr><td><a href="checking.html#checking-providers">Подключение локального или облачного провайдера</a></td><td>Параметры, приватность, предварительная проверка маршрута</td><td><a href="assets/media/model.png">Оригинальный экран</a></td></tr>
+<tr><td><a href="checking.html#checking-direct-agent">Direct, агент и инструменты MCP</a></td><td>Кто запрашивает материалы, журнал запросов</td><td><a href="checking.html#figure-direct-agent">Схема обмена</a></td></tr>
+<tr><td><a href="checking.html#checking-two-pass">Очередь и несколько проверяющих</a></td><td>Независимые проходы, расхождения и возобновление</td><td><a href="index.html#pass-film">Запись реальных действий</a></td></tr>
+<tr><td><a href="checking.html#checking-integrity">Признаки ИИ, списывание и ловушки</a></td><td>Как отличить признаки от подтверждённого основания</td><td><a href="checking.html#checking-score">Разбор допуска</a></td></tr>
+<tr><td><a href="checking.html#checking-score">Разбор результата, цитата, ручное решение</a></td><td>Как предложение модели становится оценкой</td><td><a href="checking.html#proof-source">Подлинная карточка с увеличением</a></td></tr>
+<tr><td><a href="checking.html#checking-feedback">Обратная связь, защита и доработка</a></td><td>Подготовка отзывов, адресные файлы и вопросы</td><td><a href="assets/media/report.png">Ведомость</a></td></tr>
+<tr><td><a href="checking.html#checking-validation">Паспорт модели, золотой набор, A/B и экзамен</a></td><td>Критерии качества и сравнительный прогон</td><td><a href="assets/media/passport.png">Оригинальный паспорт</a></td></tr>
+<tr><td><a href="checking.html#checking-research">Исследовательские выгрузки</a></td><td>Обезличенные данные, показатели и их ограничения</td><td><a href="platform.html#speed">Схема измерений</a></td></tr>
+</tbody></table>
+<h3 id="capabilities-3">Журнал группы</h3><table class="coverage-table"><thead><tr><th scope="col">Возможность</th><th scope="col">Что объяснено</th><th scope="col">Что посмотреть</th></tr></thead><tbody>
+<tr><td><a href="journal.html#journal-scope">Группы, список, предмет и семестр</a></td><td>Как выбирается нужная строка и столбец</td><td><a href="index.html#journal-entry-live">Непрерывная запись создания группы</a></td></tr>
+<tr><td><a href="journal.html#journal-schedule">Посещаемость, расписание, сроки</a></td><td>График, даты выдачи, посещения и пропуски</td><td><a href="assets/media/attendance.png">Оригинальный экран</a></td></tr>
+<tr><td><a href="journal.html#journal-attestation">Средние, расчётные столбцы и аттестация</a></td><td>Требования, источники среднего и итоги</td><td><a href="journal.html#razbor-yacheyka-avtomata">Интерактивный рисунок</a></td></tr>
+<tr><td><a href="journal.html#journal-outcomes">Компетенции, РПД и отработка</a></td><td>Связь результатов обучения и критериев</td><td><a href="assets/media/competencies.png">Оригинальная матрица</a></td></tr>
+<tr><td><a href="journal.html#journal-statistics">Статистика, долги и аналитика</a></td><td>Как читать сегменты, средние и показатели</td><td><a href="index.html#tour-stats">Три состояния ПР4</a></td></tr>
+<tr><td><a href="journal.html#journal-import">Импорт и экспорт Excel, Word</a></td><td>Предпросмотр импорта и журнал без потери семестров</td><td><a href="index.html#tour-export">Исходная видеодемонстрация</a></td></tr>
+<tr><td><a href="journal.html#journal-moodle">Moodle: импорт, сроки и перенос оценок</a></td><td>Различие ZIP, календаря, веб-служб и выгрузки</td><td><a href="checking.html#checking-moodle">Разбор интеграции</a></td></tr>
+</tbody></table>
+<h3 id="capabilities-4">Данные и разработка</h3><table class="coverage-table"><thead><tr><th scope="col">Возможность</th><th scope="col">Что объяснено</th><th scope="col">Что посмотреть</th></tr></thead><tbody>
+<tr><td><a href="platform.html#data">Профиль, перенос, резервная копия</a></td><td>Каталог профиля, пакет, сохранность данных</td><td><a href="platform.html#backups">Схема хранения</a></td></tr>
+<tr><td><a href="platform.html#privacy">Защита, приватность и внешний доступ</a></td><td>Границы хранилища, запросов и экспорта</td><td><a href="checking.html#checking-providers">Схема отправки материалов</a></td></tr>
+<tr><td><a href="architecture.html#arch-map">Архитектура и события прогресса</a></td><td>Один движок, две оболочки, состояние и ошибки</td><td><a href="index.html#system-map">Анимированный маршрут запроса</a></td></tr>
+<tr><td><a href="architecture.html#arch-ui-modules">Интерфейс и каталог модулей</a></td><td>15 JS-модулей и карта Rust</td><td><a href="architecture.html#arch-modules">Справочник исходников</a></td></tr>
+<tr><td><a href="architecture.html#arch-command-boundaries">Команды IPC и ограничения</a></td><td>Транспорт, редакции, проверка версии, ошибки</td><td><a href="architecture.html#arch-ipc-index">Указатель команд</a></td></tr>
+<tr><td><a href="platform.html#test-pyramid">Локальные тесты и релиз</a></td><td>Проверки ядра, UI, Windows и CI</td><td><a href="platform.html#ci-release">Процесс сборки</a></td></tr>
+</tbody></table>
 <h2 id="start-terms">Словарь: что имеется в виду в коде и переписке</h2>
 <dl>
 <dt><strong>Сдача и задание</strong></dt><dd>Задание описывает, что требовалось сделать; сдача объединяет то, что прислал студент. Два вложения одной сдачи не равны двум оценкам. Термины кода: <code>Work</code> и <code>sets</code>. <a href="architecture.html#arch-data">Пример с несколькими файлами</a>.</dd>
@@ -27,7 +76,7 @@
 
 <h2 id="start-requirements">Что установить и что спокойно пропустить</h2>
 <table><thead><tr><th scope="col">Цель</th><th scope="col">Достаточно для старта</th><th scope="col">Проверка в терминале</th></tr></thead><tbody>
-<tr><td>Только документация</td><td>Git, Python 3.8 или новее, браузер. Не нужен пакетный менеджер сайта.</td><td><code>git --version</code>; Windows: <code>py -3 --version</code>, Linux: <code>python3 --version</code></td></tr>
+<tr><td>Только документация</td><td>Git, Python 3.9 или новее, браузер. Не нужен пакетный менеджер сайта.</td><td><code>git --version</code>; Windows: <code>py -3 --version</code>, Linux: <code>python3 --version</code></td></tr>
 <tr><td>Интерфейс приложения и тесты ядра</td><td>Git, актуальный стабильный Rust с Cargo и системный линковщик. В Windows выберите Rust MSVC и Visual Studio Build Tools с нагрузкой «Разработка классических приложений на C++», средствами x64/x86 и Windows SDK. В Linux нужен компилятор/линковщик среды (например, пакет <code>build-essential</code> в Debian/Ubuntu). Для проверки состава UI пригодится Node.js 22.</td><td><code>rustc --version</code>, <code>cargo --version</code>, <code>node --version</code></td></tr>
 <tr><td>Нативное окно</td><td>Windows 10/11 x64 и WebView2 в дополнение к инструментам Rust/MSVC. Для упражнений ниже этот этап можно пропустить.</td><td><a href="platform.html#windows-build">Как проверить или собрать EXE, не устанавливая его</a></td></tr>
 </tbody></table>

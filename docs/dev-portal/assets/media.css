@@ -127,3 +127,7 @@
 @media(max-width:850px){.clip-entry{grid-template-columns:1fr;gap:.9rem}.clip-head{padding:0}.clip-head a{margin:.65rem 0 0}}
 
 .tour-head .tour-shortcut{margin:.75rem 0 0}.tour-shortcut a{color:var(--accent);font-weight:600;text-decoration:underline;text-underline-offset:.2em}
+
+.clip-live .clip-kicker{color:var(--accent);font:625 .76rem/1.45 var(--sans);margin-bottom:.55rem}.clip-live .tour-cues{grid-template-columns:repeat(2,minmax(0,1fr))}@media(max-width:570px){.clip-live .tour-cues{grid-template-columns:1fr}}
+
+.clip-live .tour-cues .tour-seek{align-self:start;min-height:44px}.clip-live .tour-cues li{align-items:start}

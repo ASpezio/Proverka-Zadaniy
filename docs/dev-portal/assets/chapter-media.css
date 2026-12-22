@@ -231,7 +231,7 @@
 .md-choice:focus-visible,.md-note:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 @container specimen-page (max-width:28rem){
  .md-layout{grid-template-columns:minmax(0,1fr)}
- .prose .md-chart svg{max-width:15.5rem}
+ .prose .md-chart svg{max-width:21rem;width:100%;padding:.2rem}
  .md-controls{padding:.45rem .7rem .75rem}
  .prose .md-controls p{margin:.2rem 0 .35rem}
  .md-choices{grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}

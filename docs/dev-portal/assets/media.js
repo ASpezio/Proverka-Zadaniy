@@ -34,16 +34,17 @@
   select(Math.max(0,fromHash()),false);
   addEventListener('hashchange',()=>{const i=fromHash();if(i>=0)select(i,false);});
 
-  // Stop on any of the three authentic frames: no need to race a looping GIF.
+  // Cue times are read from the transcript: static frame sequences and real recordings share this player.
   section.querySelectorAll('.tour-film').forEach(figure => {
     const video = figure.querySelector('video');
     const cues = Array.from(figure.querySelectorAll('.tour-cues li'));
+    const offsets = cues.map(li => { const [m, s] = li.querySelector('.tour-time').textContent.trim().split(':').map(Number); return m * 60 + s; });
     const hint = document.createElement('p');
     hint.className='tour-seek-hint';hint.hidden=true;hint.setAttribute('role','status');
     figure.append(hint);
     let pending = null;
     function light() {
-      const current = Math.min(2, Math.floor(video.currentTime / 3));
+      const current = Math.max(0, offsets.filter(t => t <= video.currentTime).length - 1);
       cues.forEach((li,i) => {
         if (i===current) li.setAttribute('aria-current','step');
         else li.removeAttribute('aria-current');
@@ -55,7 +56,7 @@
         video.currentTime=pending;pending=null;hint.hidden=true;
       } else if (video.readyState >= 2) {
         const second=Math.floor(pending);
-        hint.textContent='Этот сервер не поддерживает перемотку. Нажмите «Воспроизвести»: выбранный кадр появится на отметке 00:0'+second+'.';
+        hint.textContent='Этот сервер не поддерживает перемотку. Нажмите «Воспроизвести»: выбранный кадр появится на отметке '+String(Math.floor(second/60)).padStart(2,'0')+':'+String(second%60).padStart(2,'0')+'.';
         hint.hidden=false;pending=null;
       }
     }
@@ -64,7 +65,7 @@
       const b = document.createElement('button');
       b.type='button'; b.className='tour-time tour-seek'; b.textContent=time.textContent;
       b.setAttribute('aria-label','Показать кадр '+(i+1)+' на отметке '+time.textContent);
-      b.addEventListener('click',()=>{video.pause();pending=i*3+.04;if(video.readyState)seek();else video.load();});
+      b.addEventListener('click',()=>{video.pause();pending=offsets[i]+.04;if(video.readyState)seek();else video.load();});
       time.replaceWith(b);
     });
     video.addEventListener('loadedmetadata',seek);video.addEventListener('canplay',seek);video.addEventListener('progress',seek);
