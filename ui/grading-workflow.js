@@ -75,7 +75,7 @@ function openPracticeChart(group) {
 // Источник документа — только состав открытой работы. Текст замечания не может
 // задать путь, команду или селектор. По книге из нескольких файлов не гадаем.
 function workRemarks(w, workspace) {
-  const books = [...new Set([w.path,...(w.source_paths || [])])].filter(p=>/\.(xlsx|xlsm|xltx)$/i.test(p));
+  const books = [...new Set([w.path,...(w.source_paths || [])])].filter(p=>/\.(xls|xlsx|xlsm|xltx)$/i.test(p));
   const jumps = [];
   const reference = (text, source, item) => {
     const control = source && typeof source === "object";

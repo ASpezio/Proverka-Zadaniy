@@ -120,7 +120,7 @@ const ReviewWorkspace = (() => {
           <button type="button" class="lock-ok" id="wkDoc" title="Открыть файл внутри карточки">Документ</button>
           <button type="button" class="lock-ok" id="wkText" title="Извлечённый текст со всеми выделениями">Текст</button>
         </div>
-        <button type="button" class="btn ghost sm lock-ok" id="wkExpand" title="Открыть выбранный документ отдельно для просмотра и правки">Развернуть</button>
+        <button type="button" class="btn ghost sm lock-ok" id="wkExpand" title="Открыть выбранный документ в отдельном окне">Развернуть</button>
       </div>
       <p class="small muted" role="status" id="wkNotice" hidden></p>
       <div id="wkReader"></div>

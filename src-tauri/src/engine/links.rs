@@ -473,8 +473,9 @@ fn text_of(g: &Got, name_hint: &str) -> Result<(String, String), String> {
         let ex = std::panic::catch_unwind(|| docx::extract(&format!("x.{}", ext), b)).map_err(|_| "не удалось разобрать файл".to_string())?;
         return Ok((ex.visible(), name));
     }
-    if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        let ex = std::panic::catch_unwind(|| docx::extract("x.doc", b)).map_err(|_| "не удалось разобрать файл".to_string())?;
+    if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        let kind = super::legacy::detect_cfb(b)?;
+        let ex = super::core::extract_safe(&format!("x.{kind}"), b)?;
         return Ok((ex.visible(), name));
     }
     if b.starts_with(b"\x89PNG") || b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"GIF8") {

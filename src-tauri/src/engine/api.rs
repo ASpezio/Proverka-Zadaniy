@@ -5462,6 +5462,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let out = p.get("out").str_or("");
             let bytes = super::vault::read_document(&path).map_err(|e| e.to_string())?;
             if super::docview::kind_of(&path) == "drawio" { return Err("Схема Draw.io открыта только для просмотра".into()); }
+            if super::legacy::is_legacy(&path) { return Err("Старый формат Office открыт только для просмотра".into()); }
             // PDF правится в интерфейсе (pdf-lib) и приходит готовым файлом
             let given = p.get("b64").str_or("");
             let new = if !given.is_empty() {

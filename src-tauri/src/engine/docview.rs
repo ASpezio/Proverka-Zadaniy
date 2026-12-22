@@ -2826,6 +2826,9 @@ pub fn kind_of(path: &str) -> &'static str {
     let e = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match e.as_str() {
         "drawio" => "drawio",
+        "doc" => "legacy-doc",
+        "xls" => "legacy-xls",
+        "ppt" => "legacy-ppt",
         "docx" | "docm" | "dotx" => "docx",
         "mdb" | "accdb" => "access",
         "xlsx" | "xlsm" | "xltx" => "xlsx",
@@ -2973,6 +2976,7 @@ pub fn csv_save(path: &str, bytes: &[u8], edits: &Json) -> Vec<u8> {
 pub fn model(path: &str, bytes: &[u8]) -> Result<Json, String> {
     match kind_of(path) {
         "drawio" => super::drawio::model(bytes),
+        "legacy-doc" | "legacy-xls" | "legacy-ppt" => super::legacy::model(path, bytes),
         "docx" => docx_model(bytes),
         "xlsx" => xlsx_model(bytes),
         "pptx" => pptx_model(bytes),

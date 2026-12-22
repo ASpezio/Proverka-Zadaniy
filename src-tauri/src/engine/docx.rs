@@ -107,15 +107,7 @@ pub fn extract(path: &str, bytes: &[u8]) -> Extracted {
         "docx" | "docm" | "dotx" => from_docx(bytes),
         "odt" => from_odt(bytes),
         "rtf" => from_rtf(bytes),
-        "doc" => {
-            if bytes.starts_with(b"{\\rtf") {
-                from_rtf(bytes)
-            } else if bytes.starts_with(b"PK") {
-                from_docx(bytes)
-            } else {
-                from_doc_binary(bytes)
-            }
-        }
+        "doc" | "xls" | "ppt" => super::legacy::extract(path, bytes).unwrap_or_else(|e| Extracted { notes: vec![e], ..Default::default() }),
         "pdf" => Extracted { needs_pdf: true, ..Default::default() },
         "html" | "htm" => from_html(&text::decode_bytes(bytes)),
         "mdb" | "accdb" => super::office::access_document(),
@@ -126,16 +118,6 @@ pub fn extract(path: &str, bytes: &[u8]) -> Extracted {
             notes: vec!["Фото в формате HEIC (iPhone) не читается — сохраните его как JPG (на iPhone: Настройки → Камера → Форматы → «Наиболее совместимые»)".into()],
             ..Default::default()
         },
-        "xls" | "ppt" => {
-            if bytes.starts_with(b"PK") {
-                if ext == "xls" { super::office::from_xlsx(bytes) } else { super::office::from_pptx(bytes) }
-            } else {
-                Extracted {
-                    notes: vec![format!("Старый формат .{} не поддерживается — пересохраните файл как .{}x", ext, ext)],
-                    ..Default::default()
-                }
-            }
-        }
         _ => Extracted { marked: text::tidy(&text::decode_bytes(bytes)), ..Default::default() },
     };
     if r.marked.trim().is_empty() && !r.needs_pdf && !r.needs_images && r.notes.is_empty() {
@@ -911,70 +893,6 @@ pub fn from_rtf(bytes: &[u8]) -> Extracted {
     // табличные строки RTF заканчиваются «| » перед \row — подчистим
     let cleaned = out.replace(" | \n", "\n");
     Extracted { marked: text::tidy_keep_markers(&cleaned), images, notes: vec![], needs_pdf: false, needs_images: false }
-}
-
-// ------------------------------------------------------------------ DOC (Word 97-2003)
-
-/// Эвристика: Word 97+ хранит текст в UTF-16LE внутри потока WordDocument.
-/// Собираем длинные последовательности «печатных» символов. Скрытый текст
-/// в .doc таким способом не определить — об этом сообщается в notes.
-pub fn from_doc_binary(bytes: &[u8]) -> Extracted {
-    let mut out = String::new();
-    let mut run = String::new();
-    let ok = |c: u32| -> bool {
-        (0x20..0x7F).contains(&c)
-            || (0x400..0x500).contains(&c)
-            || matches!(c, 0x0D | 0x09 | 0x07 | 0x0B | 0xA0 | 0xAB | 0xBB | 0x2013 | 0x2014 | 0x2018 | 0x2019 | 0x201C | 0x201D | 0x201E | 0x2022 | 0x2026 | 0x2116)
-    };
-    let flush = |run: &mut String, out: &mut String| {
-        let letters = run.chars().filter(|c| c.is_alphabetic()).count();
-        if run.chars().count() >= 8 && letters * 2 >= run.chars().count() / 2 {
-            out.push_str(run);
-            out.push('\n');
-        }
-        run.clear();
-    };
-    for off in [0usize, 1] {
-        let mut i = off;
-        let mut local = String::new();
-        while i + 1 < bytes.len() {
-            let c = u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32;
-            if ok(c) {
-                let ch = match c {
-                    0x0D | 0x0B => '\n',
-                    0x07 => '|',
-                    _ => char::from_u32(c).unwrap_or(' '),
-                };
-                run.push(ch);
-            } else {
-                flush(&mut run, &mut local);
-            }
-            i += 2;
-        }
-        flush(&mut run, &mut local);
-        if local.len() > out.len() {
-            out = local;
-        }
-    }
-    // строки ячеек: «a|b|c||» → «a | b | c»
-    let cleaned: String = out
-        .lines()
-        .map(|l| {
-            if l.contains('|') {
-                l.split('|').map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" | ")
-            } else {
-                l.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Extracted {
-        marked: text::tidy(&cleaned),
-        images: 0,
-        notes: vec!["Старый формат .doc прочитан приблизительно; скрытый текст в нём не определяется. Лучше пересохранить в .docx".into()],
-        needs_pdf: false,
-        needs_images: false,
-    }
 }
 
 // ------------------------------------------------------------------ HTML

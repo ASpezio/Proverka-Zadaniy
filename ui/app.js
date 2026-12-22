@@ -1621,7 +1621,7 @@ VIEWS.tasks = (v, opts = {}) => {
       <h1 class="page-title">Задания и ответы</h1>
       <p class="page-lead">Загрузите задания всех вариантов и файл ответов и укажите, для кого они: для направления (СПО-9, СПО-11, Специалитет, Бакалавриат…) или для конкретной группы. Скрытые приписки против нейросетей приложение найдёт само.</p>
     </div><div class="head-actions"><button class="btn" id="photoTaskBtn" title="Нейросеть перепишет задание с фото или скана — любой предмет">${ICON.plus}Задание с фото…</button><button class="btn" id="genAllBtn" ${st.sets.length ? "" : "disabled"} title="Новые варианты для одного или всех заданий">Генератор вариантов…</button><button class="btn" id="grpBtn">Группы и направления</button>${st.tasks.length ? `<button class="btn ghost danger" id="clearTasks">${ICON.trash}Очистить</button>` : ""}</div></div>
-    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "docx, pdf, xlsx, pptx, odt, rtf, txt, drawio. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Перед загрузкой выберите семестр и для кого задания. Одинаковые номера ПР в разных семестрах не объединяются.")}
+    ${dropzone("tasks", "Перетащите сюда задания или папку практической работы", "Word (.doc, .docx), Excel (.xls, .xlsx), PowerPoint (.ppt, .pptx), PDF, ODT, RTF, TXT и Draw.io. Файлы с «Ответы» в названии станут эталоном, с «Пример» — образцом. Перед загрузкой выберите семестр и для кого задания. Одинаковые номера ПР в разных семестрах не объединяются.")}
     ${terms.length > 1 ? `<div class="toolbar" style="margin-top:14px"><span class="small muted">Семестр:</span><div class="fchips">
       <button class="chip ${S.filters.taskTerm == null ? "on" : ""}" data-term-filter>Все</button>
       ${terms.map((n,i) => `<button class="chip ${S.filters.taskTerm === n ? "on" : ""}" data-term-filter="${i}">${esc(n || "Без семестра")}</button>`).join("")}</div></div>` : ""}
@@ -1638,7 +1638,7 @@ VIEWS.tasks = (v, opts = {}) => {
           <select class="select input" data-scope-of="${t.id}" title="Для кого">${scopeOptions(t.scope)}</select>
           <input class="input" data-code-of="${t.id}" value="${esc(t.code)}" title="Код набора: объединяются только файлы с одинаковым кодом, семестром и «для кого»">
           <div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">${t.hidden_count ? `<span class="chip uv">${t.hidden_count} скрыт.</span>` : ""}${t.needs_pdf ? `<span class="chip warn">PDF…</span>` : ""}
-          <button class="btn ghost sm lock-ok" data-view-doc="${esc(t.path)}" title="Посмотреть и поправить в приложении">${ICON.eye}</button><button class="btn ghost sm" data-del-task="${t.id}" title="Убрать">${ICON.x}</button></div>
+          <button class="btn ghost sm lock-ok" data-view-doc="${esc(t.path)}" title="Открыть файл внутри приложения">${ICON.eye}</button><button class="btn ghost sm" data-del-task="${t.id}" title="Убрать">${ICON.x}</button></div>
         </div>`).join("")}</div>` : `<div style="margin-top:30px">${emptyArt("Пока пусто", "Начните с файла заданий или папки практической работы: задания всех вариантов и файл ответов")}</div>`}
   `;
   bindPick(v);
@@ -2424,7 +2424,7 @@ VIEWS.works = (v, opts = {}) => {
       <p class="page-lead">Выберите семестр один раз на всю партию. Задания подбираются только в этом семестре. Для прежних наборов выберите «Без семестра». Работы также можно проверить без задания.</p>
     </div><div class="head-actions"><button class="btn" id="photoBtn" title="Фото страниц тетради одного студента — одна работа">Работа по фото…</button><button class="btn" id="moodleBtn">${ICON.down}Импорт из Moodle</button><button class="btn" id="grpBtn">Группы и направления</button>${!AppModules.journal() && !BlindReview.active() ? `<button class="btn" id="wRoster">Список студентов и варианты</button>` : ""}<button class="btn" id="arcBtn" title="Отпечатки работ прошлых лет: списывание у прошлогодних студентов">Архив прошлых лет</button>${st.works.length ? `<button class="btn ghost danger" id="filterWorks">Удалить работы по фильтру…</button><button class="btn ghost danger" id="clearWorks">${ICON.trash}Очистить</button>` : ""}</div></div>
     ${BlindReview.controls()}
-    ${dropzone("works", "Перетащите сюда работы, папку или архив Moodle", "Перетащите один ZIP из Moodle, чтобы открыть окно импорта. Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать документы, таблицы, базы Access и схемы Draw.io в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
+    ${dropzone("works", "Перетащите сюда работы, папку или архив Moodle", "Перетащите один ZIP из Moodle, чтобы открыть окно импорта. Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать документы Word, таблицы Excel, презентации PowerPoint (включая .doc, .xls и .ppt), базы Access и схемы Draw.io в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
     <div class="toolbar" style="margin-top:18px">
       <input class="input search" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
@@ -2665,7 +2665,7 @@ function workRow(w, i, fresh) {
     <td class="num">${w.pages && !w.transcribed && w.words < 20 ? `<span class="muted small" title="Текст с изображений распознает модель при проверке">фото</span>` : w.words}</td>
     <td>${signs}</td>
     <td>${gradeSvg(w.outcome.final_grade, null, "sm")}</td>
-    <td style="white-space:nowrap"><button class="btn ghost sm lock-ok" data-view-doc="${esc(w.path)}" title="Посмотреть и поправить в приложении">${ICON.eye}</button><button class="btn ghost sm" data-del-w="${w.id}" title="Убрать">${ICON.x}</button></td>
+    <td style="white-space:nowrap"><button class="btn ghost sm lock-ok" data-view-doc="${esc(w.path)}" title="Открыть файл внутри приложения">${ICON.eye}</button><button class="btn ghost sm" data-del-w="${w.id}" title="Убрать">${ICON.x}</button></td>
   </tr>`;
 }
 
@@ -3472,7 +3472,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       <button class="btn primary" id="ovrSave">Сохранить</button>
       <button class="btn" id="ovrNext" title="Ctrl + Enter">${next ? "Сохранить и следующая →" : "Сохранить и завершить"}</button>
       <button class="btn" id="recheck">${ICON.refresh}${S.run.running ? "Добавить в очередь" : "Проверить заново"}</button>
-      <button class="btn" id="viewFile" title="Посмотреть и поправить прямо в приложении">${ICON.eye}Открыть файл</button>
+      <button class="btn" id="viewFile" title="Открыть файл внутри приложения">${ICON.eye}Открыть файл</button>
       <button class="btn ghost" id="openFile" title="Открыть в Word, Excel или другой программе">${ICON.file}В программе</button>
       <button class="btn ghost" id="showPrompt">Что получает нейросеть</button>
     </div>
@@ -13373,7 +13373,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   const m = document.createElement("div");
   const heading = `<div class="dv-title">${inline ? "" : `<h2>${esc(title || path.split(/[\\/]/).pop())}</h2>`}<span class="small muted" id="dvSub"></span></div>
       <div class="dv-tools" id="dvTools"></div>`;
-  const content = '<div class="dv-body" id="dvBody" tabindex="0" aria-label="Страницы документа"><div class="thinking"><div class="spinner"></div><span>Открываю документ…</span></div></div>';
+  const content = '<p class="lo-notice" hidden></p><div class="dv-body" id="dvBody" tabindex="0" aria-label="Страницы документа"><div class="thinking"><div class="spinner"></div><span>Открываю документ…</span></div></div>';
   if (inline) {
     m.className = "wk-viewer";
     m.innerHTML = `<div class="dv-head">${heading}</div>${content}`;
@@ -13465,10 +13465,19 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (st.disposed) return;
     st.dirty = false; st.cells = {};
     const M = st.M;
+    const old = LegacyOfficeView.active(M);
+    const notice = $(".lo-notice", m);
+    notice.hidden = !old;
+    if (old) {
+      M.editable = false; st.edit = false;
+      const badge = document.createElement("b");
+      badge.textContent = "Только чтение";
+      notice.replaceChildren(badge, String(M.note || "Упрощённое представление. Исходный файл не изменяется."));
+    }
     if (M.kind === "pdf") releasePdf(); // После сохранения или отката читаем новую версию файла.
     if (inline && M.kind === "docx" && M.page?.w > 0) st.zoom = Math.max(.4,Math.min(1,(body.clientWidth - 32) / M.page.w));
     st.codeText = null;
-    $("#dvSub", m).textContent = [{ drawio:"Схема Draw.io · только чтение", access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
+    $("#dvSub", m).textContent = [old ? LegacyOfficeView.label(M) : { drawio:"Схема Draw.io · только чтение", access:"База данных Access · только чтение", docx: "документ Word", xlsx: "книга Excel", pptx: "презентация", pdf: "PDF", image: "изображение", text: "текст (только просмотр)", csv: "таблица CSV", code: "текстовый файл", html: "веб-страница" }[M.kind], M.size ? `${(M.size / 1024).toFixed(M.size > 1e6 ? 0 : 1)} КБ` : "", M.work ? "работа студента" : M.task ? "файл задания" : ""].filter(Boolean).join(" · ");
     if (targetCell) {
       const cell = targetCell;
       targetCell = null;
@@ -13476,7 +13485,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     }
     if (criterion) {
       // Показ цитаты только для чтения. Разметка никогда не попадёт в редактор.
-      if (["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
+      if (old || ["docx", "text", "pptx", "xlsx", "csv"].includes(M.kind)) draw();
       jumpToCriterion();
     } else draw();
   };
@@ -13485,7 +13494,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (criterion) return;
     const M = st.M; if (!M) return;
     const fmt = st.edit && !st.saving && (M.kind === "docx" || M.kind === "pptx");
-    tools.innerHTML = `${M.editable ? `<button class="btn sm ${st.edit ? "primary" : ""}" id="dvEdit" title="Править текст прямо здесь">${st.edit ? "Правка включена" : "Править"}</button>` : !inline && (M.kind === "docx" || M.kind === "xlsx" || M.kind === "pptx") ? `<span class="small muted">файл только для чтения</span>` : ""}
+    tools.innerHTML = `${M.editable ? `<button class="btn sm ${st.edit ? "primary" : ""}" id="dvEdit" title="Править текст прямо здесь">${st.edit ? "Правка включена" : "Править"}</button>` : !inline && !LegacyOfficeView.active(M) && (M.kind === "docx" || M.kind === "xlsx" || M.kind === "pptx") ? `<span class="small muted">файл только для чтения</span>` : ""}
       ${fmt ? `<span class="dv-fmt"><button class="btn sm ghost" data-cmd="bold" title="Жирный (Ctrl+B)"><b>Ж</b></button><button class="btn sm ghost" data-cmd="italic" title="Курсив (Ctrl+I)"><i>К</i></button><button class="btn sm ghost" data-cmd="underline" title="Подчёркнутый (Ctrl+U)"><u>Ч</u></button><button class="btn sm ghost" data-cmd="strikeThrough" title="Зачёркнутый"><s>З</s></button><button class="btn sm ghost" data-cmd="undo" title="Отменить (Ctrl+Z)">↶</button><button class="btn sm ghost" data-cmd="redo" title="Повторить (Ctrl+Y)">↷</button></span>` : ""}
       ${st.edit && M.kind === "pdf" ? `<span class="dv-fmt">${[["sel", "↖", "Выбрать, двигать (Delete — удалить)"], ["pen", "✎", "Ручка"], ["text", "T", "Надпись: щёлкните по месту на странице"], ["hl", "▮", "Маркер — выделить фрагмент"], ["wo", "▭", "Замазка — закрыть текст белым"]].map(([k, ic, t]) => `<button class="btn sm ${st.pdf.tool === k ? "primary" : "ghost"}" data-ptool="${k}" title="${t}">${ic}</button>`).join("")}</span>
         ${st.pdf.tool === "text" ? `<select class="select input sm" id="dvPsz" title="Размер надписи">${[10, 12, 14, 18, 24, 36].map((z) => `<option ${z === st.pdf.size ? "selected" : ""}>${z}</option>`).join("")}</select>` : ""}
@@ -13534,6 +13543,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
     if (M.kind === "access") st.access = accessViewer(body,M);
     else if (M.kind === "drawio") { st.drawio?.stop(); st.drawio = DrawioPreview.mount(body,M); }
     else if (M.kind === "image") body.innerHTML = `<img class="wk-image" alt="Изображение работы" style="width:${st.zoom*100}%" src="${esc(M.src)}">`;
+    else if (M.kind === "legacy-doc" || M.kind === "legacy-ppt") LegacyOfficeView.draw(body,st);
     else if (M.kind === "docx") dvDrawWord(body, st, markDirty);
     else if (M.kind === "pptx") drawSlides();
     else if (M.kind === "xlsx" || M.kind === "csv") drawSheet();
@@ -13664,12 +13674,12 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
       rows += "</tr>";
     }
     body.innerHTML = `<div class="dv-xl">
-      <div class="dv-fbar"><span class="dv-ref" id="dvRef">${st.sel || "A1"}</span><span class="dv-fx-l">fx</span><input class="input sm" id="dvFx" ${st.edit ? "" : "readonly"} placeholder="${st.edit ? "значение или формула: =СУММ(B2:B10)" : "включите «Править», чтобы менять ячейки"}"></div>
+      <div class="dv-fbar"><span class="dv-ref" id="dvRef">${st.sel || "A1"}</span><span class="dv-fx-l">fx</span><input class="input sm" id="dvFx" ${st.edit ? "" : "readonly"} placeholder="${st.edit ? "значение или формула: =СУММ(B2:B10)" : !M.editable ? "значение выбранной ячейки или формула" : "включите «Править», чтобы менять ячейки"}"></div>
       <div class="dv-grid-wrap"><table class="dv-grid"><thead>${head}</thead><tbody>${rows}</tbody></table>${limit < sh.rows ? `<div class="section-actions"><button class="btn sm" id="dvMore">Показать ещё строки (${sh.rows - limit})</button></div>` : ""}${sh.truncated ? `<p class="small muted">Лист очень большой — показана только часть. Целиком — «В программе».</p>` : ""}</div>
       <div class="dv-tabs">${M.sheets.map((x, i) => `<button class="dv-tab ${i === st.sheet ? "on" : ""}${x.hidden ? " muted" : ""}" data-sh="${i}">${esc(x.name)}${x.hidden ? " (скрыт)" : ""}${st.cells[i] && Object.keys(st.cells[i]).length ? " •" : ""}</button>`).join("")}</div>
       ${st.edit ? `<p class="small muted dv-xnote">Excel пересчитает формулы при открытии файла; здесь у изменённых ячеек видно введённое значение. Двойной щелчок или ввод с клавиатуры — правка ячейки, Enter — записать, Esc — отменить.</p>` : ""}</div>`;
     placeDrawings(sh, body, st.M.sheets || []);
-    const inspect = M.kind === "xlsx" && !criterion ? ExcelReview.attach(body, st, drawSheet) : null;
+    const inspect = M.kind === "xlsx" && !M.legacy && !criterion ? ExcelReview.attach(body, st, drawSheet) : null;
     $("#dvMore", body)?.addEventListener("click", () => { st.rowsShown = Math.min(sh.rows, limit + 1000); drawSheet(); });
     $$("[data-sh]", body).forEach((b) => (b.onclick = () => { st.sheet = +b.dataset.sh; st.sel = null; st.rowsShown = 0; drawSheet(); }));
     const fx = $("#dvFx", body);
@@ -14024,7 +14034,7 @@ async function openDocView(path, { title = "", criterion = null, sourceText = ""
   };
 
   const save = async (as = false) => {
-    if (st.saving || !st.M) return;
+    if (st.saving || !st.M?.editable) return;
     if (st.M.kind !== "docx") return writeEdits(as);
     st.saving = true;
     dvDrawWord(body, st, markDirty);

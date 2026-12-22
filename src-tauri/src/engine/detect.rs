@@ -50,6 +50,7 @@ pub struct Scan {
     pub missing_files: Vec<String>,
     /// проверка Excel без нейросети: значения без формул, нет нужной диаграммы
     pub excel_findings: Vec<String>,
+    pub format_review: Vec<String>,
     /// по Excel всё, что требует условие, на месте (для промпта)
     pub excel_ok: Vec<String>,
     /// свойства файлов работы: автор, кто изменил, программа, время правки, примечания
@@ -84,6 +85,7 @@ impl Scan {
             .with("submitted_files", self.submitted_files.clone())
             .with("missing_files", self.missing_files.clone())
             .with("excel_findings", self.excel_findings.clone())
+            .with("format_review", self.format_review.clone())
             .with("excel_ok", self.excel_ok.clone())
             .with("file_meta", self.file_meta.clone())
             .with("strong", self.strong_count())

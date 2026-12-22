@@ -1477,7 +1477,7 @@ pub(super) fn work_text(path: &str, bytes: &[u8], ex: &docx::Extracted) -> Strin
 /// Разбор одного файла; паника в разборщике не роняет загрузку остальных.
 pub fn extract_safe(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
     std::panic::catch_unwind(|| {
-        if ext_of(p) == "drawio" { super::drawio::extract(bytes) } else { Ok(docx::extract(p, bytes)) }
+        if ext_of(p) == "drawio" { super::drawio::extract(bytes) } else if super::legacy::is_legacy(p) { super::legacy::extract(p, bytes) } else { Ok(docx::extract(p, bytes)) }
     }).map_err(|e| {
         let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
         format!("{}: не удалось прочитать файл{}", file_name(p), if msg.is_empty() { String::new() } else { format!(" ({})", msg) })
@@ -2497,7 +2497,9 @@ impl Core {
             kinds.dedup();
             let has_any = !kinds.is_empty() || w.visible.contains("Диаграмма: ") || pic;
             if !has_any {
-                if has_xlsx || w.visible.trim().len() > 0 {
+                if super::legacy::work_has_legacy(w) {
+                    sc.format_review.push("Старая версия Office: диаграмма не распознана автоматически. Проверьте её в исходнике, отсутствие не доказано.".into());
+                } else if has_xlsx || w.visible.trim().len() > 0 {
                     sc.excel_findings.push("по условию нужна диаграмма, а в работе её нет".into());
                 }
             } else if !want.is_empty() {
@@ -2515,7 +2517,11 @@ impl Core {
                             x => x,
                         })
                         .collect();
-                    sc.excel_findings.push(format!("нужна диаграмма вида «{}», а построена: {}", names.join(" / "), if kinds.is_empty() { "вид не определён".to_string() } else { kinds.join(", ") }));
+                    if super::legacy::work_has_legacy(w) {
+                        sc.format_review.push(format!("Нужно сверить тип диаграммы «{}» в исходном старом файле Office; доступные данные могут быть неполными.", names.join(" / ")));
+                    } else {
+                        sc.excel_findings.push(format!("нужна диаграмма вида «{}», а построена: {}", names.join(" / "), if kinds.is_empty() { "вид не определён".to_string() } else { kinds.join(", ") }));
+                    }
                 } else {
                     sc.excel_ok.push(format!("диаграмма нужного вида есть ({})", kinds.join(", ")));
                 }
@@ -2742,7 +2748,7 @@ impl Core {
         let mut grade = norm_grade(llm.get("grade").f64_or(2.0), half);
         let mut reasons: Vec<String> = Vec::new();
         let mut violation = String::new();
-        let mut review: Vec<String> = Vec::new();
+        let mut review: Vec<String> = scan.format_review.clone();
         super::subject::apply(llm.get("subject_check"), &mut grade, half, &mut reasons, &mut review);
         let (checked, bad) = super::evidence::counts(llm);
         if bad > 0 {
@@ -2793,8 +2799,12 @@ impl Core {
         }
         let ss = rules.get("screenshots");
         if ss.get("enabled").bool_or(false) && scan.task_needs_images && w.images == 0 {
-            let m = ss.get("max").f64_or(4.0);
-            cap(m, format!("В условии нужны скриншоты, а в работе нет ни одного изображения — максимум «{}»", g(m)), &mut grade, &mut reasons);
+            if super::legacy::work_has_legacy(w) {
+                review.push("Скриншоты в старом файле Office автоматически не распознаются. Проверьте исходник, отсутствие не доказано.".into());
+            } else {
+                let m = ss.get("max").f64_or(4.0);
+                cap(m, format!("В условии нужны скриншоты, а в работе нет ни одного изображения — максимум «{}»", g(m)), &mut grade, &mut reasons);
+            }
         }
         let xr = rules.get("excel_checks");
         let mut findings = scan.excel_findings.clone();
@@ -4835,5 +4845,34 @@ impl Core {
             }
         }
         Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod legacy_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_visual_limits_require_review_not_an_automatic_penalty() {
+        let dir = std::env::temp_dir().join(format!("pv-legacy-limit-{}-{}", std::process::id(), now_s()));
+        let core = Core::new(dir.clone(), Arc::new(super::super::http::StdHttp), Arc::new(|_, _| {}));
+        let mut rules = core.settings().get("rules").clone();
+        rules.set("screenshots", Json::obj().with("enabled", true).with("max", 3));
+        core.settings.lock().unwrap().set("rules", rules);
+        let mut work = Work { path: "test.xls".to_owned(), name: "test.xls".to_owned(), visible: "A1: 100".to_owned(), free_note: Some(String::new()), ..Default::default() };
+        let mut scan = Scan { task_needs_images: true, ..Default::default() };
+        core.excel_checks(&work, "Постройте круговую диаграмму долей", &mut scan);
+        assert!(scan.excel_findings.is_empty());
+        assert_eq!(scan.format_review.len(), 1);
+        let verdict = core.finalize(&work, &scan, &Json::obj().with("grade", 5).with("completeness", 100), &PlagInfo::default(), "");
+        assert_eq!(verdict.grade, 5.0);
+        assert!(verdict.review.iter().any(|r| r.contains("диаграмма")));
+        assert!(verdict.review.iter().any(|r| r.contains("Скриншоты")));
+        work.path = "test.xlsx".to_owned();
+        let mut modern = Scan::default();
+        core.excel_checks(&work, "Постройте круговую диаграмму долей", &mut modern);
+        assert_eq!(modern.excel_findings.len(), 1);
+        assert!(modern.format_review.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

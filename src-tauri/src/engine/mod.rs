@@ -42,6 +42,7 @@ mod subject_windows;
 pub mod docx;
 pub mod docview;
 mod drawio;
+mod legacy;
 #[cfg(not(feature = "journal-only"))]
 pub mod extras;
 #[cfg(not(feature = "journal-only"))]

@@ -20,7 +20,7 @@ const size = dir => inventory(dir).reduce((n,name)=>n+fs.statSync(path.join(dir,
 const checking = {
   files:["blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
     "evidence-workspace.js","evidence-workspace.css","excel-review.js","excel-review.css",
-    "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","check-safety.js","check-safety.css",
+    "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css","check-safety.js","check-safety.css",
     "vendor/pdf-lib.min.js","vendor/pdf-lib.LICENSE.md"],
   views:["tasks","works","model","check","report","mcplog"],
   source:["function openWork(","function openDocView(","function renderQueue(","function renderRunBtn(",
@@ -84,7 +84,7 @@ try {
   const initial=inspect("checking",checking,journal);
   inspect("journal",journal,checking);
   assert.deepEqual(inspect("checking",checking,journal),initial);
-  for(const file of ["drawio-preview.js","drawio-preview.css"]) {
+  for(const file of ["drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css"]) {
     assert.ok(inventory(ui).includes(file),"full: нет "+file);
     assert.ok(read(ui,"index.html").includes('"'+file+'"'),"full: не подключён "+file);
   }
