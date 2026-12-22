@@ -267,7 +267,7 @@
   travel=Math.max(1,root.offsetHeight-stage.offsetHeight);draw();
  }
  const go=i=>{const y=scrollY+root.getBoundingClientRect().top-head+travel*(i+.22)/panes.length;scrollTo({top:y,behavior:'instant'})};
- beats.forEach((a,i)=>a.addEventListener('click',e=>{if(!query.matches||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();go(i);history.replaceState(null,'','#scene-'+(i+1));}));
+ beats.forEach((a,i)=>a.addEventListener('click',e=>{if(!query.matches||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();go(i);history.replaceState(null,'','#scene-'+(i+1));const screen=panes[i]?.querySelector('.story-screen');if(screen?.animate&&!motion.matches){screen.getAnimations().filter(a=>!a.animationName).forEach(a=>a.cancel());screen.animate([{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0 0 0 0)'}],{duration:420,easing:'cubic-bezier(.22,.72,.24,1)'})}}));
  const syncHash=()=>{const m=/^#scene-([1-5])$/.exec(location.hash);if(m&&query.matches)go(+m[1]-1)};
  // A guided, opt-in reading of the FIVE original screens: the same camera
  // and real page scroll as manual reading, with deliberate pauses to read.
@@ -430,6 +430,7 @@
    links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'));
    const current=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
    status.textContent=current>=0?'Этап '+(current+1)+' из '+sequence.length:'Отдельный процесс';
+   map.querySelectorAll('[data-context]').forEach(p=>{p.hidden='pm-'+p.dataset.context!==key});
  };
  const reflect=()=>{
    button.setAttribute('aria-pressed',String(timer!==null));
@@ -468,6 +469,7 @@
  board.addEventListener('pointerdown',()=>stop(true));
  board.addEventListener('focusin',()=>stop(true));
  map.addEventListener('focusin',e=>{if(e.target!==button)stop(true)});
+ map.querySelector('.journey-context')?.addEventListener('pointerdown',()=>stop(true));
  button.addEventListener('click',()=>{
    if(reduced.matches){stop(true);advance();return}
    if(timer!==null){stop(true);return}
@@ -481,4 +483,42 @@
  reduced.addEventListener('change',()=>{stop();start()});
  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();else start()});
  sync();reflect();
+})();
+
+/* The first-scene exhibit explains a real recorded case; it never runs the
+   local app. Automatic emphasis yields permanently to the reader's selection. */
+(()=>{
+ const root=document.querySelector('#proof-exhibit');if(!root)return;
+ const scenes=[
+  ['Файл варианта 4','В карточке указан исходный TXT-файл студента. Условное изображение листа выше передаёт его имя, а не содержимое работы.'],
+  ['Три строки рубрики','В разборе видны баллы по каждому критерию: расчёт скидки 4 из 4, итоговая стоимость 4 из 4, проверка результата 2 из 2.'],
+  ['Цитата не подтвердилась','Модель сослалась на скидку в сорок пять процентов. В карточке этот довод помечен как не подтверждённый текстом.'],
+  ['Решение остаётся за преподавателем','После сверки в разборе показана «5». Внизу карточки преподаватель выбирает оценку; само наличие рекомендации ещё не запись в журнале.']
+ ];
+ const tabs=[...root.querySelectorAll('button[data-target]')],play=root.querySelector('.ex-play'),details=root.querySelector('.ex-detail'),number=root.querySelector('.ex-id span');
+ const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+ let i=2,timer=null,visible=false,wanted=true;
+ function show(next){i=(next+scenes.length)%scenes.length;root.dataset.step=String(i);
+   number.textContent=String(i+1).padStart(2,'0');details.querySelector('b').textContent=scenes[i][0];details.querySelector('span').textContent=scenes[i][1];
+   tabs.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+   if(!reduced.matches&&details.animate){details.getAnimations().forEach(a=>a.cancel());details.animate([{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:290,easing:'cubic-bezier(.2,.7,.25,1)'})}
+ }
+ function reflect(){
+   root.dataset.playing=String(timer!==null);play.setAttribute('aria-pressed',String(timer!==null));
+   details.setAttribute('aria-live',timer!==null?'off':'polite');
+   play.textContent=reduced.matches?'→':timer!==null?'Ⅱ':'▷';
+   play.setAttribute('aria-label',reduced.matches?'Следующий слой':timer!==null?'Остановить показ':'Включить показ');
+ }
+ function stop(manual=false){if(manual)wanted=false;if(timer!==null)clearTimeout(timer);timer=null;reflect()}
+ function start(){if(timer!==null||!visible||!wanted||reduced.matches||document.hidden)return;
+   timer=setTimeout(function tick(){if(!visible||!wanted||reduced.matches||document.hidden){stop();return}show(i+1);timer=setTimeout(tick,4800)},4800);reflect()
+ }
+ tabs.forEach((b,j)=>{b.addEventListener('click',()=>{stop(true);show(j)});b.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();stop(true);const n=e.key==='Home'?0:e.key==='End'?tabs.length-1:(j+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;show(n);tabs[n].focus()})});
+ play.addEventListener('click',()=>{if(reduced.matches){stop(true);show(i+1);return}if(timer!==null){stop(true);return}wanted=true;start()});
+ root.addEventListener('focusin',e=>{if(e.target!==play)stop(true)});
+ root.addEventListener('pointerdown',e=>{if(!e.target.closest('.ex-play'))stop(true)});
+ root.querySelector('.ex-tour')?.addEventListener('click',e=>{if(e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;const target=document.getElementById('walkthrough');if(!target)return;e.preventDefault();stop(true);target.scrollIntoView({block:'start',behavior:reduced.matches?'instant':'smooth'});history.replaceState(null,'','#walkthrough')});
+ reduced.addEventListener('change',()=>{stop();start()});document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();else start()});
+ if('IntersectionObserver' in window){new IntersectionObserver(es=>{for(const e of es){visible=e.isIntersecting;if(visible)start();else stop()}},{threshold:.25}).observe(root)}else{visible=true;wanted=false}
+ show(2);reflect();
 })();
