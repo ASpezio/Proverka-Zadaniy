@@ -1442,3 +1442,47 @@ a.skip { background:#43317f; }
  .editor-enter .atlas-entry:nth-child(4) .spine-copy{animation-delay:.135s}
  .editor-enter .atlas-entry:nth-child(5) .spine-copy{animation-delay:.18s}
 }
+
+/* Reading uses the same indigo, Golos and paper surfaces as the workbench.
+   Each rail has one job: choose a chapter on the left, a heading on the right. */
+.scene-doc .mast {background:var(--surface);backdrop-filter:none}
+.scene-doc .header-inner {min-height:3.85rem}
+.scene-doc .brand-mark {width:32px;height:32px;border-radius:6px}
+.scene-doc .brand span {display:flex;align-items:baseline;gap:.8rem}
+.scene-doc .brand strong {font-size:1.02rem;letter-spacing:-.032em}
+.scene-doc .brand small {margin:0;border-left:1px solid var(--line);padding-left:.8rem;font-size:.81rem}
+.scene-doc .tools :is(.search-trigger,.icon-btn) {border-radius:.42rem}
+.scene-doc .search-trigger {background:var(--soft);border-color:transparent}
+.scene-doc .book-layout {align-items:stretch}
+.scene-doc .side-stick {background:#26326c;border-radius:.4rem;padding:.7rem;top:5.15rem;max-height:calc(100vh - 6rem);color:#f4f6ff}
+.scene-doc .side-stick .side-home {color:#eef2ff;padding:.5rem .4rem}
+.scene-doc .side-home .icon {color:#cbd2ee}
+.scene-doc .side-stick .side-label {font:530 .78rem/1.35 var(--sans);color:#c3cbea;text-transform:none;letter-spacing:0;margin:1.2rem .4rem .45rem}
+.scene-doc .chapter-list .chapter-destination {display:flex;align-items:center;gap:.58rem;min-height:44px;font:550 .89rem/1.35 var(--sans);border-radius:.25rem;padding:.55rem .45rem;color:#eff2ff}
+.scene-doc .chapter-list .chapter-destination:hover {background:#364481}
+.scene-doc .chapter-list .chapter-destination[aria-current=page] {background:#fff;color:#202b57}
+.scene-doc .chapter-destination .side-symbol {width:1.32rem;height:1.32rem;color:inherit;background:transparent}
+.scene-doc .side-stick :focus-visible {outline-color:#ffb5ab;outline-offset:1px}
+.scene-doc .outline .side-label {font:610 .85rem/1.4 var(--sans);text-transform:none;letter-spacing:0;color:var(--ink)}
+.scene-doc .outline-stick {top:5.15rem}
+.scene-doc .outline nav a{padding:.37rem .5rem;font-size:.83rem}
+.scene-doc .breadcrumbs {font-size:.81rem;margin-bottom:1.25rem}
+.scene-doc .book-layout .prose>h1 {letter-spacing:-.037em;line-height:1.1;text-wrap:balance}
+.scene-doc .prose h1+p {font:440 clamp(1.01rem,1.25vw,1.16rem)/1.62 var(--sans);max-width:70ch}
+.scene-doc .prose p,.scene-doc .prose li {max-width:76ch}
+.scene-doc .prose h2 {letter-spacing:-.031em;text-wrap:pretty}
+.scene-doc .prose h3 {text-wrap:pretty}
+.scene-doc .mobile-toc {margin:1rem 0;font:500 .9rem/1.45 var(--sans)}
+.scene-doc .mobile-toc>summary {min-height:44px;align-content:center}
+.scene-doc .mobile-toc summary>span {font-size:.8rem;font-variant-numeric:tabular-nums}
+.scene-doc .mobile-toc nav a {display:flex;align-items:center;padding:.5rem .35rem;min-height:44px;font-size:.92rem}
+.scene-doc .prose :is(td,th),.scene-doc .num {font-variant-numeric:tabular-nums}
+@media(max-width:760px){
+ .scene-doc .header-inner {min-height:3.3rem;gap:.4rem}
+ .scene-doc .brand small {display:none}
+ .scene-doc .brand strong {font-size:.9rem}
+ .scene-doc .mast :is(.search-trigger,.icon-btn){min-height:44px;min-width:44px}
+ .scene-doc .tools {gap:.15rem}
+ .scene-doc .breadcrumbs {margin-bottom:.75rem}
+}
+@media print{.scene-doc .book-aside,.scene-doc .outline,.scene-doc .mast{display:none}}

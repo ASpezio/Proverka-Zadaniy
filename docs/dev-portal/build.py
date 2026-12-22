@@ -140,10 +140,10 @@ def run(out):
     def nav(current=''):
         return ''.join(f'<a href="{slug}.html"'+(' aria-current="page"' if slug==current else '')+f'><span class="num">0{i}</span><span>{E(label)}</span></a>' for i,(_,slug,label,*_) in enumerate(BOOK,1))
     def side_nav(current):
-        rows=[]
-        for i,(_,slug,label,_,_,ico,tint) in enumerate(BOOK,1):
-            options=parts[slug][1].records
-            rows.append('<details class="side-group '+tint+'"'+(' open' if slug==current else '')+'><summary><span class="side-symbol">'+icon(ico)+'</span><span>'+E(label)+'</span>'+icon('chev','carat')+'</summary><div class="side-links"><a class="side-lead" href="'+slug+'.html">Начало главы</a>'+''.join('<a href="'+slug+'.html#'+E(r['id'],quote=True)+'">'+E(re.sub(r'^\d+\.\s*','',r['head']))+'</a>' for r in options if r['tag']=='h2')+'</div></details>')
+        rows = []
+        for i, (_, slug, label, _, _, ico, tint) in enumerate(BOOK, 1):
+            selected = ' aria-current="page"' if slug == current else ''
+            rows.append(f'<a class="chapter-destination {tint}" href="{slug}.html"{selected}><span class="side-symbol">{icon(ico)}</span><span>{E(label)}</span></a>')
         return ''.join(rows)
     logo='<img class="brand-mark" src="assets/mark.svg" width="38" height="38" alt="">'
     def shell(title,description,body,current='',base_href=''):
@@ -174,6 +174,9 @@ def run(out):
         chapter_link=lambda direction,entry: f'<a class="turn" href="{entry[1]}.html"><span>{direction}</span><strong>{E(entry[2])} {icon("arrow")}</strong></a>'
         prev=chapter_link('Предыдущая глава',BOOK[i-2]) if i>1 else '<a class="turn" href="index.html"><span>В начало</span><strong>Обзор документации</strong></a>'
         nxt=chapter_link('Следующая глава',BOOK[i]) if i<len(BOOK) else '<a class="turn" href="search.html"><span>Дальше</span><strong>Все темы '+icon('arrow')+'</strong></a>'
+        # Place the narrow-screen outline after the title and lead, before the first topic.
+        mobile_toc = '<details class="mobile-toc"><summary>Темы этой главы <span>'+topics(sum(r['tag']=='h2' for r in p.records))+'</span></summary><nav aria-label="Содержание главы">'+toc+'</nav></details>'
+        html_part = html_part.replace('<h2', mobile_toc + '<h2', 1)
         body=tpl('chapter.html',SIDE_NAV=side_nav(slug),OL='0'+str(i),LABEL=E(label),HEADLINE=E(headline),TOC=toc,PART=html_part,PREV=prev,NEXT=nxt,ICON_CHEV=icon('chev'),ICON_BOOK=icon('book'),TINT=tint,SECTION_COUNT=sum(r['tag']=='h2' for r in p.records))
         write(slug+'.html',shell(p.title+' · Проверка заданий',desc,body,slug))
     groups=[]

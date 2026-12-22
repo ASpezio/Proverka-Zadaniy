@@ -90,6 +90,60 @@
   <figcaption><strong class="specimen-title">Почему выставленную моделью оценку стоит открыть</strong>В демонстрации суммы по критериям выглядят убедительно, но одна из двух цитат не подтвердилась. Откройте доказательство в работе до принятия результата. «Нужен ваш взгляд» означает запрос на решение преподавателя, а не новую оценку. <a class="specimen-source" href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L169-L249">Допуск результата в журнал ↗︎</a></figcaption>
 </figure>
 
+<section class="review-proof" aria-labelledby="proof-title">
+  <header class="proof-head">
+    <p class="proof-rubric">Разбор одной работы <span>/</span> Вариант 4</p>
+    <h3 id="proof-title">Откуда пометка рядом с пятёркой?</h3>
+  </header>
+  <div class="proof-tools">
+    <nav class="proof-track" aria-label="Шаги разбора">
+      <a href="#proof-row" id="proof-row-tab"><small>01</small> Ведомость</a>
+      <a href="#proof-source" id="proof-source-tab"><small>02</small> Цитата</a>
+      <a href="#proof-teacher" id="proof-teacher-tab"><small>03</small> Оценка</a>
+    </nav>
+    <button class="proof-ink" type="button" aria-pressed="true" hidden>Пометки</button>
+  </div>
+    <figure class="proof-panel" id="proof-row">
+    <div class="proof-loupe">
+      <svg class="proof-view proof-wide" viewBox="618 733 811 202" role="img" aria-label="В строке вместе стоят зелёная 5 и фиолетовая пометка «нужен ваш взгляд»." focusable="false">
+        <image href="assets/media/report.png" width="1520" height="1200" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M659 833c-3 0-5 1-7 2l-1 26c2 2 4 2 8 2m139-1c4 0 7 0 9-2l1-24c-1-2-4-3-7-3"></path></g>
+      </svg>
+      <svg class="proof-view proof-tight" viewBox="650 763 237 143" role="img" aria-label="В строке вместе стоят зелёная 5 и фиолетовая пометка «нужен ваш взгляд»." focusable="false">
+        <image href="assets/media/report.png" width="1520" height="1200" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M659 833c-3 0-5 1-7 2l-1 26c2 2 4 2 8 2m139-1c4 0 7 0 9-2l1-24c-1-2-4-3-7-3"></path></g>
+      </svg>
+    </div>
+    <figcaption class="proof-caption"><div><strong>У работы две отметки.</strong><p>«5» стоит в столбце оценки. Рядом, отдельно от неё, стоит «нужен ваш взгляд». В строке Тихона Пряничкова причиной указана одна неподтверждённая цитата из двух.</p></div><a href="assets/media/report.png" target="_blank" rel="noopener" aria-label="Открыть исходный экран: Строка №4 итоговой ведомости">Весь экран <span aria-hidden="true">↗︎</span></a></figcaption>
+  </figure>
+  <figure class="proof-panel" id="proof-source">
+    <div class="proof-loupe">
+      <svg class="proof-view proof-wide" viewBox="707 427 724 178" role="img" aria-label="Под ошибкой о ставке скидки написано: «Не подтверждено текстом (галлюцинация)»." focusable="false">
+        <image href="assets/media/report-dark.png" width="1460" height="875" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M847 551c41 1 77-1 116 0s90-1 155-1m-253 3c19 0 41-1 61-1"></path></g>
+      </svg>
+      <svg class="proof-view proof-tight" viewBox="831 478 312 110" role="img" aria-label="Под ошибкой о ставке скидки написано: «Не подтверждено текстом (галлюцинация)»." focusable="false">
+        <image href="assets/media/report-dark.png" width="1460" height="875" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M847 551c41 1 77-1 116 0s90-1 155-1m-253 3c19 0 41-1 61-1"></path></g>
+      </svg>
+    </div>
+    <figcaption class="proof-caption"><div><strong>Замечание не подтвердилось.</strong><p>Модель сослалась на фразу о скидке в сорок пять процентов. В карточке разбора эта цитата помечена как не подтверждённая текстом. Это не доказанная ошибка студента.</p></div><a href="assets/media/report-dark.png" target="_blank" rel="noopener" aria-label="Открыть исходный экран: Неподтверждённая цитата в разборе той же работы">Весь экран <span aria-hidden="true">↗︎</span></a></figcaption>
+  </figure>
+  <figure class="proof-panel" id="proof-teacher">
+    <div class="proof-loupe">
+      <svg class="proof-view proof-wide" viewBox="692 718 646 155" role="img" aria-label="Кнопки выбора оценки преподавателя: 5, 4.5, 4, 3.5, 3, 2.5, 2 и «Сбросить». Нажатия на эти кнопки здесь не имитируются." focusable="false">
+        <image href="assets/media/report-dark.png" width="1460" height="875" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M711 791c-4 0-6 2-6 5l-1 61m1-8c1 6 3 10 8 10"></path></g>
+      </svg>
+      <svg class="proof-view proof-tight" viewBox="704 783 367 90" role="img" aria-label="Кнопки выбора оценки преподавателя: 5, 4.5, 4, 3.5, 3, 2.5, 2 и «Сбросить». Нажатия на эти кнопки здесь не имитируются." focusable="false">
+        <image href="assets/media/report-dark.png" width="1460" height="875" />
+        <g class="proof-pen" aria-hidden="true"><path pathLength="1" d="M711 791c-4 0-6 2-6 5l-1 61m1-8c1 6 3 10 8 10"></path></g>
+      </svg>
+    </div>
+    <figcaption class="proof-caption"><div><strong>Последнее слово за преподавателем.</strong><p>В исходной карточке под файлом работы находится «Оценка преподавателя». Здесь преподаватель может выставить свой балл. Снимок показывает доступные варианты, а не сделанный выбор.</p></div><a href="assets/media/report-dark.png" target="_blank" rel="noopener" aria-label="Открыть исходный экран: Оценка преподавателя в карточке работы">Весь экран <span aria-hidden="true">↗︎</span></a></figcaption>
+  </figure>
+  <footer class="proof-footer">Фрагменты настоящих экранов. Все имена и работы в этом примере вымышлены.</footer>
+</section>
 <h2 id="checking-recovery">8. Пауза, восстановление и смена источников</h2>
 <table><thead><tr><th>Ситуация</th><th>Почему так устроено</th><th>Правильная реакция</th></tr></thead><tbody>
 <tr><td>Пауза</td><td>Новые работы не забираются; оставшийся порядок и состояние проходов можно сохранить. Остановка проверки и пауза имеют разную семантику.</td><td>Чтобы продолжить тот же прогон, используйте <code>resume_check</code>, а не новый <code>start_check</code>.</td></tr>

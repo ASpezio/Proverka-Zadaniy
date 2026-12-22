@@ -63,3 +63,46 @@
     if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dialog.close();
   });
 })();
+
+/* Documentary image details; not a grading engine. No requests, persistence or untrusted strings. */
+(() => {
+  for (const root of document.querySelectorAll('.review-proof:not(.enhanced)')) {
+    const track = root.querySelector('.proof-track');
+    const tabs = Array.from(track.querySelectorAll('a[href^="#proof-"]'));
+    const panels = Array.from(root.querySelectorAll('.proof-panel'));
+    const ink = root.querySelector('.proof-ink');
+    if (!ink || tabs.length !== panels.length || tabs.some((a,i)=>a.hash !== '#'+panels[i].id)) continue;
+    track.setAttribute('role','tablist');
+    tabs.forEach((tab,i)=>{
+      tab.setAttribute('role','tab');
+      tab.setAttribute('aria-controls',panels[i].id);
+      panels[i].setAttribute('role','tabpanel');
+      panels[i].setAttribute('aria-labelledby',tab.id);
+      panels[i].tabIndex=0;
+    });
+    const set = (index, focus=false) => {
+      tabs.forEach((tab,i)=>{
+        const chosen=i===index;
+        tab.setAttribute('aria-selected',String(chosen));
+        tab.tabIndex=chosen ? 0 : -1;
+        panels[i].hidden=!chosen;
+      });
+      if(focus) tabs[index].focus();
+    };
+    tabs.forEach((tab,i)=>{
+      tab.addEventListener('click',e=>{ if(e.ctrlKey||e.shiftKey||e.metaKey||e.altKey) return; e.preventDefault(); set(i); });
+      tab.addEventListener('keydown',e=>{
+        const pick=({ArrowRight:(i+1)%tabs.length,ArrowLeft:(i-1+tabs.length)%tabs.length,Home:0,End:tabs.length-1})[e.key];
+        if(pick===undefined) return; e.preventDefault(); set(pick,true);
+      });
+    });
+    ink.hidden=false;
+    ink.addEventListener('click',()=>{
+      const hidden = root.classList.toggle('no-ink');
+      ink.setAttribute('aria-pressed',String(!hidden));
+    });
+    const deepLink=()=>{const ix=tabs.findIndex(a=>a.hash===location.hash);if(ix>=0) set(ix)};
+    set(0);deepLink();window.addEventListener('hashchange',deepLink);
+    root.classList.add('enhanced');
+  }
+})();
