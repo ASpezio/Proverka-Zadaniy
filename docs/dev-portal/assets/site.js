@@ -89,56 +89,36 @@
  const nodes=qa('.trace-node'),panels=qa('.trace-detail'), notes=qa('[data-packet-note]');
  const atlas=document.querySelector('.packet-atlas'), play=atlas?.querySelector('.packet-run');
  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
- let routeTimer=null,station=1,visible=false,wanted=true;
- const live=atlas?.querySelector('.trace-info');
+ let routeTimer=null, station=1;
  function control(running){
    if(!play)return;
    play.dataset.icon=running?'stop':reduced.matches?'next':'play';
-   play.replaceChildren(document.createTextNode(running?'Пауза':reduced.matches?'Следующий узел':'Показать маршрут'));
-   play.setAttribute('aria-pressed',String(running));
-   if(live)live.setAttribute('aria-live',running?'off':'polite');
+   play.replaceChildren(document.createTextNode(running?'Остановить':reduced.matches?'Следующий узел':'Показать маршрут'));
    const mark=document.createElement('span');mark.setAttribute('aria-hidden','true');mark.textContent=running?'■':reduced.matches?'→':'▶︎';play.append(mark);
  }
- function halt(manual=false){
-   if(manual)wanted=false;
-   clearTimeout(routeTimer);routeTimer=null;control(false);
- }
+ function halt(){clearTimeout(routeTimer);routeTimer=null;control(false)}
  function show(id,animate=false){
    station=Number(id);if(atlas)atlas.dataset.station=id;
    nodes.forEach(a=>{if(a.dataset.node===id)a.setAttribute('aria-current','step');else a.removeAttribute('aria-current')});
    panels.forEach(p=>{p.hidden=p.id!=='trace-'+id;p.classList.toggle('showing',!p.hidden&&animate)});
    notes.forEach(p=>{p.hidden=p.dataset.packetNote!==id});
  }
- function start(){
-   if(!play||!visible||!wanted||reduced.matches||document.hidden||routeTimer!==null)return;
-   control(true);
-   const advance=()=>{
-     if(!visible||!wanted||reduced.matches||document.hidden){halt();return}
-     show(String(station%nodes.length+1),true);
-     routeTimer=setTimeout(advance,station===nodes.length?2450:2100);
-   };
-   routeTimer=setTimeout(advance,station===nodes.length?2450:1900);
- }
  if(nodes.length){
    const target=location.hash.match(/^#trace-([1-4])$/);show(target?.[1]||'1');
    if(play){
      play.hidden=false;control(false);
-     if(target)wanted=false; // respect a link to a specific node
      play.addEventListener('click',()=>{
-       if(routeTimer!==null){halt(true);return}
+       if(routeTimer!==null){halt();return}
        if(reduced.matches){show(String(station%nodes.length+1));return}
-       wanted=true;start();
+       show('1');control(true);
+       const advance=()=>{if(station>=nodes.length){halt();return}show(String(station+1),true);routeTimer=setTimeout(advance,station===nodes.length?2100:2200)};
+       routeTimer=setTimeout(advance,1800);
      });
-     if('IntersectionObserver' in window){
-       const io=new IntersectionObserver(entries=>{
-         for(const entry of entries){visible=entry.isIntersecting;if(visible)start();else halt()}
-       },{threshold:.18});io.observe(atlas);
-     }else visible=true;
-     reduced.addEventListener('change',()=>{if(reduced.matches)halt();else start()});
-     document.addEventListener('visibilitychange',()=>{if(document.hidden)halt();else start()});
+     reduced.addEventListener('change',halt);
+     document.addEventListener('visibilitychange',()=>{if(document.hidden)halt()});
    }
  }
- nodes.forEach((a,i)=>{a.addEventListener('click',e=>{if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;e.preventDefault();halt(true);show(a.dataset.node,true)});a.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();halt(true);const n=e.key==='Home'?0:e.key==='End'?nodes.length-1:(i+(e.key==='ArrowRight'?1:-1)+nodes.length)%nodes.length;nodes[n].focus();show(nodes[n].dataset.node,true)})});
+ nodes.forEach((a,i)=>{a.addEventListener('click',e=>{if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;e.preventDefault();halt();show(a.dataset.node,true)});a.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();halt();const n=e.key==='Home'?0:e.key==='End'?nodes.length-1:(i+(e.key==='ArrowRight'?1:-1)+nodes.length)%nodes.length;nodes[n].focus();show(nodes[n].dataset.node,true)})});
  const heads=qa('.prose h2[id]'), links=qa('.side-links a[href*="#"]'), meter=document.querySelector('.read-meter i');
  if(heads.length){
    heads.forEach(h=>{const a=document.createElement('a');a.className='head-link';a.href='#'+h.id;a.textContent='#';a.setAttribute('aria-label','Постоянная ссылка: '+h.textContent);h.append(a)});
@@ -160,40 +140,6 @@
   query=matchMedia('(min-width:851px) and (min-height:580px) and (prefers-reduced-motion:no-preference)');
  const clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n)), smooth=f=>f*f*(3-2*f);
  const strip=root.querySelector('.route-strip'), counter=root.querySelector('[data-route-count]');
- const motion=matchMedia('(prefers-reduced-motion: reduce)');
- const pencilRuns=new WeakMap();
- // Two fine, slightly offset strokes on the ACTUAL captured detail. No flashing,
- // scaling, or filter on the photograph. Replay when the reader enters a scene.
- for(const pane of panes){
-   const svg=pane.querySelector('.story-pencil'), path=svg?.querySelector('path');
-   if(!path)continue;
-   path.classList.add('pencil-first');
-   const second=path.cloneNode(false);second.classList.remove('pencil-first');
-   second.classList.add('pencil-second');second.setAttribute('transform','translate(0 3)');
-   svg.append(second);
-   const button=document.createElement('button');button.type='button';button.className='pencil-replay';
-   button.title='Повторить выделение на снимке';button.setAttribute('aria-label',button.title);
-   button.textContent='↻ Выделить';
-   pane.querySelector('.tool-status > div')?.prepend(button);
-   button.addEventListener('click',()=>drawPencil(pane,true));
- }
- function drawPencil(pane,force=false){
-   const svg=pane?.querySelector('.story-pencil');
-   if(!svg||motion.matches||typeof svg.getAnimations!=='function'||typeof svg.querySelector('path')?.animate!=='function')return;
-   if(!force&&pencilRuns.has(pane))return;
-   pencilRuns.set(pane,true);
-   svg.getAnimations({subtree:true}).forEach(a=>a.cancel());
-   const paths=[...svg.querySelectorAll('path')];
-   paths.forEach((path,i)=>path.animate([
-     {strokeDasharray:'1',strokeDashoffset:1,opacity:1},
-     {strokeDasharray:'1',strokeDashoffset:0,opacity:1}
-   ],{duration:i===0?620:420,delay:i*680+180,fill:'backwards',easing:'cubic-bezier(.36,.03,.24,1)'}));
- }
- const pencilObserver=new IntersectionObserver(entries=>{
-   for(const e of entries)if(e.isIntersecting&&!query.matches)drawPencil(e.target);
- },{threshold:.35});
- panes.forEach(p=>pencilObserver.observe(p));
- motion.addEventListener('change',()=>{if(motion.matches)panes.forEach(p=>p.querySelector('.story-pencil')?.getAnimations({subtree:true}).forEach(a=>a.cancel()))});
  function markRoute(idx, progress){
    if(counter){counter.parentElement.hidden=false;counter.textContent=String(idx+1)}
    beats.forEach((a,i)=>i===idx?a.setAttribute('aria-current','step'):a.removeAttribute('aria-current'));
@@ -207,11 +153,11 @@
    const desktop=query.matches, base=Math.min(1,g.w/g.iw,g.h/g.ih),
      // Opening: a whole viewer grows into its page. Later beats start nearer their subject.
      // The camera may move and crop, but never invent pixels above the original 1:1.
-     start=desktop?(i===0?Math.min(1,Math.max(base,.76)):Math.min(1,base*(i===4?.94:1.04))):base,
+     start=desktop?Math.min(1,base*(i===0?.97:i===4?.94:1.04)):base,
      end=desktop?Math.min(Math.max(base*(i===4?1.26:1.69),.76),1):
         Math.min(1,Math.max(g.w/([562,560,317,625,590][i]),g.h/g.ih)),
      t=desktop?smooth(clamp((local-(i===0?0:.03))/(i===0?.85:.78),0,1)):1,
-     k=start+(end-start)*t, ax=desktop&&i===0?g.fx:.5+((!desktop&&i===4?.331:!desktop&&i===0?.479:g.fx)-.5)*t,ay=desktop&&i===0?g.fy:.5+((!desktop&&i===4?.535:g.fy)-.5)*t,iw=g.iw*k,ih=g.ih*k;
+     k=start+(end-start)*t, ax=.5+((!desktop&&i===4?.331:!desktop&&i===0?.479:g.fx)-.5)*t,ay=.5+((!desktop&&i===4?.535:g.fy)-.5)*t,iw=g.iw*k,ih=g.ih*k;
    const xy=(len,dim,pos)=>dim<=len?(len-dim)/2:clamp(len*.5-dim*pos,len-dim,0);
    const tx=k>=.9999?Math.round(xy(g.w,iw,ax)):xy(g.w,iw,ax), ty=k>=.9999?Math.round(xy(g.h,ih,ay)):xy(g.h,ih,ay);
    g.cam.style.width=g.iw+'px';g.cam.style.transform='translate3d('+tx.toFixed(2)+'px,'+ty.toFixed(2)+'px,0) scale('+k.toFixed(5)+')';
@@ -226,8 +172,7 @@
     ['left','top','width','height'].forEach((key,j)=>{locatorBox.style[key]=(coords[j]*100).toFixed(3)+'%'});
     const area=Math.round(w*h*100)+'%';if(locatorValue.textContent!==area)locatorValue.textContent=area;
    }
-   // The annotation is drawn once per scene, independently of camera scroll.
-   // At rest its strokes stay visible, even when the user stops scrolling.
+   g.path.style.strokeDasharray='1';g.path.style.strokeDashoffset=String(1-(desktop?clamp(.24+local*1.6,0,1):1));
  };
  function draw(){
   scheduled=false;
@@ -244,7 +189,6 @@
   if(idx!==active){
     active=idx;panes.forEach((s,i)=>{const selected=i===idx;s.classList.toggle('is-active',selected);s.inert=!selected;s.setAttribute('aria-hidden',String(!selected))});
     markRoute(idx,idx/Math.max(1,panes.length-1));
-    drawPencil(panes[idx],true);
   }
   plan(idx,fraction);
   // A new document wipes in over the previous one, following scroll in either direction.
@@ -269,38 +213,8 @@
  const go=i=>{const y=scrollY+root.getBoundingClientRect().top-head+travel*(i+.22)/panes.length;scrollTo({top:y,behavior:'instant'})};
  beats.forEach((a,i)=>a.addEventListener('click',e=>{if(!query.matches||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();go(i);history.replaceState(null,'','#scene-'+(i+1));}));
  const syncHash=()=>{const m=/^#scene-([1-5])$/.exec(location.hash);if(m&&query.matches)go(+m[1]-1)};
- // A guided, opt-in reading of the FIVE original screens: the same camera
- // and real page scroll as manual reading, with deliberate pauses to read.
- const guide=document.createElement('button');guide.type='button';guide.className='story-guide';
- guide.textContent='Показать ход';guide.setAttribute('aria-pressed','false');
- root.querySelector('.story-jumps')?.prepend(guide);
- let playing=false,guideFrame=0,guideStart=0,guideY=0;
- const stageMs=8000;
- const setGuide=on=>{playing=on;guide.setAttribute('aria-pressed',String(on));guide.textContent=on?'Остановить':'Показать ход'};
- function stopGuide(){if(!playing)return;cancelAnimationFrame(guideFrame);setGuide(false)}
- function updateGuideButton(){stopGuide();guide.hidden=!query.matches}
- const guideTick=now=>{
-   if(!playing)return;
-   const elapsed=Math.max(0,now-guideStart),i=Math.min(panes.length-1,Math.floor(elapsed/stageMs));
-   const phase=clamp((elapsed-i*stageMs)/stageMs,0,1);
-   // A gentle push into the detail, hold it, then advance to the next screen.
-   const local=phase<.32?.12+.61*smooth(phase/.32):phase<.79?.73:.73+.27*smooth((phase-.79)/.21);
-   scrollTo({top:guideY+travel*(i+local)/panes.length,behavior:'instant'});
-   if(elapsed>=stageMs*panes.length){stopGuide();return}
-   guideFrame=requestAnimationFrame(guideTick);
- };
- guide.addEventListener('click',()=>{
-   if(playing){stopGuide();return}
-   if(!query.matches)return;
-   guideY=scrollY+root.getBoundingClientRect().top-head;
-   guideStart=performance.now();setGuide(true);guideFrame=requestAnimationFrame(guideTick);
- });
- addEventListener('wheel',stopGuide,{passive:true});addEventListener('touchstart',stopGuide,{passive:true});
- addEventListener('keydown',e=>{if(e.key==='Escape'||(['ArrowDown','ArrowUp','PageDown','PageUp','Home','End',' '].includes(e.key)&&e.target!==guide))stopGuide()});
- root.addEventListener('pointerdown',e=>{if(!e.target.closest('.story-guide'))stopGuide()});
- document.addEventListener('visibilitychange',()=>{if(document.hidden)stopGuide()});
- addEventListener('scroll',tick,{passive:true});addEventListener('resize',()=>{stopGuide();measure()});addEventListener('hashchange',()=>{stopGuide();syncHash()});
- query.addEventListener('change',()=>{updateGuideButton();measure()});updateGuideButton();measure();
+ addEventListener('scroll',tick,{passive:true});addEventListener('resize',measure);addEventListener('hashchange',syncHash);
+ query.addEventListener('change',measure);measure();
  document.fonts.ready.then(()=>{measure();syncHash()});
 })();
 
@@ -409,25 +323,4 @@
  reset.addEventListener('click',()=>{q.value='';selected='all';save('push');paint('chapter');q.focus()});
  for(const b of callbacks)b.addEventListener('click',()=>{selected='all';q.value=b.dataset.query;save('push');paint('chapter');q.focus();q.setSelectionRange(q.value.length,q.value.length)});
  addEventListener('popstate',load);load();
-})();
-
-/* The overview and detailed selector refer to the same ten real process
-   plates. Links still lead to the relevant chapters without JavaScript. */
-(()=>{
- const map=document.querySelector('.journey-map'),board=document.querySelector('.pm-board');
- if(!map||!board)return;
- const links=[...map.querySelectorAll('a[data-process]')];
- const radios=[...board.querySelectorAll('input[name=process-sheet]')];
- const sync=()=>{const key=radios.find(r=>r.checked)?.id;
-   links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'))};
- radios.forEach(r=>r.addEventListener('change',sync));sync();
- links.forEach(l=>l.addEventListener('click',e=>{
-   if(e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
-   const radio=radios.find(r=>r.id==='pm-'+l.dataset.process);
-   if(!radio)return;e.preventDefault();radio.checked=true;radio.dispatchEvent(new Event('change'));
-   board.scrollIntoView({block:'start',behavior:'instant'});radio.focus({preventScroll:true});
- }));
- if('IntersectionObserver' in window){
-   const io=new IntersectionObserver(items=>{if(items.some(e=>e.isIntersecting)){map.classList.add('journey-visible');io.disconnect()}},{threshold:.2});io.observe(map);
- }
 })();

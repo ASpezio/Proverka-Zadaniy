@@ -11,42 +11,39 @@
 
   <article id="pass-first" class="pass-panel pass-first" data-pass-panel>
     <figure class="pass-figure">
-      <div class="pass-plate"><div class="pass-plate-title"><span>Очередь</span><small>Фильтры и результаты</small></div><div class="pass-mat"><a class="pass-fragment" href="assets/media/check.png" target="_blank" rel="noopener" aria-label="Открыть исходный экран проверки в новой вкладке"><img src="assets/media/check.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Раздел «Проверка»: над очередью есть фильтры, ниже видны имена файлов и оценки."></a></div></div>
-      <figcaption><span><strong>Проверка</strong> · фрагмент списка работ</span><a href="assets/media/check.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true"><svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></span></a></figcaption>
+      <a class="pass-fragment" href="assets/media/check.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок экрана «Проверка» в новой вкладке"><img src="assets/media/check.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Раздел «Проверка»: над очередью есть фильтры, ниже видны имена файлов и оценки."></a>
+      <figcaption><span><strong>Проверка</strong> · фрагмент списка работ</span><a href="assets/media/check.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
     </figure>
     <div class="pass-text">
       <p class="pass-key">Проход 1 / Основная модель</p><h3>Сначала вся очередь</h3>
       <p>На снимке видно «8 из 8» и список файлов. Это экран очереди. Счётчик сам по себе не говорит, сколько моделей проверило каждую работу.</p>
       <p>В пакетном режиме ядро сначала выбирает модель, а затем перебирает подходящие работы. Оно не переключает модель после каждого файла.</p>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L944-L986"><code>run_batch</code>: порядок циклов <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L944-L986"><code>run_batch</code>: порядок циклов ↗︎</a></div>
     </div>
   </article>
   <article id="pass-second" class="pass-panel pass-second" data-pass-panel>
     <figure class="pass-figure">
-      <div class="pass-plate"><div class="pass-plate-title"><span>Настройки моделей</span><small>Отбор на перепроверку</small></div><div class="pass-mat"><a class="pass-fragment" href="assets/media/model-checkers.png" target="_blank" rel="noopener" aria-label="Открыть исходный экран настроек в новой вкладке"><img src="assets/media/model-checkers.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Настройки проверки несколькими моделями. Есть строки для основной и дополнительной модели; для повторной проверки выбраны только спорные работы."></a></div></div>
-      <figcaption><span><strong>Нейросеть и MCP</strong> · настройки перепроверки</span><a href="assets/media/model-checkers.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true"><svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></span></a></figcaption>
+      <a class="pass-fragment" href="assets/media/model-checkers.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок экрана «Нейросеть и MCP» в новой вкладке"><img src="assets/media/model-checkers.png" width="1480" height="1040" loading="lazy" decoding="async" alt="Настройки проверки несколькими моделями. Есть строки для основной и дополнительной модели; для повторной проверки выбраны только спорные работы."></a>
+      <figcaption><span><strong>Нейросеть и MCP</strong> · настройки перепроверки</span><a href="assets/media/model-checkers.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
     </figure>
     <div class="pass-text">
       <p class="pass-key">Проход 2 / Дополнительная модель</p><h3>Без подсказки от первой</h3>
       <p>Дополнительная модель читает ту же работу, но не видит оценки и замечаний первой. В поле «Какие работы проверять ещё раз» преподаватель выбирает всю очередь или только спорные работы. На снимке тестового стенда выбран второй вариант; модели ещё не назначены.</p>
-      <figure class="batch-score" aria-labelledby="batch-score-name"><figcaption id="batch-score-name">Две работы, четыре вызова</figcaption><div class="batch-sheet">
-        <div class="batch-line"><span>Основная модель</span><ol aria-label="Первый проход"><li data-call="1"><small>01</small>Работа 1</li><li data-call="2"><small>02</small>Работа 2</li></ol></div>
-        <div class="batch-line"><span>Дополнительная</span><ol start="3" aria-label="Второй проход"><li data-call="3"><small>03</small>Работа 1</li><li data-call="4"><small>04</small>Работа 2</li></ol></div>
-      </div><div class="batch-transport"><button type="button" class="batch-play" hidden>Показать порядок</button><span class="batch-status" aria-live="polite">Порядок вызовов в тесте ядра.</span></div></figure>
-      <details class="pass-recovery"><summary>Что будет при обрыве связи?</summary><p>Первый разбор хранится в <code>checkpoint.batch</code>. После восстановления того же прогона ядро повторяет незавершённый проход, а не вызывает первую модель заново. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2741-L2768">Тест восстановления <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></p></details>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2711-L2740">Тест порядка и независимости <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <div class="pass-sequence"><span>Порядок вызовов в тесте на двух работах</span><ol><li><b>Основная</b>Работа 1 → Работа 2</li><li><b>Дополнительная</b>Работа 1 → Работа 2</li></ol></div>
+      <details class="pass-recovery"><summary>Что будет при обрыве связи?</summary><p>Первый разбор хранится в <code>checkpoint.batch</code>. После восстановления того же прогона ядро повторяет незавершённый проход, а не вызывает первую модель заново. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2741-L2768">Тест восстановления ↗︎</a></p></details>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2711-L2740">Тест порядка и независимости ↗︎</a></div>
     </div>
   </article>
   <article id="pass-review" class="pass-panel pass-review" data-pass-panel>
     <figure class="pass-figure">
-      <div class="pass-plate"><div class="pass-plate-title"><span>Ведомость</span><small>Проверка замечания</small></div><div class="pass-mat"><a class="pass-fragment" href="assets/media/report-dark.png" target="_blank" rel="noopener" aria-label="Открыть исходную карточку разбора в новой вкладке"><img src="assets/media/report-dark.png" width="1460" height="875" loading="lazy" decoding="async" alt="Раскрытая работа в итоговой ведомости: баллы по критериям и замечание, у которого не подтвердилась цитата."></a></div></div>
-      <figcaption><span><strong>Итоговая ведомость</strong> · разбор одной работы</span><a href="assets/media/report-dark.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true"><svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></span></a></figcaption>
+      <a class="pass-fragment" href="assets/media/report-dark.png" target="_blank" rel="noopener" aria-label="Открыть полный снимок карточки работы в новой вкладке"><img src="assets/media/report-dark.png" width="1460" height="875" loading="lazy" decoding="async" alt="Раскрытая работа в итоговой ведомости: баллы по критериям и замечание, у которого не подтвердилась цитата."></a>
+      <figcaption><span><strong>Итоговая ведомость</strong> · разбор одной работы</span><a href="assets/media/report-dark.png" target="_blank" rel="noopener">Снимок целиком <span aria-hidden="true">↗︎</span></a></figcaption>
     </figure>
     <div class="pass-text">
       <p class="pass-key">После проходов / Преподаватель</p><h3>Готово не значит «зачтено»</h3>
       <p>Если мнения разошлись, расчёт для работы может завершиться, но оценка в журнал ещё не попадёт. Преподаватель открывает разбор и решает, какую оценку принять.</p>
       <p>На этом снимке показан другой повод для ручной проверки: программа не нашла в работе цитату из замечания. Это карточка разбора, не пример расхождения двух моделей.</p>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора ↗︎</a></div>
     </div>
   </article>
   <section class="pass-film" id="pass-film" aria-labelledby="pass-film-title">
@@ -57,7 +54,7 @@
     <div class="pass-film-grid">
       <figure class="pass-film-frame">
         <video id="pass-player" controls muted playsinline preload="none" width="1098" height="540" poster="assets/media/two-pass-setup-poster.webp" src="assets/media/two-pass-setup.webm" aria-label="Запись настройки повторной проверки; 17 секунд, без звука" aria-describedby="pass-recording-note">Ваш браузер не воспроизводит WebM. Откройте GIF или прочитайте шаги рядом.</video>
-        <figcaption id="pass-recording-note"><span>17 секунд · без звука. Модели не запускались.</span><span><a href="assets/media/two-pass-setup-poster.webp" target="_blank" rel="noopener">Итоговый кадр <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a><a href="assets/media/two-pass-setup.gif" target="_blank" rel="noopener">Открыть GIF <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></span></figcaption>
+        <figcaption id="pass-recording-note"><span>17 секунд · без звука. Модели не запускались.</span><span><a href="assets/media/two-pass-setup-poster.webp" target="_blank" rel="noopener">Итоговый кадр ↗︎</a><a href="assets/media/two-pass-setup.gif" target="_blank" rel="noopener">Открыть GIF ↗︎</a></span></figcaption>
       </figure>
       <div class="pass-film-sheet"><h4>По шагам</h4>
         <ol class="pass-film-cues" aria-label="Фрагменты экранной записи">

@@ -46,14 +46,8 @@
     function light() {
       const current = Math.max(0, offsets.filter(t => t <= video.currentTime).length - 1);
       cues.forEach((li,i) => {
-        if(i===current)li.setAttribute('aria-current','step');
+        if (i===current) li.setAttribute('aria-current','step');
         else li.removeAttribute('aria-current');
-        // Progress is actual video time, not an arbitrary decorative loop.
-        const end=offsets[i+1]??video.duration;
-        const span=end-offsets[i];
-        const fraction=Number.isFinite(span)&&span>0?Math.max(0,Math.min(1,(video.currentTime-offsets[i])/span)):0;
-        li.style.setProperty('--cue-progress',String(fraction));
-        li.classList.toggle('cue-past',i<current);
       });
     }
     function seek() {
@@ -74,7 +68,6 @@
       b.addEventListener('click',()=>{video.pause();pending=offsets[i]+.04;if(video.readyState)seek();else video.load();});
       time.replaceWith(b);
     });
-    video.addEventListener('loadedmetadata',light);video.addEventListener('durationchange',light);
     video.addEventListener('loadedmetadata',seek);video.addEventListener('canplay',seek);video.addEventListener('progress',seek);
     video.addEventListener('seeked',light);video.addEventListener('timeupdate',light);
     light();

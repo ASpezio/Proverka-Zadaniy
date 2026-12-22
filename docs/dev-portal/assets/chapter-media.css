@@ -299,32 +299,3 @@
  #razbor-regulyator.md-seen .md-zone-on circle.md-paper{animation:md-knob .55s cubic-bezier(.15,.55,.3,1)}
  @keyframes md-knob{from{transform:translateX(-22px)}to{transform:translateX(0)}}
 }
-
-/* Annotated plates: a proofreader's two-pass stroke and a short, finite reading strip. */
-.prose .md-choice .md-name{position:relative;display:inline-block;width:fit-content;max-width:100%;font:inherit;text-wrap:pretty;line-height:1.42}
-.prose .md-choice .md-nib{position:absolute;inset:auto 0 -.22em;display:block;width:100%;height:.5em;max-width:100%;margin:0;padding:0;border:0;border-radius:0;background:transparent;overflow:visible;color:var(--md-accent);pointer-events:none}
-.md-nib path{fill:none;stroke:currentColor;stroke-width:1.45;vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1;stroke-dashoffset:1}
-.md-nib path+path{stroke-width:.8;opacity:.72}
-.md-choice[aria-selected="true"] .md-nib path{stroke-dashoffset:0}
-.prose .md-choice[aria-selected="true"]:is(:hover,:focus-visible){text-decoration:none}
-.md-transport{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.38rem clamp(.8rem,2vw,1.35rem);border-top:1px solid var(--hair);color:var(--ink)}
-.md-transport .md-projector{display:inline-flex;align-items:center;gap:.52rem;min-height:44px;background:transparent;padding:.32rem .15rem;border:0;border-radius:3px;color:var(--ink);font:600 .85rem/1.35 var(--sans);cursor:pointer}
-.md-transport .md-projector:hover{color:var(--md-accent)}
-.md-projector:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-.md-transport-icon{display:inline-grid;place-items:center;box-sizing:border-box;width:1.46rem;height:1.46rem;border:1px solid currentColor;border-radius:50%;color:var(--md-accent)}
-.md-transport-icon::after{content:'';margin-left:2px;width:0;height:0;border-style:solid;border-width:.23rem 0 .23rem .36rem;border-color:transparent transparent transparent currentColor}
-.md-transport[data-state=playing] .md-transport-icon::after{margin:0;width:.34rem;height:.47rem;border:0;border-inline:2px solid currentColor;box-sizing:border-box}
-.md-stops{display:flex;gap:4px;align-items:center}
-.md-stops i{width:.56rem;height:.18rem;border-radius:2px;background:var(--line)}
-.md-stops .md-before{background:var(--muted)}
-.md-stops .md-at{width:1.35rem;background:var(--md-accent)}
-.ch-trace{fill:none;stroke:var(--teal);stroke-width:3;stroke-linejoin:round;stroke-linecap:round;stroke-dasharray:.17 1.15;opacity:0;pointer-events:none}
-@media(prefers-reduced-motion:no-preference){
- .md-seen .md-choice[aria-selected=true] .md-nib path{animation:ch-nib .43s cubic-bezier(.24,.62,.27,1) .06s both}
- .md-seen .md-choice[aria-selected=true] .md-nib path+path{animation-duration:.28s;animation-delay:.45s}
- .md-stops i{transition:width .23s ease-out,background-color .2s}
- .md-seen .md-note:not([hidden]) h4{animation:ch-settle .22s ease-out both}
- @keyframes ch-nib{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
- @keyframes ch-settle{from{transform:translateY(2px);opacity:.78}to{transform:none;opacity:1}}
-}
-@media print{.md-transport,.ch-trace,.md-nib{display:none!important}}
