@@ -6,7 +6,9 @@ const { chromium }=require("playwright");
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"pv-assign-subject-"));
   const servers=require("./audit_smoke_server")(); let browser;
   try {
-    const {api,base}=await servers.server(dir), group="Группа А", second="Группа Б", student="Студент 01", target="Информатика", term1="1 семестр", term2="2 семестр";
+    const {api:call,base}=await servers.server(dir), group="Группа А", second="Группа Б", student="Студент 01", target="Информатика", term1="1 семестр", term2="2 семестр";
+    // Use one calendar day for fixture API calls and the UI, even around midnight.
+    const api=(method,params={})=>call(method,{...params,tz:0});
     const apply=async(method,params)=>{const p=await api("operation_preview",{target:method,params});return api("operation_apply",{target:method,params,revision:p.revision});};
     await api("set_settings",{settings:{onboarded:true,updates:{mode:"manual"},animations:false}});
     for(const g of [group,second])await apply("journal_roster",{group:g,names:[student]});
@@ -20,7 +22,7 @@ const { chromium }=require("playwright");
     const rd=async(g,filters={})=>(await api("journal",filters)).groups.find(x=>x.name===g);
     const original=await rd(group), beforeCells=original.students[0].cells, otherBefore=(await rd(second)).students[0].cells[other];
     browser=await chromium.launch();
-    const page=await browser.newPage({viewport:{width:1366,height:900},reducedMotion:"reduce"});page.setDefaultTimeout(7500);
+    const page=await browser.newPage({timezoneId:"UTC",viewport:{width:1366,height:900},reducedMotion:"reduce"});page.setDefaultTimeout(7500);
     const errors=[];page.on("pageerror",e=>errors.push(e.message));
     await page.goto(base);await page.locator('[data-view="journal"]').click();await page.locator('[data-g="'+group+'"]').click();
     // Current subject filter must not hide unassigned columns from the assignment dialog.

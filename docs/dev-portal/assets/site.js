@@ -425,36 +425,93 @@
  const status=document.createElement('span');status.className='journey-status';
  const button=document.createElement('button');button.type='button';button.className='journey-toggle';
  controls.append(status,button);map.querySelector('.journey-caption')?.append(controls);
- let timer=null,visible=false,wanted=true;
- const sync=()=>{const key=radios.find(r=>r.checked)?.id;
+ // One clock drives the ink and the selection. Measure the actual number badges:
+ // on a phone the rail is vertical; on the spread it turns between 04 and 05.
+ const track=map.querySelector('.journey-track'),drawing=track.parentElement;
+ const svgNS='http://www.w3.org/2000/svg';
+ const makeSVG=(name,attrs)=>{const el=document.createElementNS(svgNS,name);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);return el};
+ const rail=makeSVG('svg',{'class':'journey-rail','aria-hidden':'true',focusable:'false'});
+ const base=makeSVG('path',{'class':'journey-rail-base'});rail.append(base);
+ const edges=sequence.slice(1).map(()=>{const el=makeSVG('path',{'class':'journey-rail-ink',pathLength:'1','stroke-dasharray':'1 1','stroke-dashoffset':'1'});rail.append(el);return el});
+ const tip=makeSVG('circle',{'class':'journey-rail-tip',r:'3',visibility:'hidden'});rail.append(tip);
+ drawing.insertBefore(rail,track);drawing.classList.add('journey-wired');
+ const HOLD=2900,TRAVEL=1300,PERIOD=HOLD+TRAVEL;
+ let frame=0,alarm=0,playing=false,visible=false,wanted=true,elapsed=0,since=0,current=-1;
+ let lengths=[],painted=0;
+ function clock(){
+   if(!playing)return elapsed;
+   const delta=Math.max(0,performance.now()-since);
+   if(current<0||current===edges.length)return Math.min(PERIOD,elapsed+delta);
+   // If rendering stalls, finish the visible stroke instead of jumping to a
+   // different card while the reader's last painted frame is still mid-edge.
+   return elapsed<HOLD?Math.min(HOLD,elapsed+delta):Math.min(PERIOD,elapsed+Math.min(40,delta));
+ }
+ function paint(ms){
+   painted=ms;
+   const fraction=Math.min(1,Math.max(0,(ms-HOLD)/TRAVEL));
+   // A gentle start and finish; the selected node never leads the moving tip.
+   const p=fraction*fraction*(3-2*fraction);
+   edges.forEach((edge,i)=>edge.setAttribute('stroke-dashoffset',i<current?'0':i===current?String(1-p):'1'));
+   if(current>=0&&current<edges.length&&lengths[current]&&p>0&&p<1){
+     const pt=edges[current].getPointAtLength(lengths[current]*p);
+     tip.setAttribute('cx',pt.x);tip.setAttribute('cy',pt.y);tip.setAttribute('visibility','visible');
+   }else tip.setAttribute('visibility','hidden');
+ }
+ function measure(){
+   const box=rail.getBoundingClientRect();if(!box.width||!box.height)return;
+   const points=sequence.map(a=>{const b=a.querySelector('.journey-index').getBoundingClientRect();return [b.left-box.left+b.width/2,b.top-box.top+b.height/2,b.width/2]});
+   const right=track.getBoundingClientRect().right-box.left-3;
+   const rowTurn=Math.abs(points[1][1]-points[0][1])<2;
+   const paths=edges.map((edge,i)=>{
+     const [x,y,r1]=points[i],[nx,ny,r2]=points[i+1],length=Math.hypot(nx-x,ny-y)||1;
+     const dx=(nx-x)/length,dy=(ny-y)/length;
+     // Stop at the visible rim, not behind the opaque badge: first contact is arrival.
+     let d=`M ${x+dx*r1} ${y+dy*r1} L ${nx-dx*r2} ${ny-dy*r2}`;
+     if(rowTurn&&i===3){const r=Math.min(18,(ny-y)/3,(right-Math.max(x,nx))/2);
+       d=`M ${x+r1} ${y} H ${right-r} Q ${right} ${y} ${right} ${y+r} V ${ny-r} Q ${right} ${ny} ${right-r} ${ny} H ${nx+r2}`;}
+     edge.setAttribute('d',d);return d;
+   });
+   base.setAttribute('d',paths.join(' '));lengths=edges.map(e=>e.getTotalLength());paint(painted);
+ }
+ if('ResizeObserver'in window){const ro=new ResizeObserver(measure);ro.observe(track);ro.observe(drawing)}
+ window.addEventListener('resize',measure);document.fonts?.ready.then(measure);
+ function sync(){const key=radios.find(r=>r.checked)?.id;
    links.forEach(l=>'pm-'+l.dataset.process===key?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current'));
-   const current=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
+   current=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
    status.textContent=current>=0?'Этап '+(current+1)+' из '+sequence.length:'Отдельный процесс';
    map.querySelectorAll('[data-context]').forEach(p=>{p.hidden='pm-'+p.dataset.context!==key});
- };
- const reflect=()=>{
-   button.setAttribute('aria-pressed',String(timer!==null));
-   button.textContent=reduced.matches?'Следующий этап':timer!==null?'Пауза':'Автопоказ';
-   map.classList.toggle('journey-playing',timer!==null);
- };
+   elapsed=0;since=performance.now();paint(0);
+ }
+ function reflect(){
+   button.setAttribute('aria-pressed',String(playing));
+   button.textContent=reduced.matches?'Следующий этап':playing?'Пауза':'Автопоказ';
+   map.classList.toggle('journey-playing',playing);
+ }
  function stop(manual=false){
    if(manual)wanted=false;
-   clearTimeout(timer);timer=null;reflect();
+   if(playing){const ms=clock();playing=false;if(ms>=PERIOD)advance();else{elapsed=ms;paint(ms)}}
+   clearTimeout(alarm);cancelAnimationFrame(frame);alarm=frame=0;reflect();
  }
  function choose(link){const radio=radios.find(r=>r.id==='pm-'+link.dataset.process);
    if(!radio)return false;radio.checked=true;sync();return true}
- function advance(){
-   const key=radios.find(r=>r.checked)?.id;
-   const index=sequence.findIndex(l=>'pm-'+l.dataset.process===key);
-   choose(sequence[(index+1)%sequence.length]);
+ function advance(){choose(sequence[(current+1)%sequence.length])}
+ function tick(){
+   if(!playing)return;
+   if(!visible||!wanted||reduced.matches||document.hidden){stop();return}
+   let ms=clock();elapsed=ms;since=performance.now();
+   if(ms>=PERIOD){
+     // The final endpoint, active badge, counter, radio and card change in the
+     // same paint. After 07 the next pass starts at 01; it is not an eighth edge.
+     advance();ms=0;
+   }
+   if(current===edges.length||current<0||ms<HOLD){
+     alarm=setTimeout(tick,(current===edges.length||current<0?PERIOD:HOLD)-ms);return;
+   }
+   paint(ms);frame=requestAnimationFrame(tick);
  }
  function start(){
-   if(timer!==null||!visible||!wanted||reduced.matches||document.hidden)return;
-   timer=setTimeout(function tick(){
-     if(!visible||!wanted||reduced.matches||document.hidden){stop();return}
-     advance();timer=setTimeout(tick,4200);
-   },4200);
-   reflect();
+   if(playing||!visible||!wanted||reduced.matches||document.hidden)return;
+   since=performance.now();playing=true;reflect();tick();
  }
  // Any deliberate selection or reading interaction holds the chosen plate,
  // including clicking the already-selected radio. Nothing resumes on scroll.
@@ -472,7 +529,7 @@
  map.querySelector('.journey-context')?.addEventListener('pointerdown',()=>stop(true));
  button.addEventListener('click',()=>{
    if(reduced.matches){stop(true);advance();return}
-   if(timer!==null){stop(true);return}
+   if(playing){stop(true);return}
    wanted=true;start();
  });
  if('IntersectionObserver' in window){
@@ -482,7 +539,7 @@
  }else{visible=true;wanted=false;map.classList.add('journey-visible')}
  reduced.addEventListener('change',()=>{stop();start()});
  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();else start()});
- sync();reflect();
+ sync();measure();reflect();
 })();
 
 /* The first-scene exhibit explains a real recorded case; it never runs the
