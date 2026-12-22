@@ -126,7 +126,8 @@ def run(out):
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
     for filename in ('journal-practice.webm','journal-export.webm','journal-practice-poster.webp','journal-export-poster.webp','journal-practice-missing.webp','journal-practice-review.webp','task-creation.gif','task-creation.webm','task-creation-poster.webp','work-intake.gif','work-intake.webm','work-intake-poster.webp','model-diagnostics.gif','model-diagnostics.webm','model-diagnostics-poster.webp','two-pass-setup.gif','two-pass-setup.webm','two-pass-setup-poster.webp','task-editor-live.gif','task-editor-live.webm','task-editor-live-poster.webp','journal-entry-live.gif','journal-entry-live.webm','journal-entry-live-poster.webp'):
         shutil.copyfile(BASE/'assets'/'media'/filename,media_dir/filename)
-    for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt'):
+    for filename in ('bitter-latin-wght-normal.woff2','bitter-cyrillic-wght-normal.woff2','bitter-OFL.txt',
+                     'jetbrains-mono-latin-wght-normal.woff2','jetbrains-mono-cyrillic-wght-normal.woff2','jetbrains-mono-OFL.txt'):
         shutil.copyfile(fonts/filename,out/'assets'/filename)
     parts={}; records=[]; parsers={}
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):

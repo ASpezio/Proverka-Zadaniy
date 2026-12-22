@@ -1883,3 +1883,28 @@ body.scene-doc {
 @media screen and (prefers-color-scheme:dark){
  :root:not([data-theme]) body.scene-doc{--paper:#1d2027;--surface:#252831;--soft:#30343e;--ink:#eeecea;--muted:#bbbfc8;--hair:#414650;--line:#626a76;--atlas-board:#14171c;--atlas-rule:#4b525f;--atlas-label:#bfc3cc}
 }
+
+/* Deliberate type hierarchy: Unbounded for exhibit/major headings,
+   Golos for long reading and JetBrains Mono for identifiers and code.
+   Both new web fonts are local, licensed OFL, and cover Russian. */
+@font-face{
+ font-family:AtlasDisplay;src:url(unbounded-display.woff2) format("woff2");
+ font-style:normal;font-weight:200 900;font-display:swap
+}
+@font-face{
+ font-family:AtlasMono;src:url(jetbrains-mono-latin-wght-normal.woff2) format("woff2");
+ font-style:normal;font-weight:100 800;font-display:swap;
+ unicode-range:U+0000-024F,U+2000-206F,U+20AC,U+2190-21FF
+}
+@font-face{
+ font-family:AtlasMono;src:url(jetbrains-mono-cyrillic-wght-normal.woff2) format("woff2");
+ font-style:normal;font-weight:100 800;font-display:swap;
+ unicode-range:U+0301,U+0400-045F,U+0490-0491,U+2116
+}
+:root{--display:AtlasDisplay,Golos,system-ui,sans-serif;--mono:AtlasMono,ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+.scene-doc .book-layout .prose>h1{
+ max-width:24ch;font:500 clamp(1.95rem,3.15vw,3rem)/1.14 var(--display);
+ letter-spacing:-.047em;text-wrap:pretty;hyphens:auto
+}
+.scene-doc .side-stick::before{font:450 clamp(2.8rem,4vw,3.6rem)/1 var(--display);letter-spacing:-.085em}
+@media(max-width:600px){.scene-doc .book-layout .prose>h1{font-size:clamp(1.65rem,6.6vw,2.3rem);letter-spacing:-.04em}}

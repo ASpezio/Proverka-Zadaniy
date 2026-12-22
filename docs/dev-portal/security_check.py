@@ -17,8 +17,9 @@ PAGES = {x + ".html" for x in ("index", "404", "search", "start", "architecture"
 ASSETS = {"site.css", "home.css", "lab.css", "media.css", "demo.css", "chapter-media.css", "site.js", "theme.js",
           "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg"}
 ASSETS.update(f"{family}-{script}-wght-normal.woff2"
-              for family in ("bitter", "golos-text") for script in ("latin", "cyrillic"))
-ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt"})
+              for family in ("bitter", "golos-text", "jetbrains-mono") for script in ("latin", "cyrillic"))
+ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt", "jetbrains-mono-OFL.txt",
+               "unbounded-display.woff2", "unbounded-OFL.txt"})
 # Curated, already published screenshots of fictional data; no directory globs.
 SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "stats",
                "competencies", "tasks", "report-dark", "subject-checks", "model", "look", "generator", "passport", "mcplog", "task-photo", "model-checkers"}
