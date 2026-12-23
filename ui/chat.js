@@ -31,12 +31,12 @@ function askText(title,text,ok){return confirmUi(title,el("p",text),ok);}
 function keepDraft(){if(thread)draftMap.set(thread.id,{body:ui.value,refs:refs.slice(),attachments:attachments.slice()});}
 function updateButtons(){
  $("send").disabled=busy||!!run||!thread||!!thread.archived||!!thread.detached||(!ui.value.trim()&&!attachments.length);
- $("stop").hidden=!run;$("newChat").disabled=busy||!!run;
- $("attach").disabled=!thread||busy||!!run||!!thread?.archived||!!thread?.detached;$("mentionButton").disabled=!!thread?.archived||!!thread?.detached;
+ $("stop").hidden=!run;$("newChat").disabled=!thread||busy||!!run;
+ $("attach").disabled=!thread||busy||!!run||!!thread?.archived||!!thread?.detached;$("mentionButton").disabled=!thread||!!thread?.archived||!!thread?.detached;
  $("mic").disabled=!thread||busy||!!run||(!TAURI||!["windows","setup"].includes(speechMode(stt))&&micState!==1)||!!thread?.archived||!!thread?.detached;
  $("mic").title=speechMode(stt)==="setup"?"Настроить диктовку и выбрать микрофон":speechMode(stt)==="windows"?"Голосовой ввод Windows (Win+H), без сервера приложения":micState===1?"Диктовка (Ctrl+M)":micState===2?"Микрофон недоступен: защита WebView2 не активна":"Ожидание защиты микрофона";
  $("forkArchive").hidden=!(thread?.archived||thread?.detached);
- ui.readOnly=!!(thread?.archived||thread?.detached);
+ ui.readOnly=!thread||!!(thread.archived||thread.detached);
 }
 function modeName(mode){return {prepare:"Подготовка к проверке",review:"Обсуждение результата",global:"Свободный диалог"}[mode]||"Свободный диалог";}
 function showContext(){
