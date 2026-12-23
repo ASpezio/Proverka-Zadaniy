@@ -332,3 +332,8 @@
  @keyframes ch-settle{from{transform:translateY(2px);opacity:.78}to{transform:none;opacity:1}}
 }
 @media print{.md-transport,.ch-trace,.md-nib{display:none!important}}
+
+.prose .chat-doc-shot{margin:1rem 0 1.65rem;max-width:100%;padding:0;background:transparent;border:0}
+.prose .chat-doc-shot>a{display:block;border:1px solid var(--hair);border-radius:5px;overflow:hidden}
+.prose .chat-doc-shot img{display:block;width:100%;height:auto}
+.prose .chat-doc-shot figcaption{font-size:.875rem;line-height:1.55;padding:.55rem 0 0;color:var(--muted)}

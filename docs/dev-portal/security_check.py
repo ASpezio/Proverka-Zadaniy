@@ -22,7 +22,7 @@ ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt", "jetbrains-mono-OFL.txt",
                "unbounded-display.woff2", "unbounded-OFL.txt"})
 # Curated, already published screenshots of fictional data; no directory globs.
 SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "stats",
-               "competencies", "tasks", "report-dark", "report-teacher", "subject-checks", "model", "look", "settings", "generator", "passport", "mcplog", "task-photo", "model-checkers", "drawio-preview", "legacy-doc", "legacy-xls", "legacy-ppt", "open-rtf", "open-ods", "open-odp", "export-result", "visio-preview", "xmind-preview"}
+               "competencies", "tasks", "report-dark", "report-teacher", "subject-checks", "model", "look", "settings", "generator", "passport", "mcplog", "task-photo", "model-checkers", "drawio-preview", "legacy-doc", "legacy-xls", "legacy-ppt", "open-rtf", "open-ods", "open-odp", "export-result", "visio-preview", "xmind-preview", "ai-assistant-entry", "ai-assistant-workspace", "ai-assistant-conversation"}
 CLIPS = {"journal-export", "journal-practice", "task-creation", "work-intake", "model-diagnostics", "two-pass-setup", "task-editor-live", "journal-entry-live"}
 MEDIA_FILES = {"assets/media/" + name + ".png" for name in SCREENSHOTS}
 MEDIA_FILES.update("assets/media/" + name + ext for name in CLIPS for ext in (".gif", ".webm", "-poster.webp"))

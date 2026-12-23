@@ -124,7 +124,7 @@ def run(out):
     # Copy only explicitly approved local media, never student folders or arbitrary uploads.
     media_dir=out/'assets'/'media'
     media_dir.mkdir(exist_ok=True)
-    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','report-teacher.png','subject-checks.png','model.png','look.png','settings.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png','drawio-preview.png','legacy-doc.png','legacy-xls.png','legacy-ppt.png','open-rtf.png','open-ods.png','open-odp.png','export-result.png','visio-preview.png','xmind-preview.png')),('media',('journal-export.gif','journal-practice.gif'))]:
+    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','report-teacher.png','subject-checks.png','model.png','look.png','settings.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png','drawio-preview.png','legacy-doc.png','legacy-xls.png','legacy-ppt.png','open-rtf.png','open-ods.png','open-odp.png','export-result.png','visio-preview.png','xmind-preview.png','ai-assistant-entry.png','ai-assistant-workspace.png','ai-assistant-conversation.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
     for filename in ('style-notebook.webp', 'style-liquid.webp', 'style-glass.webp', 'style-fluent.webp', 'style-swiss.webp', 'style-soft.webp', 'style-brutal.webp', 'style-news.webp', 'style-terminal.webp', 'style-neon.webp', 'style-archive.webp', 'style-orbit.webp', 'style-draft.webp', 'styles-gallery.webp', 'settings-phone.webp', 'settings-wide.webp'):
         shutil.copyfile(REPO/'docs'/'screenshots'/filename,media_dir/filename)
@@ -192,6 +192,7 @@ def run(out):
         'start-capabilities':'Карта основных функций: проверка, журнал, модели, экспорт, данные и разработка с иллюстрациями.',
         'arch-ui-modules':'Как связаны пятнадцать JavaScript-модулей и соответствующие обработчики ядра.',
         'arch-command-boundaries':'Граница запроса: режим редакции, блокировки, актуальность версии, ошибки и сохранение.',
+        'checking-chat':'Написать ИИ: спросить о выбранной работе, приложить файл, настроить микрофон и проверить предложение перед изменением оценки.',
         'checking-authoring':'Как создать условие, эталон, варианты и распределить задания.',
         'checking-integrity':'Как программа обнаруживает и объясняет ловушки, совпадения и признаки ИИ.',
         'checking-subject-lab':'Предметные проверки Excel, Access, SymPy и Python: возможности и границы расчётов.',

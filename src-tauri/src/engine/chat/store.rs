@@ -1613,7 +1613,7 @@ pub(super) fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, S
             let mode = val(p, "mode");
             let url = val(p, "url").trim().to_owned();
             let model = val(p, "model").trim().to_owned();
-            if !matches!(mode.as_str(), "api" | "web")
+            if !matches!(mode.as_str(), "api" | "web" | "windows")
                 || url.len() > 2048
                 || model.len() > 256
                 || model.contains(['\r', '\n', '\0'])
@@ -1987,6 +1987,22 @@ mod tests {
                 .with("model", "speech")
         )
         .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn speech_windows_fallback_persists_without_endpoint() {
+        let (dir, core) = instance();
+        let reply = handle(
+            &core,
+            "chat_stt_set",
+            &Json::obj().with("mode", "windows"),
+        )
+        .unwrap();
+        assert_eq!(reply.get("mode").as_str(), Some("windows"));
+        let saved = handle(&core, "chat_stt_get", &Json::obj()).unwrap();
+        assert_eq!(saved.get("mode").as_str(), Some("windows"));
+        assert_eq!(saved.get("url").as_str(), Some(""));
+        assert!(!saved.get("has_api_key").as_bool().unwrap_or(false));
         fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(not(feature = "checking-only"))]
