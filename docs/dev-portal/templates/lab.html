@@ -18,7 +18,7 @@
       <p class="pass-key">Проход 1 / Основная модель</p><h3>Сначала вся очередь</h3>
       <p>На снимке видно «8 из 8» и список файлов. Это экран очереди. Счётчик сам по себе не говорит, сколько моделей проверило каждую работу.</p>
       <p>В пакетном режиме ядро сначала выбирает модель, а затем перебирает подходящие работы. Оно не переключает модель после каждого файла.</p>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L944-L986"><code>run_batch</code>: порядок циклов <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/de2a1c0a0d8c08ab019c9f4d4e8afd931980a7db/src-tauri/src/engine/grader.rs#L944-L986"><code>run_batch</code>: порядок циклов <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
     </div>
   </article>
   <article id="pass-second" class="pass-panel pass-second" data-pass-panel>
@@ -33,8 +33,8 @@
         <div class="batch-line"><span>Основная модель</span><ol aria-label="Первый проход"><li data-call="1"><small>01</small>Работа 1</li><li data-call="2"><small>02</small>Работа 2</li></ol></div>
         <div class="batch-line"><span>Дополнительная</span><ol start="3" aria-label="Второй проход"><li data-call="3"><small>03</small>Работа 1</li><li data-call="4"><small>04</small>Работа 2</li></ol></div>
       </div><div class="batch-transport"><button type="button" class="batch-play" hidden>Показать порядок</button><span class="batch-status" aria-live="polite">Порядок вызовов в тесте ядра.</span></div></figure>
-      <details class="pass-recovery"><summary>Что будет при обрыве связи?</summary><p>Первый разбор хранится в <code>checkpoint.batch</code>. После восстановления того же прогона ядро повторяет незавершённый проход, а не вызывает первую модель заново. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2741-L2768">Тест восстановления <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></p></details>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grader.rs#L2711-L2740">Тест порядка и независимости <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <details class="pass-recovery"><summary>Что будет при обрыве связи?</summary><p>Первый разбор хранится в <code>checkpoint.batch</code>. После восстановления того же прогона ядро повторяет незавершённый проход, а не вызывает первую модель заново. <a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/de2a1c0a0d8c08ab019c9f4d4e8afd931980a7db/src-tauri/src/engine/grader.rs#L2747-L2774">Тест восстановления <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></p></details>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/de2a1c0a0d8c08ab019c9f4d4e8afd931980a7db/src-tauri/src/engine/grader.rs#L2717-L2746">Тест порядка и независимости <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
     </div>
   </article>
   <article id="pass-review" class="pass-panel pass-review" data-pass-panel>
@@ -46,7 +46,7 @@
       <p class="pass-key">После проходов / Преподаватель</p><h3>Готово не значит «зачтено»</h3>
       <p>Если мнения разошлись, расчёт для работы может завершиться, но оценка в журнал ещё не попадёт. Преподаватель открывает разбор и решает, какую оценку принять.</p>
       <p>На этом снимке показан другой повод для ручной проверки: программа не нашла в работе цитату из замечания. Это карточка разбора, не пример расхождения двух моделей.</p>
-      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/576d867f6ad0fc4b5e17ea50895e989214109783/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
+      <div class="pass-proof"><span>В исходном коде</span><a href="https://github.com/ASpezio/Proverka-Zadaniy/blob/de2a1c0a0d8c08ab019c9f4d4e8afd931980a7db/src-tauri/src/engine/grading_gate.rs#L168-L250">Причины ручного разбора <svg class="pass-link-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 12l8-8M5 4h7v7"/></svg></a></div>
     </div>
   </article>
   <section class="pass-film" id="pass-film" aria-labelledby="pass-film-title">

@@ -14,8 +14,10 @@ from urllib.parse import urlsplit, unquote
 BASE = Path(__file__).resolve().parent
 REPO = BASE.parent.parent
 GH = "https://github.com/ASpezio/Proverka-Zadaniy"
-BASELINE = "576d867f6ad0fc4b5e17ea50895e989214109783"
-BASE_VERSION = "2.3.4"
+BASELINE = "de2a1c0a0d8c08ab019c9f4d4e8afd931980a7db"
+# The package version comes from the source being built; pinned code links are
+# updated separately after checking their target paths and line numbers.
+BASE_VERSION = re.search(r'^version\s*=\s*"([^"\n]+)"', (REPO/"src-tauri"/"Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
 BOOK = [
     ("05-start", "start", "Первый вклад", "С первого запуска до pull request", "Поднимите стенд, выберите первое изменение и подготовьте проверяемый pull request.", "book", "blue"),
     ("10-architecture", "architecture", "Архитектура", "Из чего состоит приложение", "Проследите путь вызова от интерфейса до ядра Rust и мест, где хранятся данные.", "layers", "green"),
