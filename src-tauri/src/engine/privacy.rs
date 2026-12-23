@@ -29,6 +29,11 @@ fn route_signature(st: &Json, providers: &[Provider]) -> String {
                 "penalties", "completeness_rules", "custom_markers", "variant_missing_cap", "set_subjects"] {
         params.set(key, st.get(key).clone());
     }
+    // A resumed two-pass batch must not mix an old draft with a new teacher instruction.
+    // Keep old checkpoints compatible when no scoped instructions exist.
+    if !st.get("set_instructions").as_obj().is_empty() {
+        params.set("set_instructions", st.get("set_instructions").clone());
+    }
     let models = providers.iter().map(|p| Json::obj()
         .with("id", p.id.as_str()).with("kind", p.kind.as_str()).with("host", p.base_url.as_str())
         .with("model", p.model.as_str()).with("system", p.system_extra.as_str()).with("private", p.is_private())).collect();

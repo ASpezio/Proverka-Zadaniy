@@ -1,0 +1,6 @@
+{
+  "identifier": "assistant-chat",
+  "description": "Свой локальный диалог; только подписка на события хоста",
+  "windows": ["assistant-chat"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

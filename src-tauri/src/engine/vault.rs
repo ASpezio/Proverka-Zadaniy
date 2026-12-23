@@ -1023,7 +1023,7 @@ fn clean_temp_in(dir: &Path) {
 
 /// Папки и файлы с персональными данными (относительно папки данных).
 pub const PD_FILES: &[&str] = &["session.json", "journal.json", "lessons.json", "remarks.json", "validation.json", "local-mcp.json"];
-pub const PD_DIRS: &[&str] = &["results", "pages", "moodle", "imported", "undo", "backups", "archive"];
+pub const PD_DIRS: &[&str] = &["results", "pages", "moodle", "imported", "undo", "backups", "archive", "chat"];
 
 /// Зашифровать старые незашифрованные файлы с персональными данными.
 /// Возвращает, сколько файлов зашифровано.

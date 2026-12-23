@@ -35,9 +35,9 @@ pub(super) fn hidden_setting(key: &str) -> bool {
         | "reuse_copies" | "answer_style" | "learn" | "max_work_chars" | "links" | "media"
         | "penalties" | "caps" | "variant_missing_cap" | "rules" | "completeness_rules"
         | "criteria" | "custom_markers" | "extra_instructions" | "double_check" | "set_subjects"
-        | "learning_links" | "rubrics" | "free_rubric" | "blind_review" | "subject_checks"
+        | "set_instructions" | "learning_links" | "rubrics" | "free_rubric" | "blind_review" | "subject_checks"
         | "archive" | "moodle_ws" | "llama" | "cache_results" | "compress" | "privacy"
-        | "perf" | "mcp_servers" | "sound_scheme" | "sound_bindings" | "sound_library" =>
+        | "chat_retention_days" | "chat_stt" | "perf" | "mcp_servers" | "sound_scheme" | "sound_bindings" | "sound_library" =>
             cfg!(feature = "journal-only"),
         _ => false,
     }

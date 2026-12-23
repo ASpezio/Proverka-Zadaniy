@@ -7,6 +7,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+#[cfg(not(feature = "journal-only"))]
+mod chat_window;
 
 use engine::core::Core;
 use engine::http::{HttpClient, HttpResponse};
@@ -20,6 +22,35 @@ use tauri::Emitter;
 struct UreqClient;
 
 impl HttpClient for UreqClient {
+    #[cfg(not(feature = "journal-only"))]
+    fn supports_stream(&self) -> bool { true }
+    #[cfg(not(feature = "journal-only"))]
+    fn request_stream(&self, method: &str, url: &str, headers: &[(String,String)], body: Option<&str>, timeout_s:u64,
+        cancel:&std::sync::atomic::AtomicBool, on_chunk:&mut dyn FnMut(&[u8])->Result<(),String>) -> Result<u16,String> {
+        use std::{io::Read,sync::atomic::Ordering};
+        let local=engine::llm::local_http_address(url);
+        if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
+        let agent=ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(timeout_s.max(5))).timeout(Duration::from_secs(timeout_s.max(5)+60))
+            .try_proxy_from_env(!local).build();
+        let mut req=agent.request(method,url);
+        for (k,v) in headers {req=req.set(k,v);}
+        let r=match match body {Some(b)=>req.send_string(b),None=>req.call()} {
+            Ok(r)=>r,Err(ureq::Error::Status(_,r))=>r,Err(e)=>return Err(friendly(&e.to_string()))
+        };
+        let status=r.status(); if !(200..300).contains(&status) { return Ok(status); } let mut reader=r.into_reader();
+        let mut total=0usize;let mut buf=[0u8;8192];
+        loop {
+            if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
+            let n=reader.read(&mut buf).map_err(|e|friendly(&e.to_string()))?;
+            if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
+            if n==0 {break;}
+            total+=n;if total>16*1024*1024{return Err("Ответ модели слишком велик".into());}
+            on_chunk(&buf[..n])?;
+        }
+        Ok(status)
+    }
+
     #[cfg(not(feature = "journal-only"))]
     fn request_cancellable(
         &self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64,
@@ -178,7 +209,8 @@ fn request_subject_install(args: &[String]) -> bool {
 }
 
 #[tauri::command]
-async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
+async fn api(window:tauri::WebviewWindow, state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
+    if window.label() != "main" || method.starts_with("chat_") { return Err("Команда недоступна".into()); }
     #[cfg(not(feature = "journal-only"))]
     if method == "take_subject_install_request" {
         let requested = SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -192,9 +224,11 @@ async fn api(state: tauri::State<'_, Arc<Core>>, method: String, payload: String
         payload
     };
     let core = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || engine::api::dispatch(&core, &method, &payload))
-        .await
-        .map_err(|e| e.to_string())?
+    let result=tauri::async_runtime::spawn_blocking(move || engine::api::dispatch(&core, &method, &payload))
+        .await.map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "journal-only"))]
+    { use tauri::Manager; chat_window::invalidate(window.app_handle(),&state); }
+    result
 }
 
 fn main() {
@@ -265,14 +299,17 @@ fn main() {
                 // уведомление Windows — если включено и (по настройке) окно не перед глазами
                 if event == "notify" {
                     // предупреждения и вопросы — всегда в окне приложения; Windows — только если окно не перед глазами
-                    let _ = handle.emit("notice", payload.clone());
+                    let _ = handle.emit_to("main", "notice", payload.clone());
                     show_notification(&handle, &payload);
                     return;
                 }
-                let _ = handle.emit(event, payload);
+                if event.starts_with("chat_") { let _=handle.emit_to("assistant-chat",event,payload); }
+                else { let _ = handle.emit_to("main",event,payload); }
             });
             let core = Core::new(data_dir.clone(), Arc::new(UreqClient), emitter);
             app.manage(core);
+            #[cfg(not(feature = "journal-only"))]
+            app.manage(Arc::new(chat_window::Shell::default()));
             register_toast_id(&data_dir, &app.config().identifier);
             build_tray(app)?;
             // окно создаётся скрытым: при автозапуске «свёрнутым в трей» оно так и остаётся
@@ -288,9 +325,13 @@ fn main() {
         })
         .on_window_event(|window, event| {
             use tauri::Manager;
-            if window.label() != "main" {
-                return;
+            #[cfg(not(feature = "journal-only"))]
+            if window.label()=="assistant-chat" {
+                if let tauri::WindowEvent::CloseRequested{api,..}=event {
+                    if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {api.prevent_close();let _=window.emit("chat_close_requested","{}");}
+                } return;
             }
+            if window.label() != "main" { return; }
             let pref = |key: &str| window.app_handle().state::<Arc<Core>>().settings().get("tray").get(key).bool_or(false);
             match event {
                 // «Закрыть» уводит в трей (как в Spotify), если это включено в настройках
@@ -298,6 +339,9 @@ fn main() {
                     if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) && pref("close_to_tray") {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        #[cfg(not(feature = "journal-only"))]
+                        if let Some(chat)=window.app_handle().get_webview_window("assistant-chat"){engine::chat::invalidate(&window.app_handle().state::<Arc<Core>>());let _=chat.destroy();}
                     }
                 }
                 // свернуть — тоже в трей
@@ -309,7 +353,13 @@ fn main() {
                 _ => {}
             }
         })
-        .invoke_handler(tauri::generate_handler![api])
+        // Tauri's command list is compile-time and journal-only excludes chat entirely.
+        .invoke_handler({
+            #[cfg(not(feature = "journal-only"))]
+            { tauri::generate_handler![api,chat_window::chat_open,chat_window::chat_theme,chat_window::chat_bridge,chat_window::chat_transcribe,chat_window::chat_paste_image] }
+            #[cfg(feature = "journal-only")]
+            { tauri::generate_handler![api] }
+        })
         .build(tauri::generate_context!())
         .expect("не удалось запустить приложение")
         .run(|_app, ev| {

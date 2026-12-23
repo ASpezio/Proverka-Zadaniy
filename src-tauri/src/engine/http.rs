@@ -36,6 +36,13 @@ pub trait HttpClient: Send + Sync {
         let response = self.request(method, url, headers, body, timeout_s);
         if cancel.load(Ordering::Acquire) { Err(CANCELLED.into()) } else { response }
     }
+    #[cfg(not(feature = "journal-only"))]
+    fn supports_stream(&self) -> bool { false }
+    #[cfg(not(feature = "journal-only"))]
+    fn request_stream(&self, _method: &str, _url: &str, _headers: &[(String,String)], _body: Option<&str>, _timeout_s: u64,
+        _cancel: &AtomicBool, _on_chunk: &mut dyn FnMut(&[u8])->Result<(),String>) -> Result<u16,String> {
+        Err("Потоковый транспорт недоступен".into())
+    }
     /// Скачать файл (с переходами по redirect) потоком на диск; progress(получено, всего).
     fn download(&self, _url: &str, _dest: &std::path::Path, _progress: &dyn Fn(u64, u64)) -> Result<u64, String> {
         Err("скачивание файлов здесь недоступно".into())

@@ -391,6 +391,7 @@ impl McpServer {
             "get_grading_criteria" => {
                 let free = core.free_check(&wid);
                 let mut t = self.criteria_text(free);
+                let mut local = String::new();
                 if free && !args.get("max_chars").is_null() {
                     t = text::clip(&t, part_chars);
                 }
@@ -398,7 +399,9 @@ impl McpServer {
                     let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = ws.works.iter().find(|w| w.id == wid) {
                         if let Some(set)=core.set_for_work(&ws,w){
-                            let rows=super::curriculum::selected(&core.settings(),&set.id);
+                            let settings = core.settings();
+                            local = settings.get("set_instructions").get(&set.id).str_or("");
+                            let rows=super::curriculum::selected(&settings,&set.id);
                             if !rows.is_empty(){t.push_str(&format!("\nРезультаты обучения дисциплины. Прокомментируй достижение по содержанию, не назначая дополнительных баллов: {}\n",Json::from(rows).to_string()));}
                         }
                         let r = core.rubric_for(&ws, w);
@@ -420,6 +423,19 @@ impl McpServer {
                             t.push_str(ex.trim_end());
                         }
                     }
+                }
+                // Bound existing generic criteria exactly as before in direct mode. Keep the
+                // assignment instruction separate from this clipping: never silently lose it.
+                if !free && args.get("compact_general").bool_or(false) {
+                    t = text::clip(&t, part_chars);
+                }
+                let local = local.trim();
+                if !local.is_empty() {
+                    let budget = args.get("instruction_budget").as_f64();
+                    if budget.is_some_and(|n| local.chars().count() > n.max(0.0) as usize) {
+                        return Err("Инструкция этого задания слишком длинная для контекста модели. Сократите её или увеличьте контекст; проверка не выполнена.".into());
+                    }
+                    t = format!("Указания преподавателя только для этого задания:\n{local}\n\n{t}");
                 }
                 Ok(Json::Str(t))
             }
@@ -725,6 +741,88 @@ mod work_scope_tests {
         let response = json::parse(std::str::from_utf8(&output).unwrap()).unwrap();
         assert_eq!(response.as_arr().len(), 2);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "session changed by another process");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn assignment_instruction_scopes_criteria_fingerprint_and_lifecycle() {
+        use super::super::{api, grader};
+        let dir = std::env::temp_dir().join(format!("pv-local-rule-{}-{}", std::process::id(), super::super::core::now_s()));
+        let core = Core::new(dir.clone(), Arc::new(super::super::http::StdHttp), Arc::new(|_, _| {}));
+        let mut sets = Vec::new();
+        let mut works = Vec::new();
+        for term in ["I", "II"] {
+            let folder = dir.join(term);
+            std::fs::create_dir_all(&folder).unwrap();
+            let task = folder.join("ПР2.txt");
+            let work = folder.join("ПР2 решение.txt");
+            std::fs::write(&task, "Вариант 1\nВычислите итоговую сумму по таблице.").unwrap();
+            std::fs::write(&work, "Вариант 1\nЯ вычислил сумму.").unwrap();
+            let args = Json::obj().with("semester", term);
+            let state = api::handle_inner(&core, "add_paths", &args.clone().with("kind","tasks")
+                .with("paths", vec![task.to_string_lossy().to_string()])).unwrap();
+            sets.push(state.get("sets").as_arr().iter().find(|x| x.get("semester").as_str() == Some(term)).unwrap().get("id").str_or(""));
+            let state = api::handle_inner(&core, "add_paths", &args.with("kind","works")
+                .with("paths", vec![work.to_string_lossy().to_string()])).unwrap();
+            works.push(state.get("added_ids").str_list().remove(0));
+        }
+        let fingerprints = || {
+            let ws = core.ws.lock().unwrap();
+            works.iter().map(|id| core.fingerprint(&ws, ws.works.iter().find(|w| &w.id == id).unwrap())).collect::<Vec<_>>()
+        };
+        let rule = "В этом семестре проверяйте пояснение формулы в столбце Г.";
+        let other = "Отдельный критерий другой практической работы.";
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.set("criteria", "Основное правило. ".repeat(120));
+            s.set("set_instructions", Json::obj().with(&sets[1], other));
+        }
+        let before = fingerprints();
+        core.settings.lock().unwrap().get_mut("set_instructions").unwrap().set(&sets[0], rule);
+        let after = fingerprints();
+        assert_ne!(before[0], after[0]); assert_eq!(before[1], after[1]);
+        for (i, (mine, theirs)) in [(rule, other), (other, rule)].iter().enumerate() {
+            let client = McpClient::with_checks(core.clone(), "test", &works[i], Json::Null);
+            let criteria = client.call("get_grading_criteria", Json::obj().with("work_id",&works[1-i])).unwrap().str_or("");
+            assert!(criteria.contains(mine)); assert!(!criteria.contains(theirs));
+            let small = grader::build_direct_prompt_with(&client,&works[i],4800,"none",None).unwrap();
+            assert!(small.contains(mine)); assert!(!small.contains(theirs));
+        }
+        let global = McpClient::new(core.clone(),"test").call("get_grading_criteria",Json::obj()).unwrap().str_or("");
+        assert!(!global.contains(rule) && !global.contains(other));
+        {
+            let mut ws = core.ws.lock().unwrap();
+            let free = ws.works.iter_mut().find(|w| w.id == works[0]).unwrap();
+            free.free_note = Some("Свободная проверка".to_owned());
+        }
+        let free = McpClient::with_checks(core.clone(),"test",&works[0],Json::Null)
+            .call("get_grading_criteria",Json::obj()).unwrap().str_or("");
+        assert!(!free.contains(rule) && !free.contains(other));
+        core.ws.lock().unwrap().works.iter_mut().find(|w| w.id == works[0]).unwrap().free_note = None;
+        core.settings.lock().unwrap().get_mut("set_instructions").unwrap().remove(&sets[0]);
+        assert_eq!(fingerprints(), before);
+        let c = McpClient::with_checks(core.clone(),"test",&works[0],Json::Null);
+        core.settings.lock().unwrap().get_mut("set_instructions").unwrap().set(&sets[0], "Я".repeat(2100));
+        assert!(grader::build_direct_prompt_with(&c,&works[0],4800,"none",None).unwrap_err().contains("слишком длинная"));
+        core.settings.lock().unwrap().get_mut("set_instructions").unwrap().set(&sets[0], rule);
+
+        let state = api::handle_inner(&core, "set_task_semester", &Json::obj().with("set",&sets[0]).with("semester","III")).unwrap();
+        let moved = state.get("sets").as_arr().iter().find(|s| s.get("semester").as_str()==Some("III")).unwrap().get("id").str_or("");
+        assert!(core.settings().get("set_instructions").get(&sets[0]).is_null());
+        assert_eq!(core.settings().get("set_instructions").get(&moved).as_str(),Some(rule));
+        let state = api::handle_inner(&core,"set_task_scope",&Json::obj().with("set",&moved).with("scope","новая группа")).unwrap();
+        let scoped = state.get("sets").as_arr().iter().find(|s| s.get("semester").as_str()==Some("III")).unwrap().get("id").str_or("");
+        assert!(core.settings().get("set_instructions").get(&moved).is_null());
+        assert_eq!(core.settings().get("set_instructions").get(&scoped).as_str(),Some(rule));
+        let task = core.ws.lock().unwrap().tasks.iter().find(|d| d.set_id()==scoped).unwrap().id.clone();
+        let state = api::handle_inner(&core,"set_doc_kind",&Json::obj().with("id",&task).with("code","ПР9").with("kind","task")).unwrap();
+        let renamed = state.get("sets").as_arr().iter().find(|s| s.get("semester").as_str()==Some("III")).unwrap().get("id").str_or("");
+        assert_eq!(core.settings().get("set_instructions").get(&renamed).as_str(),Some(rule));
+        api::handle_inner(&core,"remove",&Json::obj().with("kind","tasks").with("id",&task)).unwrap();
+        assert!(core.settings().get("set_instructions").get(&renamed).is_null());
+        assert_eq!(core.settings().get("set_instructions").get(&sets[1]).as_str(),Some(other));
+        api::handle_inner(&core,"clear",&Json::obj().with("kind","tasks")).unwrap();
+        assert!(core.settings().get("set_instructions").as_obj().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -3,10 +3,11 @@ use super::{Core, Json, Parts};
 use std::collections::BTreeSet;
 
 const LIST_KEYS: [&str; 2] = ["subjects", "programs"];
-const SET_KEYS: [&str; 3] = ["set_subjects", "learning_links", "rubrics"];
-const MAP_KEYS: [&str; 5] = [
+const SET_KEYS: [&str; 4] = ["set_subjects", "set_instructions", "learning_links", "rubrics"];
+const MAP_KEYS: [&str; 6] = [
     "attestation_rules",
     "set_subjects",
+    "set_instructions",
     "learning_links",
     "rubrics",
     "learning_catalogs",
@@ -60,6 +61,7 @@ pub(super) fn validate(data: &Json) -> Result<(), String> {
             let valid = match k {
                 "attestation_rules" => super::super::attestation::validate(value).is_ok(),
                 "set_subjects" => value.as_str().is_some(),
+                "set_instructions" => value.as_str().is_some_and(|s| s.chars().count() <= 16_000),
                 "learning_catalogs" => matches!(value, Json::Arr(rows) if {
                     let mut codes = BTreeSet::new();
                     rows.iter().all(|r| r.get("code").as_str().is_some_and(|s| !s.trim().is_empty() && codes.insert(s)))
@@ -82,7 +84,7 @@ pub(super) fn validate(data: &Json) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn counts(data: &Json) -> [(&'static str, usize); 7] {
+pub(super) fn counts(data: &Json) -> [(&'static str, usize); 8] {
     [
         ("subjects", data.get("subjects").as_arr().len()),
         ("programs", data.get("programs").as_arr().len()),
@@ -96,6 +98,7 @@ pub(super) fn counts(data: &Json) -> [(&'static str, usize); 7] {
                 .sum(),
         ),
         ("assignments", data.get("set_subjects").as_obj().len()),
+        ("set_instructions", data.get("set_instructions").as_obj().len()),
         ("learning_links", data.get("learning_links").as_obj().len()),
         ("rubrics", data.get("rubrics").as_obj().len()),
     ]
@@ -253,7 +256,7 @@ pub(super) fn apply(settings: &mut Json, incoming: &Json, update: bool) -> usize
             subjects.push(name.clone());
         }
     }
-    for k in ["learning_links", "rubrics", "attestation_rules"] {
+    for k in ["learning_links", "rubrics", "set_instructions", "attestation_rules"] {
         let mut dest = object(settings.get(k));
         for (id, value) in incoming.get(k).as_obj() {
             if k != "attestation_rules" && blocked.contains(id) {

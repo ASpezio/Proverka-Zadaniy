@@ -164,7 +164,7 @@ impl Provider {
     pub fn is_local(&self) -> bool {
         matches!(self.kind.as_str(), "ollama" | "llamacpp" | "lmstudio")
     }
-    fn headers(&self) -> Vec<(String, String)> {
+    pub(super) fn headers(&self) -> Vec<(String, String)> {
         let mut h = vec![("Content-Type".to_string(), "application/json".to_string())];
         match self.kind.as_str() {
             "anthropic" => {
@@ -354,6 +354,7 @@ pub fn chat(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef]
 struct ChatTransport<'a> {
     http: &'a dyn HttpClient,
     cancel: &'a AtomicBool,
+    dialog: bool,
 }
 
 impl ChatTransport<'_> {
@@ -373,7 +374,7 @@ impl ChatTransport<'_> {
 }
 
 pub fn chat_cancellable(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>, cancel: &AtomicBool) -> Result<ChatResult, LlmError> {
-    let transport = ChatTransport { http, cancel };
+    let transport = ChatTransport { http, cancel, dialog: false };
     if p.model.trim().is_empty() {
         return Err(LlmError::Other("не выбрана модель".into()));
     }
@@ -389,6 +390,16 @@ pub fn chat_cancellable(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools
             r => return r,
         }
     }
+}
+
+/// Chat dialog has no hidden network retries; do not resend a paid or
+/// ambiguous request. Evaluation queue retains its separate retry policy.
+#[cfg(not(feature="journal-only"))]
+pub(super) fn chat_dialog_once(http: &dyn HttpClient, p: &Provider, msgs: &[Msg], tools: &[ToolDef], cancel: &AtomicBool) -> Result<ChatResult,LlmError>{
+    let transport=ChatTransport{http,cancel,dialog:true};
+    transport.wait(0)?;
+    if p.model.trim().is_empty(){return Err(LlmError::Other("не выбрана модель".into()));}
+    chat_once(&transport,p,msgs,tools,None)
 }
 
 fn chat_once(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools: &[ToolDef], schema: Option<&Json>) -> Result<ChatResult, LlmError> {
@@ -421,7 +432,7 @@ fn send(transport: &ChatTransport<'_>, p: &Provider, url: &str, body: &Json, wit
     }
     let b = body.to_string();
     let mut last_err = String::new();
-    for attempt in 0..3 {
+    for attempt in 0..if transport.dialog {1} else {3} {
         transport.wait(1500 * attempt)?;
         let response = transport.http.request_cancellable("POST", url, &p.headers(), Some(&b), p.timeout_s, transport.cancel);
         transport.wait(0)?;
@@ -633,7 +644,7 @@ fn chat_openai(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools:
             // Только один повтор на локальном сервере. Меняем лишь резерв ответа,
             // не настройки и не саму работу; не используем подсказку для чужого запроса.
             Err(LlmError::Context { reply_fit: Some((requested, limit)), .. })
-                if !fitted && requested == p.max_tokens && limit < requested && local_http_address(&p.base_url)
+                if !transport.dialog && !fitted && requested == p.max_tokens && limit < requested && local_http_address(&p.base_url)
                     && !p.model.to_ascii_lowercase().contains("cloud") => {
                 body.set("max_tokens", limit);
                 fitted = true;
@@ -654,7 +665,7 @@ fn chat_openai(transport: &ChatTransport<'_>, p: &Provider, msgs: &[Msg], tools:
         tokens_out: r.get("usage").get("completion_tokens").i64_or(0),
         ..Default::default()
     };
-    if res.content.is_empty() {
+    if res.content.is_empty() && !transport.dialog {
         // некоторые «размышляющие» модели кладут ответ в reasoning_content
         res.content = msg.get("reasoning_content").str_or("");
     }

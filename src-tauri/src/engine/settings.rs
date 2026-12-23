@@ -27,7 +27,7 @@ pub fn defaults() -> Json {
             .with("local", true)
     };
     let cap = |pattern: &str, max: i64, label: &str| Json::obj().with("pattern", pattern).with("max", max).with("label", label).with("enabled", true).with("mode", "max");
-    Json::obj()
+    let mut defaults = Json::obj()
         .with(
             "providers",
             Json::Arr(vec![
@@ -110,6 +110,7 @@ pub fn defaults() -> Json {
         // предметы (дисциплины) и предмет каждого набора заданий
         .with("subjects", Json::arr())
         .with("set_subjects", Json::obj())
+        .with("set_instructions", Json::obj())
         .with("learning_catalogs", Json::obj())
         .with("learning_links", Json::obj())
         // рубрики по наборам заданий: {id набора: {items: [{name, max, desc}], scale: {"5": 85, "4": 70, "3": 50}}}
@@ -144,7 +145,12 @@ pub fn defaults() -> Json {
         .with("updates", Json::obj().with("mode", "start").with("last_check", 0).with("skip", ""))
         // первый запуск: окно с основными настройками (папка данных, шифрование, обновления…)
         .with("onboarded", false)
-        .with("animations", true)
+        .with("animations", true);
+    if !cfg!(feature="journal-only"){
+        defaults.set("chat_retention_days",0);
+        defaults.set("chat_stt",Json::obj().with("mode","api").with("url","").with("model","").with("api_key",""));
+    }
+    defaults
 }
 
 /// Накладывает сохранённые значения на значения по умолчанию (новые ключи не теряются).
@@ -223,13 +229,16 @@ fn service_credentials(st: &Json) -> Json {
         })
         .collect();
     let moodle = st.get("moodle_ws");
+    let stt=st.get("chat_stt");
     Json::obj().with("providers", Json::Arr(providers))
         .with("moodle_ws", Json::obj().with("url", moodle.get("url").clone()).with("token", moodle.get("token").clone()))
+        .with("chat_stt", Json::obj().with("url",stt.get("url").clone()).with("api_key",stt.get("api_key").clone()))
 }
 
 pub fn has_credentials(st: &Json) -> bool {
     st.get("providers").as_arr().iter().any(|p| !p.get("api_key").str_or("").is_empty())
         || !st.get("moodle_ws").get("token").str_or("").is_empty()
+        || !st.get("chat_stt").get("api_key").str_or("").is_empty()
 }
 
 pub fn disk_settings(st: &Json) -> Result<Json, String> {
@@ -269,6 +278,12 @@ pub fn open_disk_settings(mut st: Json) -> Json {
     if !moodle.get("url").str_or("").is_empty() && moodle.get("url").str_or("") == saved.get("url").str_or("") {
         moodle.set("token", saved.get("token").str_or(""));
         st.set("moodle_ws", moodle);
+    }
+    let mut speech=st.get("chat_stt").clone();
+    let saved=secrets.get("chat_stt");
+    if !speech.get("url").str_or("").is_empty() && speech.get("url")==saved.get("url") {
+        speech.set("api_key",saved.get("api_key").str_or(""));
+        st.set("chat_stt",speech);
     }
     st.remove(SEALED_SERVICES);
     st

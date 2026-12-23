@@ -25,7 +25,8 @@ public static class EditionWindow {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
     public static string Candidates { get; private set; }
-    public static IntPtr Find(uint pid, string expectedTitle) {
+    public static IntPtr Find(uint pid, string expectedTitle) { return FindMin(pid, expectedTitle, 900, 550); }
+    public static IntPtr FindMin(uint pid, string expectedTitle, int minWidth, int minHeight) {
         var result = IntPtr.Zero;
         int count = 0;
         bool nativeModal = false;
@@ -39,7 +40,7 @@ public static class EditionWindow {
             GetClassName(h, cls, cls.Capacity);
             bool shown = IsWindowVisible(h);
             Rect r;
-            bool large = GetClientRect(h, out r) && r.R >= 900 && r.B >= 550;
+            bool large = GetClientRect(h, out r) && r.R >= minWidth && r.B >= minHeight;
             if (shown && cls.ToString() == "#32770") nativeModal = true;
             log.AppendFormat("0x{0:X} [{1}] visible={2} size={3}x{4} title='{5}'; ",
                 h.ToInt64(), cls, shown, r.R, r.B, title);
@@ -73,6 +74,36 @@ function Read-Controls([IntPtr] $Hwnd) {
                 Id = $p.AutomationId; Role = $p.ControlType.ProgrammaticName }
         }
     } finally { $active.Dispose() }
+}
+
+# Нативное окно чата проверяется отдельно от Chromium/devserver: кнопка,
+# одно окно с правильным заголовком, доступный ввод и повторное открытие.
+function Open-Assistant([IntPtr] $Hwnd) {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+    $id = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'chatGlobalBtn')
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'Написать ИИ')
+    $cond = [System.Windows.Automation.OrCondition]::new($id, $name)
+    $button = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if (!$button) { throw 'Не найдена кнопка Написать ИИ' }
+    $pattern = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
+}
+function Wait-Assistant([int] $PidToFind) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 40) {
+        $h = [EditionWindow]::FindMin($PidToFind, 'Проверка заданий — Диалог с ИИ', 360, 380)
+        if ($h -ne [IntPtr]::Zero) {
+            try {
+                $c = @(Read-Controls $h)
+                if (($c.Id -contains 'composer') -or ($c.Role -contains 'ControlType.Edit' -and
+                    ($c.Id -contains 'send' -or $c.Name -contains 'Отправить'))) { return $h }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    throw "Нативное окно ИИ не готово или их несколько: $([EditionWindow]::Candidates)"
 }
 
 function Test-Screen([string] $Mode, [string] $File, [string] $Title) {
@@ -130,6 +161,18 @@ function Test-Screen([string] $Mode, [string] $File, [string] $Title) {
             if ($ready) {
                 Write-Host "${File}: $([EditionWindow]::Candidates)"
                 Write-Host $last
+                $assistantButton = $buttons.Id -contains 'chatGlobalBtn' -or $buttons.Name -contains 'Написать ИИ'
+                if ($Mode -eq 'journal') {
+                    if ($assistantButton) { throw 'Кнопка ИИ осталась в journal-only' }
+                } else {
+                    if (!$assistantButton) { throw 'Кнопка ИИ отсутствует в checking-only' }
+                    Open-Assistant $hwnd
+                    $chat = Wait-Assistant $p.Id
+                    Open-Assistant $hwnd
+                    $again = Wait-Assistant $p.Id
+                    if ($again -ne $chat) { throw 'Повторное открытие создало другое окно чата' }
+                    Write-Host 'OK: окно ИИ открывается и повторно используется'
+                }
                 return
             }
             Start-Sleep -Milliseconds 300

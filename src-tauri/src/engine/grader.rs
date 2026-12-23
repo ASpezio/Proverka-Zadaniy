@@ -1069,6 +1069,7 @@ fn run_batch(
                         } else {
                             if !cached {
                                 o.checked_at = super::core::now_s();
+                                o.chat_check_id = super::crypto::random(16).map(|b| super::vault::hex(&b)).unwrap_or_default();
                                 o.fingerprint = fingerprint.unwrap_or_default();
                             }
                             // The session keeps the original only while the result is in flight.
@@ -1286,6 +1287,7 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
                             o.model = p_now.model.clone();
                             // когда закончилась проверка (после всех моделей)
                             o.checked_at = super::core::now_s();
+                                o.chat_check_id = super::crypto::random(16).map(|b| super::vault::hex(&b)).unwrap_or_default();
                             o.from_cache = 0;
                             o.final_grade()
                         };
@@ -1767,7 +1769,8 @@ pub fn build_direct_prompt_with(client: &McpClient, wid: &str, max_chars: usize,
     let lim = |a: [usize; 3]| a[lvl];
     let criteria_limit = lim([2500, 1200, 500]);
     let crit = client.call("get_grading_criteria", Json::obj().with("work_id", wid).with("examples", false)
-        .with("max_chars", criteria_limit)).unwrap_or(Json::Null);
+        .with("max_chars", criteria_limit).with("compact_general", true)
+        .with("instruction_budget", max_chars / 3))?;
     let examples = if free { String::new() } else {
         client.call("get_teacher_examples", Json::obj().with("work_id", wid)).ok().and_then(|x| x.as_str().map(|s| s.to_string())).unwrap_or_default()
     };
@@ -1826,10 +1829,8 @@ pub fn build_direct_prompt_with(client: &McpClient, wid: &str, max_chars: usize,
     // Всё, что относится к конкретной работе, — после.
     let mut common = String::new();
     if let Some(c) = crit.as_str() {
-        // В свободной проверке ограничиваем только общие указания в MCP.
-        // Обрезка всей строки потеряла бы часть весов и схему ответа.
-        let criteria = if free { c.to_owned() } else { text::clip(c, criteria_limit) };
-        common.push_str(&format!("# КРИТЕРИИ ПРЕПОДАВАТЕЛЯ\n{}\n\n", criteria));
+        // MCP already bounds ordinary criteria; re-clipping here can discard local teacher rules.
+        common.push_str(&format!("# КРИТЕРИИ ПРЕПОДАВАТЕЛЯ\n{}\n\n", c));
     }
     if let Some(note) = work.get("free_note").as_str().filter(|s| !s.is_empty()) {
         common.push_str(&format!("# ПОЖЕЛАНИЕ ПРЕПОДАВАТЕЛЯ\n{}\n\n", note));
@@ -2272,7 +2273,11 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
         msgs.push(Msg::Assistant { content: r.content.clone(), tool_calls: r.tool_calls.clone() });
         let mut submitted = false;
         for c in &r.tool_calls {
-            let args = c.args.clone();
+            let mut args = c.args.clone();
+            if c.name == "get_grading_criteria" {
+                // Leave room for generic criteria in the model's bounded tool output.
+                args.set("instruction_budget", per_tool / 2);
+            }
             emit_progress(core, wid, "running", "tool", &format!("Модель вызывает {}", c.name));
             let out = if permitted(&c.name) {
                 if c.name == "submit_grade" {
@@ -2291,6 +2296,7 @@ fn agent(core: &Arc<Core>, client: &McpClient, p: &Provider, wid: &str) -> Resul
                             let value = data.as_str().map(str::to_owned).unwrap_or_else(|| data.to_string());
                             text::clip(&value, per_tool)
                         }
+                        Err(e) if c.name == "get_grading_criteria" => return Err(LlmError::Other(e)),
                         Err(e) => format!("Ошибка: {e}"),
                     }
                 }

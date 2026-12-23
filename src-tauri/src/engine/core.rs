@@ -170,6 +170,8 @@ pub struct Outcome {
     pub override_grade: Option<f64>,
     pub override_comment: String,
     pub checked_at: u64,
+    /// Уникальная версия завершённой проверки (в том числе повторных тех же байтов).
+    pub chat_check_id: String,
     pub log: Vec<String>,
     /// поводы взглянуть преподавателю (расхождение моделей, сомнения насчёт ИИ)
     pub review: Vec<String>,
@@ -245,6 +247,7 @@ impl Outcome {
             .with("override_grade", self.override_grade)
             .with("override_comment", self.override_comment.as_str())
             .with("checked_at", self.checked_at)
+            .with("chat_check_id", &self.chat_check_id)
             .with("log", self.log.clone())
             .with("review", self.review.clone())
             .with("manual_review", self.manual_review())
@@ -277,6 +280,7 @@ impl Outcome {
             override_grade: j.get("override_grade").as_f64(),
             override_comment: j.get("override_comment").str_or(""),
             checked_at: j.get("checked_at").i64_or(0) as u64,
+            chat_check_id: j.get("chat_check_id").str_or(""),
             log: vec![],
             review: j.get("review").str_list(),
             review_confirmation: j.get("review_confirmation").str_or(""),
@@ -748,7 +752,7 @@ pub fn installer_data_dir() -> Option<PathBuf> {
 pub const DATA_ENTRIES: &[&str] = &[
     super::app_mode::PROFILE, "profile-mode.txt.tmp", "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
-    "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы",
+    "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы", "chat",
 ];
 
 /// Папки, содержимое которых удаляет программа удаления.
@@ -949,6 +953,10 @@ impl Core {
         #[cfg(not(feature = "journal-only"))]
         core.refinalize_all();
         if !core.restoring.load(Ordering::SeqCst) {
+            #[cfg(not(feature = "journal-only"))]
+            if !super::vault::is_locked_in(&core.data_dir) {
+                if let Err(e) = super::chat::store::prune(&core) { core.log(&format!("История диалогов: {e}")); }
+            }
             core.backup_daily();
             // «Отменить» живёт до перезапуска: после него удалённые файлы Moodle уже не нужны
             let _ = std::fs::remove_dir_all(core.data_dir.join("undo"));
@@ -1007,6 +1015,8 @@ impl Core {
     /// иначе пустая сессия затёрла бы настоящую.
     pub fn forget_data(&self) {
         self.restoring.store(true, Ordering::SeqCst);
+        #[cfg(not(feature="journal-only"))]
+        super::chat::invalidate(self);
         *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::default();
     }
@@ -1028,6 +1038,8 @@ impl Core {
         self.refinalize_all();
         if !self.restoring.load(Ordering::SeqCst) {
             super::vault::migrate(&self.data_dir);
+            #[cfg(not(feature="journal-only"))]
+            if let Err(e)=super::chat::store::prune(self){self.log(&format!("История диалогов: {e}"));}
         }
     }
 
@@ -1173,7 +1185,7 @@ impl Core {
         if dest.exists() && !force {
             return Ok(None);
         }
-        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, session: !cfg!(feature = "journal-only") || self.data_dir.join("session.json").is_file(), journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
+        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, chat_history: !cfg!(feature="journal-only") && b.get("chat_history").bool_or(false), chat_files: !cfg!(feature="journal-only") && b.get("chat_files").bool_or(false), session: !cfg!(feature = "journal-only") || self.data_dir.join("session.json").is_file(), journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
         super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
         let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -1397,12 +1409,16 @@ impl Core {
         let dir = self.data_dir.join("undo");
         Journal::try_load(&dir)?;
         let what = std::fs::read_to_string(dir.join("what.txt")).map_err(|_| "Отменять нечего".to_string())?;
+        #[cfg(not(feature="journal-only"))]
+        super::chat::store::check_undo(self)?;
         for f in Self::SAVED_FILES { self.restore_component(&dir, f)?; }
         self.reload_from_disk();
         self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
         if self.restoring.load(Ordering::SeqCst) {
             return Err("сессию из копии не удалось восстановить".into());
         }
+        #[cfg(not(feature="journal-only"))]
+        super::chat::store::restore_undo(self)?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(what)
     }
@@ -1675,6 +1691,58 @@ impl Core {
         n
     }
 
+    /// Move teacher instructions only when an entire assignment changes identity. A merge
+    /// keeps the destination rule; a split never copies a rule to unrelated new assignments.
+    #[cfg(not(feature = "journal-only"))]
+    pub(super) fn project_set_instructions(
+        &self, ws: &Workspace, commit: bool, project: impl Fn(&TaskDoc) -> Option<String>,
+    ) -> Result<(), String> {
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let original = settings.get("set_instructions");
+        if original.as_obj().is_empty() { return Ok(()); }
+        let mut outgoing: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        let mut incoming: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for doc in &ws.tasks {
+            let from = doc.set_id();
+            let destinations = outgoing.entry(from.clone()).or_default();
+            if let Some(to) = project(doc) {
+                destinations.insert(to.clone());
+                incoming.entry(to).or_default().insert(from);
+            }
+        }
+        // An imported curriculum can contain instructions for a not-yet-loaded ID:
+        // do not silently apply such an unrelated instruction to renamed documents.
+        for (target, sources) in &incoming {
+            if outgoing.contains_key(target) || original.get(target).is_null() { continue; }
+            let same = sources.len() == 1 && sources.iter().all(|from|
+                !incoming.contains_key(from) && outgoing[from].len() == 1 && original.get(from) == original.get(target));
+            if !same {
+                return Err("Для нового шифра уже сохранены другие указания преподавателя. Выберите другой шифр.".into());
+            }
+        }
+        let mut result = original.clone();
+        for (from, to) in &outgoing {
+            if incoming.contains_key(from) { continue; }
+            let previous = original.get(from);
+            if previous.is_null() { continue; }
+            result.remove(from);
+            if let Some(target) = to.iter().next() {
+                if to.len() == 1 && !outgoing.contains_key(target) && incoming[target].len() == 1 {
+                    result.set(target, previous.clone());
+                } else if to.iter().any(|dest| original.get(dest) != previous) {
+                    return Err("У объединяемых заданий разные указания преподавателя. Сначала согласуйте указания либо выберите другой шифр.".into());
+                }
+            }
+        }
+        if commit && &result != original {
+            let mut next = settings.clone();
+            next.set("set_instructions", result);
+            self.write_settings_file(&next)?;
+            *settings = next;
+        }
+        Ok(())
+    }
+
     /// Убираем только один набор (код + область действия + семестр). Варианты, ключи
     /// и маркеры формируются из его файлов, снимок для отмены уже сделан в API.
     pub(super) fn remove_set(&self, ws: &mut Workspace, id: &str) -> Result<(), String> {
@@ -1683,7 +1751,7 @@ impl Core {
         }
         let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = settings.clone();
-        for key in ["set_subjects", "rubrics", "learning_links", "subject_checks"] {
+        for key in ["set_subjects", "set_instructions", "rubrics", "learning_links", "subject_checks"] {
             if let Some(map) = next.get_mut(key) {
                 map.remove(id);
             }
@@ -1713,7 +1781,7 @@ impl Core {
         {
             let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = settings.clone();
-            for key in ["set_subjects", "rubrics", "learning_links", "subject_checks"] {
+            for key in ["set_subjects", "set_instructions", "rubrics", "learning_links", "subject_checks"] {
                 let Some(map) = next.get_mut(key) else { continue };
                 let value = map.get(id).clone();
                 if !map.get(&dest).is_null() && map.get(&dest) != &value {
@@ -1735,6 +1803,8 @@ impl Core {
             w.assignment = Some(dest.clone());
         }
         self.rebuild_sets_preserving_results(ws);
+        #[cfg(not(feature="journal-only"))]
+        super::chat::store::remap_assignment(self,id,&dest)?;
         Ok(())
     }
 
@@ -3146,6 +3216,8 @@ impl Core {
             parts.push(format!("{:x}", fnv(format!("{}\n{}", set.general_key, set.example).as_bytes())));
             // критерии рубрики (пороги оценок — нет: оценка по ним пересчитывается без новой проверки)
             let settings = self.settings();
+            let instruction = settings.get("set_instructions").get(&set.id).as_str().unwrap_or("").trim();
+            if !instruction.is_empty() { parts.push(format!("set-instruction-v1:{}", instruction)); }
             let tests = settings.get("subject_checks").get(&set.id);
             if !tests.is_null() || super::subject_runtime::ready(self) {
                 parts.push(format!("subject-v1:{}:{}", super::subject_runtime::ready(self), tests.to_string()));

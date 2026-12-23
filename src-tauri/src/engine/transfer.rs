@@ -17,6 +17,9 @@ pub const KIND: &str = "proverka-export";
 #[derive(Clone, Debug, Default)]
 pub struct Parts {
     pub settings: bool,
+    pub chat_history: bool,
+    pub chat_files: bool,
+    pub replace_chat_history: bool,
     pub curriculum: bool,
     /// Обновить совпадения, не удаляя записи, которых в пакете нет.
     pub update_curriculum: bool,
@@ -47,6 +50,8 @@ impl Parts {
     pub fn user_selection(j: &Json) -> Parts {
         let mut parts = Self::from_json(j);
         if cfg!(feature = "journal-only") {
+            parts.chat_history = false;
+            parts.chat_files = false;
             parts.session = false;
             parts.results = false;
             parts.files = false;
@@ -61,6 +66,9 @@ impl Parts {
         let list = |k: &str| if j.get(k).is_null() { None } else { Some(j.get(k).str_list()) };
         Parts {
             settings: b("settings", true),
+            chat_history: !cfg!(feature="journal-only") && b("chat_history",false) && j.get("modes").get("chat_history").as_str()!=Some("skip"),
+            chat_files: !cfg!(feature="journal-only") && b("chat_files",false),
+            replace_chat_history: j.get("modes").get("chat_history").as_str()==Some("replace"),
             curriculum: b("curriculum", true),
             update_curriculum: j.get("modes").get("curriculum").as_str() == Some("replace"),
             keys: b("keys", false),
@@ -406,7 +414,10 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     if dest.trim().is_empty() {
         return Err("Не выбран файл".into());
     }
-    if (parts.session || parts.journal || parts.results || parts.curriculum) && super::vault::is_locked_in(&core.data_dir) {
+    if !automatic && parts.chat_history && !core.checking_enabled() {
+        return Err("История диалогов доступна только в режиме проверки.".into());
+    }
+    if (parts.session || parts.journal || parts.results || parts.curriculum || parts.chat_history) && super::vault::is_locked_in(&core.data_dir) {
         return Err("откройте хранилище перед экспортом данных".into());
     }
     busy(core, "Сохраняю текущие данные", 0, 0);
@@ -436,6 +447,12 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
         if !automatic && !super::edition::FULL { super::edition::filter_patch(&mut st); }
         st
     });
+    #[cfg(not(feature="journal-only"))]
+    if parts.chat_history {
+        let data=super::chat::store::package_export(core,parts.works.as_deref(),parts.groups.as_deref(),parts.chat_files)?;
+        counts.set("chat_history",data.get("threads").as_arr().len());
+        z.add("chat-history.json",data.to_string().as_bytes())?;
+    }
     if parts.curriculum {
         let data = curriculum::export_section(core, settings.as_ref().unwrap(), parts);
         curriculum::validate(&data)?;
@@ -546,6 +563,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
             Json::obj()
                 .with("settings", parts.settings)
                 .with("curriculum", parts.curriculum)
+                .with("chat_history", !cfg!(feature="journal-only") && parts.chat_history)
                 .with("keys", parts.keys && parts.settings)
                 .with("session", parts.session)
                 .with("journal", parts.journal)
@@ -610,6 +628,7 @@ pub fn inspect(path: &str, code: impl FnOnce() -> Result<String, String>) -> Res
     let mut parts = m.get("parts").clone();
     if !matches!(parts, Json::Obj(_)) { parts = Json::obj(); }
     parts.set("curriculum", section.is_some());
+    parts.set("chat_history", !cfg!(feature="journal-only") && archive_parts(&m,&z).chat_history);
     m.set("parts", parts);
     if let Some(section) = section {
         let mut counts = m.get("counts").clone();
@@ -745,6 +764,7 @@ fn archive_parts(m: &Json, z: &ZipArchive<'_>) -> Parts {
     let file = |flag, name| p.get(flag).bool_or(names.contains(&name));
     Parts {
         settings: file("settings", "settings.json"),
+        chat_history: !cfg!(feature="journal-only") && file("chat_history", "chat-history.json"),
         looks: file("looks", "settings.json"),
         session: file("session", "session.json"),
         journal: file("journal", "journal.json"),
@@ -793,11 +813,22 @@ fn read_curriculum(z: &ZipArchive<'_>, m: &Json, old: Option<&Json>) -> Result<O
 
 /// Импорт выбранных частей. Текущее состояние запоминается — «Отменить» вернёт его.
 pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Result<String, String>) -> Result<Json, String> {
+    if want.chat_history && !core.checking_enabled(){
+        return Err("История диалогов доступна только в режиме проверки.".into());
+    }
     busy(core, "Открываю файл переноса", 0, 0);
     let data = pack_bytes(path, code)?;
     let z = ZipArchive::open(&data)?;
     let m = manifest(&z)?;
     let has = archive_parts(&m, &z);
+    #[cfg(not(feature="journal-only"))]
+    let incoming_chat=if want.chat_history && has.chat_history {
+        if super::vault::is_locked_in(&core.data_dir){return Err("Откройте хранилище перед импортом диалогов".into())}
+        let doc=read_object(&z,"chat-history.json")?;
+        super::chat::store::validate_bundle(&doc)?;
+        check_count(&m,"chat_history",doc.get("threads").as_arr().len())?;
+        Some(doc)
+    }else{None};
     let dd = core.data_dir.clone();
     let folder = super::crypto::to_code(&super::crypto::random(10)?);
     let sections = [
@@ -995,6 +1026,18 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
             if !provs.is_empty() {
                 next.set("providers", Json::Arr(provs));
             }
+            // Ключ распознавания не переезжает на другой адрес вместе с
+            // изменёнными настройками. При совпадении сохраняем локальный ключ.
+            let mut speech=incoming.get("chat_stt").clone();
+            let old_speech=cur.get("chat_stt");
+            if speech.is_null(){
+                if !old_speech.is_null(){next.set("chat_stt",old_speech.clone());}
+            }else{
+                if speech.get("api_key").str_or("").is_empty() && speech.get("url")==old_speech.get("url") {
+                    speech.set("api_key",old_speech.get("api_key").str_or(""));
+                }
+                next.set("chat_stt",speech);
+            }
             let moodle = incoming.get("moodle_ws");
             let previous = cur.get("moodle_ws");
             if moodle.is_null() || (moodle.get("token").str_or("").is_empty()
@@ -1035,10 +1078,21 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
     core.reload_from_disk_with_settings(settings_next);
     core.ensure_loaded().map_err(|_| "Часть данных не удалось восстановить. Исходная копия для отмены сохранена.")?;
     core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
+    #[cfg(not(feature="journal-only"))]
+    if let Some(incoming)=incoming_chat {
+        if let Err(e)=super::chat::store::package_import_with_undo(core,&incoming,want.replace_chat_history) {
+            // До установки истории ничего в ней не меняется. Остальные части
+            // переносились штатным способом и доступны для отмены.
+            return Err(format!("История не импортирована: {e}. Для внесённых изменений других разделов сохранена копия «Отменить»."));
+        }
+        done.push("история диалогов");
+    }
     if want.wipe {
         // «с концами»: без возможности отменить, и файлы прежних работ, на которые больше ничего не ссылается, — тоже
         let _ = std::fs::remove_dir_all(dd.join("undo"));
         core.cleanup_files();
+        #[cfg(not(feature="journal-only"))]
+        if let Err(e)=super::chat::store::prune(core){core.log(&e);}
         done.push("заменённое удалено с концами");
     }
     core.log(&format!("Импорт из файла: {}", done.join(", ")));

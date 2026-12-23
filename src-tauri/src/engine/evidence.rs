@@ -231,6 +231,11 @@ fn locate(text: &str, quote: &str) -> Json {
         .with("hallucinated", status != "exact")
 }
 
+#[cfg(not(feature = "journal-only"))]
+pub(super) fn chat_quote(text: &str, quote: &str) -> Json {
+    locate(&normalize_quote(text), &normalize_quote(quote))
+}
+
 struct Audit {
     text: String,
     matches: HashMap<String, Json>,
