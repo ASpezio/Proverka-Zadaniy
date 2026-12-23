@@ -105,3 +105,6 @@ pub mod variants;
 pub mod settings;
 pub mod text;
 pub mod zip;
+
+#[cfg(not(feature = "journal-only"))]
+pub mod chat;

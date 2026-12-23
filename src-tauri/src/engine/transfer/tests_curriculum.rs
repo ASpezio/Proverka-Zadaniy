@@ -315,6 +315,8 @@ fn partial_work_and_group_exports_do_not_copy_other_curricula() {
     )
     .unwrap();
 
+    src.settings.lock().unwrap().set("set_instructions", Json::obj()
+        .with(&selected, "Правила выбранной дисциплины").with(&other, "Только для другого курса"));
     let archive = dir.0.join("subset.proverka");
     for subset in [
         none()
@@ -335,7 +337,8 @@ fn partial_work_and_group_exports_do_not_copy_other_curricula() {
             content.get("set_subjects").get(&selected).as_str(),
             Some(SUBJECT)
         );
-        for key in ["set_subjects", "learning_links", "rubrics"] {
+        assert_eq!(content.get("set_instructions").get(&selected).as_str(), Some("Правила выбранной дисциплины"));
+        for key in ["set_subjects", "learning_links", "rubrics", "set_instructions"] {
             assert!(content.get(key).get(&other).is_null());
         }
         assert!(content

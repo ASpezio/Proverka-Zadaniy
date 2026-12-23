@@ -18,7 +18,7 @@ const inventory = dir => fs.readdirSync(dir,{recursive:true})
 const size = dir => inventory(dir).reduce((n,name)=>n+fs.statSync(path.join(dir,name)).size,0);
 
 const checking = {
-  files:["blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
+  files:["chat.html","chat.js","chat.css","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
     "evidence-workspace.js","evidence-workspace.css","excel-review.js","excel-review.css",
     "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css","check-safety.js","check-safety.css",
     "vendor/pdf-lib.min.js","vendor/pdf-lib.LICENSE.md"],
@@ -44,6 +44,12 @@ function inspect(edition,present,absent) {
   const html=read(dist,"index.html");
   assert.ok(!html.includes('id="docsBtn"'),edition+": документация осталась на главном экране");
   assert.ok(read(dist,"app.js").includes('id="docsBtn"'),edition+": кнопка документации не попала в сборку");
+  if(edition==="checking") {
+    const chat=read(dist,"chat.html");
+    for (const [,name] of chat.matchAll(/<(?:script src|link rel="stylesheet" href)="([^"]+)"/g)) assert.ok(names.includes(name),edition+": нет файла из chat.html "+name);
+  } else {
+    assert.ok(!names.some(n=>/^chat(?:[.-]|$)/i.test(n)), "journal: ресурсы чата попали в пакет");
+  }
   const script=names.filter(s=>!s.includes("/") && s.endsWith(".js")).map(s=>read(dist,s)).join("\n");
   const css=names.filter(s=>s.endsWith(".css")).map(s=>read(dist,s)).join("\n");
   assert.doesNotMatch(html+script+css,/@edition|@end|@fixed|set_app_mode|id="sMode"|id="toJournal"|id="jAdd"|function transferGrades\(|finish_checkpoint|moodle_ws_grades|moodle_ws_push/);

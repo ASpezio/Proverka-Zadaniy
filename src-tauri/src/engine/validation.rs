@@ -74,6 +74,7 @@ fn template(core: &Core) -> Json {
             )
             .trim(),
         )
+        .with("set_instructions", s.get("set_instructions").clone())
         .with("rubrics", s.get("rubrics").clone())
 }
 
@@ -82,6 +83,14 @@ fn version(p: &Json) -> Result<Json, String> {
     let system = p.get("system").str_or("");
     if name.is_empty() || system.trim().is_empty() {
         return Err("Укажите название версии и системную инструкцию".into());
+    }
+    let mut set_instructions = Json::obj();
+    let local = p.get("set_instructions");
+    if !matches!(local, Json::Null | Json::Obj(_)) { return Err("Неверный формат указаний по заданиям".into()); }
+    for (set, value) in local.as_obj() {
+        let rule = value.as_str().filter(|v| v.chars().count() <= 16_000)
+            .ok_or("Указания задания должны быть текстом не длиннее 16 000 символов")?.trim();
+        if !rule.is_empty() { set_instructions.set(set, rule); }
     }
     let mut rubrics = Json::obj();
     for (set, j) in p.get("rubrics").as_obj() {
@@ -107,6 +116,7 @@ fn version(p: &Json) -> Result<Json, String> {
         .with("system", system)
         .with("extra", p.get("extra").str_or(""))
         .with("criteria", p.get("criteria").str_or(""))
+        .with("set_instructions", set_instructions)
         .with("rubrics", rubrics))
 }
 
@@ -419,7 +429,11 @@ fn assess(core: &Arc<Core>, plan: &Plan, v: &Json, case: &Json) -> Result<(f64, 
     let rubric = Rubric::from_json(v.get("rubrics").get(&case.get("set").str_or("")));
     let system = format!("{}\n{}\n{}", v.get("system").str_or(""), v.get("extra").str_or(""), CONFIDENCE);
     let text = case.get("text").str_or("");
-    let rubric_text = if rubric.items.is_empty() { String::new() } else { rubric.prompt() };
+    let mut rubric_text = if rubric.items.is_empty() { String::new() } else { rubric.prompt() };
+    if let Some(rule) = v.get("set_instructions").get(&case.get("set").str_or("")).as_str().filter(|s| !s.trim().is_empty()) {
+        rubric_text.push_str("\nУказания преподавателя только для этого задания:\n");
+        rubric_text.push_str(rule);
+    }
     let user = format!(
         "Дисциплина: {}. Уровень: {}.\n{}\n{}\nУсловие:\n{}\nЭталон ответа:\n{}\nСкрытые ловушки:\n{}\n<<<НАЧАЛО РАБОТЫ>>>\n{}\n<<<КОНЕЦ РАБОТЫ>>>",
         plan.sub, case.get("level").str_or(""), v.get("criteria").str_or(""), rubric_text,
@@ -858,6 +872,17 @@ mod tests {
                 body: Json::obj().with("choices", vec![reply]).to_string(),
             })
         }
+    }
+
+    #[test]
+    fn versioned_set_instructions_do_not_change_a_previous_experiment() {
+        let base = Json::obj().with("name", "Версия").with("subject", "Математика").with("system", "Проверь");
+        let p = base.clone().with("set_instructions", Json::obj().with("ПР2-A", "Проверьте формулу"));
+        let frozen = version(&p).unwrap();
+        let other = version(&base.with("set_instructions", Json::obj().with("ПР2-B", "Проверьте диаграмму"))).unwrap();
+        assert_eq!(frozen.get("set_instructions").get("ПР2-A").as_str(),Some("Проверьте формулу"));
+        assert!(other.get("set_instructions").get("ПР2-A").is_null());
+        assert!(version(&p.with("set_instructions", Json::obj().with("ПР2-A", vec!["не строка".to_owned()]))).is_err());
     }
 
     #[test]

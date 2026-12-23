@@ -52,9 +52,16 @@ function prepare(edition, destination) {
     files.set(name,Buffer.from(code));
   }
   // Точкой входа служит сам index.html, а не неявное копирование всей папки.
-  add("index.html");
-  const index = files.get("index.html").toString();
-  for (const [,file] of index.matchAll(/<(?:script src|link rel="stylesheet" href)="([^"]+)"/g)) add(file);
+  function addEntry(name) {
+    add(name);
+    const html = files.get(name).toString();
+    for (const [,file] of html.matchAll(/<(?:script src|link rel="stylesheet" href)="([^"]+)"/g)) add(file);
+    return html;
+  }
+  const index = addEntry("index.html");
+  // Отдельное окно помощника входит только в редакцию проверки.
+  // journal-only физически не содержит страницу и её ресурсы.
+  if (edition === "checking") addEntry("chat.html");
   if (!files.has("app.js") || !files.has("app-modes.js") || !files.has("styles.css"))
     throw Error("Не найдены основные ресурсы интерфейса");
   for (const file of fs.readdirSync(path.join(ui,"fonts"))) add("fonts/" + file);

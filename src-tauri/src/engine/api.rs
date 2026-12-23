@@ -53,6 +53,8 @@ pub fn journal_view(core: &Arc<Core>, _: &Json) -> Json {
 }
 
 pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String, String> {
+    #[cfg(not(feature = "journal-only"))]
+    if method.starts_with("chat_") { return super::chat::dispatch(core,method,payload); }
     let p = if payload.trim().is_empty() { Json::obj() } else { json::parse(payload)? };
     // часовой пояс компьютера (для дат в ведомости) — интерфейс присылает с каждым вызовом
     if let Some(tz) = p.get("tz").as_f64() {
@@ -155,6 +157,11 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         (p.get("target").as_str().unwrap_or(""), p.get("params"))
     } else { (method, p) };
     core.app_mode().check(target, args)?;
+    #[cfg(not(feature="journal-only"))]
+    if matches!(method,"start_check"|"resume_check"|"trial_start"|"enqueue") && super::chat::busy(core){
+        return Err("Модель занята чатом. Завершите диалог или остановите запрос и дождитесь завершения транспорта.".into());
+    }
+
     #[cfg(not(feature = "journal-only"))]
     if matches!(method, "trial_start" | "start_check" | "resume_check" | "set_app_mode") && super::validation::busy(core) {
         return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
@@ -288,7 +295,14 @@ fn handle_with_attestation(core: &Arc<Core>, method: &str, p: &Json) -> Result<J
 fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     match method {
         "state" => Ok(core.state_json()),
-        "set_app_mode" => core.set_app_mode(p.get("app_mode").as_str().unwrap_or("")),
+        "set_app_mode" => {
+            #[cfg(not(feature="journal-only"))]
+            let previous=core.app_mode();
+            let result=core.set_app_mode(p.get("app_mode").as_str().unwrap_or(""))?;
+            #[cfg(not(feature="journal-only"))]
+            if core.app_mode()!=previous {super::chat::invalidate(core);}
+            Ok(result)
+        },
         "operation_preview" | "operation_apply" | "operation_history" | "operation_restore" | "intake_plan" => super::operations::handle(core,method,p),
         #[cfg(not(feature = "journal-only"))]
         name if name.starts_with("validation_") => super::validation::handle(core, name, p),
@@ -347,8 +361,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         #[cfg(not(feature = "journal-only"))]
         "remove" => {
             let id = p.get("id").str_or("");
+            let removed;
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                let prior_works=ws.works.iter().map(|w|w.submission_id.clone()).collect::<std::collections::BTreeSet<_>>();
+                let prior_sets=ws.sets.iter().map(|s|s.id.clone()).collect::<std::collections::BTreeSet<_>>();
                 if !p.get("filter").is_null(){
                     let ids=core.filter_ids(&ws,p.get("filter"))?;
                     if ids.is_empty() || ids!=p.get("ids").str_list(){return Err("Список работ изменился. Повторите выбор.".into())}
@@ -358,6 +375,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 } else if p.get("kind").as_str() == Some("set") {
                     core.remove_set(&mut ws, &id)?;
                 } else if p.get("kind").str_or("") == "tasks" {
+                    core.project_set_instructions(&ws, true, |d| (d.id != id).then(|| d.set_id()))?;
                     ws.tasks.retain(|t| t.id != id);
                     let mut w2 = std::mem::take(&mut *ws);
                     core.rebuild_sets(&mut w2);
@@ -366,18 +384,27 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     ws.works.retain(|w| w.id != id);
                     ws.outcomes.remove(&id);
                 }
+                removed=(prior_works.into_iter().filter(|id|!ws.works.iter().any(|w|&w.submission_id==id)).collect::<Vec<_>>(),prior_sets.into_iter().filter(|id|!ws.sets.iter().any(|s|&s.id==id)).collect::<Vec<_>>());
             }
             core.compute_plagiarism();
-            core.save_session();
+            core.try_save_session()?;
+            if !removed.0.is_empty()||!removed.1.is_empty(){
+                super::chat::invalidate(core);
+                super::chat::store::delete_owners(core,&removed.0,&removed.1)?;
+            }
             Ok(core.state_json())
         }
 
         #[cfg(not(feature = "journal-only"))]
         "clear" => {
+            let removed;
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                let prior_works=ws.works.iter().map(|w|w.submission_id.clone()).collect::<std::collections::BTreeSet<_>>();
+                let prior_sets=ws.sets.iter().map(|s|s.id.clone()).collect::<std::collections::BTreeSet<_>>();
                 match p.get("kind").str_or("").as_str() {
                     "tasks" => {
+                        core.project_set_instructions(&ws, true, |_| None)?;
                         ws.tasks.clear();
                         core.rebuild_sets(&mut ws);
                     }
@@ -392,8 +419,13 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         ws.plag.clear();
                     }
                 }
+                removed=(prior_works.into_iter().filter(|id|!ws.works.iter().any(|w|&w.submission_id==id)).collect::<Vec<_>>(),prior_sets.into_iter().filter(|id|!ws.sets.iter().any(|s|&s.id==id)).collect::<Vec<_>>());
             }
-            core.save_session();
+            core.try_save_session()?;
+            if !removed.0.is_empty()||!removed.1.is_empty(){
+                super::chat::invalidate(core);
+                super::chat::store::delete_owners(core,&removed.0,&removed.1)?;
+            }
             Ok(core.state_json())
         }
 
@@ -403,6 +435,11 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let kind = super::assign::DocKind::from_str(&p.get("kind").str_or("task"));
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(code) = p.get("code").as_str() {
+                    core.project_set_instructions(&ws, true, |t| Some(if t.id == id {
+                        super::assign::set_key(code, &t.scope, &t.semester)
+                    } else { t.set_id() }))?;
+                }
                 if let Some(t) = ws.tasks.iter_mut().find(|t| t.id == id) {
                     t.kind = kind;
                 }
@@ -549,6 +586,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let ids = p.get("ids").str_list();
             {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                core.project_set_instructions(&ws, true, |t| Some(if ids.contains(&t.id) || (!set_id.is_empty() && t.set_id() == set_id) {
+                    super::assign::set_key(&t.code, &scope, &t.semester)
+                } else { t.set_id() }))?;
                 for t in ws.tasks.iter_mut() {
                     if ids.contains(&t.id) || (!set_id.is_empty() && t.set_id() == set_id) {
                         t.scope = scope.clone();
@@ -567,6 +607,14 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let old = p.get("old_name").str_or("").trim().to_string();
             if name.is_empty() {
                 return Err("Укажите название группы".into());
+            }
+            #[cfg(not(feature = "journal-only"))]
+            let proposed_scope = |t: &super::assign::TaskDoc| Some(if t.scope == old {
+                super::assign::set_key(&t.code, &name, &t.semester)
+            } else { t.set_id() });
+            #[cfg(not(feature = "journal-only"))]
+            if !old.is_empty() && old != name {
+                core.project_set_instructions(&core.ws.lock().unwrap_or_else(|e| e.into_inner()), false, proposed_scope)?;
             }
             {
                 let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -634,6 +682,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             #[cfg(not(feature = "journal-only"))]
             if !old.is_empty() && old != name {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
+                core.project_set_instructions(&ws, true, proposed_scope)?;
                 for w in ws.works.iter_mut() {
                     if w.group == old {
                         w.group = name.clone();
@@ -917,6 +966,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         "sound_generate" | "sound_store" | "sound_read" => super::sounds::handle(core, method, p),
         "set_settings" => {
             let mut new = p.get("settings").clone();
+            // The chat STT endpoint and credential must be changed atomically
+            // by the dedicated command, never by a generic settings merge.
+            new.remove("chat_stt");
             super::edition::filter_patch(&mut new);
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -5114,7 +5166,14 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
 
         // ---- перенос всего приложения одним файлом
         "export_all" => super::transfer::export(core, &p.get("path").str_or(""), &super::transfer::Parts::user_selection(p.get("parts"))),
-        "import_inspect" => super::transfer::inspect(&p.get("path").str_or(""), || pack_code(core, &p)),
+        "import_inspect" => {
+            let mut manifest=super::transfer::inspect(&p.get("path").str_or(""), || pack_code(core, &p))?;
+            if !core.checking_enabled(){
+                if let Some(parts)=manifest.get_mut("parts"){parts.remove("chat_history");}
+                if let Some(counts)=manifest.get_mut("counts"){counts.remove("chat_history");}
+            }
+            Ok(manifest)
+        },
         "import_all" => {
             let r = super::transfer::import(core, &p.get("path").str_or(""), super::transfer::Parts::user_selection(p.get("parts")), || pack_code(core, &p))?;
             Ok(core.state_json().with("imported", r.get("imported").clone())

@@ -998,6 +998,30 @@ $$(".step").forEach((b) => {
 });
 /* @edition checking */
 $("#modelPill").onclick = () => go("model");
+async function openChat(mode="global", refs=[], section="") {
+  if (!AppModules.checking() || S.state?.vault_locked) return;
+  try {
+    if (TAURI) await TAURI.core.invoke("chat_open",{context:JSON.stringify({mode,refs,section})});
+    else window.open("chat.html?context="+encodeURIComponent(JSON.stringify({mode,refs,section})),"assistant-chat","width=900,height=720");
+  } catch(e) { toast(String(e),"err"); }
+}
+$("#chatGlobalBtn").onclick=()=>openChat();
+onEvent("assistant_changes_applied", async()=>{try{await refresh();if(S.view==="report"||S.view==="check")go(S.view);}catch(e){toast(String(e),"err");}});
+document.addEventListener("click",e=>{
+  const btn=e.target.closest("#chatWorkBtn");
+  if(btn){openChat(S.view==="report"?"review":"prepare",[{kind:"work",id:btn.dataset.chatId}]);return;}
+  if(e.target.closest("#chatPrepareBtn")) toast("Выберите работу в очереди и нажмите «Обсудить с моделью» в её карточке.");
+  if(e.target.closest("#chatReviewBtn")) toast("Выберите результат в ведомости и нажмите «Обсудить с моделью» в его карточке.");
+});
+function publishChatTheme() {
+  if(!TAURI || !AppModules.checking()) return;
+  const css=getComputedStyle($("#app")||document.documentElement), vars={};
+  for(const name of ["--paper","--paper-2","--ink","--ink-2","--ink-3","--line","--line-2","--pen","--ribbon","--cover","--cover-ink","--font","--font-ui","--radius"]) {
+    const value=css.getPropertyValue(name).trim(); if(value) vars[name]=value;
+  }
+  TAURI.core.invoke("chat_theme",{theme:JSON.stringify({vars,dark:document.documentElement.hasAttribute("data-dark"),font:css.fontFamily,skin:document.documentElement.dataset.skin||""})}).catch(()=>{});
+}
+
 /* @end */
 
 function updateRail() {
@@ -1024,6 +1048,9 @@ function updateRail() {
   $("#bModel").textContent = p?.model ? "✓" : "";
   /* @end */
   AppModules.rail();
+  /* @edition checking */
+  $("#chatGlobalBtn").hidden=!AppModules.checking() || !!st.vault_locked;
+  /* @end */
 }
 
 /* @edition checking */
@@ -2359,6 +2386,7 @@ function setCard(s) {
     ${s.notes.length ? `<div class="small muted" style="margin-bottom:10px">${s.notes.map(note=>`<div class="set-line" title="${esc(note)}">${esc(note)}</div>`).join("")}</div>` : ""}
     ${s.has_key ? "" : `<div class="nokey"><span>Нет эталона ответов — нейросеть будет проверять «по смыслу».</span><button class="btn sm" data-addkey="${esc(s.id)}">Добавить ответы…</button></div>`}
     ${(() => { const r = (settings().rubrics || {})[s.id]; return r?.enabled!==false && r?.items?.length ? `<div class="small rub-sum">Рубрика: ${r.items.map((c) => `${esc(c.name)} — ${fmtG(c.max)}`).join(", ")}</div>` : ""; })()}
+    ${(() => { const rule = settings().set_instructions?.[s.id]; return typeof rule === "string" && rule.trim() ? `<details class="small"><summary>Указания только для этого задания</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(rule)}</p></details>` : ""; })()}
     <div class="set-actions">
     <label class="idea"><input class="cbx" type="checkbox" data-rubric-on="${esc(s.id)}" ${settings().rubrics?.[s.id]?.items?.length && settings().rubrics[s.id].enabled!==false?"checked":""}>Использовать критерии и баллы рубрики</label>
     <button class="btn sm ghost" data-learning="${esc(s.id)}">Компетенции предмета и результаты</button>
@@ -3403,6 +3431,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   openDrawer(`${workspace.panel(hl.legend, pipeTablesHtml(hl.html))}
     ${pos >= 0 ? `<div class="small muted">Работа ${pos + 1} из ${order.length}</div>` : ""}
     <h2>${esc(w.student_in_roster ? w.student : w.name)}</h2>
+    <div class="chat-work-action"><button class="btn sm" id="chatWorkBtn" data-chat-id="${esc(w.id)}">Обсудить с моделью</button></div>
     ${ReviewFilters.editor(w)}
     ${w.source_unavailable ? '<p class="review">Не удалось прочитать весь комплект. Верните исходные файлы и обновите список. Новая проверка и выгрузка отзыва пока недоступны.</p>' : ""}
     ${w.prior_grades?.length ? `<div class="review revision-notice">
@@ -3837,6 +3866,7 @@ function labVersionEditor(subject, source, assignments, saved) {
   box.innerHTML = assignments.map(([id,label]) => {
     const r = source.rubrics?.[id]?.enabled===false ? {} : source.rubrics?.[id] || {};
     return `<details data-set="${esc(id)}"><summary>${esc(label)} · ${r.items?.length || 0} критериев в исходной версии</summary>
+      <label class="field"><span>Указания только для этого задания</span><textarea rows="2" class="input" maxlength="16000" data-local-rule>${esc(source.set_instructions?.[id] || "")}</textarea></label>
       <div class="lab-items">${(r.items || []).map(criterion).join("")}</div>
       <div class="section-actions"><button class="btn sm" data-add>+ Критерий</button>
       ${[3,4,5].map(g => `<label>«${g}» от <input class="input sm" type="number" min="1" max="100" style="width:72px" data-scale="${g}" value="${esc(r.scale?.[g] ?? ({3:50,4:70,5:85})[g])}"> %</label>`).join("")}</div></details>`;
@@ -3846,8 +3876,10 @@ function labVersionEditor(subject, source, assignments, saved) {
     if (e.target.closest("[data-add]")) $(".lab-items",e.target.closest("details")).insertAdjacentHTML("beforeend",criterion());
   };
   $("#labSaveVersion",md.el).onclick = async function () {
-    const rubrics = Object.create(null);
+    const rubrics = Object.create(null), set_instructions = Object.create(null);
     for (const d of $$("details",box)) {
+      const rule = $("[data-local-rule]",d).value.trim();
+      if (rule) set_instructions[d.dataset.set] = rule;
       const items = $$(".lab-criterion",d).map(row => {
         const [name,max,desc,codes] = $$("input",row);
         return {name:trimText(name.value),max:+max.value,desc:trimText(desc.value),competencies:competencyList(codes.value)};
@@ -3856,7 +3888,7 @@ function labVersionEditor(subject, source, assignments, saved) {
     }
     this.disabled = true;
     try {
-      const state = await api("validation_version", {subject, name:$("#labName",md.el).value, system:$("#labSystem",md.el).value, extra:$("#labExtra",md.el).value, criteria:$("#labCriteria",md.el).value,rubrics});
+      const state = await api("validation_version", {subject, name:$("#labName",md.el).value, system:$("#labSystem",md.el).value, extra:$("#labExtra",md.el).value, criteria:$("#labCriteria",md.el).value,rubrics,set_instructions});
       md.close(); saved(state);
     } catch (e) { toast(String(e),"err"); this.disabled=false; }
   };
@@ -3925,6 +3957,7 @@ async function initValidation(root) {
         <div class="lab-fields">${selector("labBase","Взять за основу",current+vOptions())}<button class="btn primary" id="labEdit">Создать версию</button></div>
         ${versions.map((x,i)=>`<details><summary>v${i+1} · ${esc(x.name)} · ${esc(fmtWhen(x.at))}</summary>
           <div class="lab-text">${esc(x.system)}<br>${esc(x.extra)}<br>${esc(x.criteria)}</div>
+          ${Object.entries(x.set_instructions || {}).map(([k,v])=>`<p><b>${esc(k)} · Указания:</b> ${esc(v)}</p>`).join("")}
           ${Object.entries(x.rubrics).map(([k,v])=>`<p><b>${esc(k)}</b> · ${v.items.map(c=>esc(c.name)+" ("+labNum(c.max)+")").join(", ")}</p>`).join("")}</details>`).join("")}`;
     } else if (tab==="history") {
       body = run ? selector("labHistory","Выбрать отчёт",runs.map(r=>labOption(r.id,`${fmtWhen(r.at)} · ${labModes[r.mode]} · ${r.model} · ${r.versions.map(v=>v.name).join(" / ")}`,run.id)).join("")) + labReport(run,runs)
@@ -4928,7 +4961,7 @@ VIEWS.check = (v) => {
     <div class="page-head"><div>
       <h1 class="page-title">Проверка</h1>
       <p class="page-lead">Нейросеть проверяет работы по заданию и эталону. В режиме «Без задания» она оценивает содержание без эталона и ловушек. Правила ниже применяются поверх её решения.</p>
-    </div></div>
+    </div><button class="btn" id="chatPrepareBtn">Обсудить с моделью</button></div>
     ${BlindReview.controls()}
     <div class="run-area">
       <div id="runBtnWrap"></div>
@@ -6019,6 +6052,7 @@ VIEWS.report = async (v) => {
       `<button class="btn primary" id="reportGrades" data-exp="xlsx">${ICON.down}Выгрузить оценки в Excel</button>
       <button class="btn" data-exp="docx">${ICON.down}Word</button>`}
       <button class="btn" data-exp="csv">${ICON.down}CSV</button>
+      <button class="btn" id="chatReviewBtn">Обсудить с моделью</button>
       <button class="btn" id="fbAll">${ICON.down}Отзывы всем</button>
       <button class="btn" id="fbPdf" disabled title="По одному PDF на студента · выбранные или видимые работы">Персональные PDF…</button>
       <!-- @edition full -->
@@ -10903,6 +10937,9 @@ function applyTheme(id, styleId = settings().look_style) {
     if (style.palette) preview.style.cssText = stylePreviewCss(style, t);
   });
   renderSetState();
+  /* @edition checking */
+  publishChatTheme();
+  /* @end */
   // цвета обложки — для заставки при следующем запуске
   requestAnimationFrame(() => {
     try {
@@ -11578,6 +11615,9 @@ onEvent("update_progress", (e) => { const b = $("#updBar"); if (b && e.total) b.
 
 /* @edition full */
 const EXPORT_PARTS = [
+  /* @edition checking */
+  ["chat_history", "История диалогов с ИИ", "Переписка и прикреплённые материалы"],
+  /* @end */
   ["curriculum", "Предметы и компетенции", "дисциплины, результаты обучения, связи с заданиями и рубрики"],
   ["settings", "Настройки", "нейросети, правила проверки, критерии, группы"],
   ["keys", "Ключи API облачных нейросетей", "не включайте, если файл увидят другие"],
@@ -11595,7 +11635,7 @@ function partsModal(title, lead, avail, okText) {
     m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)">
       <div class="modal-head"><h2>${esc(title)}</h2></div>
       <div class="modal-body" style="display:grid;gap:8px"><p class="small muted" style="margin:0 0 6px">${lead}</p>
-        ${EXPORT_PARTS.filter(([k]) => avail[k] !== undefined).map(([k, t, d]) => `<label class="cmp ${avail[k] ? "" : "dis"}"><input type="checkbox" class="cbx" data-part="${k}" ${avail[k] && !["keys", "files"].includes(k) ? "checked" : ""} ${avail[k] ? "" : "disabled"}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}
+        ${EXPORT_PARTS.filter(([k]) => avail[k] !== undefined).map(([k, t, d]) => `<label class="cmp ${avail[k] ? "" : "dis"}"><input type="checkbox" class="cbx" data-part="${k}" ${avail[k] && !["keys", "files", "chat_history"].includes(k) ? "checked" : ""} ${avail[k] ? "" : "disabled"}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}
       </div>
       <div class="modal-foot"><span style="flex:1"></span><button class="btn ghost" data-r="0">Отмена</button><button class="btn primary" data-r="1">${esc(okText)}</button></div></div>`;
     document.body.appendChild(m);
@@ -11660,6 +11700,7 @@ async function loadExport() {
       ${part("curriculum", "Предметы и компетенции", "предметы, направления, справочники РПД, привязки и рубрики; можно перенести без общих настроек", true)}
       ${part("settings", "Настройки", AppModules.checking() ? "нейросети, правила проверки, критерии, группы" : "правила журнала, группы", true)}
       <!-- @edition checking -->
+      ${AppModules.checking() ? part("chat_history", "История диалогов с ИИ", "переписка и прикреплённые материалы; может содержать персональные данные", false)+part("chat_files","Оригиналы вложений чата","включать только при необходимости",false) : ""}
       ${part("keys", "Ключи API облачных нейросетей и Moodle", "не включайте, если файл увидят другие", false)}
       <!-- @end -->
       ${part("looks", "Оформление", "стиль, цвета, свои темы и шрифты", true)}
@@ -11677,6 +11718,7 @@ async function loadExport() {
     /* @edition checking */
     $('[data-part="files"]', m).disabled = !on("session");
     $("#exNoFiles", m).hidden = !on("session") || on("files");
+    const chatFiles=$('[data-part="chat_files"]',m);if(chatFiles){chatFiles.disabled=!on("chat_history");if(chatFiles.disabled)chatFiles.checked=false;}
     keys.disabled = !on("settings");
     if (keys.disabled) keys.checked = false;
     protection.disabled = keys.checked;
@@ -11892,6 +11934,7 @@ function importPartsModal(lead, has, noOriginals) {
   return new Promise((resolve) => {
     const rows = [
       /* @edition checking */
+      ["chat_history","История диалогов","переписка и вложения, если включены в пакет",true],
       ["session", "Работы и результаты проверки", noOriginals
         ? "Без исходников. Выберите этот раздел только если все работы, задания и вложения уже есть в текущей сессии по тем же путям. Журнал и настройки можно загрузить отдельно."
         : "оценки, отзывы, признаки ИИ; файлы работ — если они есть в пакете", true],
@@ -11913,7 +11956,7 @@ function importPartsModal(lead, has, noOriginals) {
       ["skip", "Не загружать — оставить моё"],
     ].map(([v, t]) => {
       const inactive = (key === "journal" && !AppModules.journal()) ||
-        (["session", "results"].includes(key) && !AppModules.checking());
+        (["session", "results", "chat_history"].includes(key) && !AppModules.checking());
       return `<option value="${v}" ${inactive && v === "skip" ? "selected" : ""}>${t}</option>`;
     }).join("");
     const md = simpleModal("Импорт", `<p class="small muted" style="margin-top:0">${lead}</p>
@@ -11931,6 +11974,8 @@ function importPartsModal(lead, has, noOriginals) {
       if (v.journal === "merge") t.push("группы из файла заменят такие же группы журнала, остальные ваши группы останутся");
       if (v.journal === "replace") t.push("весь ваш журнал заменится журналом из файла");
       /* @end */
+      if(v.chat_history==="replace")t.push("ваша история чата будет заменена");
+      if(v.chat_history==="merge")t.push("история диалогов из файла будет добавлена");
       if (v.curriculum === "merge") t.push("новые учебные записи добавятся, совпадающие останутся без изменений");
       if (v.curriculum === "replace") t.push("совпадающие учебные записи обновятся из файла, остальные сохранятся");
       $("#impHint", md.el).textContent = t.length ? `Итог: ${t.join("; ")}.` : "";
@@ -11943,8 +11988,8 @@ function importPartsModal(lead, has, noOriginals) {
     $("#impGo", md.el).onclick = () => {
       const v = Object.fromEntries($$("[data-imp]", md.el).map((x) => [x.dataset.imp, x.value]));
       const on = (k) => !!v[k] && v[k] !== "skip";
-      if (!["session", "journal", "curriculum", "settings", "results", "looks"].some(on)) { toast("Выберите, что загрузить"); return; }
-      fin({ settings: on("settings"), curriculum: on("curriculum"), session: on("session"), journal: on("journal"), results: on("results"), looks: on("looks"), keys: false, files: false, merge: false, modes: { session: v.session === "merge" ? "merge" : "replace", journal: v.journal === "merge" ? "merge" : "replace", curriculum: v.curriculum === "replace" ? "replace" : "merge" }, wipe: $("#impWipe", md.el).checked });
+      if (!["session", "journal", "curriculum", "settings", "results", "looks", "chat_history"].some(on)) { toast("Выберите, что загрузить"); return; }
+      fin({ chat_history:on("chat_history"), settings: on("settings"), curriculum: on("curriculum"), session: on("session"), journal: on("journal"), results: on("results"), looks: on("looks"), keys: false, files: false, merge: false, modes: { chat_history:v.chat_history||"skip", session: v.session === "merge" ? "merge" : "replace", journal: v.journal === "merge" ? "merge" : "replace", curriculum: v.curriculum === "replace" ? "replace" : "merge" }, wipe: $("#impWipe", md.el).checked });
     };
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
@@ -12473,7 +12518,8 @@ async function loadSettings({ installSubject = false } = {}) {
     ${AppModules.section()}
     <!-- @edition checking -->
     ${AppModules.checking() ? `<div class="set-sec" id="sPerf">${perfHtml2()}</div>
-    <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>` : ""}
+    <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>
+    <div class="set-sec" id="sChat"><h3>ИИ-ассистент: история и диктовка</h3><p class="small muted">Срок хранения, удаление и экспорт диалогов; микрофон и выбранный сервис распознавания.</p><div class="section-actions"><button class="btn sm" id="sChatHistory">История и хранение…</button><button class="btn sm" id="sChatVoice">Настройки диктовки…</button></div></div>` : ""}
     <!-- @end -->
     <div class="set-sec" id="sCurriculum"><h3>Настройки дисциплины</h3>
       <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
@@ -12562,6 +12608,10 @@ async function loadSettings({ installSubject = false } = {}) {
       </div>
     </div>`);
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
+  /* @edition checking */
+  $("#sChatHistory")?.addEventListener("click",()=>openChat("global",[],"history"));
+  $("#sChatVoice")?.addEventListener("click",()=>openChat("global",[],"stt"));
+  /* @end */
   AppModules.bind();
   $("#catalogOpen").onclick=()=>openLearning("",trimText($("#catalogSubject").value));
   /* @edition checking */
