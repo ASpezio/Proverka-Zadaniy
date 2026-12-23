@@ -113,3 +113,21 @@
  .native-tour>.native-head{display:block}
  .native-tour>.native-head .native-head-tools{justify-content:flex-start;margin-top:.15rem}
 }
+
+/* These are controls of the guide, placed outside the photograph. */
+.native-explore:not([hidden]){display:grid;grid-template-columns:max-content minmax(10rem,21rem) 1fr;align-items:center;gap:.45rem .8rem;border-top:1px solid var(--tour-edge);padding:.6rem .8rem;background:var(--tour-surface)}
+.native-explore label{font:650 .83rem/1.35 var(--sans);color:var(--tour-fg)}
+.native-explore p{margin:0;color:var(--tour-sub);font:450 .78rem/1.45 var(--sans)}
+.native-explore select{max-width:100%;width:100%;min-width:0}
+.native-tour .native-scroll:has(.native-board[data-shot=settings]){background:var(--tour-muted)}
+@media(max-width:720px){.native-explore:not([hidden]){grid-template-columns:1fr;gap:.28rem}.native-explore select{min-height:44px}}
+
+/* Time belongs to the selected screen, not to the total number of screens. */
+.native-tour .native-filmstrip .shot-thumb{position:relative;overflow:hidden}
+.native-tour .shot-time-fill{display:block;position:absolute;inset:auto 0 0;height:4px;pointer-events:none;background:#ffb59d;transform:scaleX(0);transform-origin:left center}
+.native-tour .filmrail-progress{height:3px;margin-top:.35rem}
+.native-tour .filmrail-progress i{background:#ffb59d}
+#demo.native-tour[data-native-playing] .native-filmstrip .shot-thumb[aria-current=true]{box-shadow:inset 0 -4px 0 #475161}
+@media (prefers-reduced-motion:reduce){.native-tour .shot-time-fill,.native-tour .filmrail-progress i{visibility:hidden}}
+
+.native-tour .native-shortcuts [data-close-subject]{min-height:44px}

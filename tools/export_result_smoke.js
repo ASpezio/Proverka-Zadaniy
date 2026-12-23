@@ -33,8 +33,13 @@ const { chromium }=require("playwright"), servers=require("./audit_smoke_server"
     const close=async()=>{await dialog.locator("#pgOk").click();await dialog.waitFor({state:"detached"});};
     const saveTo=file=>page.once("dialog",d=>file===null?d.dismiss():d.accept(file));
     await page.goto(base);
+    assert.equal(await page.locator(".rail-foot #docsBtn").count(),0);
+    await page.click("#setBtn");
+    const about=page.locator("#drawer.on #sAbout");
+    await about.getByRole("heading",{name:"О программе",exact:true}).waitFor();
     await Promise.all([page.waitForResponse(r=>r.url()===base+"/api/open_url"),
-      page.getByRole("button",{name:"Документация",exact:true}).click()]);
+      about.getByRole("button",{name:"Документация",exact:true}).click()]);
+    await page.click("#drawerClose");
     assert.deepEqual(launched.splice(0),[{action:"open_url",args:{url:"https://aspezio.github.io/Proverka-Zadaniy/"}}]);
     await page.click('[data-view="report"]');
     for(const fmt of ["docx","xlsx","csv"]){

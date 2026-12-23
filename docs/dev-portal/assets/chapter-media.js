@@ -90,50 +90,50 @@
   });
 })();
 
-/* Documentary image details; not a grading engine. No requests, persistence or untrusted strings. */
+/* One reader, one running diagram. Playback follows the viewport; manual choices win. */
 (() => {
-  for (const root of document.querySelectorAll('.review-proof:not(.enhanced)')) {
-    const track = root.querySelector('.proof-track');
-    const tabs = Array.from(track.querySelectorAll('a[href^="#proof-"]'));
-    const panels = Array.from(root.querySelectorAll('.proof-panel'));
-    const ink = root.querySelector('.proof-ink');
-    if (!ink || tabs.length !== panels.length || tabs.some((a,i)=>a.hash !== '#'+panels[i].id)) continue;
-    track.setAttribute('role','tablist');
-    tabs.forEach((tab,i)=>{
-      tab.setAttribute('role','tab');
-      tab.setAttribute('aria-controls',panels[i].id);
-      panels[i].setAttribute('role','tabpanel');
-      panels[i].setAttribute('aria-labelledby',tab.id);
-      panels[i].tabIndex=0;
-    });
-    const set = (index, focus=false) => {
-      tabs.forEach((tab,i)=>{
-        const chosen=i===index;
-        tab.setAttribute('aria-selected',String(chosen));
-        tab.tabIndex=chosen ? 0 : -1;
-        panels[i].hidden=!chosen;
-      });
-      if(focus) tabs[index].focus();
-    };
-    tabs.forEach((tab,i)=>{
-      tab.addEventListener('click',e=>{ if(e.ctrlKey||e.shiftKey||e.metaKey||e.altKey) return; e.preventDefault(); set(i); });
-      tab.addEventListener('keydown',e=>{
-        const pick=({ArrowRight:(i+1)%tabs.length,ArrowLeft:(i-1+tabs.length)%tabs.length,Home:0,End:tabs.length-1})[e.key];
-        if(pick===undefined) return; e.preventDefault(); set(pick,true);
-      });
-    });
-    ink.hidden=false;
-    ink.addEventListener('click',()=>{
-      const hidden = root.classList.toggle('no-ink');
-      ink.setAttribute('aria-pressed',String(!hidden));
-    });
-    const deepLink=()=>{const ix=tabs.findIndex(a=>a.hash===location.hash);if(ix>=0) set(ix)};
-    set(0);deepLink();window.addEventListener('hashchange',deepLink);
-    root.classList.add('enhanced');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  const clocks = [];
+  let active = null, tick = 0, pending = 0, due = 0, duration = 0;
+  // A large drawing can be taller than a phone. Compare with the smaller of the two heights.
+  function visible(clock) {
+    const rect=clock.root.getBoundingClientRect();
+    const visibleHeight=Math.max(0,Math.min(innerHeight,rect.bottom)-Math.max(0,rect.top));
+    const maxHeight=Math.min(innerHeight,rect.height);
+    return rect.width && maxHeight && visibleHeight/maxHeight >= .50 ? visibleHeight : 0;
   }
-})();
-/* Printed drawings and texts remain complete without JS. Labels correspond to source-code fragments. */
-(() => {
+  function stop(){
+    if(!active)return;
+    clearTimeout(tick);
+    active.left=Math.max(0,due-performance.now());
+    active.freeze(duration-active.left);
+    const previous=active;active=null;previous.paint();
+  }
+  function choose(preferred){
+    const allowed=!document.hidden&&!reduce.matches&&!document.querySelector('dialog[open]');
+    const candidates=allowed?clocks.filter(c=>!c.held&&visible(c)):[];
+    const next=candidates.includes(preferred)?preferred:candidates.includes(active)?active:
+      candidates.sort((a,b)=>visible(b)-visible(a))[0];
+    if(next===active)return;
+    stop();
+    if(!next)return;
+    active=next;next.paint();arm();
+  }
+  function arm(){
+    const current=active;
+    duration=current.interval();
+    const remaining=current.left??duration;
+    due=performance.now()+remaining;
+    current.draw(duration,remaining);
+    tick=setTimeout(()=>{
+      if(active!==current)return;
+      if(document.hidden||reduce.matches||!visible(current)||document.querySelector('dialog[open]')){choose();return;}
+      current.step();current.left=null;arm();
+    },remaining);
+  }
+  function schedule(){
+    if(!pending)pending=requestAnimationFrame(()=>{pending=0;choose();});
+  }
   const io = 'IntersectionObserver' in window ? new IntersectionObserver(items => {
     items.forEach(item => {
       if (!item.isIntersecting) return;
@@ -141,15 +141,7 @@
       io.unobserve(item.target);
     });
   }, {threshold:.12}) : null;
-  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   const ns = 'http://www.w3.org/2000/svg';
-  const clocks = new Map();
-  let activeClock = null;
-  const visibility = 'IntersectionObserver' in window ? new IntersectionObserver(items => {
-    items.forEach(item => { if (!item.isIntersecting) clocks.get(item.target)?.(); });
-  }) : null;
-  document.addEventListener('visibilitychange', () => { if (document.hidden) activeClock?.(); });
-
   // Two pen passes: main stroke from the left, then a short returning stroke.
   // The underline follows the label's width rather than spanning the entire card.
   function pencil() {
@@ -160,13 +152,8 @@
     }
     return svg;
   }
-  document.querySelectorAll('.micro-diagram').forEach(figure => {
-    const list = figure.querySelector('.md-choices');
-    if (!list) return;
-    const tabs = Array.from(list.querySelectorAll('a'));
-    const notes = Array.from(figure.querySelectorAll('.md-note'));
-    const zones = Array.from(figure.querySelectorAll('[data-md-zone]'));
-    if (!tabs.length || notes.length !== tabs.length || zones.length !== tabs.length ||
+  function mount(figure,list,tabs,notes,zones,anchor,title){
+    if (!tabs.length || notes.length !== tabs.length || (zones && zones.length !== tabs.length) ||
         tabs.some((a,i)=>a.hash!=='#'+notes[i].id)) return;
     list.setAttribute('role','tablist');
     const strip = document.createElement('div'), button = document.createElement('button');
@@ -176,52 +163,60 @@
     glyph.className='md-transport-icon'; glyph.setAttribute('aria-hidden','true');
     dial.className='md-stops'; dial.setAttribute('aria-hidden','true'); dial.append(...marks);
     button.append(glyph,label);
-    const heading=figure.querySelector('figcaption strong[id]'); if(heading) button.setAttribute('aria-describedby',heading.id);
-    strip.append(button,dial);
-    figure.querySelector('.md-layout').after(strip);
-    let at=0, timer=0, began=0, left=0, mode='idle';
-    // Give each annotation reading time. Never start automatically or advance outside the viewport.
-    const interval=i=>Math.max(5200,Math.min(11000,2600+notes[i].textContent.trim().split(/\s+/).length*100));
-    const sync=()=>{
-      strip.dataset.state=mode;
-      label.textContent=reduce.matches?'Следующий фрагмент':({idle:'Показать по порядку',playing:'Пауза',paused:'Продолжить',ended:'Повторить разбор'})[mode];
-      marks.forEach((m,i)=>{m.classList.toggle('md-at',i===at);m.classList.toggle('md-before',i<at);});
+    if(title?.id)button.setAttribute('aria-describedby',title.id);
+    const line=document.createElement('span'), fill=document.createElement('span');line.className='md-time';
+    line.setAttribute('aria-hidden','true');line.append(fill);
+    strip.append(button,dial,line);
+    anchor.after(strip);
+    let at=0, motion=null;
+    const resetLine=()=>{motion?.cancel();motion=null;};
+    const clock={
+      root:figure, held:false, left:null,
+      // Compositor-only ink: no per-frame script or reflow. Duration and offset come
+      // from the same deadline as the tab switch, including the remainder after a pause.
+      draw:(total,remaining)=>{
+        resetLine();
+        if(reduce.matches||!fill.animate)return;
+        motion=fill.animate([{transform:'scaleX(0)'},{transform:'scaleX(1)'}],{duration:total,easing:'linear',fill:'both'});
+        motion.currentTime=total-remaining;
+        if(document.timeline.currentTime!==null)motion.startTime=document.timeline.currentTime-(total-remaining);
+      },
+      freeze:elapsed=>{if(motion){motion.pause();motion.currentTime=elapsed;}},
+
+      interval:()=>Math.max(5200,Math.min(11000,2600+notes[at].textContent.trim().split(/\s+/).length*100)),
+      step:()=>select((at+1)%tabs.length),
+      paint:()=>{
+        const playing=active===clock;
+        strip.dataset.state=playing?'playing':clock.held?'paused':'idle';
+        label.textContent=reduce.matches?'Следующий фрагмент':playing?'Пауза':clock.held?'Продолжить показ':'Включить показ';
+      }
     };
-    const pause=()=>{
-      if(mode!=='playing')return;
-      clearTimeout(timer); left=Math.max(0,left-(performance.now()-began)); mode='paused';
-      if(activeClock===pause)activeClock=null;sync();
+    const hold=()=>{
+      if(active===clock)stop();
+      clock.held=true;clock.paint();
     };
     const select=(index, focus=false)=>{
       at=index;
       tabs.forEach((tab,i)=>{
         const chosen=i===index;
         tab.setAttribute('aria-selected',String(chosen));tab.tabIndex=chosen?0:-1;
-        notes[i].hidden=!chosen;zones[i].classList.toggle('md-zone-on',chosen);
+        notes[i].hidden=!chosen;zones?.[i].classList.toggle('md-zone-on',chosen);
+        marks[i].classList.toggle('md-at',chosen);marks[i].classList.toggle('md-before',i<at);
       });
       if(focus)tabs[index].focus();
-      sync();
     };
-    const manual=(i,focus=false)=>{pause();mode='idle';left=0;select(i,focus);};
-    const arm=()=>{
-      began=performance.now();
-      timer=setTimeout(()=>{
-        if(mode!=='playing')return;
-        if(at===tabs.length-1){mode='ended';left=0;activeClock=null;sync();return;}
-        select(at+1);left=interval(at);arm();
-      },left);
-    };
+    const manual=(i,focus=false)=>{hold();clock.left=null;resetLine();select(i,focus);};
     button.addEventListener('click',()=>{
       if(reduce.matches){manual((at+1)%tabs.length);return;}
-      if(mode==='playing'){pause();return;}
-      activeClock?.();
-      if(mode!=='paused'){ select(0);left=interval(at); }
-      mode='playing'; activeClock=pause;sync();arm();
+      if(active===clock){hold();return;}
+      clock.held=false;clock.paint();choose(clock);
     });
     tabs.forEach((tab,i)=>{
-      const name=document.createElement('b'); name.className='md-name';
-      for(const child of Array.from(tab.childNodes)){if(child.nodeType===Node.TEXT_NODE)name.append(child);}
-      name.append(pencil());tab.append(name);
+      if(zones){
+        const name=document.createElement('b'); name.className='md-name';
+        for(const child of Array.from(tab.childNodes)){if(child.nodeType===Node.TEXT_NODE)name.append(child);}
+        name.append(pencil());tab.append(name);
+      }
       tab.setAttribute('role','tab');tab.setAttribute('aria-controls',notes[i].id);
       notes[i].setAttribute('role','tabpanel');notes[i].setAttribute('aria-labelledby',tab.id);notes[i].tabIndex=0;
       tab.addEventListener('click',e=>{
@@ -233,15 +228,45 @@
         if(next===undefined)return; e.preventDefault();manual(next,true);
       });
     });
-    figure.addEventListener('focusin',e=>{if(e.target!==button)pause();});
-    // If the reader opens the enlarged drawing or changes tabs, hold the selected frame.
-    figure.addEventListener('click',e=>{if(e.target.closest('.figure-btn'))pause();});
-    reduce.addEventListener('change',()=>{pause();mode='idle';sync();});
+    figure.addEventListener('focusin',e=>{if(e.target!==button)hold();});
+    figure.addEventListener('click',e=>{if(e.target.closest('.figure-btn,.proof-ink,.proof-caption a'))hold();});
     const fromLocation=()=>{ const i=tabs.findIndex(a=>a.hash===location.hash);if(i>=0)manual(i); };
-    select(0);fromLocation();window.addEventListener('hashchange',fromLocation);
-    clocks.set(figure,pause);if(visibility)visibility.observe(figure);
-    if(io) io.observe(figure);else figure.classList.add('md-seen');
-  });
+    select(0);clock.paint();fromLocation();window.addEventListener('hashchange',fromLocation);
+    clocks.push(clock);
+  }
+  for(const figure of document.querySelectorAll('.micro-diagram')){
+    const list=figure.querySelector('.md-choices'),anchor=figure.querySelector('.md-layout');
+    if(!list||!anchor)continue;
+    mount(figure,list,Array.from(list.querySelectorAll('a')),Array.from(figure.querySelectorAll('.md-note')),
+      Array.from(figure.querySelectorAll('[data-md-zone]')),anchor,figure.querySelector('figcaption strong[id]'));
+    if(io)io.observe(figure);else figure.classList.add('md-seen');
+  }
+  for(const root of document.querySelectorAll('.review-proof:not(.enhanced)')){
+    const list=root.querySelector('.proof-track'),tools=root.querySelector('.proof-tools'),ink=root.querySelector('.proof-ink');
+    if(!list||!tools||!ink)continue;
+    const tabs=Array.from(list.querySelectorAll('a[href^="#proof-"]')),panels=Array.from(root.querySelectorAll('.proof-panel'));
+    if(!tabs.length||tabs.length!==panels.length||tabs.some((a,i)=>a.hash!=='#'+panels[i].id))continue;
+    mount(root,list,tabs,panels,null,tools,root.querySelector('h3[id]'));
+    ink.hidden=false;
+    ink.addEventListener('click',()=>{ink.setAttribute('aria-pressed',String(!root.classList.toggle('no-ink')));});
+    root.classList.add('enhanced');
+  }
+  if(!clocks.length)return;
+  // Fonts, lazy photographs or expanded details can move a drawing without a scroll.
+  if('IntersectionObserver' in window){
+    const viewport=new IntersectionObserver(()=>choose(),{threshold:[0,.25,.5,.75,1]});
+    clocks.forEach(c=>viewport.observe(c.root));
+  }
+  // Scrolling only queues one viewport measurement per frame, even on a long chapter.
+  window.addEventListener('scroll',schedule,{passive:true});
+  window.addEventListener('resize',schedule);
+  window.addEventListener('pageshow',schedule);
+  window.addEventListener('pagehide',stop);
+  document.addEventListener('visibilitychange',()=>choose());
+  document.addEventListener('toggle',e=>{if(e.target.tagName==='DIALOG')choose();},true);
+  document.addEventListener('close',schedule,true);
+  reduce.addEventListener('change',()=>{choose();clocks.forEach(c=>c.paint());});
+  schedule();
 })();
 
 /* Trace the existing drawing. Do not invent connectors or alter measured data values.

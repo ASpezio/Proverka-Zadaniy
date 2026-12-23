@@ -15,18 +15,19 @@ from urllib.parse import unquote, urlsplit
 # spreadsheets, a student submission, a temporary script or a credentials file.
 PAGES = {x + ".html" for x in ("index", "404", "search", "start", "architecture", "checking", "journal", "platform")}
 ASSETS = {"site.css", "home.css", "lab.css", "media.css", "demo.css", "chapter-media.css", "site.js", "theme.js",
-          "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg", "brand-book.css", "brand-book.js", "brand-home.css", "living-hero.css", "living-hero.js", "live-review.css", "live-review.js", "Lora.woff", "Lora-OFL.txt"}
+          "lab.js", "media.js", "demo.js", "chapter-media.js", "search-data.js", "mark.svg", "brand-book.css", "brand-book.js", "brand-home.css", "living-hero.css", "living-hero.js", "live-review.css", "live-review.js", "spatial.css", "spatial.js", "Lora.woff", "Lora-OFL.txt"}
 ASSETS.update(f"{family}-{script}-wght-normal.woff2"
               for family in ("bitter", "golos-text", "jetbrains-mono") for script in ("latin", "cyrillic"))
 ASSETS.update({"bitter-OFL.txt", "golos-text-OFL.txt", "jetbrains-mono-OFL.txt",
                "unbounded-display.woff2", "unbounded-OFL.txt"})
 # Curated, already published screenshots of fictional data; no directory globs.
 SCREENSHOTS = {"works", "check", "docview", "report", "journal", "attendance", "stats",
-               "competencies", "tasks", "report-dark", "subject-checks", "model", "look", "settings", "generator", "passport", "mcplog", "task-photo", "model-checkers", "drawio-preview", "legacy-doc", "legacy-xls", "legacy-ppt", "open-rtf", "open-ods", "open-odp", "export-result", "visio-preview", "xmind-preview"}
+               "competencies", "tasks", "report-dark", "report-teacher", "subject-checks", "model", "look", "settings", "generator", "passport", "mcplog", "task-photo", "model-checkers", "drawio-preview", "legacy-doc", "legacy-xls", "legacy-ppt", "open-rtf", "open-ods", "open-odp", "export-result", "visio-preview", "xmind-preview"}
 CLIPS = {"journal-export", "journal-practice", "task-creation", "work-intake", "model-diagnostics", "two-pass-setup", "task-editor-live", "journal-entry-live"}
 MEDIA_FILES = {"assets/media/" + name + ".png" for name in SCREENSHOTS}
 MEDIA_FILES.update("assets/media/" + name + ext for name in CLIPS for ext in (".gif", ".webm", "-poster.webp"))
 MEDIA_FILES.update({"assets/media/journal-practice-missing.webp", "assets/media/journal-practice-review.webp"})
+MEDIA_FILES.update('assets/media/' + name for name in ('style-notebook.webp', 'style-liquid.webp', 'style-glass.webp', 'style-fluent.webp', 'style-swiss.webp', 'style-soft.webp', 'style-brutal.webp', 'style-news.webp', 'style-terminal.webp', 'style-neon.webp', 'style-archive.webp', 'style-orbit.webp', 'style-draft.webp', 'styles-gallery.webp', 'settings-phone.webp', 'settings-wide.webp'))
 LOCAL_VIDEOS = {n for n in MEDIA_FILES if n.endswith(".webm")}
 LOCAL_POSTERS = {n for n in MEDIA_FILES if n.endswith((".png", ".webp"))}
 FILES = PAGES | MEDIA_FILES | {".nojekyll"} | {"assets/" + n for n in ASSETS}

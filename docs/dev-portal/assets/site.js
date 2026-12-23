@@ -18,6 +18,23 @@
  });
  addEventListener('hashchange',()=>setMenu(false));
  document.addEventListener('click',e=>{if(menu&&!menu.hidden&&!e.target.closest('.mast'))setMenu(false)});
+ // Keep same-page navigation smooth even when the link spells out index.html
+ // and the current page is the repository root. Component-specific tab clicks
+ // are handled by their own listeners and never intercepted here.
+ const samePath=p=>p.replace(/\/index\.html$/,'/');
+ document.addEventListener('click',e=>{
+   const a=e.target.closest?.('a[href]');
+   if(!a||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.hasAttribute('download')||a.target&&a.target!=='_self')return;
+   let u;try{u=new URL(a.href,location.href)}catch{return}
+   if(!u.hash||u.origin!==location.origin||samePath(u.pathname)!==samePath(location.pathname))return;
+   let id;try{id=decodeURIComponent(u.hash.slice(1))}catch{return}
+   const target=document.getElementById(id);if(!target||target.hidden||target.closest('[hidden]'))return;
+   e.preventDefault();setMenu(false);
+   if(location.hash!==u.hash)history.pushState(null,'',u.hash);
+   if(!target.hasAttribute('tabindex'))target.setAttribute('tabindex','-1');
+   target.focus({preventScroll:true});
+   target.scrollIntoView({block:'start',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+ });
  matchMedia('(min-width:761px)').addEventListener('change',e=>{if(e.matches)setMenu(false)});
  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&menu&&!menu.hidden){setMenu(false);menuButton.focus()}});
  const norm=x=>(x||'').normalize('NFKC').toLowerCase().replace(/ё/g,'е').replace(/\s+/g,' ').trim();
@@ -82,6 +99,30 @@
  }
 })();
 
+/* A single, silent time ruler follows the current stop. The caller owns the
+   actual deadline; a paused / manually chosen screen never gets a decorative loop. */
+function makeStageMeter(){
+ const track=document.createElement('span'),ink=document.createElement('i');
+ track.className='stage-time-rail';ink.className='stage-time-fill';
+ track.setAttribute('aria-hidden','true');track.append(ink);
+ let animation=null;
+ const scale=n=>'scaleX('+Math.min(1,Math.max(0,n))+')';
+ function mount(host){if(!host)return false;if(track.parentElement!==host)host.append(track);return true}
+ function clear(){animation?.cancel();animation=null;track.remove()}
+ return {
+   clear,
+   wait(host,ms,from=0,to=1){
+     if(!mount(host))return clear();animation?.cancel();
+     ink.style.transform=scale(to);
+     animation=ink.animate([{transform:scale(from)},{transform:scale(to)}],{duration:ms,easing:'linear'});
+   },
+   position(host,value){
+     if(!mount(host))return clear();animation?.cancel();animation=null;
+     ink.style.transform=scale(value);
+   }
+ };
+}
+
 /* These enhancements never invoke the desktop API. With JS disabled the architecture
    nodes link to their corresponding plain-text explanations, and all topics are visible. */
 (()=>{
@@ -90,7 +131,7 @@
  const atlas=document.querySelector('.packet-atlas'), play=atlas?.querySelector('.packet-run');
  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
  let routeTimer=null,station=1,visible=false,wanted=true;
- const live=atlas?.querySelector('.trace-info');
+ const live=atlas?.querySelector('.trace-info'), nodeMeter=makeStageMeter();
  function control(running){
    if(!play)return;
    play.dataset.icon=running?'stop':reduced.matches?'next':'play';
@@ -101,7 +142,7 @@
  }
  function halt(manual=false){
    if(manual)wanted=false;
-   clearTimeout(routeTimer);routeTimer=null;control(false);
+   clearTimeout(routeTimer);routeTimer=null;nodeMeter.clear();control(false);
  }
  function show(id,animate=false){
    station=Number(id);if(atlas)atlas.dataset.station=id;
@@ -112,12 +153,13 @@
  function start(){
    if(!play||!visible||!wanted||reduced.matches||document.hidden||routeTimer!==null)return;
    control(true);
+   const schedule=ms=>{routeTimer=setTimeout(advance,ms);nodeMeter.wait(nodes[station-1],ms)};
    const advance=()=>{
      if(!visible||!wanted||reduced.matches||document.hidden){halt();return}
      show(String(station%nodes.length+1),true);
-     routeTimer=setTimeout(advance,station===nodes.length?2450:2100);
+     schedule(station===nodes.length?2450:2100);
    };
-   routeTimer=setTimeout(advance,station===nodes.length?2450:1900);
+   schedule(station===nodes.length?2450:1900);
  }
  if(nodes.length){
    const target=location.hash.match(/^#trace-([1-4])$/);show(target?.[1]||'1');
@@ -266,23 +308,23 @@
   if(!query.matches)panes.forEach((s,i)=>plan(i,1));
   travel=Math.max(1,root.offsetHeight-stage.offsetHeight);draw();
  }
- const go=i=>{const y=scrollY+root.getBoundingClientRect().top-head+travel*(i+.22)/panes.length;scrollTo({top:y,behavior:'instant'})};
+ const go=(i,animate=true)=>{const y=scrollY+root.getBoundingClientRect().top-head+travel*(i+.22)/panes.length;scrollTo({top:y,behavior:animate&&!motion.matches?'smooth':'instant'})};
  beats.forEach((a,i)=>a.addEventListener('click',e=>{if(!query.matches||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();go(i);history.replaceState(null,'','#scene-'+(i+1));const screen=panes[i]?.querySelector('.story-screen');if(screen?.animate&&!motion.matches){screen.getAnimations().filter(a=>!a.animationName).forEach(a=>a.cancel());screen.animate([{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0 0 0 0)'}],{duration:420,easing:'cubic-bezier(.22,.72,.24,1)'})}}));
- const syncHash=()=>{const m=/^#scene-([1-5])$/.exec(location.hash);if(m&&query.matches)go(+m[1]-1)};
+ const syncHash=()=>{const m=/^#scene-([1-5])$/.exec(location.hash);if(m&&query.matches)go(+m[1]-1,false)};
  // A guided, opt-in reading of the FIVE original screens: the same camera
  // and real page scroll as manual reading, with deliberate pauses to read.
  const guide=document.createElement('button');guide.type='button';guide.className='story-guide';
  guide.textContent='Показать ход';guide.setAttribute('aria-pressed','false');
  root.querySelector('.story-jumps')?.prepend(guide);
  let playing=false,guideFrame=0,guideStart=0,guideY=0;
- const stageMs=8000;
+ const stageMs=8000, guideMeter=makeStageMeter();
  const setGuide=on=>{playing=on;guide.setAttribute('aria-pressed',String(on));guide.textContent=on?'Остановить':'Показать ход'};
- function stopGuide(){if(!playing)return;cancelAnimationFrame(guideFrame);setGuide(false)}
+ function stopGuide(){if(!playing)return;cancelAnimationFrame(guideFrame);guideMeter.clear();setGuide(false)}
  function updateGuideButton(){stopGuide();guide.hidden=!query.matches}
  const guideTick=now=>{
    if(!playing)return;
    const elapsed=Math.max(0,now-guideStart),i=Math.min(panes.length-1,Math.floor(elapsed/stageMs));
-   const phase=clamp((elapsed-i*stageMs)/stageMs,0,1);
+   const phase=clamp((elapsed-i*stageMs)/stageMs,0,1);guideMeter.position(beats[i],phase);
    // A gentle push into the detail, hold it, then advance to the next screen.
    const local=phase<.32?.12+.61*smooth(phase/.32):phase<.79?.73:.73+.27*smooth((phase-.79)/.21);
    scrollTo({top:guideY+travel*(i+local)/panes.length,behavior:'instant'});
@@ -435,7 +477,7 @@
  const edges=sequence.slice(1).map(()=>{const el=makeSVG('path',{'class':'journey-rail-ink',pathLength:'1','stroke-dasharray':'1 1','stroke-dashoffset':'1'});rail.append(el);return el});
  const tip=makeSVG('circle',{'class':'journey-rail-tip',r:'3',visibility:'hidden'});rail.append(tip);
  drawing.insertBefore(rail,track);drawing.classList.add('journey-wired');
- const HOLD=2900,TRAVEL=1300,PERIOD=HOLD+TRAVEL;
+ const HOLD=2900,TRAVEL=1300,PERIOD=HOLD+TRAVEL, journeyMeter=makeStageMeter();
  let frame=0,alarm=0,playing=false,visible=false,wanted=true,elapsed=0,since=0,current=-1;
  let lengths=[],painted=0;
  function clock(){
@@ -490,7 +532,7 @@
  function stop(manual=false){
    if(manual)wanted=false;
    if(playing){const ms=clock();playing=false;if(ms>=PERIOD)advance();else{elapsed=ms;paint(ms)}}
-   clearTimeout(alarm);cancelAnimationFrame(frame);alarm=frame=0;reflect();
+   clearTimeout(alarm);cancelAnimationFrame(frame);journeyMeter.clear();alarm=frame=0;reflect();
  }
  function choose(link,selectPlate=true){const radio=radios.find(r=>r.id==='pm-'+link.dataset.process);
    if(!radio)return false;if(selectPlate)radio.checked=true;sync(radio.id);return true}
@@ -506,9 +548,11 @@
      advance();ms=0;
    }
    if(current===edges.length||current<0||ms<HOLD){
-     alarm=setTimeout(tick,(current===edges.length||current<0?PERIOD:HOLD)-ms);return;
+     const until=current===edges.length||current<0?PERIOD:HOLD;
+     journeyMeter.wait(sequence[current],until-ms,ms/PERIOD,until/PERIOD);
+     alarm=setTimeout(tick,until-ms);return;
    }
-   paint(ms);frame=requestAnimationFrame(tick);
+   journeyMeter.position(sequence[current],ms/PERIOD);paint(ms);frame=requestAnimationFrame(tick);
  }
  function start(){
    if(playing||!visible||!wanted||reduced.matches||document.hidden)return;
@@ -522,7 +566,7 @@
    if(e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
    const radio=radios.find(r=>r.id==='pm-'+l.dataset.process);
    if(!radio)return;e.preventDefault();choose(l);
-   board.scrollIntoView({block:'start',behavior:'instant'});radio.focus({preventScroll:true});
+   board.scrollIntoView({block:'start',behavior:reduced.matches?'instant':'smooth'});radio.focus({preventScroll:true});
  }));
  board.addEventListener('pointerdown',()=>stop(true));
  board.addEventListener('focusin',()=>stop(true));
@@ -557,11 +601,14 @@
   ['Решение остаётся за преподавателем','После сверки в разборе показана «5». Внизу карточки преподаватель выбирает оценку; само наличие рекомендации ещё не запись в журнале.']
  ];
  const tabs=[...root.querySelectorAll('button[data-target]')],play=root.querySelector('.ex-play'),details=root.querySelector('.ex-detail'),number=root.querySelector('.ex-id span');
+ const targets=[...root.querySelectorAll('[data-proof-layer]')], sheetMeter=makeStageMeter(), layerMs=4800;
  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
  let i=2,timer=null,visible=false,wanted=true;
  function show(next){i=(next+scenes.length)%scenes.length;root.dataset.step=String(i);
+   const origin=root.querySelector('.ex-origin');const pic=origin.querySelector('img');const separate=i===3;const file=separate?'assets/media/report-teacher.png':'assets/media/report-dark.png';origin.href=file;pic.src=file;pic.alt=separate?'Оценка преподавателя в отдельной учебной карточке':'Исходный снимок карточки проверки';origin.querySelector('.ex-thumb-name').textContent=separate?'Учебная карточка · весь экран →':'Фрагмент карточки · весь экран →';
    number.textContent=String(i+1).padStart(2,'0');details.querySelector('b').textContent=scenes[i][0];details.querySelector('span').textContent=scenes[i][1];
    tabs.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+   targets.forEach(t=>{const selected=Number(t.dataset.proofLayer)===i;t.setAttribute('aria-pressed',String(selected));t.setAttribute('tabindex',selected?'0':'-1')});
    if(!reduced.matches&&details.animate){details.getAnimations().forEach(a=>a.cancel());details.animate([{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:290,easing:'cubic-bezier(.2,.7,.25,1)'})}
  }
  function reflect(){
@@ -570,16 +617,172 @@
    play.textContent=reduced.matches?'→':timer!==null?'Ⅱ':'▷';
    play.setAttribute('aria-label',reduced.matches?'Следующий слой':timer!==null?'Остановить показ':'Включить показ');
  }
- function stop(manual=false){if(manual)wanted=false;if(timer!==null)clearTimeout(timer);timer=null;reflect()}
+ function stop(manual=false){if(manual)wanted=false;if(timer!==null)clearTimeout(timer);timer=null;sheetMeter.clear();reflect()}
  function start(){if(timer!==null||!visible||!wanted||reduced.matches||document.hidden)return;
-   timer=setTimeout(function tick(){if(!visible||!wanted||reduced.matches||document.hidden){stop();return}show(i+1);timer=setTimeout(tick,4800)},4800);reflect()
+   const schedule=()=>{timer=setTimeout(tick,layerMs);sheetMeter.wait(tabs[i],layerMs)};
+   const tick=()=>{if(!visible||!wanted||reduced.matches||document.hidden){stop();return}show(i+1);schedule()};
+   schedule();reflect()
  }
- tabs.forEach((b,j)=>{b.addEventListener('click',()=>{stop(true);show(j)});b.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();stop(true);const n=e.key==='Home'?0:e.key==='End'?tabs.length-1:(j+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;show(n);tabs[n].focus()})});
+ function select(n){stop(true);show(n)}
+ function navigate(e,n,focus){
+   if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+   e.preventDefault();const next=e.key==='Home'?0:e.key==='End'?scenes.length-1:(n+(e.key==='ArrowRight'?1:-1)+scenes.length)%scenes.length;
+   select(next);focus(next)
+ }
+ tabs.forEach((b,j)=>{b.addEventListener('click',()=>select(j));b.addEventListener('keydown',e=>navigate(e,j,n=>tabs[n].focus()))});
+ targets.forEach(t=>{
+   const n=Number(t.dataset.proofLayer),kind=t.classList.contains('plane')?'.plane':'.ex-callout';
+   t.addEventListener('click',()=>select(n));
+   t.addEventListener('keydown',e=>{
+     if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!e.repeat)select(n);return}
+     navigate(e,n,next=>drawing.querySelector(kind+'[data-proof-layer="'+next+'"]').focus())
+   })
+ });
  play.addEventListener('click',()=>{if(reduced.matches){stop(true);show(i+1);return}if(timer!==null){stop(true);return}wanted=true;start()});
  root.addEventListener('focusin',e=>{if(e.target!==play)stop(true)});
- root.addEventListener('pointerdown',e=>{if(!e.target.closest('.ex-play'))stop(true)});
+ root.addEventListener('pointerdown',e=>{if(e.target.closest('[data-proof-layer],button[data-target],a'))stop(true)});
  root.querySelector('.ex-tour')?.addEventListener('click',e=>{if(e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;const target=document.getElementById('walkthrough');if(!target)return;e.preventDefault();stop(true);target.scrollIntoView({block:'start',behavior:reduced.matches?'instant':'smooth'});history.replaceState(null,'','#walkthrough')});
  reduced.addEventListener('change',()=>{stop();start()});document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();else start()});
  if('IntersectionObserver' in window){new IntersectionObserver(es=>{for(const e of es){visible=e.isIntersecting;if(visible)start();else stop()}},{threshold:.25}).observe(root)}else{visible=true;wanted=false}
  show(2);reflect();
+})();
+
+/* A real native <details> stays a native disclosure. Animate its actual height,
+   including closing, without converting the contents into a simulated widget. */
+(()=>{
+ const motion=matchMedia('(prefers-reduced-motion: reduce)');
+ const active=new Map();
+ function finish(details,state){if(active.get(details)!==state)return;active.delete(details);state.animation.cancel();details.open=state.open;details.style.overflow=state.overflow;delete details.dataset.detailsTarget;}
+ for(const details of document.querySelectorAll('.prose details, .pm-references, .pass-recovery')){
+   const summary=details.querySelector(':scope > summary');if(!summary||typeof details.animate!=='function')continue;
+   details.classList.add('details-motion');
+   summary.addEventListener('click',e=>{
+     if(e.defaultPrevented||e.button&&e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.target.closest('a,button,input,select,textarea'))return;
+     if(motion.matches)return;
+     e.preventDefault();
+     const prev=active.get(details),opening=!(prev?.open??details.open),from=details.getBoundingClientRect().height,overflow=prev?.overflow??details.style.overflow;
+     if(prev){active.delete(details);prev.animation.cancel();}
+     details.open=opening;const to=details.getBoundingClientRect().height;
+     // During closing the content remains visible until the collapse completes.
+     if(!opening)details.open=true;
+     if(Math.abs(to-from)<1){details.open=opening;details.style.overflow=overflow;delete details.dataset.detailsTarget;return;}
+     details.dataset.detailsTarget=opening?'opened':'closed';details.style.overflow='hidden';
+     const animation=details.animate([{height:from+'px'},{height:to+'px'}],{duration:Math.min(540,Math.max(320,270+Math.abs(from-to)*.2)),easing:'cubic-bezier(.2,.8,.2,1)',fill:'both'});
+     const state={open:opening,animation,overflow};active.set(details,state);animation.onfinish=()=>finish(details,state);
+   });
+ }
+ motion.addEventListener('change',()=>{if(motion.matches)for(const [d,state] of [...active])finish(d,state);});
+})();
+
+/* Bring the relationships in static engineering drawings into focus in reading
+   order, without hiding any labels or delaying the reader's access to them. */
+(() => {
+ const motion=matchMedia('(prefers-reduced-motion: reduce)');
+ if(!('IntersectionObserver' in window)||typeof Element.prototype.animate!=='function')return;
+ const running=new Map();
+ function stop(figure){(running.get(figure)||[]).forEach(a=>a.cancel());running.delete(figure)}
+ const io=new IntersectionObserver(entries=>{
+   for(const e of entries){
+     const f=e.target;if(!e.isIntersecting){stop(f);continue}
+     if(motion.matches||document.hidden||running.has(f))continue;
+     const arrows=Array.from(f.querySelectorAll('.vd-line'));
+     const steps=Array.from(f.querySelectorAll('.flow ol>li, :scope.flow ol>li'));
+     const animations=arrows.map((n,i)=>n.animate([
+       {opacity:1,strokeWidth:getComputedStyle(n).strokeWidth},
+       {opacity:.85,stroke:'#b33b43',strokeWidth:'3.4px',offset:.46},
+       {opacity:1,strokeWidth:getComputedStyle(n).strokeWidth}
+     ],{duration:900,delay:Math.min(i*190,1800),easing:'ease-in-out'}));
+     steps.forEach((n,i)=>animations.push(n.animate([
+       {backgroundColor:'transparent'},{backgroundColor:'rgba(185,58,68,.10)',offset:.45},{backgroundColor:'transparent'}
+     ],{duration:800,delay:Math.min(i*200,1600),easing:'ease-in-out'})));
+     running.set(f,animations);
+   }
+ },{threshold:.18});
+ document.querySelectorAll('.visual-drawing,.prose figure.flow').forEach(f=>io.observe(f));
+ motion.addEventListener('change',()=>{if(motion.matches)for(const f of running.keys())stop(f)});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)for(const f of running.keys())stop(f)});
+})();
+
+/* Original screenshots in the reader, without leaving the selected step. A plain link
+   still works without JS. Dedicated diagram, gallery, and simulator controls keep
+   their own handlers. Only same-site raster assets in our published media directory
+   qualify: never turn arbitrary links, feature hotspots or external URLs into media. */
+(() => {
+  const box = document.getElementById('shot-glass');
+  if (!box || typeof box.showModal !== 'function') return;
+  const stage = box.querySelector('.sg-stage'), close = box.querySelector('.sg-close');
+  const fit = box.querySelector('.sg-fit'), native = box.querySelector('.sg-pixels');
+  const original = box.querySelector('.sg-original'), heading = box.querySelector('h2');
+  const error = box.querySelector('.sg-error');
+  const media = new URL('assets/media/', document.baseURI);
+  const ownReader = 'dialog,.specimen-open,.tour-zoom,.cut-frame-open,.lh-original,[download]';
+  let opener = null, picture = null;
+  function imageURL(a) {
+    if (!a || a.closest(ownReader)) return null;
+    const url = new URL(a.href, document.baseURI);
+    return url.origin === media.origin && url.pathname.startsWith(media.pathname) &&
+      /\.(?:png|webp|jpe?g|gif|avif)$/i.test(url.pathname) ? url : null;
+  }
+  function mark(a) {
+    if (!imageURL(a)) return;
+    a.setAttribute('aria-haspopup','dialog');
+    for (const attr of ['aria-label','title']) {
+      const label = a.getAttribute(attr);
+      if (label && /в новой вкладке/i.test(label)) a.setAttribute(attr,label.replace(/\s*в новой вкладке/ig,''));
+    }
+  }
+  // The annotated full frame and its locator show real originals. Their controls
+  // are siblings, so a plain overlay link cannot mask a step, slider, or hotspot.
+  document.querySelectorAll('.story-screen,.tool-locator-plate').forEach(frame => {
+    const img = frame.querySelector('img');
+    if (!img || frame.querySelector('a,button,input,[role=button]')) return;
+    const link = document.createElement('a'); link.className = 'sg-hit';
+    link.setAttribute('aria-label','Рассмотреть полный экран приложения');
+    const sync = () => { link.href = img.src; }; sync();
+    // Only the locator swaps its image; currentSrc can lag behind the new src.
+    if (frame.matches('.tool-locator-plate')) new MutationObserver(sync).observe(img,{attributes:true,attributeFilter:['src']});
+    frame.append(link);
+  });
+  document.querySelectorAll('a[href]').forEach(mark);
+  function paint(value) {
+    stage.classList.toggle('sg-actual', value);
+    fit.setAttribute('aria-pressed',String(!value)); native.setAttribute('aria-pressed',String(value));
+    stage.scrollTop = 0; stage.scrollLeft = 0;
+  }
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
+        event.altKey || event.shiftKey || box.open) return;
+    const a = event.target.closest?.('a[href]'), url = imageURL(a);
+    if (!url) return;
+    const nested = event.target.closest?.('button,input,select,textarea,[role=button]');
+    if (nested && a.contains(nested)) return;
+    event.preventDefault(); opener = a;
+    const frame = a.closest('.story-scene,.journey-context-panel,figure');
+    const thumb = a.querySelector('img') || (a.matches('.sg-hit') && a.parentNode.querySelector('img'));
+    const alt = thumb?.alt?.trim() || '';
+    const name = a.dataset.shotName || frame?.querySelector('h3,h4,.specimen-title')?.textContent ||
+      a.closest('.spatial-block')?.querySelector('.spatial-desc-title')?.textContent ||
+      alt || a.getAttribute('aria-label') || 'Снимок целиком';
+    heading.textContent = name.trim().replace(/^Открыть (?:исходный (?:снимок|экран)|полный снимок):\s*/i,'');
+    original.href = url.href; error.hidden = true;
+    const img = new Image(); img.alt = alt || heading.textContent;
+    img.draggable = false; picture = img; stage.replaceChildren(img);
+    img.addEventListener('error', () => { if (picture === img) error.hidden = false; }, {once:true});
+    paint(false); img.src = url.href;
+    box.showModal(); close.focus({preventScroll:true});
+  });
+  fit.addEventListener('click', () => paint(false)); native.addEventListener('click', () => paint(true));
+  close.addEventListener('click', () => box.close());
+  box.addEventListener('keydown', e => {
+    if (e.key === '/') e.stopPropagation();
+  });
+  box.addEventListener('click', e => {
+    if(e.target !== box) return;
+    const r = box.getBoundingClientRect();
+    if(e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) box.close();
+  });
+  box.addEventListener('close', () => {
+    picture = null; stage.replaceChildren(); original.removeAttribute('href');
+    if (opener?.isConnected) opener.focus({preventScroll:true}); opener = null;
+  });
 })();

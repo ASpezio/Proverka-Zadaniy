@@ -21,10 +21,10 @@
 .live-review .lr-introcase b{color:#fff;font-size:14px;font-weight:530}
 .live-review .lr-folio{display:flex;justify-content:space-between;gap:10px;padding:0 0 14px;align-items:center}
 .live-review .lr-route{display:flex;align-items:center;gap:5px}
-.live-review .lr-route button{display:flex;align-items:center;gap:8px;min-height:40px;padding:4px 12px;color:#cfdaef;font-size:14px}
-.live-review .lr-route button span{border:1px solid #818bac;border-radius:50%;width:21px;height:21px;display:grid;place-items:center;font-size:11px}
+.live-review .lr-route button{position:relative;display:flex;align-items:center;gap:8px;min-height:40px;padding:4px 12px;color:#cfdaef;font-size:14px}
+.live-review .lr-route button>span:not(.stage-time-rail){border:1px solid #818bac;border-radius:50%;width:21px;height:21px;display:grid;place-items:center;font-size:11px}
 .live-review .lr-route button[aria-pressed=true]{background:#e8eaf7;color:#20274c;border-radius:3px;font-weight:640}
-.live-review .lr-route button[aria-pressed=true] span{background:#242c59;color:#fff;border-color:#242c59}
+.live-review .lr-route button[aria-pressed=true]>span:not(.stage-time-rail){background:#242c59;color:#fff;border-color:#242c59}
 .live-review .lr-run{min-height:38px;display:flex;align-items:center;gap:7px;color:#d9def1;font-size:13px}
 .live-review .lr-run:before{content:"";width:8px;height:10px;border-inline:2px solid currentColor}
 .live-review .lr-run[aria-pressed=false]:before{height:0;width:0;border:5px solid transparent;border-left:8px solid currentColor;border-right:0}
@@ -115,7 +115,7 @@
 .live-review .lr-folio{gap:6px;align-items:center;padding-bottom:7px}
 .live-review .lr-route{display:grid;grid-template-columns:repeat(4,auto);width:100%;gap:2px}
 .live-review .lr-route button{padding:3px 5px 6px;min-height:43px;justify-content:center;gap:4px;font-size:13px}
-.live-review .lr-route button span{display:none}
+.live-review .lr-route button>span:not(.stage-time-rail){display:none}
 .live-review .lr-route button[aria-pressed=true]{border-radius:2px}
 .live-review .lr-run{position:absolute;right:var(--lr-margin);top:7px;font-size:0;width:35px;height:38px;display:grid;place-items:center}
 .live-review .lr-run:before{width:8px;height:9px}

@@ -221,7 +221,7 @@
 .specimen-model-checkers{--crop-zoom:1.3603;--crop-shape:1088/507;--aim-x:.60;--aim-y:.37}
 @media(max-width:600px){.specimen-model-checkers{--crop-zoom:1.83;--crop-shape:808/650;--aim-x:.60;--aim-y:.37}}
 
-/* Source plates. The drawing is keyed to the explanation; no animation runs in a loop. */
+/* Source plates. Each highlighted region is keyed to the selected explanation. */
 .prose .micro-diagram{
  --md-ink:var(--ink);--md-accent:var(--sienna);--md-sheet:var(--panel);
  margin:2rem 0 2.4rem;padding:0;min-width:0;border:1px solid var(--line);border-radius:4px;
@@ -300,14 +300,18 @@
  @keyframes md-knob{from{transform:translateX(-22px)}to{transform:translateX(0)}}
 }
 
-/* Annotated plates: a proofreader's two-pass stroke and a short, finite reading strip. */
+/* Annotated plates: a proofreader's two-pass stroke and a shared reading strip. */
+.review-proof .md-transport{--md-accent:var(--proof-accent);padding-inline:0;border-top:0}
 .prose .md-choice .md-name{position:relative;display:inline-block;width:fit-content;max-width:100%;font:inherit;text-wrap:pretty;line-height:1.42}
 .prose .md-choice .md-nib{position:absolute;inset:auto 0 -.22em;display:block;width:100%;height:.5em;max-width:100%;margin:0;padding:0;border:0;border-radius:0;background:transparent;overflow:visible;color:var(--md-accent);pointer-events:none}
 .md-nib path{fill:none;stroke:currentColor;stroke-width:1.45;vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1;stroke-dashoffset:1}
 .md-nib path+path{stroke-width:.8;opacity:.72}
 .md-choice[aria-selected="true"] .md-nib path{stroke-dashoffset:0}
 .prose .md-choice[aria-selected="true"]:is(:hover,:focus-visible){text-decoration:none}
-.md-transport{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.38rem clamp(.8rem,2vw,1.35rem);border-top:1px solid var(--hair);color:var(--ink)}
+.md-transport{position:relative;display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.38rem clamp(.8rem,2vw,1.35rem);border-top:1px solid var(--hair);color:var(--ink)}
+.md-time{position:absolute;inset:auto 0 0;height:3px;display:block;background:var(--line);pointer-events:none}
+.md-time>span{display:block;width:100%;height:100%;background:var(--md-accent);transform-origin:left center;transform:scaleX(0)}
+@media(prefers-reduced-motion:reduce){.md-time{display:none}}
 .md-transport .md-projector{display:inline-flex;align-items:center;gap:.52rem;min-height:44px;background:transparent;padding:.32rem .15rem;border:0;border-radius:3px;color:var(--ink);font:600 .85rem/1.35 var(--sans);cursor:pointer}
 .md-transport .md-projector:hover{color:var(--md-accent)}
 .md-projector:focus-visible{outline:2px solid var(--accent);outline-offset:3px}

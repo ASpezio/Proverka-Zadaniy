@@ -76,7 +76,7 @@
   if (!surface || !frame || !dialog || !run || !mode || !hot || !marker || buttons.length !== cases.length) return;
   let index = 0, closeup = narrow.matches;
   let playing = !motion.matches, visible = false, timer = null, returnFocus;
-  const runtimeAnimations = [];
+  const runtimeAnimations = [], pageMeter = makeStageMeter(), pageMs = 9000;
   const stopCamera = () => {
     while (runtimeAnimations.length) runtimeAnimations.pop().cancel();
   };
@@ -84,11 +84,13 @@
   function updateTimer() {
     clearTimeout(timer);
     timer = null;
+    pageMeter.clear();
     run.setAttribute('aria-pressed', String(playing));
-    run.setAttribute('aria-label', playing ? 'Приостановить показ шагов' : 'Включить показ шагов');
-    run.textContent = playing ? 'Пауза' : 'Автопоказ';
-    if (playing && visible && !document.hidden && !dialog.open) {
-      timer = setTimeout(() => show(index + 1, false), 9000);
+    run.setAttribute('aria-label', motion.matches ? 'Следующий шаг' : playing ? 'Приостановить показ шагов' : 'Включить показ шагов');
+    run.textContent = motion.matches ? 'Следующий шаг' : playing ? 'Пауза' : 'Автопоказ';
+    if (playing && visible && !motion.matches && !document.hidden && !dialog.open) {
+      timer = setTimeout(() => show(index + 1, false), pageMs);
+      pageMeter.wait(buttons[index], pageMs);
     }
   }
 
@@ -181,7 +183,7 @@
   mode.addEventListener('click', () => {
     playing = false; closeup = !closeup; draw(true); updateTimer();
   });
-  run.addEventListener('click', () => { playing = !playing; updateTimer(); });
+  run.addEventListener('click', () => { if (motion.matches) { show(index + 1); return; } playing = !playing; updateTimer(); });
   find('real').addEventListener('click', () => setOriginalSize(!dialog.classList.contains('lr-original-size')));
   find('original').addEventListener('click', e => openOriginal(e.currentTarget));
   find('close').addEventListener('click', () => dialog.close());

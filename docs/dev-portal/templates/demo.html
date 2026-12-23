@@ -7,8 +7,16 @@
     <label class="native-choice"><span>Экран</span><select data-shot-select aria-label="Выбрать настоящий экран программы"></select></label>
     <div class="native-player"><button type="button" data-shot-prev aria-label="Предыдущий экран">←</button><button type="button" data-shot-next aria-label="Следующий экран">→</button><button type="button" data-hot-guide title="Показать области перехода поверх снимка" aria-pressed="false">Подсветка</button><button type="button" class="native-play" data-shot-play aria-pressed="false">Автопоказ</button></div>
   </div>
-  <div class="native-shortcuts" aria-label="Панели приложения" hidden><span>Панели</span><button type="button" data-shot-shortcut="look" aria-pressed="false">Оформление</button><button type="button" data-shot-shortcut="settings" aria-pressed="false">Настройки</button><button type="button" data-fit-sheet aria-pressed="false" hidden>Снимок целиком</button></div>
+  <div class="native-shortcuts" aria-label="Панели приложения" hidden><span>Панели</span><button type="button" data-shot-shortcut="look" aria-pressed="false">Оформление</button><button type="button" data-shot-shortcut="settings" aria-pressed="false">Настройки</button><button type="button" data-close-subject hidden>Закрыть предметные проверки</button><button type="button" data-fit-sheet aria-pressed="false" hidden>Снимок целиком</button></div>
   <div class="native-filmrail" data-filmrail hidden><div class="filmrail-heading"><span>Экраны приложения</span><span class="filmrail-count" data-shot-count>10 / 19</span></div><div class="native-filmstrip" data-filmstrip role="group" aria-label="Выберите экран по миниатюре"></div><div class="filmrail-progress" aria-hidden="true"><i data-film-progress></i></div></div>
+  <div class="native-explore" data-style-explore hidden>
+    <label for="native-style">Стиль приложения</label><select id="native-style" data-style-select></select>
+    <p>Нажмите на образец или выберите стиль из списка. Сравнивайте один и тот же журнал.</p>
+  </div>
+  <div class="native-explore" data-settings-explore hidden>
+    <label for="native-section">Раздел настроек</label><select id="native-section" data-settings-select></select>
+    <p>Листайте внутри панели или перейдите сразу к разделу. В просмотре параметры не меняются.</p>
+  </div>
   <div class="native-viewport"><div class="native-scroll" role="region" aria-label="Снимок приложения. Высокое окно можно прокрутить." tabindex="-1"><div class="native-board" data-shot-board data-shot="check"><img data-shot-image src="assets/media/check.png" width="1480" height="1040" fetchpriority="high" decoding="async" alt="Раздел «Проверка»: слева шаги программы, справа условия проверки и очередь из восьми учебных работ."><div data-shot-hotspots></div></div></div></div>
   <div class="native-readout"><p class="native-note" data-shot-caption aria-live="polite">Параметры проверки и очередь работ видны в одном окне. Нажимайте пункты левого меню, чтобы перейти к другим снимкам.</p><a class="native-detail" href="checking.html#checking-providers" data-shot-detail>Подробнее в документации <span aria-hidden="true">→</span></a></div>
   <p class="native-limit">Здесь собраны 19 оригинальных экранов приложения на вымышленных данных и пустом учебном стенде. Переходы по видимым областям связывают сохранённые снимки; сайт не запускает модели и не меняет оценки.</p>
@@ -16,7 +24,7 @@
     <div class="native-dialog-bar"><div><span class="native-kind">Исходный снимок</span><h2 id="native-dialog-title" data-shot-title>Проверка</h2></div>
       <div class="native-dialog-tools"><button type="button" data-native-scale aria-pressed="false">Масштаб 1:1</button><form method="dialog"><button aria-label="Закрыть увеличенный снимок">Закрыть</button></form></div></div>
     <div class="native-zoomport" tabindex="0" role="region" aria-label="Область снимка; в масштабе 1:1 можно прокручивать"><div class="native-board" data-shot-board data-shot="check"><img data-shot-image src="assets/media/check.png" width="1480" height="1040" alt="Окно программы «Проверка»"><div data-shot-hotspots></div></div></div>
-    <div class="native-dialog-foot"><span data-native-zoom-caption>Снимок целиком.</span><a class="native-raw" data-shot-original href="assets/media/check.png" target="_blank" rel="noopener">Открыть исходный PNG ↗︎</a></div>
+    <div class="native-dialog-foot"><span data-native-zoom-caption>Снимок целиком.</span><a class="native-raw" data-shot-original href="assets/media/check.png" target="_blank" rel="noopener">Открыть исходный снимок ↗︎</a></div>
   </dialog>
   <noscript><p class="native-note">Без JavaScript можно открыть оригиналы: <a href="assets/media/works.png">работы</a>, <a href="assets/media/report.png">ведомость</a>, <a href="assets/media/journal.png">журнал</a>, <a href="assets/media/look.png">оформление</a>, <a href="assets/media/settings.png">настройки</a>.</p></noscript>
 </section>

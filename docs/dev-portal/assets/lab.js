@@ -135,16 +135,19 @@
   const names = ['Основная: работа 1.', 'Основная: работа 2.', 'Дополнительная: работа 1.', 'Дополнительная: работа 2.'];
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   if (!panel || !play || !status || names.length !== cells.length) return;
+  const callMeter = makeStageMeter(), callMs = 1600;
   let call = -1, timer = null;
-  const stop = () => { if (timer !== null) clearTimeout(timer); timer = null; };
+  const stop = () => { if (timer !== null) clearTimeout(timer); timer = null; callMeter.clear(); };
   const button = () => { play.textContent = timer !== null ? 'Пауза' : call === 3 ? 'Повторить' : reduced.matches ? 'Следующий вызов' : call >= 0 ? 'Продолжить' : 'Показать порядок'; };
   const advance = () => {
-    timer = null;
+    timer = null; callMeter.clear();
     if (document.hidden || panel.hidden) { button(); return; }
     call = (call + 1) % cells.length;
     cells.forEach((c, i) => { c.classList.toggle('is-read', i < call); c.classList.toggle('is-call', i === call); });
     status.textContent = (call + 1) + ' / ' + cells.length + ' · ' + names[call];
-    if (call < cells.length - 1 && !reduced.matches) timer = setTimeout(advance, 1600);
+    if (call < cells.length - 1 && !reduced.matches) {
+      timer = setTimeout(advance, callMs);callMeter.wait(cells[call], callMs);
+    }
     button();
   };
   play.addEventListener('click', () => { if (timer !== null) { stop(); button(); } else advance(); });

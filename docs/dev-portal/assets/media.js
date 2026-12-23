@@ -141,6 +141,7 @@
     const reduced=matchMedia('(prefers-reduced-motion: reduce)');
     const initialHash=location.hash.slice(1);
     let automatic=!reduced.matches && ![...reel.films,...panels,...tabs].some(el=>el.id===initialHash);
+    const sceneMeter=makeStageMeter(), sceneMs=5500;
     let sceneTimer=0, roll=null, sceneFrame=null, rollVisible=false, sceneVisible=false;
     const controls=[],bound=new WeakSet(),systemPause=new WeakSet(),resetting=new WeakSet();
     function stopRoll(){
@@ -154,7 +155,7 @@
         button.textContent=reduced.matches?'Автопоказ недоступен':automatic?'Остановить автопоказ':'Включить автопоказ';
         state.textContent=reduced.matches?'Уменьшение движения':automatic?'По кругу':'Ручной режим';
       });
-      if(!automatic){clearTimeout(sceneTimer);if(stop)stopRoll();}
+      if(!automatic){clearTimeout(sceneTimer);sceneMeter.clear();if(stop)stopRoll();}
       else sync();
     }
     function addSwitch(after,hint){
@@ -164,7 +165,7 @@
       controls.push({button,state});button.addEventListener('click',()=>setAutomatic(!automatic,true));
     }
     function sync(){
-      clearTimeout(sceneTimer);
+      clearTimeout(sceneTimer);sceneMeter.clear();
       if(!automatic||document.hidden){if(document.hidden)stopRoll();return;}
       if(rollVisible && roll && roll.paused){
         const v=roll;
@@ -174,9 +175,12 @@
           if(automatic&&v===roll&&rollVisible&&err.name!=='AbortError')setAutomatic(false,true);
         });
       }
-      if(sceneVisible)sceneTimer=setTimeout(()=>{
-        if(automatic&&sceneVisible&&!document.hidden)select((selectedScene+1)%panels.length,false);
-      },5500);
+      if(sceneVisible){
+        sceneTimer=setTimeout(()=>{
+          if(automatic&&sceneVisible&&!document.hidden)select((selectedScene+1)%panels.length,false);
+        },sceneMs);
+        sceneMeter.wait(tabs[selectedScene],sceneMs);
+      }
     }
     const observer=new IntersectionObserver(entries=>{
       for(const entry of entries){
@@ -212,7 +216,7 @@
       observer.observe(v);
     };
     sceneChanged=()=>{
-      clearTimeout(sceneTimer);if(sceneFrame)observer.unobserve(sceneFrame);
+      clearTimeout(sceneTimer);sceneMeter.clear();if(sceneFrame)observer.unobserve(sceneFrame);
       sceneVisible=false;sceneFrame=panels[selectedScene]?.querySelector('.tour-frame')||null;
       if(sceneFrame)observer.observe(sceneFrame);
     };

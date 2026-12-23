@@ -108,7 +108,7 @@
 .batch-line+.batch-line{border-block-start:1px dotted var(--line)}
 .batch-line>span{font:550 .77rem/1.32 var(--sans);color:var(--muted)}
 .batch-line ol{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.3rem;list-style:none;padding:0;margin:0}
-.batch-line li{display:flex;align-items:baseline;justify-content:center;gap:.35rem;background:var(--soft);color:var(--ink);border:1px solid transparent;border-radius:2px;padding:.42rem .12rem;font:540 .74rem/1.25 var(--sans)}
+.batch-line li{position:relative;display:flex;align-items:baseline;justify-content:center;gap:.35rem;background:var(--soft);color:var(--ink);border:1px solid transparent;border-radius:2px;padding:.42rem .12rem;font:540 .74rem/1.25 var(--sans)}
 .batch-line li small{font:.61rem/1 var(--mono);color:var(--muted)}
 .batch-line .is-read{border-color:var(--line)}
 .batch-line .is-call{background:var(--ink);color:var(--surface);border-color:var(--ink)}

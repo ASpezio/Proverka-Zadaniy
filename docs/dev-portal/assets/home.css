@@ -987,3 +987,45 @@
  .product-home .story-marginal h2{font-size:clamp(1.15rem,4.75vw,1.8rem)}
  .product-home .handbook-head h2,.product-home .pm-heading h2,.product-home #system-title,.product-home .story-native h2,.product-home #tour-heading{font-size:clamp(1.5rem,5.9vw,2.2rem)}
 }
+
+/* Active items have a quiet baseline. It measures this item, not the whole tour. */
+.product-home .stage-time-rail{
+ position:absolute;display:block;inset:auto 3px 1px;height:2px;max-width:none;
+ margin:0;padding:0;pointer-events:none;overflow:hidden;border:0;border-radius:1px;
+ background:color-mix(in srgb,currentColor 22%,transparent);z-index:2
+}
+.product-home .stage-time-rail>.stage-time-fill{
+ display:block;width:100%;height:100%;margin:0;padding:0;border:0;border-radius:inherit;
+ background:currentColor;transform:scaleX(0);transform-origin:left center
+}
+.product-home .ex .stage-time-rail,.product-home .journey-map .stage-time-rail{color:#ff997e}
+@media(prefers-reduced-motion:reduce){.product-home .stage-time-rail{display:none}}
+
+/* Only the sheets and the caption boxes are hit targets; guide lines stay inert. */
+.ex .ex-drawing { pointer-events:none; }
+.ex .plane[data-proof-layer] { cursor:pointer; pointer-events:visiblePainted; }
+.ex .ex-callout { cursor:pointer; pointer-events:all; }
+.ex .ex-label-hit { fill:transparent; stroke:none; }
+.ex [data-proof-layer]:focus { outline:none; }
+.ex .plane:focus-visible > path:first-child { stroke:#fff; stroke-width:3; }
+.ex .ex-callout:focus-visible .ex-label-hit { stroke:#fff; stroke-width:1.75; }
+@media (hover:hover) {
+  .ex .plane:hover > path:first-child { stroke:#f9c4b4; stroke-width:2; }
+  .ex .ex-callout:hover .ink { text-decoration:underline; text-underline-offset:3px; }
+}
+/* Include whitespace around the complete citation chip; the former crop began
+   inside the chip and clipped its top edge on a narrow card. */
+.detail-3{--cutw:310px;--cutx:829px;--cuty:505px;--cuth:72px;--cw:310;--ch:72;--zoom:4.709677;--xpart:2.674194;--ypart:1.629032}
+
+/* Each layer has its own measured crop including the complete visible control.
+   Layer 4 uses a separate real training capture: the historical report ended
+   midway through the grade buttons. */
+.ex .ex-origin .ex-crop{aspect-ratio:var(--ex-w)/var(--ex-h);width:min(100%,290px)}
+.ex .ex-origin .ex-crop img{width:min(1460px,calc(100cqw * var(--ex-zoom)))!important}
+.ex[data-step="0"] .ex-crop{--ex-w:560;--ex-h:104;--ex-x:1.267857;--ex-y:1.210714;--ex-zoom:2.607143}
+.ex[data-step="1"] .ex-crop{--ex-w:337;--ex-h:73;--ex-x:2.115727;--ex-y:.735905;--ex-zoom:4.332344}
+.ex[data-step="2"] .ex-crop{--ex-w:310;--ex-h:72;--ex-x:2.674194;--ex-y:1.629032;--ex-zoom:4.709677}
+.ex[data-step="3"] .ex-crop{--ex-w:471;--ex-h:101;--ex-x:1.861996;--ex-y:.944798;--ex-zoom:3.099788}
+/* Tight around the chip itself, excluding unrelated cut-off text above. */
+.detail-3{--cutw:283px;--cutx:842px;--cuty:522px;--cuth:32px;--cw:283;--ch:32;--zoom:5.159011;--xpart:2.975265;--ypart:1.844523}
+.ex[data-step="2"] .ex-crop{--ex-w:283;--ex-h:32;--ex-x:2.975265;--ex-y:1.844523;--ex-zoom:5.159011}

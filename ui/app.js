@@ -11512,7 +11512,6 @@ function openLook() {
   };
 }
 $("#lookBtn").onclick = () => { SND.play("pop"); openLook(); };
-$("#docsBtn").onclick = () => api("open_url", { url: "https://aspezio.github.io/Proverka-Zadaniy/" }).catch(e => toast(String(e), "err"));
 $("#creditBtn").onclick = () => api("open_url", { url: "https://t.me/ASpezio" }).catch(() => window.open("https://t.me/ASpezio", "_blank"));
 
 // ---------------------------------------------------------------- уведомления, обновления, перенос
@@ -12549,7 +12548,7 @@ async function loadSettings({ installSubject = false } = {}) {
       </div>
       <p class="small muted" style="margin:0">Раз в день там появляется файл «Проверка заданий ГГГГ-ММ-ДД.proverka»: данные приложения и настройки без ключей API. Восстановить — «Перенос → Импорт». Если компьютер сломается, журнал останется в облаке или на флешке.</p>
     </div>
-    <div class="set-sec"><h3>О программе</h3>
+    <div class="set-sec" id="sAbout"><h3>О программе</h3>
       <div class="small">Проверка заданий${info.build ? ` <b>${esc(info.build)}</b>` : info.version ? `, версия ${esc(info.version)}` : ""}</div>
       <div class="small">Автор — <b>Spezio</b>. Вопросы, ошибки и идеи: <a href="#" id="sTg">Telegram @ASpezio</a></div>
       <!-- @edition checking -->
@@ -12557,6 +12556,7 @@ async function loadSettings({ installSubject = false } = {}) {
       <!-- @end -->
       ${info.data_dir ? `<div class="small muted" style="margin-top:4px">Настройки, сессия и журнал: ${esc(info.data_dir)}</div>` : ""}
       <div class="section-actions" style="margin-top:10px">
+        <button type="button" class="btn sm" id="docsBtn" title="Открыть справочник проекта в браузере">Документация</button>
         ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
         ${info.exe ? `<button class="btn sm" id="sHelp">Открыть инструкцию</button>` : ""}
       </div>
@@ -12616,6 +12616,7 @@ async function loadSettings({ installSubject = false } = {}) {
   /* @end */
   $("#sExp").onclick = () => { closeDrawer(); openExport(); };
   $("#sImp").onclick = () => { closeDrawer(); openImport(); };
+  $("#docsBtn").onclick = () => api("open_url", { url: "https://aspezio.github.io/Proverka-Zadaniy/" }).catch(e => toast(String(e), "err"));
   $("#sTg").onclick = (e) => { e.preventDefault(); $("#creditBtn").click(); };
   const bkRender = (list) => {
     const fmtDay = (n) => n.split("-").reverse().join(".");

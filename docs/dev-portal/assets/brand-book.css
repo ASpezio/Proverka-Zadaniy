@@ -117,3 +117,14 @@
 .bk-topic-jump{display:none}
 @media screen and (max-width:1150px){.bk-running .bk-topic-count{display:none}.scene-doc .bk-topic-jump{display:inline-flex;align-items:center;min-height:44px;margin-block:-.6rem;padding:0 .2rem;color:var(--bk-red-text);font-weight:600;text-decoration:underline;text-underline-offset:.2em;text-decoration-color:var(--bk-margin)}.bk-topic-jump:hover{text-decoration-color:currentColor}}
 @media screen and (max-width:360px){.scene-doc .mast .brand strong{white-space:nowrap;font-size:.92rem}.scene-doc .mast .brand-mark{width:24px;height:24px}.scene-doc .mast .brand{gap:.24rem}}
+
+/* Use wide displays for diagrams, real screens and the two navigation rails.
+   The prose retains a readable line measure instead of stretching edge-to-edge. */
+@media screen and (min-width:1440px){
+ .scene-doc .wrap.book-layout,.scene-doc .mast>.wrap.header-inner,.scene-doc>footer>.wrap{width:min(calc(100% - 5rem),126rem);max-width:none}
+ .scene-doc .book-layout{grid-template-columns:clamp(190px,13vw,260px) minmax(0,1fr) clamp(185px,15vw,288px);gap:clamp(1.4rem,1.8vw,2.4rem)}
+ .scene-doc .prose>p,.scene-doc .prose>ul,.scene-doc .prose>ol{max-width:86ch;font-size:clamp(1rem,.55vw + .4rem,1.16rem)}
+ .scene-doc .prose>ul li,.scene-doc .prose>ol li{max-width:86ch}
+ .scene-doc .chapter-list .chapter-destination{font-size:.97rem}
+ .scene-doc .outline nav a{font-size:.91rem;line-height:1.45}
+}

@@ -87,8 +87,17 @@ const { chromium } = require("playwright");
       assert.ok(steps.includes("check") && steps.includes("report"));
       assert.ok(!steps.includes("journal"));
     }
+    assert.equal(await page.locator(".rail-foot #docsBtn").count(), 0);
     await page.click("#setBtn");
-    await page.locator("#drawer.on").waitFor();
+    const about = page.locator("#drawer.on #sAbout");
+    await about.getByRole("heading", { name: "О программе", exact: true }).waitFor();
+    await page.route("**/api/open_url", route => route.fulfill({ json: { ok: true } }));
+    const [opened] = await Promise.all([
+      page.waitForRequest(r => r.url() === source.base + "/api/open_url" && r.method() === "POST"),
+      about.getByRole("button", { name: "Документация", exact: true }).click()
+    ]);
+    assert.equal(opened.postDataJSON().url, "https://aspezio.github.io/Proverka-Zadaniy/");
+    await page.unroute("**/api/open_url");
     assert.equal(await page.locator("#sMode,#sModeApply").count(), 0);
     assert.doesNotMatch(await page.innerText("#drawerBody"), /\bundefined\b/);
     if (name === "journal") assert.equal(await page.locator("#sPerf:visible,#sSubjects:visible").count(), 0);
