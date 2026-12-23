@@ -18,7 +18,7 @@ const inventory = dir => fs.readdirSync(dir,{recursive:true})
 const size = dir => inventory(dir).reduce((n,name)=>n+fs.statSync(path.join(dir,name)).size,0);
 
 const checking = {
-  files:["chat.html","chat.js","chat.css","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
+  files:["chat.html","chat.js","chat.css","chat-appearance.js","chat-markdown.js","chat-sounds.js","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
     "evidence-workspace.js","evidence-workspace.css","excel-review.js","excel-review.css",
     "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css","check-safety.js","check-safety.css",
     "vendor/pdf-lib.min.js","vendor/pdf-lib.LICENSE.md"],

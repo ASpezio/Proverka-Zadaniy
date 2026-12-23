@@ -119,15 +119,19 @@ pub async fn chat_open(
         }
         *flag = true;
     }
-    let built = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("chat.html".into()))
+    let builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("chat.html".into()))
         .title("Проверка заданий — Диалог с ИИ")
         .inner_size(900., 720.)
         .min_inner_size(420., 440.)
         .center()
         .visible(false)
         .on_navigation(local_page)
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-        .build();
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    // The same opt-in surface as the primary Windows window. Normal skins paint
+    // an opaque background; Liquid Glass can now expose the desktop underneath.
+    #[cfg(windows)]
+    let builder = builder.transparent(true);
+    let built = builder.build();
     *shell.opening.lock().unwrap() = false;
     let w = built.map_err(|e| e.to_string())?;
     if let Err(e) = access(&core) {
@@ -243,6 +247,18 @@ pub fn chat_theme(
     Ok(())
 }
 
+// A whitelist rather than the profile: provider keys and unrelated student
+// settings must never enter the chat's secondary webview.
+fn chat_sound_settings(core: &Core) -> Json {
+    let st = core.settings();
+    let mut result = Json::obj();
+    for key in ["sound", "sound_volume", "sound_pack", "sound_scheme", "sound_events", "sound_bindings", "sound_library"] {
+        let v = st.get(key);
+        if !matches!(v, Json::Null) { result.set(key, v.clone()); }
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn chat_bridge(
     window: WebviewWindow,
@@ -273,11 +289,84 @@ pub async fn chat_bridge(
                 Json::Arr(std::mem::take(&mut *shell.contexts.lock().unwrap())),
             )
             .with("theme", shell.theme.lock().unwrap().clone())
+            .with("sound", chat_sound_settings(&core))
             .with("has_drop", !shell.drop_paths.lock().unwrap().is_empty())
             .with(
                 "mic_state",
                 shell.mic_ready.lock().unwrap().load(Ordering::Acquire) as i64,
             )
+            .to_string());
+    }
+    if method == "chat_sound_settings" {
+        return Ok(chat_sound_settings(&core).to_string());
+    }
+    if method == "sound_read" {
+        // Only current sound bindings used by the chat. No generic settings,
+        // filesystem paths, uploaded data or sound generation are exposed.
+        let event = p.get("event").str_or("");
+        let ext = p.get("ext").str_or("");
+        let st = core.settings();
+        if !matches!(event.as_str(), "batch" | "error")
+            || !matches!(ext.as_str(), "wav" | "mp3" | "ogg")
+            || st.get("sound_bindings").get(&event).str_or("") != format!("file:{ext}")
+        {
+            return Err("Звук не назначен текущему событию".into());
+        }
+        let sound = Json::obj().with("event", event).with("ext", ext);
+        return engine::api::dispatch(core.inner(), "sound_read", &sound.to_string());
+    }
+    if method == "theme_font" {
+        // This read-only endpoint accepts a role, never a caller-selected file.
+        // Return only an imported font currently selected in the main window.
+        use std::{fs, io::Read, path::Path};
+        let settings = core.settings();
+        let field = match p.get("role").str_or("").as_str() {
+            "ui" => "font_ui",
+            "head" => "font_head",
+            _ => return Err("Неизвестное назначение шрифта".into()),
+        };
+        let name = settings.get(field).str_or("");
+        let file = settings
+            .get("custom_fonts")
+            .as_arr()
+            .iter()
+            .find(|f| !name.is_empty() && f.get("id").str_or("") == name)
+            .map(|f| f.get("file").str_or(""))
+            .unwrap_or_default();
+        let ext = Path::new(&file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if file.is_empty()
+            || file.contains(['/', '\\', ':'])
+            || file.contains("..")
+            || !matches!(ext.as_str(), "woff" | "woff2" | "ttf" | "otf")
+        {
+            return Err("Шрифт не выбран".into());
+        }
+        let dir = fs::canonicalize(core.data_dir.join("fonts")).map_err(|e| e.to_string())?;
+        let path = dir.join(file);
+        if !fs::symlink_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_file()
+            || fs::canonicalize(&path).map_err(|e| e.to_string())?.parent() != Some(dir.as_path())
+        {
+            return Err("Недоступный шрифт".into());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(25_000_001)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.is_empty() || bytes.len() > 25_000_000 {
+            return Err("Неверный размер шрифта".into());
+        }
+        return Ok(Json::obj()
+            .with("name", name)
+            .with("b64", engine::api::b64(&bytes))
             .to_string());
     }
     if method == "mic_arm" {

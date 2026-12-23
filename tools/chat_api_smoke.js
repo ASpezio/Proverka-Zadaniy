@@ -5,12 +5,13 @@ const {once}=require("node:events"),{setTimeout:delay}=require("node:timers/prom
 const servers=require("./audit_smoke_server")();
 (async()=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),"pv-chat-"));
- let calls=[],hold=false,pending=new Set(),answer="Учебный ответ: контекст получен.";
+ let calls=[],hold=false,uiSlow=false,pending=new Set(),answer="Учебный ответ: контекст получен.";
  const mock=http.createServer(async(req,res)=>{
    if(req.method!=="POST"){res.setHeader("Content-Type","application/json");return res.end(JSON.stringify({data:[{id:"chat-qa"}]}))}
    let raw="";for await(const chunk of req)raw+=chunk;
    const body=JSON.parse(raw);calls.push({path:req.url,body});
    if(hold){pending.add(res);res.on("close",()=>pending.delete(res));return}
+   if(uiSlow)await delay(2000);
    const content=answer;
    if(body.stream){
      res.setHeader("Content-Type","text/event-stream");
@@ -91,16 +92,26 @@ const servers=require("./audit_smoke_server")();
     chat.on("pageerror",e=>errors.push(String(e)));
     await chat.locator("#composer").waitFor();
     await chat.locator("#composer").fill("Тест отдельного окна");
-    await chat.waitForFunction(()=>!document.querySelector("#send").disabled);
+    await chat.locator("#send:not([disabled])").waitFor({state:"visible",timeout:15000});
     const priorCalls=calls.length;
     await chat.locator("#composer").press("Control+Enter");
     await chat.locator("#modal[open] #modalTitle").getByText("Перед отправкой",{exact:true}).waitFor({timeout:10000});
     assert.equal(calls.length,priorCalls,"model contacted before UI confirmation");
+    uiSlow=true;
     await chat.locator("#modalOk").click();
     await chat.locator("#modal").waitFor({state:"hidden"});
-    await chat.locator("#messages").getByText("Тест отдельного окна",{exact:true}).waitFor({timeout:12000});
-    await chat.waitForFunction(()=>document.querySelector("#stop").hidden&&document.querySelector("#status").textContent.includes("Ответ"),{},{timeout:20000});
+    await chat.locator("#messages").getByText("Тест отдельного окна",{exact:true}).waitFor({timeout:12000}).catch(async error=>{console.error("UI snapshot",await chat.locator("#status").textContent(),await chat.locator("#messages").textContent(),await chat.locator("#composer").inputValue(),errors);throw error;});
+    await chat.locator("#stop").waitFor({state:"visible",timeout:10000});
+    assert.equal(await chat.locator("#composer").evaluate(e=>e.readOnly||e.disabled),false);
+    await chat.locator("#composer").fill("Следующий вопрос, набранный во время ответа");
+    assert.equal(await chat.locator("#send").isDisabled(),true);
+    await chat.locator("#stop").waitFor({state:"hidden",timeout:20000});
+    await chat.locator("#status").filter({hasText:"Ответ готов"}).waitFor({timeout:15000});
     assert.ok(calls.length>priorCalls,"UI did not contact provider after confirmation");
+    uiSlow=false;
+    assert.equal(await chat.locator("#composer").inputValue(),"Следующий вопрос, набранный во время ответа");
+    assert.equal(await chat.locator("#send").isEnabled(),true);
+    assert.equal(calls.length,priorCalls+1,"draft was submitted automatically");
     assert.deepEqual(errors,[]);
     if(process.env.PV_CHAT_SHOTS){
       fs.mkdirSync(process.env.PV_CHAT_SHOTS,{recursive:true});
@@ -113,7 +124,7 @@ const servers=require("./audit_smoke_server")();
       await chat.screenshot({path:path.join(process.env.PV_CHAT_SHOTS,"assistant-chat.png")});
     }
     await chat.close();
-    console.log("OK: actual main UI opens chat; keyboard send, local model response, history drawer");
+    console.log("OK: actual main UI opens chat; keyboard send, local model response, draft preserved during generation, history drawer");
   }finally{await browser.close()}
   console.log("OK: actual chat preview, @work+file, provider response/usage, external consent, one-use grade-safe proposal and send, stop, history after restart");
  }finally{for(const res of pending)res.destroy();await servers.close();await new Promise(r=>mock.close(r));fs.rmSync(temp,{recursive:true,force:true})}

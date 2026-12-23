@@ -158,3 +158,22 @@
  @keyframes branch-signal{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
  @keyframes manual-plate-in{from{opacity:.55}to{opacity:1}}
 }
+
+/* A worked question from the application: the margin is for instructions, the plate for evidence. */
+.ask-case{color:var(--ink);background:var(--paper);padding-block:clamp(2rem,4vw,4rem);scroll-margin-top:5rem}
+.ask-case .ask-case-heading{display:flex;justify-content:space-between;gap:1rem;padding-block:.65rem;border-top:2px solid var(--ink);border-bottom:1px solid var(--line);font-size:.77rem;font-weight:650;color:var(--muted)}
+.ask-case-layout{display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.3fr);gap:clamp(1.75rem,4vw,4rem);align-items:start;padding-top:clamp(1.25rem,2.4vw,2.25rem)}
+.ask-case .ask-case-notes h2{color:var(--ink);font:650 clamp(2.15rem,4vw,4.35rem)/1.01 var(--display,Georgia,serif);letter-spacing:-.052em;margin:0 0 1.1rem}
+.ask-case .ask-case-notes p,.ask-case .ask-case-notes li{max-width:51ch;margin:0;line-height:1.55}
+.ask-case .ask-entry-link{display:flex;align-items:center;gap:.9rem;width:fit-content;max-width:100%;margin:1rem 0 1.25rem;color:var(--accent);font-size:.82rem;font-weight:650;text-underline-offset:.18em}
+.ask-entry-link img{display:block;width:clamp(148px,13vw,180px);height:auto}
+.ask-case .ask-case-notes h3{margin:.75rem 0 .25rem;font-size:1rem;color:var(--ink)}
+.ask-case .ask-questions{margin:0;padding:0;list-style:none}
+.ask-case .ask-questions li{border-bottom:1px solid var(--line);padding:.5rem 0 .5rem 1rem;position:relative;font-size:.95rem}
+.ask-case .ask-questions li::before{content:'›';position:absolute;left:0;color:var(--accent);font-weight:750}
+.ask-case .ask-chapter{display:inline-flex;align-items:center;gap:.55rem;margin-top:1rem;color:var(--accent);font-weight:650;text-underline-offset:.24em}
+.ask-case-figure{min-width:0;margin:0}
+.ask-case-figure>a,.chat-doc-shot>a{display:block;border:1px solid var(--line,#c9d2e6);background:var(--surface,#fff);overflow:hidden}
+.ask-case-figure img,.chat-doc-shot img{display:block;width:100%;height:auto}
+.ask-case .ask-case-figure figcaption{font-size:.86rem;color:var(--muted);max-width:72ch;line-height:1.5;margin:.65rem 0 0}
+@media(max-width:740px){.ask-case-layout{grid-template-columns:minmax(0,1fr);gap:1.25rem}.ask-case .ask-case-heading{font-size:.72rem}.ask-case .ask-case-notes h2 br{display:none}.ask-case .ask-case-notes h2{letter-spacing:-.04em}.ask-case .ask-chapter{padding-block:.35rem}}

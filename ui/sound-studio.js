@@ -50,7 +50,7 @@ const SoundStudio = (() => {
     return audio;
   }
   async function play(id, preset=null, test=false) {
-    const volume=Math.min(1,Math.max(0,SND.volume()));
+    let volume=Math.min(1,Math.max(0,SND.volume()));
     if(!SND.enabled() || !volume || scheme()==="silent") {
       if(test)throw Error("Включите звук и проверьте громкость и схему");
       return;
@@ -59,13 +59,14 @@ const SoundStudio = (() => {
     if(!ctx)throw Error("Воспроизведение звука недоступно");
     const key=binding(id);
     if(!preset && key.startsWith("file:")){
-      if(!cache.has(id)){
+      if(SND.freshFileSounds||!cache.has(id)){
         if(!pending.has(id)) pending.set(id,api("sound_read",{event:id,ext:key.slice(5)})
           .then(r=>decode(ctx,Uint8Array.from(atob(r.data), c=>c.charCodeAt(0)).buffer))
           .finally(()=>pending.delete(id)));
         const buffer=await pending.get(id);
-        if(binding(id)!==key || !SND.enabled() || scheme()==="silent")return;
-        if(!cache.has(id))cache.set(id,buffer);
+        volume=Math.min(1,Math.max(0,SND.volume()));
+        if(binding(id)!==key || !SND.enabled() || !volume || scheme()==="silent" || (!test&&settings().sound_events?.[SND.groups[id]]===false))return;
+        cache.set(id,buffer);
       }
       const source=ctx.createBufferSource(),amp=ctx.createGain();
       source.buffer=cache.get(id);const t=ctx.currentTime,d=source.buffer.duration,fade=Math.min(0.02,d/3);
