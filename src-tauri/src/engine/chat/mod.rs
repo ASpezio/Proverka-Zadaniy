@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 mod actions;
 mod context;
 mod runner;
+mod send_consent;
 pub(crate) mod store;
 mod visible;
 
@@ -56,6 +57,10 @@ struct Plan {
     off_device: bool,
     masked: bool,
     preview: String,
+    consent_scope: String,
+    foreign_history: Vec<String>,
+    plain_local: bool,
+    origin: String,
     proof: String,
 }
 struct Run {
@@ -275,6 +280,7 @@ fn build_plan(core: &Arc<Core>, p: &Json) -> Result<Plan, String> {
         return Err("Мал контекст модели. Сократите сообщение или увеличьте окно контекста.".into());
     }
     let mut history = vec![];
+    let mut history_marks = vec![];
     let mut spent = 0;
     let mut local_history_omitted = false;
     for m in t.get("messages").as_arr().iter().rev().take(12) {
@@ -287,6 +293,8 @@ fn build_plan(core: &Arc<Core>, p: &Json) -> Result<Plan, String> {
             break;
         }
         spent += body.chars().count();
+        let marker = digest(&Json::obj().with("id", m.get("id").clone()).with("role", m.get("role").clone()).with("body", &body).to_string());
+        history_marks.push((m.get("send_scope").str_or(""), marker));
         if m.get("role").as_str() == Some("assistant") {
             history.push(Msg::Assistant {
                 content: body,
@@ -427,6 +435,22 @@ fn build_plan(core: &Arc<Core>, p: &Json) -> Result<Plan, String> {
     if preview.chars().count() > max_chars + 500 {
         return Err("Подготовленный контекст слишком большой. Сократите выборку.".into());
     }
+    let plain_local = !off_device && mode == "global" && refs.is_empty() && attachments.is_empty()
+        && ctx.targets.is_empty() && ctx.sources.is_empty();
+    // Exact material and its revisions, not a heuristic about the words the user typed.
+    // Includes the configured endpoint (full path), account/credential and model via route.
+    let consent_scope = digest(&Json::obj().with("policy", 1)
+        .with("profile", core.data_dir.to_string_lossy().as_ref())
+        .with("edition", core.app_mode().name())
+        .with("thread", if plain_local { "" } else { thread.as_str() })
+        .with("mode", &mode).with("route", &route).with("off_device", off_device)
+        .with("refs", refs.clone()).with("files", attachments.clone())
+        .with("sources", &sources).with("targets", format!("{:?}", ctx.targets))
+        .with("images", image_summary).to_string());
+    let foreign_history = history_marks.into_iter().filter_map(|(scope, marker)|
+        (scope != consent_scope).then_some(marker)).collect();
+    let origin = if host.contains(':') { format!("{scheme}://[{host}]:{port}") }
+        else { format!("{scheme}://{host}:{port}") };
     let proof = digest(&format!("{route}\n{preview}\n{:?}", ctx.targets));
     if off_device {
         ctx.notes.push(format!("Передача текста: {scheme}://{host}:{port}. Маскирование не гарантирует удаление всех персональных данных. Изображения и оригинальные файлы не отправляются."))
@@ -455,15 +479,23 @@ fn build_plan(core: &Arc<Core>, p: &Json) -> Result<Plan, String> {
         off_device,
         masked,
         preview,
+        consent_scope,
+        foreign_history,
+        plain_local,
+        origin,
         proof,
     })
 }
 fn prepare(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
     let plan = build_plan(core, p)?;
     let plan_id = id()?;
+    let review_required = !send_consent::allowed(core, &plan);
     let result = Json::obj()
         .with("plan_id", &plan_id)
-        .with("confirm", plan.off_device)
+        .with("confirm", review_required)
+        .with("review_required", review_required)
+        .with("plain_local", plan.plain_local)
+        .with("origin", &plan.origin)
         .with("provider", &plan.provider.name)
         .with("model", &plan.provider.model)
         .with("masked", plan.masked)
@@ -497,8 +529,9 @@ fn send(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
             .get(&key)
             .filter(|x| x.key == core.data_dir)
             .ok_or("Предпросмотр истёк")?;
-        if plan.off_device && !p.get("confirm").bool_or(false) {
-            return Err("Подтвердите передачу показанного текста".into());
+        let explicit = p.get("confirm").bool_or(false);
+        if !explicit && (!send_consent::allowed(core, plan) || p.get("remember_scope").bool_or(false)) {
+            return Err("Проверьте состав запроса и подтвердите отправку.".into());
         }
         // Single active request globally per data directory: avoid exhausting local models.
         if s.runs.values().any(|r| r.key == core.data_dir && r.active) {
@@ -507,17 +540,22 @@ fn send(core: &Arc<Core>, p: &Json) -> Result<Json, String> {
         s.plans.remove(&key).unwrap()
     };
     let current = build_plan(core, &plan.input)?;
-    if current.proof != plan.proof || current.route != plan.route {
+    if current.proof != plan.proof || current.route != plan.route
+        || current.consent_scope != plan.consent_scope || current.foreign_history != plan.foreign_history {
         return Err("Модель, источники или история изменились. Повторите предпросмотр.".into());
     }
     if core.running.load(Ordering::Acquire) || grader::TRIAL.load(Ordering::Acquire) {
         return Err("Модель занята проверкой. Дождитесь окончания или паузы очереди.".into());
+    }
+    if p.get("confirm").bool_or(false) && p.get("remember_scope").bool_or(false) {
+        send_consent::remember(core, &plan)?;
     }
     let run_id = id()?;
     let cancel = Arc::new(AtomicBool::new(false));
     let user = Json::obj()
         .with("id", id()?)
         .with("role", "user")
+        .with("send_scope", &plan.consent_scope)
         .with("body", &plan.original)
         .with("refs", plan.refs.clone())
         .with("attachments", plan.attachments.clone())
@@ -593,6 +631,11 @@ pub(crate) fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, S
             Ok(Json::obj().with("status", "cancelled"))
         }
         "chat_send" => send(core, p),
+        "chat_send_trust_reset" => {
+            let _guard = core.run_transition.lock().unwrap_or_else(|e| e.into_inner());
+            send_consent::forget(core)?;
+            Ok(Json::obj().with("review_required", true))
+        }
         "chat_run_get" => run_status(core, p, false),
         "chat_cancel" => run_status(core, p, true),
         "chat_action_confirm"

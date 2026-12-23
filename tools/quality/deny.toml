@@ -1,0 +1,5 @@
+# RustSec checks both lockfiles independently; cargo-deny enforces dependency origins.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

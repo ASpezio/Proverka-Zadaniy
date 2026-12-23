@@ -329,6 +329,61 @@ function simpleModal(title, body, { width = 640, foot = "" } = {}) {
   return { el: m, close };
 }
 
+// The archive contains exactly the JSON shown here. Opening Issues is a separate action.
+let diagnosticNotified = false;
+async function openDiagnostic() {
+  const d = await api("diagnostic_status");
+  const m = simpleModal("Локальный отчёт об ошибке", `
+    <label><input id="diagOn" type="checkbox" ${d.enabled ? "checked" : ""}> Запоминать категории ошибок на этом компьютере</label>
+    <p class="small">Только сбой Rust или ошибка чтения документа. Без имён, путей, времени, журналов, файлов, текста исключения и ключей. При выключении отметки удаляются.</p>
+    <p id="diagNote"></p><pre id="diagPreview" class="small" style="white-space:pre-wrap"></pre>`,
+    {foot:'<button class="btn ghost" id="diagIssues">Открыть GitHub Issues ↗</button><button class="btn primary" id="diagSave">Сохранить ZIP…</button>'});
+  const get = id => m.el.querySelector("#"+id);
+  let reviewed = "";
+  async function render(on) {
+    reviewed = "";
+    get("diagSave").disabled = true;
+    get("diagPreview").textContent = "";
+    get("diagNote").textContent = on ? "В ZIP будет только diagnostics.json. Ничего не отправляется автоматически:" : "Диагностика отключена. Ничего не записывается.";
+    if (on) {
+      reviewed = (await api("diagnostic_preview")).text;
+      get("diagPreview").textContent = reviewed;
+      get("diagSave").disabled = false;
+    }
+  }
+  await render(d.enabled);
+  get("diagOn").onchange = async e => {
+    const b = e.target; b.disabled = true;
+    try {
+      const current = await api("diagnostic_set", {enabled:b.checked});
+      await render(current.enabled);
+      if(!current.enabled) diagnosticNotified = false;
+    } catch (x) { b.checked = !b.checked; toast(String(x), "err"); }
+    finally { b.disabled = false; }
+  };
+  get("diagSave").onclick = async () => {
+    const path = await pickSave("Диагностика проверки заданий.zip", "zip");
+    if (!path) return;
+    try {
+      await api("diagnostic_save", {path, reviewed, confirmed:true});
+      showSavedResult("Отчёт об ошибке", path, "ZIP сохранён локально. Если хотите поделиться им, прикрепите его к GitHub Issue самостоятельно.");
+    } catch(e) { toast(String(e), "err"); await render(get("diagOn").checked); }
+  };
+  get("diagIssues").onclick = () => api("open_url", {url:"https://github.com/ASpezio/Proverka-Zadaniy/issues/new/choose"}).catch(e=>toast(String(e),"err"));
+}
+async function checkDiagnosticNotice() {
+  if (document.hidden || diagnosticNotified) return;
+  try {
+    const status = await api("diagnostic_status");
+    if (status.pending) {
+      diagnosticNotified = true;
+      toast("Есть локальная отметка о сбое. Можно проверить состав отчёта.", "info", {label:"Посмотреть",run:()=>openDiagnostic().catch(e=>toast(String(e),"err"))});
+    }
+  } catch (_) { /* A diagnostic prompt must never interrupt ordinary work. */ }
+}
+setTimeout(checkDiagnosticNotice, 3000);
+setInterval(checkDiagnosticNotice, 30000);
+
 /** Банк замечаний под полем ввода: частые фразы преподавателя — вставить одним щелчком. */
 async function remarkChips(box, target, q) {
   if (!box || !target) return;
@@ -1712,7 +1767,21 @@ async function subjectStatus(root, autoInstall = false) {
       ${status.installed ? `<p class="chip ok">Установлено · ${esc(status.version)}</p><p class="small muted sub-path">${esc(status.path)}</p>` :
       `<button class="btn sm" id="subInstall" ${status.supported ? "" : "disabled"}>Установить среду проверки (Python + SymPy + pytest)</button>
        <p id="subProgress" class="small muted" aria-live="polite">${status.supported ? "Загрузка около 37 МБ с GitHub и PyPI. WinPython установится в папку данных приложения." : "Установка доступна в приложении для Windows x64."}</p>`}
+      <label class="idea"><input class="cbx" id="subStudentExecution" type="checkbox" ${status.student_enabled ? "checked" : ""} ${status.student_supported ? "" : "disabled"}>Разрешить запуск студенческого Python в Windows AppContainer</label>
+      <p class="small muted" id="subPolicyHelp">По умолчанию код только читается. При запуске решение и тесты работают отдельно, без сетевых разрешений. Решение получает копию своего файла только для чтения. Ограничения на процесс: 384 МБ; на проверку: 3 секунды. Не запускайте файлы, которым не доверяете, вне приложения. При недоступной изоляции обычный Python не используется. Импорт или восстановление настроек требует разрешить запуск заново.</p>
       <p class="small">Эталоны и тесты задаются на карточке задания кнопкой «Предметные проверки».</p>`;
+    const execution = $("#subStudentExecution", root);
+    execution.setAttribute("aria-describedby", "subPolicyHelp");
+    execution.onchange = async () => {
+      const enable = execution.checked;
+      execution.disabled = true;
+      try {
+        const next = await api("subject_execution_policy", {enabled: enable});
+        execution.checked = next.student_enabled;
+        toast(enable ? "Запуск разрешён только в песочнице Windows" : "Студенческий код больше не запускается", "ok");
+      } catch (e) { execution.checked = !enable; toast(String(e), "err"); }
+      finally { execution.disabled = !status.student_supported; }
+    };
     root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="mcOpen">MCP-плагины</button>');
     $("#mcOpen",root).onclick=editLocalServers;
     if(status.installed && status.odbc===false)root.insertAdjacentHTML("beforeend",'<button class="btn sm" id="subInstall">Добавить pyodbc для Access</button><span id="subProgress" role="status"></span>');
@@ -1924,7 +1993,7 @@ async function openSubjectChecks(id) {
     fields.oninput=()=>{dirty=true;};
     files();
     const status=q("#subReady");
-    api("subject_status").then(r=>status.textContent=r.installed ? "Среда установлена." : "Для SymPy и тестов откройте «Настройки → Предметные модули». Без установки работает обычная проверка моделью.").catch(e=>status.textContent=String(e));
+    api("subject_status").then(r=>status.textContent=r.installed ? (r.student_enabled ? "Среда установлена; запуск студенческого кода в AppContainer разрешён." : "Среда установлена, но код студента не запустится без разрешения в настройках предметных модулей.") : "Для SymPy и тестов откройте «Настройки → Предметные модули». Без установки работает обычная проверка моделью.").catch(e=>status.textContent=String(e));
     q("#subAttach").onclick=async()=>{
       try {
         const paths=await pickFiles({title:"Тесты преподавателя",only:[{name:"Тесты Python",extensions:["py"]}]});
@@ -3136,11 +3205,11 @@ function competencyList(value) {
 }
 function rubricRow(c, i, remarks) {
   const jump = !c.hallucinated && trimText(c.quote);
-  const conf = Number.isFinite(c.confidence) ? Math.round(c.confidence * 100) : null;
+  const conf = Number.isFinite(c.confidence) && c.confidence >= 0 && c.confidence <= 1 ? Math.round(c.confidence * 100) : null;
   return `<tr ${jump ? `data-rubric-jump="${i}" title="Показать источник в работе"` : ""}>
     <td>${esc(c.name)}${c.competencies?.length ? `<div class="small muted">${esc(competencyList(c.competencies).join(", "))}</div>` : ""}</td>
     <td class="rub-pts"><b>${c.points != null ? fmtG(c.points) : "—"}</b> из ${fmtG(c.max)}
-    <div class="small muted" title="Уверенность модели по этому критерию">${conf == null ? "Уверенность —" : `<meter min="0" max="100" value="${conf}"></meter> ${conf} %`}</div></td>
+    <div class="small muted" title="Слова модели, не измеренная вероятность правильности; не входят в оценку">Самооценка модели: ${conf == null ? "не указана" : `<meter min="0" max="100" value="${conf}"></meter> ${conf} %`}</div></td>
     <td class="small">${esc(c.comment || "")}${quoteWarning(c)}${remarks.proof(c.comment || c.quote,c)}</td></tr>`;
 }
 
@@ -3284,6 +3353,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       }).join("")}</div>` : ""}
     ${w.page_list?.length ? `<h3 class="sec">${w.pdf_scan ? "Страницы скана" : w.doc_photos ? "Картинки внутри документа" : "Фото и скриншоты"} <span class="count">${w.page_list.length}</span></h3>
       <div class="small muted" style="margin-bottom:8px">${w.transcribed ? (w.doc_photos ? "Модель описала их, описание добавлено к тексту работы." : "Текст с них распознан и добавлен к работе — сверьте при спорной оценке.") : w.doc_photos && settings().media?.images === false && w.words >= 40 ? "Нейросеть их не смотрит: включите «Смотреть картинки внутри документов» на шаге «Проверка»." : "Их прочитает модель с поддержкой изображений (vision) при проверке."}</div>
+      ${w.page_list.some(p=>p.editable) && !isLocked() ? `<div class="section-actions"><button class="btn sm" id="prepareWorkPhoto">Подготовить фото для модели</button></div>` : ""}
       <div class="thumbs">${w.page_list.map((p) => `<button class="thumb" data-thumb="${p.i}" title="${esc(p.name)} — открыть"><span class="spinner"></span></button>`).join("")}</div>` : ""}
     ${w.hidden.length ? `<h3 class="sec">Невидимый текст внутри работы</h3>${w.hidden.map((h) => `<div class="hidden-frag reveal">${esc(h)}</div>`).join("")}` : ""}
     <h3 class="sec" id="wkGrade">Оценка преподавателя</h3>
@@ -3619,6 +3689,12 @@ function labReport(run, runs) {
     `<p class="small">${esc(run.versions[0].name)} · Оценено ${esc(m.n)} из ${esc(run.total)} работ · Прогонов на работу ${esc(run.repeats)}</p>
     <div class="lab-kpis">${cards.map(([k,x]) => `<div><span class="small muted">${esc(k)}</span><b>${esc(x)}</b></div>`).join("")}</div>
     <p class="small muted">Согласие рассчитано по первому прогону. Размах — максимум минус минимум по всем повторам. Полных серий — ${esc(m.repeated || 0)}. Если все оценки одинаковы, κ не определена.</p>
+    ${m.bootstrap ? `<details class="js-det" open><summary><b>95 % интервалы по работам</b></summary>
+      ${m.bootstrap.resamples ? labTable(["Метрика", "Нижняя граница", "Верхняя граница"],
+        [["mae","Средняя абсолютная ошибка"],["bias","Смещение"],["exact","Точные совпадения, %"]].map(([key,label]) =>
+        `<tr><td>${label}</td><td>${labNum(m.bootstrap[key]?.low,3)}</td><td>${labNum(m.bootstrap[key]?.high,3)}</td></tr>`).join(""))+
+        `<p class="small muted">Бутстрэп: ${esc(m.bootstrap.resamples)} выборок с возвращением из ${esc(m.bootstrap.n)} пар «преподаватель / первый прогон», seed ${esc(m.bootstrap.seed)}. Границы: 2,5-й и 97,5-й процентили. Равные границы не означают, что ошибки невозможны.</p>` : ""}
+      <p class="small">${esc(m.bootstrap.note)}</p><p class="small muted">Повторы одной работы не увеличивают выборку. Перенос на другие группы не проверялся; самооценка модели в расчёт не входит.</p></details>` : ""}
     <div class="review"><b>Порог для спорных работ</b><br>${r.threshold == null ? esc(r.note) :
       `Рекомендуется сверять вручную при уверенности ниже ${labNum(100*r.threshold,4)} %. На этой выборке попадёт ${esc(r.flagged)} из ${esc(r.n)} работ с указанной уверенностью. Выявлено ${esc(r.caught)} из ${esc(r.misses)} ошибок от одного балла. Проверьте порог на независимом наборе.`}</div>`;
   return title + info + `<h3 class="sec">${ab ? "Расхождения по работам" : "Результаты повторов"}</h3>
@@ -3876,7 +3952,7 @@ VIEWS.model = async (v) => {
     <div class="page-head"><div>
       <h1 class="page-title">Нейросеть и MCP</h1>
       <p class="page-lead">Выберите, кто будет проверять. Локальные модели работают без интернета: запустите LM Studio, Ollama или llama-server и нажмите «Найти модели». Облачные подключаются по ключу API.</p>
-    </div><div class="head-actions"><button class="btn" id="detectBtn">${ICON.refresh}Найти локальные</button></div></div>
+    </div><div class="head-actions"><button class="btn" id="modelSetup">Мастер подключения</button><button class="btn" id="detectBtn">${ICON.refresh}Найти локальные</button></div></div>
     <div class="quick-bar" id="quickBar" role="toolbar" aria-label="Подключение в один клик">
       <span class="qb-label">В один клик:</span>
       ${QUICK.map((q) => `<button class="qb" data-q="${q.id}" aria-expanded="false"><span class="qb-dot" data-qdot="${q.id}"></span>${esc(q.label)}</button>`).join("")}
@@ -3925,6 +4001,7 @@ VIEWS.model = async (v) => {
   setupQuick();
   renderDoubleCheck();
   renderCtxPrivacy();
+  $("#modelSetup").onclick = openModelSetup;
   $("#detectBtn").onclick = () => detectLocal(true);
   setupModeTabs(st.mode || "direct");
   $("#conc").onchange = (e) => saveSettings({ concurrency: Math.max(1, Math.min(8, +e.target.value || 1)) });
@@ -8702,7 +8779,8 @@ async function loadJournalStats() {
   m.classList.add("js-veil");
   document.addEventListener("keydown", onKey);
   $("#jsClose", m).onclick = close;
-  let model = null;
+  let model = null, reloadNumber = 0;
+  const profileState = {student:"", topic:""};
   const charts = []; // [{id, title, desc, note, svg}]
   const f2 = (x) => (x == null ? "—" : String(Math.round(x * 100) / 100).replace(".", ","));
 
@@ -8891,6 +8969,7 @@ async function loadJournalStats() {
     const ins = insights();
     const vAll = stud.reduce((a, x) => a + x.viol, 0);
     $("#jsBody", m).innerHTML = `
+      <section class="ji-profile" aria-label="Персональный график" data-ji-profile></section>
       <div class="hist-sum js-kpi">
         ${kpi(model.students.length, "студентов")}${kpi(topics.length, st.kind === "test" ? "тестов" : st.kind === "work" ? "работ" : "тем")}${kpi(total.n, "оценок")}
         ${kpi(fmtNum(total.avg), "средний балл", "", "среднее всех оценок за работы и тесты")}${totE.n ? kpi(fmtNum(totE.avg), "итоговая", "", "средний за итоговый тест, зачёт, экзамен") : ""}${attAvg != null ? kpi(`${Math.round(attAvg)} %`, "посещаемость", attAvg < 60 ? "bad" : "", "в среднем по студентам, от проведённых занятий") : ""}${st.kind === "all" && totW.n && totT.n ? kpi(fmtNum(totW.avg), "по работам", "", "среднее оценок за работы") + kpi(fmtNum(totT.avg), "по тестам", "", "среднее оценок за тесты") : ""}${kpi(fmtNum(total.med), "медиана", "", "середина ряда оценок")}${kpi(fmtP(total.pass), "успеваемость", "", "доля оценок 3–5")}${kpi(fmtP(total.quality), "качество", "", "доля оценок 4–5")}${kpi(fmtP(total.sou), "СОУ", "", "5 = 100 %, 4 = 64 %, 3 = 36 %, 2 = 16 %")}
@@ -8915,6 +8994,7 @@ async function loadJournalStats() {
       ${secs.has("heat2") ? `<h3 class="sec">С «2» за несданные <span class="muted small">— у выданных и просроченных тем без оценки «2» (штриховка); «Средний» пересчитан, «Было» — без двоек${noTwo.length ? `. Без «2» за несдачу (◦): ${noTwo.map((t) => esc(t.code)).join(", ")}` : ""}</span></h3>${heat2}` : ""}
       ${secs.has("groups_t") && byGroup.length > 1 && model.groups.length > 1 ? `<h3 class="sec">По группам</h3><table class="hist-table an-table"><thead><tr><th>Группа</th><th>Студентов</th><th>Оценок</th><th>Средний</th><th>Работы</th><th>Тесты</th><th>Медиана</th><th>Успеваемость</th><th>Качество</th><th>СОУ</th></tr></thead><tbody>${byGroup.map((x) => `<tr><td><b>${esc(x.g.name)}</b></td><td>${x.students}</td><td>${x.n}</td><td><b>${fmtNum(x.avg)}</b></td><td>${fmtNum(x.w)}</td><td>${fmtNum(x.tst)}</td><td>${fmtNum(x.med)}</td><td>${fmtP(x.pass)}</td><td>${fmtP(x.quality)}</td><td>${fmtP(x.sou)}</td></tr>`).join("")}</tbody></table>` : ""}
       ${secs.has("how") ? `<h3 class="sec">Как считается</h3><dl class="js-how">${JS_HOW.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("")}</dl>` : ""}`;
+    JournalInsights.studentProfile($("[data-ji-profile]",m), model.groups.length === 1 ? model.groups[0] : null, topics, profileState);
     const ms = $("#jsMetric", m); if (ms) { ms.value = st.metric; ms.onchange = (e) => { st.metric = e.target.value; draw(); }; }
     // Широкую таблицу прокручиваем отдельно, не растягивая графики и текст.
     $$("#jsBody > table", m).forEach(table => {
@@ -8937,10 +9017,11 @@ async function loadJournalStats() {
   const riskWhy = (x) => [x.avg != null && x.avg < 3 ? `средний ${f2(x.avg)} — ниже «3»` : "", x.debts >= 2 ? `долгов ${x.debts}` : "", x.viol ? `нарушений ${x.viol}` : ""].filter(Boolean).join("; ");
   const trendTxt = (t) => (t == null ? `<span class="muted">—</span>` : Math.abs(t) < 0.25 ? `<span class="muted">ровно</span>` : t > 0 ? `<span class="ok-t">▲ ${fmtNum(t)}</span>` : `<span class="bad">▼ ${fmtNum(-t)}</span>`);
   const reload = async () => {
-    try { j = await api("journal", { f_semester: st.semester, f_subject: st.subject }); } catch (e) { toast(String(e), "err"); return; }
+    const number = ++reloadNumber;
+    try { const data = await api("journal", { f_semester: st.semester, f_subject: st.subject }); if (number !== reloadNumber || !m.isConnected) return; j = data; } catch (e) { if (number === reloadNumber) toast(String(e), "err"); return; }
     draw();
   };
-  $("#jsGroup", m).onchange = (e) => { st.group = e.target.value; draw(); };
+  $("#jsGroup", m).onchange = (e) => { st.group = e.target.value; profileState.student = ""; profileState.topic = ""; draw(); };
   $("#jsSem", m).onchange = (e) => { st.semester = e.target.value; reload(); };
   $("#jsSub", m)?.addEventListener("change", (e) => { st.subject = e.target.value; reload(); });
   $$("#jsKind button", m).forEach((b) => (b.onclick = () => { st.kind = b.dataset.k; $$("#jsKind button", m).forEach((x) => x.classList.toggle("on", x === b)); draw(); }));
@@ -11576,7 +11657,7 @@ async function openFirstRun() {
         <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>${AppModules.checking() ? "Проверка закончилась, " : ""}${AppModules.journal() ? "сроки сдачи, " : ""}обновления</small></span></label></section>
       <!-- @edition checking -->
-      ${AppModules.checking() ? `<section class="fr-sec"><h4>Производительность</h4>
+      ${AppModules.checking() ? `<section class="fr-sec"><h4>Первая нейросеть</h4><p class="small muted">Выберите провайдера и проверьте его на коротком вопросе без студенческих работ. Можно пропустить и настроить позже.</p><button class="btn sm" id="frModelSetup">Мастер подключения</button></section><section class="fr-sec"><h4>Производительность</h4>
         <p class="small muted" style="margin:0 0 6px">Анимации, картинки для модели, сколько работ проверять сразу. Каждую настройку можно поменять потом — «Настройки → Производительность».</p>
         ${Object.entries(PERF_PRESETS).map(([k, p]) => `<label class="radio-row"><input type="radio" name="frP" value="${k}" ${(perfProfile() === "custom" ? "normal" : perfProfile()) === k ? "checked" : ""}> <span><b>${esc(p.name)}</b> — ${esc(p.hint)}</span></label>`).join("")}
         <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>` : ""}
@@ -11618,6 +11699,8 @@ async function openFirstRun() {
   }));
   syncLook();
   /* @edition checking */
+  const firstModelSetup = $("#frModelSetup", md.el);
+  if (firstModelSetup) firstModelSetup.onclick = openModelSetup;
   const perfHint = () => {
     const k = $('input[name="frP"]:checked', md.el)?.value || "normal", p = PERF_PRESETS[k];
     $("#frPerfHint", md.el).textContent = `${p.concurrency === 1 ? "Одна работа за раз" : `${p.concurrency} работы сразу`}, картинок модели — до ${p.max_images}, анимации ${p.animations ? "включены" : "выключены"}.`;
@@ -11928,7 +12011,7 @@ async function renderVault(box) {
   }
   box.innerHTML = `<h3>Приватность и шифрование</h3>
     ${v.locked ? `<div class="ev"><span class="w strong"></span><div><b>Данные зашифрованы и не открыты.</b> Работы, журнал и результаты не видны, пока вы не откроете их файлом ключа или кодом восстановления.</div></div><button class="btn primary sm" id="vUnlock" style="justify-self:start">Открыть данные…</button>` : `
-    <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (ChaCha20-Poly1305): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
+    <div class="ev"><span class="w ok"></span><div><b>Персональные данные хранятся зашифрованными</b> (AES-256-GCM для новых хранилищ, ChaCha20-Poly1305 для прежних): работы и их файлы из Moodle, результаты проверки, журнал групп, архив, кэш, страницы-картинки, резервные копии. Зашифровано файлов: ${v.encrypted}${v.plain ? `, ещё не зашифровано: ${v.plain} <button class="btn sm ghost" id="vNow">Зашифровать сейчас</button>` : ""}. Файл, открытый в Word из приложения, — временная расшифрованная копия; она удаляется при выходе.</div></div>
     ${v.password ? `<div class="ev"><span class="w ok"></span><div><b>Пароль входа включён.</b> Данные открываются только после пароля — при запуске и после блокировки (кнопка «Заблокировать» внизу слева, Ctrl+L).${v.key_file_plain ? ` <b>Внимание:</b> файл ключа «${esc(v.key_file)}» — без пароля; смените ключ шифрования (кнопка «Сменить пароль…» → «Сменить ключ»).` : ""}</div></div>
       <label class="field"><span>Блокировать, если приложением не пользуются</span><select class="select input" id="vAuto" style="width:auto">${[[5, "через 5 минут"], [15, "через 15 минут"], [30, "через 30 минут"], [60, "через час"], [0, "не блокировать само"]].map(([x, t]) => `<option value="${x}" ${x === (v.autolock || 0) ? "selected" : ""}>${t}</option>`).join("")}</select></label>
       <div class="section-actions"><button class="btn sm" id="vLock">Заблокировать сейчас</button><button class="btn sm ghost" id="vPwChange">Сменить пароль…</button><button class="btn sm ghost danger" id="vPwOff">Убрать пароль…</button></div>`
@@ -12340,6 +12423,9 @@ async function loadSettings({ installSubject = false } = {}) {
       <h4>История массовых изменений</h4>
       <p class="small muted">Последние 8 операций. Откат не затронет другие настройки. Если данные изменились, откат будет заблокирован.</p>
       <div id="batchHistory" class="bk-list"><div class="spinner"></div></div>
+      <!-- @edition journal -->
+      ${AppModules.journal() ? `<details class="field"><summary>Проверить совместимость журнала с SQLite</summary><p class="small">Репетиция на локальной временной копии. Проверим запись, отмену транзакции и восстановление из копии. Рабочий журнал останется в прежнем формате.</p><button class="btn sm" id="bkSqlite" type="button">Проверить копию журнала</button><p class="small" role="status" id="bkSqliteResult"></p></details>` : ""}
+      <!-- @end -->
       <h4>Копии по дням</h4>
       <div id="bkList" class="bk-list"><div class="spinner"></div></div>
       <div class="section-actions"><button class="btn sm" id="bkNow">Сделать копию сейчас</button><button class="btn sm ghost" id="bkDir">Открыть папку копий</button></div>
@@ -12360,6 +12446,7 @@ async function loadSettings({ installSubject = false } = {}) {
       <!-- @end -->
       ${info.data_dir ? `<div class="small muted" style="margin-top:4px">Настройки, сессия и журнал: ${esc(info.data_dir)}</div>` : ""}
       <div class="section-actions" style="margin-top:10px">
+        <button type="button" class="btn sm" id="diagnosticOpen">Локальный отчёт об ошибке…</button>
         <button type="button" class="btn sm" id="docsBtn" title="Открыть справочник проекта в браузере">Документация</button>
         ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
         ${info.exe ? `<button class="btn sm" id="sHelp">Открыть инструкцию</button>` : ""}
@@ -12424,6 +12511,7 @@ async function loadSettings({ installSubject = false } = {}) {
   /* @end */
   $("#sExp").onclick = () => { closeDrawer(); openExport(); };
   $("#sImp").onclick = () => { closeDrawer(); openImport(); };
+  $("#diagnosticOpen").onclick = () => openDiagnostic().catch(e => toast(String(e), "err"));
   $("#docsBtn").onclick = () => api("open_url", { url: "https://aspezio.github.io/Proverka-Zadaniy/" }).catch(e => toast(String(e), "err"));
   $("#sTg").onclick = (e) => { e.preventDefault(); $("#creditBtn").click(); };
   const bkRender = (list) => {
@@ -12451,6 +12539,19 @@ async function loadSettings({ installSubject = false } = {}) {
     } catch (e) { toast(String(e), "err"); }
   };
   $("#bkNow").onclick = manualBackup;
+  /* @edition journal */
+  $("#bkSqlite")?.addEventListener("click", async (e) => {
+    const button = e.currentTarget, result = $("#bkSqliteResult");
+    button.disabled = true;
+    result.textContent = "Проверяем временную копию…";
+    try {
+      const r = await api("journal_sqlite_rehearsal", {confirmed:true});
+      result.textContent = `Проверено записей: ${r.entries}. После отката транзакции и восстановления из резервной копии журнал совпал байт в байт. Временная база удалена.`;
+    } catch (error) {
+      result.textContent = `Проверка не завершена: ${String(error)}. Рабочий журнал не менялся.`;
+    } finally { button.disabled = false; }
+  });
+  /* @end */
   const moveData = async (dir, reset = false, use_existing = false) => {
     try {
       const r = await api("data_dir_move", { dir, reset, use_existing });
@@ -12969,6 +13070,8 @@ function stopThumbnails() {
 }
 function workThumbnails(w) {
   const root = $("#drawerBody");
+  const edit = $("#prepareWorkPhoto",root);
+  if(edit) edit.onclick=()=>openWorkPhotoEditor(w);
   const buttons = $$("[data-thumb]", root);
   if (!buttons.length) return;
   // Не держим десятки полноразмерных декодированных фото в карточке.

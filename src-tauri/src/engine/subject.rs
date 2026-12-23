@@ -416,7 +416,12 @@ pub fn run(core: &Core, wid: &str, allow_python: bool) -> Json {
             );
         }
         if use_code {
-            report.set("code", check_code(core, &w, &config).unwrap_or_else(review));
+            let code = if runtime::student_enabled(core) {
+                check_code(core, &w, &config).unwrap_or_else(review)
+            } else {
+                review("Код не запускался. Чтобы использовать тесты, включите запуск в Windows AppContainer в настройках предметных модулей.".into())
+            };
+            report.set("code", code);
         }
     } else if use_code || (use_math && !config.get("formula").str_or("").is_empty()) {
         report.set(

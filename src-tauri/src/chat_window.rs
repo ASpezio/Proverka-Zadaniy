@@ -13,6 +13,67 @@ use std::{
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "chat_mic_permission.rs"]
+mod mic_permission;
+#[cfg(windows)]
+use mic_permission::{trusted_origin, Decision};
+use mic_permission::{mic_action, Gate, Preference};
+
+// Store only a DPAPI-protected fixed marker in the *local application* profile,
+// outside the journal/transfer/backup database. Neither audio nor device IDs go here.
+fn mic_preference_path(window: &WebviewWindow) -> Result<std::path::PathBuf, String> {
+    window
+        .path()
+        .app_local_data_dir()
+        .map(|p| p.join("chat-microphone-v1.dpapi"))
+        .map_err(|_| "Недоступны локальные настройки микрофона".into())
+}
+fn mic_preference(window: &WebviewWindow) -> Preference {
+    use std::io::Read;
+    if !cfg!(windows) {
+        return Preference::Ask;
+    }
+    let Ok(path) = mic_preference_path(window) else {
+        return Preference::Ask;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return Preference::Ask;
+    };
+    let mut blob = Vec::new();
+    if file.take(8193).read_to_end(&mut blob).is_err() || blob.len() > 8192 {
+        return Preference::Ask;
+    }
+    match engine::crypto::unprotect_key(&blob).as_deref() {
+        Some(b"pv.chat.microphone:pending:v1") => Preference::Pending,
+        Some(b"pv.chat.microphone:granted:v1") => Preference::Remembered,
+        _ => Preference::Ask,
+    }
+}
+fn save_mic_preference(window: &WebviewWindow, pref: Preference) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Сохранение разрешения доступно в приложении Windows".into());
+    }
+    let path = mic_preference_path(window)?;
+    if pref == Preference::Ask {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Не удалось удалить сохранённое разрешение".into()),
+        };
+    }
+    let marker: &[u8] = if pref == Preference::Pending {
+        b"pv.chat.microphone:pending:v1"
+    } else {
+        b"pv.chat.microphone:granted:v1"
+    };
+    let protected =
+        engine::crypto::protect_key(marker).ok_or("Windows не удалось защитить настройку")?;
+    std::fs::create_dir_all(path.parent().ok_or("Нет папки настроек")?)
+        .and_then(|_| std::fs::write(path, protected))
+        .map_err(|_| "Не удалось сохранить разрешение микрофона".into())
+}
+
 const LABEL: &str = "assistant-chat";
 const METHODS: &[&str] = &[
     "chat_history_new",
@@ -23,6 +84,7 @@ const METHODS: &[&str] = &[
     "chat_history_delete",
     "chat_history_clear",
     "chat_prefs_get",
+    "chat_send_trust_reset",
     "chat_prefs_set",
     "chat_stt_get",
     "chat_stt_set",
@@ -46,7 +108,7 @@ pub struct Shell {
     contexts: Mutex<Vec<Json>>,
     theme: Mutex<Json>,
     drop_paths: Mutex<Vec<String>>,
-    mic_until: Arc<Mutex<Option<Instant>>>,
+    mic_gate: Mutex<Arc<Mutex<Gate>>>,
     // One readiness token per WebView. A delayed callback from an old window cannot arm a new one.
     mic_ready: Mutex<Arc<AtomicU8>>,
     stt_busy: Mutex<bool>,
@@ -66,18 +128,21 @@ fn from(window: &WebviewWindow, label: &str) -> Result<(), String> {
         return Err("Команда недоступна в этом окне".into());
     }
     let url = window.url().map_err(|e| e.to_string())?;
-    let trusted = (matches!(url.scheme(), "http" | "https")
-        && url.host_str() == Some("tauri.localhost")
-        || url.scheme() == "tauri" && url.host_str() == Some("localhost"));
+    let trusted = local_origin(&url);
     if !trusted || (label == LABEL && url.path() != "/chat.html") {
         return Err("Недоверенная страница".into());
     }
     Ok(())
 }
+fn local_origin(url: &tauri::Url) -> bool {
+    url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && ((matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"))
+            || (url.scheme() == "tauri" && url.host_str() == Some("localhost")))
+}
 fn local_page(url: &tauri::Url) -> bool {
-    (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")
-        || url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-        && url.path() == "/chat.html"
+    local_origin(url) && url.path() == "/chat.html"
 }
 
 #[tauri::command]
@@ -139,10 +204,19 @@ pub async fn chat_open(
         return Err(e);
     }
     let ready = Arc::new(AtomicU8::new(0));
+    // Bind the permit to this particular WebView, not just its reusable label.
+    let gate = Arc::new(Mutex::new(Gate::default()));
+    *shell.mic_gate.lock().unwrap() = gate.clone();
+    let on_focus = gate.clone();
+    w.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed) {
+            if let Ok(mut g) = on_focus.lock() { g.lost_focus(); }
+        }
+    });
     *shell.mic_ready.lock().unwrap() = ready.clone();
     #[cfg(windows)]
     {
-        mic_handler(&w, shell.mic_until.clone(), ready.clone());
+        mic_handler(&w, gate, ready.clone(), core.inner().clone());
         // A callback that never executes is also a registration failure.
         let watchdog = ready.clone();
         std::thread::spawn(move || {
@@ -173,7 +247,12 @@ pub async fn chat_open(
 }
 
 #[cfg(windows)]
-fn mic_handler(window: &WebviewWindow, permit: Arc<Mutex<Option<Instant>>>, ready: Arc<AtomicU8>) {
+fn mic_handler(
+    window: &WebviewWindow,
+    permit: Arc<Mutex<Gate>>,
+    ready: Arc<AtomicU8>,
+    core: Arc<Core>,
+) {
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler};
     use windows::core::Interface;
     let callback_ready = ready.clone();
@@ -185,33 +264,38 @@ fn mic_handler(window: &WebviewWindow, permit: Arc<Mutex<Option<Instant>>>, read
                 if let Some(args) = args {
                     // Default-deny even if retrieving type or origin fails below.
                     args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
-                    if let Ok(a) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-                        let _ = a.SetSavesInProfile(false);
-                    }
+                    // Older WebViews that cannot promise no profile persistence stay denied.
+                    args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()?
+                        .SetSavesInProfile(false)?;
                     let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
                     args.PermissionKind(&mut kind)?;
                     let mut uri = windows::core::PWSTR::null();
                     args.Uri(&mut uri)?;
                     let origin = webview2_com::take_pwstr(uri);
-                    let trusted = matches!(
-                        origin.as_str(),
-                        "http://tauri.localhost/"
-                            | "https://tauri.localhost/"
-                            | "http://tauri.localhost"
-                            | "https://tauri.localhost"
-                            | "http://tauri.localhost/chat.html"
-                            | "https://tauri.localhost/chat.html"
-                    );
-                    if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-                        && trusted
-                        && permit
+                    if access(&core).is_ok() {
+                        // Wry IPC and choosing a speech mode can consume Chromium's
+                        // transient user gesture. The verified control arms before
+                        // getUserMedia; native focus loss cancels that one-shot.
+                        let decision = permit
                             .lock()
-                            .unwrap()
-                            .take()
-                            .is_some_and(|until| Instant::now() < until)
-                    {
-                        // Let the OS / WebView prompt decide; never grant by default.
-                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_DEFAULT)?;
+                            .map(|mut g| {
+                                g.request(
+                                    Instant::now(),
+                                    kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                                    trusted_origin(&origin),
+                                )
+                            })
+                            .unwrap_or(Decision::Deny);
+                        match decision {
+                            Decision::Deny => (),
+                            Decision::Prompt => {
+                                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DEFAULT)?
+                            }
+                            // Only THIS permission event. Windows/user policy and device availability still apply.
+                            Decision::AllowOnce => {
+                                args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -273,7 +357,7 @@ pub async fn chat_bridge(
         shell.contexts.lock().unwrap().clear();
         shell.drop_paths.lock().unwrap().clear();
         *shell.import_path.lock().unwrap() = None;
-        *shell.mic_until.lock().unwrap() = None;
+        shell.mic_gate.lock().unwrap().lock().unwrap().clear();
         window.destroy().map_err(|e| e.to_string())?;
         return Ok("{}".into());
     }
@@ -369,12 +453,57 @@ pub async fn chat_bridge(
             .with("b64", engine::api::b64(&bytes))
             .to_string());
     }
+    if method == "mic_permission_get" {
+        let pref = mic_preference(&window);
+        return Ok(Json::obj()
+            .with("remember", pref != Preference::Ask)
+            .with("granted", pref == Preference::Remembered)
+            .to_string());
+    }
+    if method == "mic_permission_set" {
+        let remember = p
+            .get("remember")
+            .as_bool()
+            .ok_or("Не указан режим разрешения микрофона")?;
+        let owner = shell.mic_gate.lock().unwrap();
+        let mut gate = owner.lock().unwrap();
+        gate.clear();
+        // A checkbox alone is not consent from Windows. Only mic_acquired can promote Pending.
+        if !remember {
+            save_mic_preference(&window, Preference::Ask)?;
+        } else if mic_preference(&window) == Preference::Ask {
+            save_mic_preference(&window, Preference::Pending)?;
+        }
+        return Ok("{}".into());
+    }
+    if method == "mic_acquired" {
+        let id =
+            u32::try_from(p.get("ticket").i64_or(-1)).map_err(|_| "Нет запроса к микрофону")?;
+        let owner = shell.mic_gate.lock().unwrap();
+        let mut gate = owner.lock().unwrap();
+        if gate.acquired(id, Instant::now()) && mic_preference(&window) == Preference::Pending {
+            save_mic_preference(&window, Preference::Remembered)?;
+        }
+        return Ok("{}".into());
+    }
     if method == "mic_arm" {
         if shell.mic_ready.lock().unwrap().load(Ordering::Acquire) != 1 {
             return Err("Микрофон недоступен: не удалось установить защиту WebView2".into());
         }
-        *shell.mic_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(8));
-        return Ok("{}".into());
+        let owner = shell.mic_gate.lock().unwrap().clone();
+        let epoch = owner.lock().unwrap().focus_epoch();
+        if !mic_action(&p.get("action").str_or(""))
+            || !window.is_visible().unwrap_or(false)
+            || !window.is_focused().unwrap_or(false)
+        {
+            return Err("Нажмите микрофон в активном окне диалога".into());
+        }
+        let mut gate = owner.lock().unwrap();
+        if gate.focus_epoch() != epoch {
+            return Err("Окно потеряло фокус: нажмите микрофон ещё раз".into());
+        }
+        let id = gate.arm(mic_preference(&window), Instant::now());
+        return Ok(Json::obj().with("ticket", i64::from(id)).to_string());
     }
     let core = core.inner().clone();
     if method == "confirm_import" {
@@ -594,7 +723,7 @@ pub fn invalidate(app: &AppHandle, core: &Core) {
         shell.contexts.lock().unwrap().clear();
         shell.drop_paths.lock().unwrap().clear();
         *shell.import_path.lock().unwrap() = None;
-        *shell.mic_until.lock().unwrap() = None;
+        shell.mic_gate.lock().unwrap().lock().unwrap().clear();
     }
     engine::chat::invalidate(core);
     if let Some(w) = app.get_webview_window(LABEL) {

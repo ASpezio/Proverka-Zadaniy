@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "core_backups.rs"]
+mod core_backups;
+
 pub type Emitter = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub const SUPPORTED: &[&str] = &[
@@ -747,12 +750,15 @@ pub fn installer_data_dir() -> Option<PathBuf> {
     Some(p)
 }
 
+// A send grant is local to this principal and profile; it is not portable settings or chat data.
+pub(super) const CHAT_SEND_CONSENT_FILE: &str = "chat-send-consent-v1.bin";
 /// Что лежит в папке данных (для удаления приложения, когда папка выбрана вручную и в ней может быть чужое).
 #[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
 pub const DATA_ENTRIES: &[&str] = &[
+    super::diagnostics::CONSENT, super::diagnostics::PANIC, super::diagnostics::PARSE,
     super::app_mode::PROFILE, "profile-mode.txt.tmp", "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
-    "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы", "chat",
+    "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы", "chat", CHAT_SEND_CONSENT_FILE, super::subject_runtime::EXECUTION_OPT_IN,
 ];
 
 /// Папки, содержимое которых удаляет программа удаления.
@@ -1043,268 +1049,6 @@ impl Core {
         }
     }
 
-    // -------------------------------------------------------------- резервные копии и «Отменить»
-
-    const SAVED_FILES: [&'static str; 3] = ["session.json", "journal.json", "settings.json"];
-
-    fn backup_day(name: &str) -> bool {
-        name.len() == 10 && name.bytes().enumerate().all(|(i, b)| {
-            if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }
-        })
-    }
-
-    fn backup_days(root: &Path) -> Vec<PathBuf> {
-        let mut days: Vec<_> = std::fs::read_dir(root).into_iter().flatten().flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir())
-                && e.file_name().to_str().is_some_and(Self::backup_day))
-            .map(|e| e.path()).collect();
-        days.sort();
-        days
-    }
-
-    /// Проверка до публикации и восстановления. У старых копий журнал или настройки
-    /// могут отсутствовать, в новых все три части обязательны.
-    fn backup_counts(dir: &Path) -> Result<(usize, usize), String> {
-        let complete = dir.join("complete").try_exists().map_err(|e| e.to_string())?;
-        let (mut works, mut grades, mut found) = (0, 0, false);
-        for name in Self::SAVED_FILES {
-            let path = dir.join(name);
-            if !complete && !path.try_exists().map_err(|e| format!("{name}: {e}"))? {
-                continue;
-            }
-            let text = super::vault::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-            match name {
-                "session.json" => {
-                    let doc = json::parse(&text).map_err(|e| format!("{name}: {e}"))?;
-                    super::transfer::session_paths(&doc)?;
-                    works = doc.get("works").as_arr().len();
-                }
-                "journal.json" => {
-                    let doc = Journal::parse_document(&text).map_err(|e| format!("{name}: {e}"))?;
-                    grades = doc.get("entries").as_arr().len();
-                }
-                _ if !matches!(json::parse(&text), Ok(Json::Obj(_))) => return Err(format!("Повреждён {name}")),
-                _ => {}
-            }
-            found = true;
-        }
-        if !found { return Err("В копии нет данных".into()); }
-        Ok((works, grades))
-    }
-
-    /// Сначала собираем все части отдельно. Предыдущую копию не удаляем до успешной замены.
-    pub(super) fn backup_local(&self, force: bool) -> Result<(), String> {
-        use std::fs;
-        self.ensure_loaded()?;
-        let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
-        let root = self.data_dir.join("backups");
-        let dir = root.join(&day);
-        let err = |e| format!("Не удалось обновить копию за {day}: {e}");
-        fs::create_dir_all(&root).map_err(err)?;
-        let previous = root.join(format!(".{day}-previous"));
-        if !dir.try_exists().map_err(err)? && previous.try_exists().map_err(err)? {
-            fs::rename(&previous, &dir).map_err(err)?;
-        }
-        if !force && dir.try_exists().map_err(err)? {
-            return Ok(());
-        }
-        self.try_save_session().map_err(|e| format!("session.json: {e}"))?;
-        self.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
-        self.try_save_settings()?;
-        let staging = root.join(format!(".{day}-{}", super::crypto::to_code(&super::crypto::random(10)?)));
-        fs::create_dir(&staging).map_err(err)?;
-        let result = (|| -> Result<(), String> {
-            for name in Self::SAVED_FILES {
-                // На чистом профиле журнала отсутствующей сессии соответствует
-                // пустая запись в копии, но не новый файл в основной папке.
-                if cfg!(feature = "journal-only") && name == "session.json"
-                    && !self.data_dir.join(name).try_exists().map_err(err)? {
-                    super::vault::write_sealed_atomic(&staging.join(name), br#"{"tasks":[],"works":[]}"#).map_err(err)?;
-                    continue;
-                }
-                super::vault::copy_snapshot_file(self.data_dir.join(name), staging.join(name))
-                    .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
-            }
-            super::vault::write_sealed_atomic(&staging.join("complete"), b"1").map_err(err)?;
-            Self::backup_counts(&staging)?;
-            let replacing = dir.try_exists().map_err(err)?;
-            if replacing {
-                fs::rename(&dir, &previous).map_err(err)?;
-            }
-            if let Err(e) = fs::rename(&staging, &dir) {
-                if replacing {
-                    fs::rename(&previous, &dir).map_err(err)?;
-                }
-                return Err(err(e));
-            }
-            if replacing {
-                let _ = fs::remove_dir_all(&previous);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result?;
-        // Не трогаем резервные копии редактора (docs) и снимки массовых операций.
-        let mut days = Self::backup_days(&root);
-        while days.len() > 10 {
-            let _ = fs::remove_dir_all(days.remove(0));
-        }
-        Ok(())
-    }
-
-    /// Раз в день — локальный снимок и, если настроена, независимая внешняя копия.
-    pub fn backup_daily(&self) {
-        if self.restoring.load(Ordering::SeqCst) || self.journal.lock().unwrap_or_else(|e| e.into_inner()).read_error.is_some() {
-            return;
-        }
-        if let Err(e) = self.backup_local(false) {
-            self.log(&format!("Не удалось сделать локальную копию: {e}"));
-        }
-        if let Err(e) = self.backup_external(false) {
-            self.log(&format!("Не удалось сделать внешнюю копию: {e}"));
-        }
-    }
-
-    /// Копия в свою папку (Яндекс.Диск, флешка): раз в день — файл экспорта
-    /// «Проверка заданий ГГГГ-ММ-ДД.proverka» (настройки без ключей, работы, журнал, кэш).
-    /// Восстанавливается обычным «Импортом». Хранятся последние `keep` файлов.
-    pub fn backup_external(&self, force: bool) -> Result<Option<String>, String> {
-        let b = self.settings().get("backup").clone();
-        let dir = b.get("dir").str_or("");
-        if dir.trim().is_empty() {
-            return Ok(None);
-        }
-        let dir = PathBuf::from(dir.trim());
-        if !dir.is_dir() {
-            return Err(format!("Папка для копий недоступна: {}", dir.display()));
-        }
-        let day = ymd(now_s() as i64 + super::report::TZ_MIN.load(Ordering::Relaxed) * 60);
-        let dest = dir.join(format!("Проверка заданий {}.proverka", day));
-        if dest.exists() && !force {
-            return Ok(None);
-        }
-        let parts = super::transfer::Parts { settings: true, curriculum: true, keys: false, chat_history: !cfg!(feature="journal-only") && b.get("chat_history").bool_or(false), chat_files: !cfg!(feature="journal-only") && b.get("chat_files").bool_or(false), session: !cfg!(feature = "journal-only") || self.data_dir.join("session.json").is_file(), journal: true, results: true, looks: true, files: b.get("files").bool_or(false), ..Default::default() };
-        super::transfer::export_backup(self, &dest.to_string_lossy(), &parts)?;
-        let keep = b.get("keep").f64_or(10.0).max(1.0) as usize;
-        let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.file_name().map(|n| { let n = n.to_string_lossy(); n.starts_with("Проверка заданий ") && n.ends_with(".proverka") }).unwrap_or(false)).collect())
-            .unwrap_or_default();
-        old.sort();
-        while old.len() > keep {
-            let _ = std::fs::remove_file(old.remove(0));
-        }
-        self.log(&format!("Резервная копия: {}", dest.display()));
-        Ok(Some(dest.to_string_lossy().to_string()))
-    }
-
-    /// Список резервных копий: (папка, сколько оценок в журнале, сколько работ в сессии).
-    pub fn backups(&self) -> Json {
-        let root = self.data_dir.join("backups");
-        Json::Arr(Self::backup_days(&root).into_iter().rev().map(|dir| {
-            let row = Json::obj().with("name", dir.file_name().unwrap_or_default().to_string_lossy().as_ref());
-            match Self::backup_counts(&dir) {
-                Ok((works, journal)) => row.with("journal", journal).with("works", works),
-                Err(e) => row.with("error", e),
-            }
-        }).collect())
-    }
-
-    /// Перечитать сессию, журнал и настройки с диска (после восстановления копии или «Отменить»).
-    pub fn reload_from_disk(&self) {
-        self.reload_from_disk_with_settings(None);
-    }
-
-    pub(super) fn reload_from_disk_with_settings(&self, current: Option<Json>) {
-        self.restoring.store(true, Ordering::SeqCst);
-        let saved = current.unwrap_or_else(|| {
-            let disk = std::fs::read_to_string(self.data_dir.join("settings.json")).ok()
-                .and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
-            settings::open_disk_settings(disk)
-        });
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings::merge(&settings::defaults(), &saved);
-        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::load(&self.data_dir);
-        *self.ws.lock().unwrap_or_else(|e| e.into_inner()) = Workspace::default();
-        self.load_session();
-        #[cfg(not(feature = "journal-only"))]
-        self.compute_plagiarism();
-        #[cfg(not(feature = "journal-only"))]
-        self.refinalize_all();
-    }
-
-    /// Не подменять данные недоступного модуля при восстановлении общей копии.
-    fn restore_component(&self, dir: &Path, name: &str) -> Result<(), String> {
-        let source = dir.join(name);
-        let target = self.data_dir.join(name);
-        if !source.try_exists().map_err(|e| format!("{name}: {e}"))? { return Ok(()); }
-        if !super::edition::FULL && name == "settings.json" {
-            let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-            let mut next = settings::open_disk_settings(json::parse(&text)?);
-            super::edition::preserve_hidden(&mut next, &self.settings());
-            return self.write_settings_file(&next);
-        }
-        #[cfg(feature = "checking-only")]
-        if name == "journal.json" {
-            let saved = super::vault::read_to_string(source).map_err(|e| e.to_string())?;
-            let doc = Journal::parse_document(&saved)?;
-            if let Some(merged) = super::edition::roster_only(&target, &doc)? {
-                super::vault::write_sealed_atomic(&target, merged.pretty().as_bytes()).map_err(|e| e.to_string())?;
-            }
-            return Ok(());
-        }
-        if cfg!(feature = "journal-only") && name == "session.json" { return Ok(()); }
-        super::vault::copy_snapshot_file(source, target)
-            .map_err(|e| format!("не удалось восстановить {}: {}", name, e))
-    }
-
-    /// Восстановить резервную копию дня `name`. Текущее состояние сначала запоминается для «Отменить».
-    pub fn restore_backup(&self, name: &str) -> Result<(), String> {
-        if !Self::backup_day(name) {
-            return Err("неверное имя копии".into());
-        }
-        let dir = self.data_dir.join("backups").join(name);
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return Err("копия не найдена".into());
-        }
-        Self::backup_counts(&dir)?;
-        self.snapshot(&format!("восстановление копии от {}", name))?;
-        for f in Self::SAVED_FILES { self.restore_component(&dir, f)?; }
-        self.reload_from_disk();
-        self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
-        if self.restoring.load(Ordering::SeqCst) {
-            return Err("сессию из копии не удалось восстановить".into());
-        }
-        Ok(())
-    }
-
-    /// Снимок перед удалением: «Отменить» возвращает именно это состояние.
-    pub fn snapshot(&self, what: &str) -> Result<(), String> {
-        if self.restoring.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        {
-            // Для восстановления из копии сохраняем даже нечитаемый исходный файл без изменений.
-            let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-            if j.read_error.is_none() {
-                j.save()?;
-            }
-        }
-        self.try_save_session()?;
-        let dir = self.data_dir.join("undo");
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("Не удалось обновить копию для отмены: {}", e))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку для отмены: {}", e))?;
-        for f in Self::SAVED_FILES {
-            if self.data_dir.join(f).try_exists().map_err(|e| e.to_string())? {
-                super::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f))
-                    .map_err(|e| format!("Не удалось сделать копию {} для отмены: {}", f, e))?;
-            }
-        }
-        std::fs::write(dir.join("what.txt"), what).map_err(|e| format!("Не удалось сохранить описание отмены: {}", e))
-    }
-
     /// Удалить из папки `moodle` файлы, которые больше не нужны ни одной работе
     /// (и тем, что вернёт «Отменить»), а также опустевшие папки.
     pub fn cleanup_moodle(&self) {
@@ -1404,25 +1148,6 @@ impl Core {
         }
     }
 
-    /// Вернуть состояние до последнего удаления. Возвращает, что было отменено.
-    pub fn undo(&self) -> Result<String, String> {
-        let dir = self.data_dir.join("undo");
-        Journal::try_load(&dir)?;
-        let what = std::fs::read_to_string(dir.join("what.txt")).map_err(|_| "Отменять нечего".to_string())?;
-        #[cfg(not(feature="journal-only"))]
-        super::chat::store::check_undo(self)?;
-        for f in Self::SAVED_FILES { self.restore_component(&dir, f)?; }
-        self.reload_from_disk();
-        self.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
-        if self.restoring.load(Ordering::SeqCst) {
-            return Err("сессию из копии не удалось восстановить".into());
-        }
-        #[cfg(not(feature="journal-only"))]
-        super::chat::store::restore_undo(self)?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(what)
-    }
-
     pub fn settings(&self) -> Json {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1502,6 +1227,12 @@ fn work_has_partial_visuals(w: &Work) -> bool {
 
 /// Разбор одного файла; паника в разборщике не роняет загрузку остальных.
 pub fn extract_safe(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
+    let result = extract_document(p, bytes);
+    if result.is_err() { super::diagnostics::parser_error(); }
+    result
+}
+
+fn extract_document(p: &str, bytes: &[u8]) -> Result<docx::Extracted, String> {
     if super::raster_import::is_tiff(p) {
         let pages = super::raster_import::tiff_dimensions(bytes)?.len();
         return Ok(docx::Extracted { images:pages, needs_images:true, ..Default::default() });
@@ -2094,6 +1825,8 @@ impl Core {
             }
             Ok(out)
         };
+        #[cfg(not(feature="journal-only"))]
+        if preview && super::photo_edit::reference(&page).is_some() {return Ok(Json::obj().with("src",super::docview::raster_url(&super::photo_edit::read_prepared(&page)?)?));}
         let original = page.original.as_deref().unwrap_or(&page.file);
         let (first, second) = if preview { (page.file.as_str(), original) } else { (original, page.file.as_str()) };
         let result = read(first).or_else(|e| if first == second { Err(e) } else { read(second) });
@@ -2316,7 +2049,7 @@ impl Core {
         apply_transcript(w, &texts);
     }
 
-    fn reset_transcript(&self, w: &mut Work) {
+    pub(super) fn reset_transcript(&self, w: &mut Work) {
         if !w.transcript.is_empty() {
             if let Some(b) = w.visible.strip_suffix(&w.transcript) {
                 w.visible = b.to_string();
@@ -3491,6 +3224,7 @@ impl Core {
             if !w.review_tags.is_empty() {
                 o.set("review_tags", w.review_tags.clone());
             }
+            super::photo_edit::save_refs(w,&mut o);
             o.set("submission_id", &w.submission_id);
             o.set("source_revision", &w.revision);
             if !w.past_grades.is_empty() { o.set("past_grades", w.past_grades.clone()); }
@@ -3717,6 +3451,7 @@ impl Core {
             } else {
                 Outcome::from_json(saved.get("outcome"))
             };
+            super::photo_edit::restore(self,w,saved);
             let old = saved.get("source_revision").str_or("");
             if !w.unavailable.is_empty() {
                 // Отсутствие диска не доказывает замену файла. Но если сами байты
@@ -3829,7 +3564,8 @@ impl Core {
             .with("size", w.size);
         if with_text {
             o.set("text", w.visible.as_str());
-            o.set("page_list", Json::Arr(w.pages.iter().enumerate().map(|(i, p)| Json::obj().with("i", i).with("name", file_name(&p.src).as_str()).with("src", p.src.as_str()).with("ext", ext_of(&p.file).as_str())).collect()));
+            o.set("photo_revision",&w.revision);
+            o.set("page_list", Json::Arr(w.pages.iter().enumerate().map(|(i, p)| Json::obj().with("i", i).with("name", file_name(&p.src).as_str()).with("src", p.src.as_str()).with("ext", ext_of(&p.file).as_str()).with("editable",super::photo_edit::editable(p)).with("prepared",super::photo_edit::reference(p).is_some()).with("page_key",format!("{:016x}",p.hash))).collect()));
             o.set("hidden", w.hidden.clone());
             o.set("scan", scan.to_json());
             o.set(

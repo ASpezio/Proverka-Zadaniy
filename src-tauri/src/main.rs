@@ -7,6 +7,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+/// Only the native desktop host may opt into running student programs.
+const NATIVE_DESKTOP_HOST: bool = true;
 #[cfg(not(feature = "journal-only"))]
 mod chat_window;
 
@@ -248,6 +250,7 @@ fn main() {
     }
 
     let data_dir = engine::core::default_data_dir();
+    engine::diagnostics::install(&data_dir);
 
     // MCP-сервер для внешних клиентов (LM Studio, Claude Desktop, Cursor…)
     #[cfg(not(feature = "journal-only"))]

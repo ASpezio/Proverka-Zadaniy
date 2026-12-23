@@ -1,0 +1,6 @@
+{
+  "name": "proverka-quality-checks",
+  "private": true,
+  "scripts": { "typecheck": "tsc -p tsconfig.json" },
+  "devDependencies": { "typescript": "5.9.3" }
+}

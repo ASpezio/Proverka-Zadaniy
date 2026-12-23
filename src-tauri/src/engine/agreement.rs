@@ -54,6 +54,61 @@ fn recommendation(pairs: &[Pair]) -> Json {
     result
 }
 
+/// Percentile intervals over independent *works*, never over repeated calls.
+/// Runtime is bounded by the resampling budget; historic reports are not modified.
+pub fn passport_intervals(pairs: &[Pair]) -> Json {
+    const SEED: u32 = 20481217;
+    const BUDGET: usize = 2_000_000;
+    let n = pairs.len();
+    let mut out = Json::obj().with("n", n).with("seed", SEED as i64)
+        .with("level", 0.95).with("method", "paired-work-percentile-v1");
+    if n < 5 {
+        return out.with("resamples", 0).with("note",
+            "Меньше пяти работ с оценкой первого прогона. Интервалы не рассчитаны.");
+    }
+    let reps = (BUDGET / n).min(2000);
+    if reps < 400 {
+        return out.with("resamples", 0).with("note",
+            "Набор превышает бюджет локального расчёта (2 млн выборок); интервал не рассчитан.");
+    }
+    let mut errors: Vec<_> = pairs.iter().map(|p| p.error()).collect();
+    errors.sort_by(f64::total_cmp);
+    let mut rng = u64::from(SEED);
+    let mut samples = [Vec::with_capacity(reps), Vec::with_capacity(reps), Vec::with_capacity(reps)];
+    for _ in 0..reps {
+        let (mut absolute, mut signed, mut exact) = (0., 0., 0usize);
+        for _ in 0..n {
+            // SplitMix64, fixed recipe for replay on Windows and Linux; not for security.
+            rng = rng.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            let draw = z ^ (z >> 31);
+            let error = errors[((u128::from(draw) * n as u128) >> 64) as usize];
+            absolute += error.abs();
+            signed += error;
+            exact += usize::from(error.abs() < 1e-9);
+        }
+        samples[0].push(absolute / n as f64);
+        samples[1].push(signed / n as f64);
+        samples[2].push(100. * exact as f64 / n as f64);
+    }
+    for (field, mut values) in ["mae", "bias", "exact"].into_iter().zip(samples) {
+        values.sort_by(f64::total_cmp);
+        let percentile = |p: f64| {
+            let at = (reps - 1) as f64 * p;
+            values[at.floor() as usize] * (1. - at.fract()) + values[at.ceil() as usize] * at.fract()
+        };
+        out.set(field, Json::obj().with("low", percentile(0.025)).with("high", percentile(0.975)));
+    }
+    let note = if n < 20 {
+        "Малая выборка: границы неустойчивы."
+    } else {
+        "Интервалы описывают разброс на этом наборе, а не качество на других группах."
+    };
+    out.with("resamples", reps).with("note", note)
+}
+
 pub fn metrics(pairs: &[Pair]) -> Json {
     let n = pairs.len() as f64;
     let mut out = Json::obj().with("n", pairs.len()).with("recommendation", recommendation(pairs));
@@ -116,6 +171,24 @@ mod tests {
         near(m.get("spread"), 0.5);
         assert!(metrics(&[]).get("mae").is_null());
     }
+    #[test]
+    fn bootstrap_by_work_is_reproducible_and_clarifies_limits() {
+        let a = pair(3., 4.);
+        assert_eq!(passport_intervals(&[a; 4]).get("resamples").as_f64(), Some(0.));
+        assert!(passport_intervals(&[a; 4]).get("mae").is_null());
+        let same = passport_intervals(&[a; 8]);
+        near(same.get("mae").get("low"), 1.);
+        near(same.get("mae").get("high"), 1.);
+        let mut varied = [a, pair(4.,3.), pair(4.,4.), a, pair(5.,3.), pair(2.,2.)];
+        let ci = passport_intervals(&varied);
+        varied.reverse();
+        assert_eq!(ci, passport_intervals(&varied));
+        assert!(ci.get("bias").get("low").as_f64().unwrap() < 0.);
+        assert!(ci.get("bias").get("high").as_f64().unwrap() > 0.);
+        assert_eq!(ci.get("resamples").as_f64(), Some(2000.));
+        assert_eq!(passport_intervals(&vec![a; 5001]).get("resamples").as_f64(), Some(0.));
+    }
+
     #[test]
     fn quadratic_kappa() {
         near(metrics(&[pair(2., 2.), pair(4.5, 4.5)]).get("kappa"), 1.);

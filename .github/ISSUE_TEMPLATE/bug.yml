@@ -1,0 +1,22 @@
+name: Ошибка
+description: Сообщите, какой шаг в приложении или документации не работает.
+title: "[Ошибка] "
+body:
+  - type: markdown
+    attributes:
+      value: "Публичная форма. Не прикладывайте реальные журналы, студенческие работы, ключи, аудио или пути с личными именами. Для воспроизведения нужен вымышленный пример."
+  - type: input
+    id: version
+    attributes: {label: Версия и редакция, placeholder: "Из Настройки → О программе; полная / только проверка / только журнал"}
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes: {label: ОС и среда, placeholder: "Например, Windows 11 x64; если ошибка на сайте — браузер"}
+  - type: textarea
+    id: steps
+    attributes: {label: Шаги, description: "Что нажать на чистом профиле с учебными данными?"}
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes: {label: Что ожидали и что увидели}
+    validations: {required: true}

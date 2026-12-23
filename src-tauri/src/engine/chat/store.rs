@@ -977,6 +977,7 @@ fn export_doc(
                 a.remove("blob_id");
                 a.remove("data");
             }
+            m.remove("send_scope");
             m.remove("authorization");
             m.remove("confirmation");
             for proposal in arr_mut(m, "proposals") {
@@ -1154,6 +1155,7 @@ fn clean_import(t: &Json, same_profile: bool) -> Json {
         m.remove("confirmation");
         // These flags originate only in the current trusted process. Imported
         // text has no established provenance for an implicit external resend.
+        m.remove("send_scope");
         m.remove("external_safe");
         m.remove("transfer_targets");
         for proposal in arr_mut(m, "proposals") {
@@ -1193,6 +1195,7 @@ fn historical_key(t: &Json) -> String {
         a.remove("available");
     }
     for m in arr_mut(&mut t, "messages") {
+        m.remove("send_scope");
         m.remove("external_safe");
         m.remove("transfer_targets");
         for r in arr_mut(m, "refs") {
@@ -1218,6 +1221,7 @@ pub(crate) fn package_import_with_undo(
 }
 fn import_inner(core: &Core, j: &Json, replace: bool, with_undo: bool) -> Result<usize, String> {
     validate_bundle(j)?;
+    super::send_consent::forget(core)?;
     let _guard = lock(core)?;
     let mut doc = load(core)?;
     let previous = doc.clone();

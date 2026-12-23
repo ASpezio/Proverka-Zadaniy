@@ -1,0 +1,87 @@
+name: Quality
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '18 5 * * 1'
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: Pinned compiler and lint rules
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.100.1
+      - run: python3 tools/quality/rust_gate.py fmt --report fmt-report.json
+      - if: "${{ !cancelled() }}"
+        run: python3 tools/quality/rust_gate.py clippy --report clippy-report.json
+      - if: "${{ !cancelled() }}"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rust-static-analysis
+          path: '*-report.json'
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: Install versioned RustSec and dependency-policy tools
+        run: |
+          python3 tools/quality/install_ci_tools.py "$RUNNER_TEMP/quality-tools" cargo-audit cargo-deny
+          echo "$RUNNER_TEMP/quality-tools" >> "$GITHUB_PATH"
+      - name: RustSec (application, test harness and fuzz target)
+        run: |
+          cargo audit --file src-tauri/Cargo.lock
+          cargo audit --file tools/devserver/Cargo.lock
+          cargo audit --file tools/devserver/fuzz/Cargo.lock
+      - name: Enforce approved crate sources (all graphs)
+        if: "${{ !cancelled() }}"
+        run: |
+          cargo deny --manifest-path src-tauri/Cargo.toml --config tools/quality/deny.toml check sources
+          cargo deny --manifest-path tools/devserver/Cargo.toml --config tools/quality/deny.toml check sources
+          cargo deny --manifest-path tools/devserver/fuzz/Cargo.toml --config tools/quality/deny.toml check sources
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: TIFF decoder used by the Linux test harness
+        run: |
+          if ! command -v convert >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends imagemagick
+          fi
+          convert -version
+      - name: Measure portable engine from its actual test harness
+        working-directory: tools/devserver
+        run: |
+          rustup component add llvm-tools-preview
+          python3 ../quality/install_ci_tools.py "$RUNNER_TEMP/quality-tools" cargo-llvm-cov
+          export PATH="$RUNNER_TEMP/quality-tools:$PATH"
+          cargo llvm-cov --locked --lcov --output-path coverage.lcov
+          grep -q '^DA:' coverage.lcov
+          grep -q '^SF:.*src-tauri/src/engine/' coverage.lcov
+          cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: core-coverage-lcov
+          path: tools/devserver/coverage.lcov
+          if-no-files-found: error
+  ui-types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - name: JSDoc contracts for shared UI helpers
+        working-directory: tools/quality
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck

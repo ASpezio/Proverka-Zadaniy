@@ -16,16 +16,19 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
   # интерфейс: devserver + Chromium открывают все шаги, журнал, настройки и окна;
   # ошибка JavaScript или пустой экран — сборка останавливается до выпуска релиза
   ui:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: tools/devserver
 
@@ -50,7 +53,7 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo build --release
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 20
 
@@ -58,6 +61,18 @@ jobs:
         run: |
           npm install --no-save playwright@1.47.2
           npx playwright install --with-deps chromium
+
+      - name: XLSX → проверка → запись в журнал → восстановление
+        run: node tools/excel_to_journal_e2e.js
+
+      - name: SQLite — проверка копии, откат и перенос
+        run: node tools/journal_sqlite_smoke.js
+
+      - name: Подключение модели и подготовка снимка перед отправкой
+        run: node tools/model_photo_smoke.js
+
+      - name: Локальный отчёт об ошибке без персональных данных
+        run: node tools/diagnostics_smoke.js
 
       - name: Состав отдельных интерфейсов
         run: node tools/test_edition_ui.js
@@ -69,6 +84,7 @@ jobs:
           cargo build --release --manifest-path tools/devserver/Cargo.toml --features checking-only --target-dir tools/devserver/target/checking
           cargo build --release --manifest-path tools/devserver/Cargo.toml --features journal-only --target-dir tools/devserver/target/journal
           node tools/specialized_smoke.js
+          CARGO_TARGET_DIR="$PWD/tools/devserver/target/journal" node tools/journal_sqlite_smoke.js
 
       - name: Проверка интерфейса
         run: |
@@ -76,6 +92,9 @@ jobs:
           PROVERKA_DATA=$PWD/ui-data tools/devserver/target/release/devserver serve 8790 ui > devserver.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8790/ > /dev/null && break; sleep 1; done
           node tools/ui_smoke.js http://127.0.0.1:8790 ui-shots
+
+      - name: "Python: разрешение запуска и режим только чтения"
+        run: node tools/subject_execution_smoke.js
 
       - name: "ИИ-чат: контекст, отправка, остановка, история"
         run: node tools/chat_api_smoke.js
@@ -89,12 +108,15 @@ jobs:
       - name: "ИИ-чат: выбор микрофона, запись и согласие"
         run: node tools/chat_mic_smoke.js
 
+      - name: "ИИ-чат: запоминаемое разрешение микрофона"
+        run: node tools/chat_mic_permission_smoke.js
+
       - name: "ИИ-чат: звук и общие звуковые настройки"
         run: |
           node tools/chat_sound_smoke.js
           node tools/sound_settings_smoke.js
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: ui-screenshots
@@ -107,12 +129,13 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 20
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: |
             src-tauri
@@ -137,8 +160,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
 
       # Тестируем реальные пакеты вне каталога сборки. Хеши сверяет Rust до распаковки.
       - name: WinPython, AppContainer и изоляция тестов
@@ -164,7 +188,7 @@ jobs:
 
   windows:
     if: github.event_name != 'pull_request'
-    needs: [ui, subject-runtime]
+    needs: [ui, subject-runtime, quality]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -175,14 +199,15 @@ jobs:
       SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
       SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: |
             src-tauri
@@ -208,7 +233,7 @@ jobs:
         shell: pwsh
         run: ./tools/windows_glass_smoke.ps1 -Exe dist/ProverkaZadaniy.exe
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: liquid-glass-windows-proof
@@ -325,7 +350,7 @@ jobs:
         timeout-minutes: 5
         run: ./tools/editions_setup_smoke.ps1
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: proverka-${{ env.VERSION }}
           path: |
@@ -343,7 +368,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) { "exists=true" >> $env:GITHUB_OUTPUT } else { "exists=false" >> $env:GITHUB_OUTPUT }
           exit 0
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         if: steps.rel.outputs.exists == 'false'
         with:
           tag_name: v${{ env.VERSION }}

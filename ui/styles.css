@@ -2666,3 +2666,11 @@ img.dv-sh { object-fit: fill; }
 .ji-map td small {display: block; opacity: .76;}
 .ji-map td:last-child {width: 36%; min-width: 9rem;}
 .ji-map .select {max-width: 100%;}
+
+/* @edition checking */
+.pe-figure{display:grid;place-items:center;gap:.45rem;margin:1rem 0;padding:.65rem;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.pe-figure canvas{display:block;max-width:100%;max-height:min(34vh,330px);width:auto;height:auto}
+.pe-grid{display:grid;gap:.65rem;grid-template-columns:repeat(4,minmax(0,1fr))}
+#peTools{margin:0 0 .75rem;padding:.65rem;border:1px solid var(--line);border-radius:6px}
+@media(max-width:520px){.pe-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* @end */
