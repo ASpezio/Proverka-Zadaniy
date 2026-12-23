@@ -5,6 +5,11 @@
 
 #[path = "../../../src-tauri/src/engine/mod.rs"]
 mod engine;
+/// Only the native desktop host may opt into running student programs.
+const NATIVE_DESKTOP_HOST: bool = false;
+#[cfg(all(test, not(feature = "journal-only")))]
+#[path = "../../../src-tauri/src/chat_mic_permission.rs"]
+mod chat_mic_permission;
 
 use engine::core::Core;
 use engine::json::Json;
@@ -36,6 +41,7 @@ fn main() {
         cv.notify_all();
     });
     let data_dir = std::env::var("PROVERKA_DATA").map(std::path::PathBuf::from).unwrap_or_else(|_| engine::core::default_data_dir());
+    engine::diagnostics::install(&data_dir);
     let core = Core::new(data_dir, Arc::new(engine::http::StdHttp), emitter);
     match mode {
         #[cfg(not(feature = "journal-only"))]
@@ -431,7 +437,7 @@ mod tests {
             let bytes = fs::read(&path).unwrap();
             let code = result.get("package_code").str_or("");
             if encrypted {
-                assert!(bytes.starts_with(b"PVP1"));
+                assert!(bytes.starts_with(b"PVP2"));
                 assert!(!code.is_empty());
                 assert_eq!(call(&target, "import_inspect", &request).unwrap_err(), "PACK_CODE");
                 request.set("code", "wrong");

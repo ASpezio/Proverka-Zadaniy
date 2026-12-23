@@ -1098,6 +1098,20 @@ pub fn validation_docx(run: &Json) -> Vec<u8> {
                 num(m.get("spread")),
                 m.get("repeated").i64_or(0)
             )));
+            let ci = m.get("bootstrap");
+            if !ci.is_null() {
+                blocks.push(Block::Heading("95 % интервалы по работам".into()));
+                if ci.get("resamples").i64_or(0) > 0 {
+                    blocks.push(Block::Para(format!(
+                        "Бутстрэп: {} выборок с возвращением из {} пар «преподаватель / первый прогон», seed {}. Процентили 2,5 и 97,5. Повторы не добавляют работ.",
+                        ci.get("resamples").i64_or(0), ci.get("n").i64_or(0), ci.get("seed").i64_or(0))));
+                    for (key, label) in [("mae","Средняя абсолютная ошибка"),("bias","Смещение"),("exact","Точные совпадения, %")] {
+                        blocks.push(Block::Para(format!("{label}: {}…{}", num(ci.get(key).get("low")), num(ci.get(key).get("high")))));
+                    }
+                    blocks.push(Block::Para("Совпавшие границы не означают отсутствия риска. Самооценка модели не участвует в расчёте.".into()));
+                }
+                blocks.push(Block::Para(ci.get("note").str_or("")));
+            }
             let r = m.get("recommendation");
             let advice = if let Some(t) = r.get("threshold").as_f64() {
                 format!(

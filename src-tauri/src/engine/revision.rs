@@ -204,6 +204,13 @@ impl Core {
         w.submitted = old.submitted;
         w.deadline = old.deadline;
         w.past_grades = old.past_grades.clone();
+        if old.revision == w.revision {
+            // Rereading a PDF text layer or reconnecting an unchanged bundle
+            // must not silently revert an edited photograph to the original.
+            let mut record=Json::obj().with("source_revision",&old.revision);
+            super::photo_edit::save_refs(old,&mut record);
+            super::photo_edit::restore(self,&mut w,&record);
+        }
         Ok(w)
     }
 

@@ -1,0 +1,39 @@
+name: Passive parser fuzz
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src-tauri/src/engine/**'
+      - 'tools/devserver/**'
+      - '.github/workflows/parser-fuzz.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src-tauri/src/engine/**'
+      - 'tools/devserver/**'
+      - '.github/workflows/parser-fuzz.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '39 5 * * 2'
+permissions:
+  contents: read
+jobs:
+  parser-formats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Pinned nightly and LibFuzzer frontend
+        run: |
+          rustup toolchain install nightly-2026-12-23 --profile minimal
+          cargo install --locked --version 0.13.1 cargo-fuzz
+      - name: Replay synthetic examples and short coverage-guided run
+        working-directory: tools/devserver
+        run: |
+          mkdir -p "$RUNNER_TEMP/parser-fuzz-corpus"
+          cp fuzz/seeds/* "$RUNNER_TEMP/parser-fuzz-corpus/"
+          cargo +nightly-2026-12-23 fetch --locked --manifest-path fuzz/Cargo.toml
+          CARGO_NET_OFFLINE=true cargo +nightly-2026-12-23 fuzz run --codegen-units 16 parser_formats "$RUNNER_TEMP/parser-fuzz-corpus/" -- -max_len=4097 -runs=10000 -max_total_time=120 -timeout=5 -rss_limit_mb=1024
+          git diff --exit-code -- fuzz/Cargo.lock

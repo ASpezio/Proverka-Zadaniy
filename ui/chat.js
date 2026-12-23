@@ -182,10 +182,20 @@ async function send(){
   const submitted=ui.value;const body=submitted.trim()||"Изучи прикреплённые материалы.";const ids=attachments.map(a=>a.id);
   const plan=await api("chat_prepare_send",{thread_id:thread.id,body,refs,attachments:ids,forget_refs:true});pending=plan;
   $("model").textContent=(plan.provider||"Модель")+" · "+(plan.model||"")+(plan.off_device?" · Вне ПК":" · Локально");
-  const content=el("div");content.append(el("p",plan.off_device?"Данные будут переданы внешнему серверу. Проверьте состав.":"Проверьте материал, передаваемый модели."),el("p",(plan.notes||[]).join("\n")),el("pre",plan.preview||""));
-  if(!await confirmUi("Перед отправкой",content,"Отправить")){await api("chat_plan_cancel",{plan_id:plan.plan_id}).catch(()=>{});pending=null;return;}
+  let confirmed=false,remember=false;
+  // Older engines do not return review_required: always show the preview in that case.
+  if(plan.review_required!==false){
+   const content=el("div"),choice=el("input"),label=el("label"),description=el("p");
+   choice.type="checkbox";choice.id="rememberSendScope";choice.checked=false;
+   label.htmlFor=choice.id;label.append(choice,document.createTextNode(plan.plain_local?" Не спрашивать для этой локальной модели в свободных диалогах без источников":" Не спрашивать для этой модели и этих материалов в этом диалоге"));
+   const destination=[plan.provider,plan.model,plan.origin].filter(Boolean).join(" · ");
+   description.textContent=plan.plain_local?"Это касается ваших следующих вопросов и истории беседы. Файл, @источник или другая модель потребуют проверки.":"Новые вопросы и история с теми же материалами пойдут без этого окна. Новый файл, изменение источника, адреса или модели потребует проверки.";
+   content.append(el("p",plan.off_device?"Текст уйдёт за пределы ПК. Проверьте, что можно передать.":"Состав сообщения для локальной модели:"),el("strong",destination),el("p",(plan.notes||[]).join("\n")),label,description,el("small","Вернуть проверку: История → Всегда проверять отправку."),el("pre",plan.preview||""));
+   if(!await confirmUi("Перед отправкой",content,"Отправить")){await api("chat_plan_cancel",{plan_id:plan.plan_id}).catch(()=>{});pending=null;return;}
+   confirmed=true;remember=choice.checked;
+  }
   primeChatAudio();
-  const j=await api("chat_send",{plan_id:plan.plan_id,confirm:true});run=j.run_id;if(ui.value===submitted)ui.value="";attachments=attachments.filter(a=>!ids.includes(a.id));pending=null;keepDraft();thread.messages=(thread.messages||[]).concat({role:"user",body});drawMessages({role:"assistant",body:"Ожидание ответа…"});showContext();msg("Ответ модели");playChatSound("sent");
+  const j=await api("chat_send",{plan_id:plan.plan_id,confirm:confirmed,remember_scope:remember});run=j.run_id;if(ui.value===submitted)ui.value="";attachments=attachments.filter(a=>!ids.includes(a.id));pending=null;keepDraft();thread.messages=(thread.messages||[]).concat({role:"user",body});drawMessages({role:"assistant",body:"Ожидание ответа…"});showContext();msg("Ответ модели");playChatSound("sent");
   pollRun();
  }catch(e){err(e);playChatSound("error");}finally{busy=false;updateButtons();}
 }
@@ -242,6 +252,12 @@ async function openMicInput(id){
  const track=stream.getAudioTracks()[0];
  if(!track||id&&track.getSettings?.().deviceId!==id){releaseTracks(stream);throw new DOMException("Устройство не подтверждено","OverconstrainedError");}return stream;
 }
+// Only acknowledge while the user-requested input is actually open. A denial,
+// a closed dialog or a canceled start cannot turn an opt-in into a saved grant.
+async function acknowledgeMic(arm){
+ if(arm?.ticket)try{await api("mic_acquired",{ticket:arm.ticket});}
+ catch(e){err("Доступ получен на этот раз, но разрешение не удалось запомнить: "+e);}
+}
 function speechMode(s){if(s.mode==="web")return "web";if(s.mode==="windows")return "windows";return s.url&&s.model?"api":"setup";}
 function micProblem(e){
  const help={NotAllowedError:"Микрофон не разрешён. Проверьте разрешение окна и Windows → Параметры → Конфиденциальность и безопасность → Микрофон → Разрешить классическим приложениям доступ.",SecurityError:"Доступ к микрофону запрещён настройками Windows или WebView2.",NotFoundError:"Микрофон не найден. Подключите устройство и проверьте Параметры Windows → Система → Звук → Ввод.",NotReadableError:"Микрофон занят другим приложением или отключён. Освободите устройство и повторите.",OverconstrainedError:"Выбранный микрофон больше не доступен. В «Диктовке» выберите другое устройство или системный вход.",AbortError:"Подключение микрофона прервано. Проверьте устройство и повторите."};
@@ -251,12 +267,16 @@ function opt(sel,value,title){const o=el("option",title);o.value=value;sel.appen
 async function configureStt(){
  if($("modal").open)return;if(record||voiceProcessing){msg("Сначала завершите или отмените диктовку.");return;}
  if(TAURI){try{stt={...stt,...await api("chat_stt_get")};}catch(e){err(e);return;}}
+ const micPref=TAURI?await api("mic_permission_get").catch(()=>null):null;
+ const prefSection=el("div"),remember=el("input"),rememberLabel=el("label"," Запомнить разрешение на микрофон на этом компьютере");
+ remember.type="checkbox";remember.id="rememberMicPermission";remember.checked=micPref?.remember===true;rememberLabel.prepend(remember);
+ if(micPref){prefSection.append(rememberLabel,el("p","Первый запрос подтвердите в окне приложения. Потом микрофон будет включаться только по вашему нажатию. Чтобы снова спрашивать, снимите галочку и сохраните. Это не разрешение передавать звук; настройки Windows по-прежнему действуют."));}
  const d=el("div"),modeLabel=el("label","Как распознавать речь","form-field"),select=el("select");select.id="dictationMode";modeLabel.append(select);
- opt(select,"api","Сервис распознавания · запись по нажатию");opt(select,"web","Web Speech · системный микрофон");opt(select,"windows","Запасной вариант · Win+H");select.value=speechMode(stt)==="setup"?"api":speechMode(stt);
+ opt(select,"api","Сервис распознавания · диктовка по фразам");opt(select,"web","Web Speech · системный микрофон");opt(select,"windows","Запасной вариант · Win+H");select.value=speechMode(stt)==="setup"?"api":speechMode(stt);
  const osHelp=el("p","Без настройки сервера. Поставьте курсор в поле сообщения и нажмите Win+H. Распознавание выполняет Windows и может использовать интернет (Microsoft). Выберите вход в Параметры Windows → Система → Звук → Ввод. Остановка — кнопкой микрофона на панели Windows.");
  const webHelp=el("p","Web Speech сам выбирает микрофон и может передавать звук службе браузера; поддерживается не во всех версиях WebView2. Чтобы указать конкретный вход, выберите «Сервис распознавания».");
  const setup=el("div"),devLabel=el("label","Устройство ввода","form-field"),devices=el("select"),hint=el("p"),meter=el("meter");devices.id="dictationDevice";meter.min=0;meter.max=1;meter.value=0;meter.hidden=true;meter.setAttribute("aria-label","Уровень сигнала микрофона");hint.setAttribute("role","status");devLabel.append(devices);
- const refresh=btn("Показать микрофоны",()=>probe(false)),test=btn("Проверить микрофон · 3 сек",()=>probe(true));
+ const refresh=btn("Показать микрофоны",e=>probe(false,e)),test=btn("Проверить микрофон · 3 сек",e=>probe(true,e));
  let ended=false,attempt=0,stream=null,ctx=null,timer=0,frame=0,busyProbe=false,listEpoch=0;
  function stopProbe(){attempt++;clearTimeout(timer);cancelAnimationFrame(frame);releaseTracks(stream);stream=null;if(ctx){ctx.close().catch(()=>{});ctx=null;}meter.hidden=true;busyProbe=false;refresh.disabled=test.disabled=false;}
  function safe(){return !ended&&select.value==="api";}
@@ -268,13 +288,14 @@ async function configureStt(){
   if(id&&!inputs.some(e=>e.deviceId===id))opt(devices,id,"Сохранённый микрофон (не виден сейчас)");
   devices.value=id;return inputs.length;
  }
- async function probe(level){
+ async function probe(level,event){
+  if(!event?.isTrusted||event.currentTarget!==(level?test:refresh))return;
   if(!safe()||busyProbe)return;if(!TAURI||micState!==1||!navigator.mediaDevices?.getUserMedia){hint.textContent="Для проверки нужен доступ к микрофону в установленной программе.";return;}
   busyProbe=true;refresh.disabled=test.disabled=true;const id=++attempt;hint.textContent="Ожидаем разрешение на краткий доступ к микрофону…";
   try{
-   await api("mic_arm");if(!safe()||id!==attempt)return;
+   const arm=await api("mic_arm",{action:level?"device-test":"device-list"});if(!safe()||id!==attempt)return;
    const fresh=await openMicInput(level?devices.value:"");
-   if(!safe()||id!==attempt){releaseTracks(fresh);return;}stream=fresh;
+   if(!safe()||id!==attempt){releaseTracks(fresh);return;}stream=fresh;await acknowledgeMic(arm);if(!safe()||id!==attempt)return;
    const name=stream.getAudioTracks()[0]?.label||"Микрофон";const count=await list(devices.value);if(!safe()||id!==attempt)return;
    if(!level){hint.textContent=count?"Список обновлён. Выберите нужный микрофон.":"Доступный вход: "+name;stopProbe();return;}
    hint.textContent="Скажите несколько слов: "+name+". Звук не записывается и никуда не отправляется.";
@@ -289,6 +310,7 @@ async function configureStt(){
  opt(devices,"","Системный микрофон Windows");if(chosenMic()){opt(devices,chosenMic(),"Сохранённый микрофон");devices.value=chosenMic();}
  const [l1,url]=inputField("Адрес сервиса распознавания",stt.url||""),[l2,model]=inputField("Модель распознавания",stt.model||""),[l3,key]=inputField("Новый ключ (не показываем сохранённый)","","password");url.placeholder="http://127.0.0.1:8000/v1/audio/transcriptions";model.placeholder="Имя модели на вашем сервере";key.placeholder=stt.has_api_key?"Ключ уже задан; оставьте пустым":"Если требуется сервисом";
  const clearLabel=el("label"," Удалить сохранённый ключ"),clear=el("input");clear.type="checkbox";clearLabel.prepend(clear);
+ const clearDelivery=btn("Сбросить запомненный выбор передачи голоса",()=>{forgetDelivery();clearDelivery.textContent="Выбор сброшен. При следующей диктовке спросим снова.";clearDelivery.disabled=true;});
  const extra=el("details"),validation=el("p");extra.append(el("summary","Ключ доступа (если нужен)"),l3,clearLabel);validation.setAttribute("role","alert");
  setup.append(devLabel,refresh,test,meter,hint,el("p","Проверка ненадолго включает микрофон, но не сохраняет и не передаёт звук. Для диктовки нужна модель распознавания речи, не обычная текстовая модель."),l1,l2,extra,validation);
  function valid(){
@@ -300,68 +322,131 @@ async function configureStt(){
   if(!model.value.trim()){validation.textContent="Введите имя модели, которую использует ваш сервис распознавания.";model.focus();return false;}return true;
  }
  function switchMode(){stopProbe();osHelp.hidden=select.value!=="windows";webHelp.hidden=select.value!=="web";setup.hidden=select.value!=="api";if(!setup.hidden)list(devices.value);}
- select.onchange=switchMode;devices.onchange=stopProbe;d.append(el("p","Выберите способ один раз. В режиме сервиса нажмите микрофон, говорите и нажмите ещё раз: текст появится в черновике."),modeLabel,osHelp,webHelp,setup);switchMode();
+ select.onchange=switchMode;devices.onchange=stopProbe;d.append(el("p","Выберите способ один раз. Нажмите микрофон, говорите и нажмите ещё раз для остановки. Локальный сервис добавляет текст по фразам с небольшой задержкой. Для внешнего сервиса вы выбираете, когда передавать звук."),modeLabel,osHelp,webHelp,prefSection,setup,clearDelivery);switchMode();
  const leave=()=>{ended=true;stopProbe();};window.addEventListener("pagehide",leave);
  try{if(await confirmUi("Диктовка и микрофон",d,"Сохранить",valid)){
    ended=true;stopProbe();const mode=select.value,p={mode,url:mode==="api"?url.value.trim():stt.url,model:mode==="api"?model.value.trim():stt.model};if(mode==="api"&&(clear.checked||key.value))p.api_key=clear.checked?"":key.value;
-   stt=await api("chat_stt_set",p);if(mode==="api")rememberMic(devices.value);msg("Настройки диктовки сохранены");updateButtons();
+   const lastScope=speechScope(stt);stt=await api("chat_stt_set",p);if(speechScope(stt)!==lastScope||p.api_key!==undefined)forgetDelivery();if(micPref&&remember.checked!==micPref.remember)await api("mic_permission_set",{remember:remember.checked});if(mode==="api")rememberMic(devices.value);msg("Настройки диктовки сохранены");updateButtons();
   }}catch(e){err(e);}finally{leave();window.removeEventListener("pagehide",leave);key.value="";}
 }
-function insertVoice(text,rev,tid){
- if(rev!==voiceRev||thread?.id!==tid)return;const value=String(text||"").trim();if(value){ui.setRangeText((ui.selectionStart&& !/\s/.test(ui.value[ui.selectionStart-1])?" ":"")+value,ui.selectionStart,ui.selectionEnd,"end");ui.focus();updateButtons();}
+// Only the selected receiving endpoint + model (or the explicit system Web Speech
+// service) can reuse an opted-in speech choice on this installation.
+const speechChoiceKey="pv.chat.voice-delivery.v1";
+function speechScope(c){return JSON.stringify(c.mode==="web"?["web"]:[c.mode,c.url,c.model]);}
+function savedDelivery(c){try{const p=JSON.parse(localStorage.getItem(speechChoiceKey));return p?.scope===speechScope(c)&&["live","batch"].includes(p.choice)?p.choice:"";}catch(_){return "";}}
+function forgetDelivery(){try{localStorage.removeItem(speechChoiceKey);}catch(_){}}
+function saveDelivery(c,choice){try{localStorage.setItem(speechChoiceKey,JSON.stringify({scope:speechScope(c),choice}));}catch(_){}}
+function loopbackSpeech(c){try{const u=new URL(c.url);return u.hostname==="localhost"||u.hostname==="[::1]"||/^127\.\d+\.\d+\.\d+$/.test(u.hostname)&&u.hostname.split(".").every(n=>+n<=255);}catch(_){return false;}}
+async function chooseDelivery(c){
+ if(c.mode==="api"&&loopbackSpeech(c))return "live";
+ const previous=savedDelivery(c);if(previous)return previous;
+ const body=el("div"),remember=el("input"),label=el("label"," Запомнить мой выбор на этом компьютере");remember.type="checkbox";remember.id="rememberSpeechChoice";label.prepend(remember);
+ const web=c.mode==="web",choice=el("select");choice.id="speechDelivery";
+ if(web)body.append(el("p","Web Speech может сразу отправлять речь службе браузера. Промежуточный текст появится в черновике. Приложение не управляет тем, где система распознаёт речь."));
+ else{
+  body.append(el("p","Внешний сервис: "+c.url),el("p","Модель: "+c.model),el("p","В режиме живой диктовки короткие записи отправляются по мере речи, до остановки микрофона. Уже переданный звук отозвать нельзя."));
+  const selectLabel=el("label","Когда отправлять звук","form-field");opt(choice,"live","Во время речи, по фрагментам");opt(choice,"batch","Только после остановки и отдельного подтверждения");selectLabel.append(choice);body.append(selectLabel);
+ }
+ body.append(label,el("p","Выбор можно сбросить в настройках диктовки. Отмена не включает микрофон."));
+ if(!await confirmUi(web?"Передача голоса":"Как распознавать запись?",body,web?"Разрешить запись":"Начать в выбранном режиме"))return "";
+ const chosen=web?"live":choice.value;if(remember.checked)saveDelivery(c,chosen);return chosen;
+}
+function resetVoiceButton(){$("mic").classList.remove("recording");$("mic").textContent="🎙 Микрофон";}
+function voiceActive(r){return record===r&&!r.cancel&&r.rev===voiceRev&&thread?.id===r.tid;}
+function finishVoice(r,status){
+ if(record!==r)return;
+ clearTimeout(r.timer);r.writer.close(!!r.speech&&!r.cancel);r.queue.length=0;record=null;voiceProcessing=false;resetVoiceButton();if(status)msg(status);updateButtons();
 }
 function endVoice(cancel){
- const r=record;record=null;if(cancel)voiceRev++;if(r){r.cancel=cancel;try{if(r.rec?.state==="recording")r.rec.stop();if(r.speech)cancel?r.speech.abort():r.speech.stop();}catch(_){}r.stream?.getTracks().forEach(t=>t.stop());clearTimeout(r.timer);}
- $("mic").classList.remove("recording");$("mic").textContent="🎙 Микрофон";if(cancel)msg("Диктовка отменена");
+ const r=record;if(!r){if(cancel)voiceRev++;return;}
+ if(cancel){
+  ++voiceRev;r.cancel=true;r.queue.length=0;r.capture?.stop(true);try{r.speech?.abort();}catch(_){}
+  finishVoice(r,"Диктовка отменена. Распознанные фразы и ваши правки остались в черновике.");return;
+ }
+ if(r.stopping)return;
+ r.stopping=true;voiceProcessing=true;clearTimeout(r.timer);$("mic").classList.remove("recording");$("mic").textContent="× Отменить распознавание";
+ msg("Микрофон выключен. Распознаём окончание…");
+ try{if(r.capture)r.capture.stop();else if(r.speech)r.speech.stop();else endVoice(true);}catch(e){endVoice(true);err(micProblem(e));}
 }
-async function mic(){
+// Serialize IPC even across a cancelled recording and an immediately opened new one.
+let speechRequestTail=Promise.resolve();
+async function consumeClips(r){
+ if(r.draining||!voiceActive(r))return;
+ r.draining=true;
+ try{
+  while(r.queue.length&&voiceActive(r)){
+   const blob=r.queue.shift();
+   if(!r.live&&!r.local&&!r.authorized){
+    if($("modal").open){finishVoice(r,"Запись удалена без отправки: сначала закройте открытое окно.");return;}
+    r.authorized=await askText("Передать запись на распознавание?","Микрофон уже выключен. Отправить эту запись на "+r.config.url+" · "+r.config.model+"? При отмене запись будет удалена без отправки.","Отправить запись");
+    if(!voiceActive(r))return;
+    if(!r.authorized){finishVoice(r,"Запись удалена без отправки");return;}
+   }
+   if(!r.stopping)msg("Идёт запись. Распознаём фрагмент… Текст появится в черновике.");
+   const request=speechRequestTail.then(async()=>{
+    if(!voiceActive(r))return;
+    const data=new Uint8Array(await blob.arrayBuffer());if(!voiceActive(r))return;
+    return JSON.parse(await TAURI.core.invoke("chat_transcribe",data,{headers:{"x-stt-url":r.config.url,"x-stt-model":r.config.model,"x-stt-mime":blob.type,"x-stt-consent":r.authorized?"yes":"no"}}));
+   });
+   speechRequestTail=request.then(()=>{},()=>{});const result=await request;
+   if(!voiceActive(r))return;
+   if(result?.text?.trim()){r.writer.insert(result.text);r.count++;}
+   if(!r.stopping)msg("Идёт запись. "+(r.count?"Текст добавляется по фразам.":"Ждём следующую фразу.")+" Esc — отменить.");
+  }
+ }catch(e){if(voiceActive(r)){endVoice(true);err("Ошибка распознавания: "+(e.message||e)+". Уже распознанный текст сохранён в поле.");}return;}
+ finally{r.draining=false;}
+ if(voiceActive(r)&&r.finished)finishVoice(r,r.limit?"Запись остановлена: сервис не успевал за диктовкой. Все принятые фрагменты обработаны.":r.count?"Расшифровка готова":"Речь не распознана. Проверьте микрофон и повторите.");
+}
+async function mic(event){
+ // Sample the real, specific user control synchronously. An awaited IPC /
+ // consent dialog can legitimately lose transient browser user activation.
+ const action=event?.isTrusted&&(event.type==="click"&&event.currentTarget===$("mic")?"record-button":event.type==="keydown"&&event.ctrlKey&&event.code==="KeyM"&&event.currentTarget===document?"record-shortcut":"");
+ if(!action)return;
  if(!thread||thread.archived||thread.detached||run||busy||$("modal").open)return;
- if(voiceProcessing){voiceProcessing=false;++voiceRev;msg("Результат распознавания будет отброшен");return;}
- if(record){const started=!!(record.rec||record.speech);endVoice(!started);return;}
+ if(record){endVoice(record.stopping||!(record.capture||record.speech));return;}
  if(!TAURI){msg("Диктовка доступна в установленном приложении");return;}
  if(speechMode(stt)==="setup"){await configureStt();return;}
  if(speechMode(stt)==="windows"){
   const ok=await askText("Голосовой ввод Windows","Сейчас приложение не записывает звук. Нажмите «Перейти к вводу», затем Win+H и говорите в микрофон, выбранный в Windows. Система распознаёт речь и может использовать сервис Microsoft. Полученный текст останется в черновике до вашей отправки.","Перейти к вводу");
   if(ok){ui.focus();msg("Нажмите Win+H для диктовки. Остановить — микрофоном на панели Windows.");}return;
  }
- if(micState!==1){msg("Защищённый доступ WebView2 не активен. Можно выбрать голосовой ввод Windows (Win+H). ");return;}
- if(stt.mode==="api"&&(!stt.model||!stt.url)){await configureStt();return;}
- const originThread=thread.id;const config={...stt};let local=false;try{const u=new URL(config.url);local=u.hostname==="localhost"||u.hostname==="[::1]"||(/^127\.\d+\.\d+\.\d+$/.test(u.hostname)&&u.hostname.split(".").every(n=>+n<=255));}catch(_){}
- let consent=false;
+ if(micState!==1){msg("Защищённый доступ WebView2 не активен. Можно выбрать голосовой ввод Windows (Win+H).");return;}
+ const tid=thread.id,config={...stt};
  if(config.mode==="web"&&!(window.SpeechRecognition||window.webkitSpeechRecognition)){msg("Web Speech недоступен в этом окне. В «Диктовке» выберите сервис распознавания или Win+H.");return;}
- if(config.mode==="web"){consent=await askText("Передача голоса","Web Speech может передавать речь службе браузера сразу во время диктовки. Разрешить для этой записи?","Разрешить запись");if(!consent)return;}
- if(thread?.id!==originThread||run||busy||thread.archived||thread.detached)return;
- const rev=++voiceRev,tid=thread.id;let r={cancel:false};record=r;$("mic").classList.add("recording");$("mic").textContent="■ Завершить";msg("Запрос микрофона…");
+ const delivery=await chooseDelivery(config);
+ if(!delivery||record||thread?.id!==tid||run||busy||thread.archived||thread.detached)return;
+ const local=config.mode==="api"&&loopbackSpeech(config);
+ const r={tid,config,rev:++voiceRev,live:delivery==="live",authorized:!local&&delivery==="live",local,queue:[],count:0,writer:ChatDictation.editor(ui,()=>ui.oninput())};
+ record=r;$("mic").classList.add("recording");$("mic").textContent="■ Завершить";msg("Запрос микрофона…");
  try{
-  await api("mic_arm");if(r.cancel||rev!==voiceRev||record!==r)return;
+  const arm=await api("mic_arm",{action});if(!voiceActive(r))return;
   if(config.mode==="web"){
-   const Speech=window.SpeechRecognition||window.webkitSpeechRecognition;if(!Speech)throw Error("Этот WebView не поддерживает распознавание Web Speech");
-   const sr=new Speech();r.speech=sr;sr.lang="ru-RU";sr.continuous=true;sr.interimResults=false;let final="";
-   sr.onresult=e=>{for(let i=e.resultIndex;i<e.results.length;i++)if(e.results[i].isFinal)final+=e.results[i][0].transcript+" ";};
-   sr.onerror=e=>{if(record!==r)return;endVoice(true);err("Web Speech недоступен: "+e.error+". Попробуйте Win+H или сервис распознавания.");};sr.onend=()=>{if(record===r)endVoice(false);if(!r.cancel&&rev===voiceRev&&thread?.id===tid){insertVoice(final,rev,tid);msg(final.trim()?"Расшифровка готова":"Речь не распознана. Проверьте микрофон и повторите.");}};sr.start();
+   const Speech=window.SpeechRecognition||window.webkitSpeechRecognition,sr=r.speech=new Speech();
+   sr.lang="ru-RU";sr.continuous=true;sr.interimResults=true;
+   sr.onaudiostart=()=>{if(voiceActive(r))acknowledgeMic(arm);};
+   sr.onresult=e=>{if(voiceActive(r))r.writer.speech(e);};
+   sr.onerror=e=>{if(voiceActive(r)){endVoice(true);err("Web Speech недоступен: "+e.error+". Попробуйте Win+H или сервис распознавания.");}};
+   sr.onend=()=>{if(voiceActive(r))finishVoice(r,"Диктовка завершена. Распознанный текст остаётся в черновике.");};sr.start();
   }else{
    if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw Error("Микрофон недоступен в этом WebView");
-   const stream=await openMicInput(chosenMic());if(r.cancel||rev!==voiceRev||record!==r){releaseTracks(stream);return;}
-   r.stream=stream;for(const track of stream.getAudioTracks())track.addEventListener("ended",()=>{if(record!==r)return;endVoice(true);msg("Микрофон отключён во время записи. Запись отменена без отправки. Подключите устройство или выберите другое в «Диктовке».");},{once:true});const mime=["audio/webm;codecs=opus","audio/ogg;codecs=opus","audio/mp4"].find(m=>MediaRecorder.isTypeSupported(m));if(!mime)throw Error("Нет поддерживаемого аудиокодека");
-   const rec=new MediaRecorder(stream,{mimeType:mime});r.rec=rec;let chunks=[],size=0;rec.ondataavailable=e=>{size+=e.data.size;if(size>10*1024*1024){endVoice(true);msg("Запись превышает лимит 10 МиБ");}else chunks.push(e.data);};
-   rec.onerror=()=>{endVoice(true);msg("Ошибка записи");};
-   rec.onstop=async()=>{
-    releaseTracks(stream);if(r.cancel||voiceRev!==rev||thread?.id!==tid){chunks.length=0;return;}
-    if(!size){chunks.length=0;msg("Не удалось записать звук. Проверьте микрофон и повторите.");return;}
-    if(!local&&$("modal").open){chunks.length=0;msg("Запись удалена без отправки: сначала закройте открытое окно.");return;}
-    voiceProcessing=true;
-    try{
-     if(!local){consent=await askText("Передать запись на распознавание?","Микрофон уже выключен. Для преобразования речи в текст будет отправлена только эта запись: "+config.url+". Если отменить, запись будет удалена без отправки.","Отправить запись");if(!consent){msg("Запись удалена без отправки");return;}}
-     if(voiceRev!==rev||thread?.id!==tid)return;msg("Распознаём запись…");
-     const blob=new Blob(chunks,{type:rec.mimeType});chunks.length=0;
-     const text=JSON.parse(await TAURI.core.invoke("chat_transcribe",new Uint8Array(await blob.arrayBuffer()),{headers:{"x-stt-url":config.url,"x-stt-model":config.model,"x-stt-mime":rec.mimeType,"x-stt-consent":consent?"yes":"no"}}));
-     insertVoice(text.text,rev,tid);if(rev===voiceRev)msg(String(text.text||"").trim()?"Расшифровка готова":"Сервис не распознал речь. Проверьте сигнал и повторите.");
-    }catch(e){if(rev===voiceRev)err(e);}finally{chunks.length=0;if(rev===voiceRev)voiceProcessing=false;}
-   };
-   rec.start(500);
+   const stream=await openMicInput(chosenMic());if(!voiceActive(r)){releaseTracks(stream);return;}
+   const mime=["audio/webm;codecs=opus","audio/ogg;codecs=opus","audio/mp4"].find(m=>MediaRecorder.isTypeSupported(m));
+   if(!mime){releaseTracks(stream);throw Error("Нет поддерживаемого аудиокодека");}
+   for(const track of stream.getAudioTracks())track.addEventListener("ended",()=>{
+    if(voiceActive(r)&&!r.stopping){endVoice(true);msg("Микрофон отключён во время записи. Новых отправок не будет. Уже распознанный текст остаётся в черновике.");}
+   },{once:true});
+   r.capture=ChatDictation.capture(stream,mime,r.live,{
+    enqueue(blob){if(voiceActive(r)){r.queue.push(blob);consumeClips(r);}},
+    hasRoom(){return r.queue.length<3;},
+    full(){r.limit=true;r.stopping=true;voiceProcessing=true;$("mic").classList.remove("recording");$("mic").textContent="× Отменить распознавание";msg("Сервис не успевает: микрофон выключен, заканчиваем оставшиеся фрагменты.");},
+    done(){r.finished=true;consumeClips(r);},
+    error(message){if(voiceActive(r)){endVoice(true);err(message);}}
+   });
+   acknowledgeMic(arm);
   }
-  r.timer=setTimeout(()=>{if(record===r)endVoice(false);},120000);msg("Идёт запись: "+(r.stream?.getAudioTracks()[0]?.label||"системный микрофон")+". Esc — отменить");
- }catch(e){if(rev===voiceRev&&record===r){endVoice(true);err(micProblem(e));}}
+  r.timer=setTimeout(()=>{if(voiceActive(r))endVoice(false);},ChatDictation.maxMs);
+  msg(r.live?"Идёт запись. Текст появится по мере распознавания. Esc — отменить.":"Идёт запись. Звук не будет отправлен до остановки и подтверждения.");
+ }catch(e){if(voiceActive(r)){endVoice(true);err(micProblem(e));}}
 }
 async function closeChat(){endVoice(true);if(run)try{await api("chat_cancel",{run_id:run});}catch(_){}if(TAURI)await api("close");else window.close();}
 ui.oninput=()=>{keepDraft();updateButtons();if(!run)$("tokens").textContent="≈ "+Math.ceil(ui.value.length/3)+" токенов в тексте (без источников)";};ui.addEventListener("keydown",e=>{if(e.key==="@"&&!e.isComposing){e.preventDefault();openMentions();}});
@@ -370,10 +455,11 @@ $("forkArchive").onclick=async()=>{if(!thread||(!thread.archived&&!thread.detach
 $("newChat").onclick=()=>newThread().catch(err);$("historyToggle").onclick=()=>{$("history").hidden=!$("history").hidden;$("historyToggle").setAttribute("aria-expanded",String(!$("history").hidden));historyList().catch(err);};$("historyClose").onclick=()=>{$("history").hidden=true;$("historyToggle").setAttribute("aria-expanded","false");};
 $("historyQuery").oninput=()=>historyList().catch(err);$("presetsToggle").onclick=()=>{$("presets").hidden=!$("presets").hidden;};
 $("clearHistory").onclick=async()=>{if(run||busy)return;if(await askText("Очистить историю?","Все сохранённые диалоги будут удалены.","Очистить")){await api("chat_history_clear",{confirmed:true});draftMap.clear();await newThread();}};
+$("resetSendReview").onclick=async()=>{try{await api("chat_send_trust_reset");msg("Теперь состав запроса показывается перед каждой отправкой.");$("resetSendStatus").textContent="Проверка включена для всех отправок.";}catch(e){err(e);}};
 $("retention").onchange=()=>api("chat_prefs_set",{retention_days:+$("retention").value}).catch(err);$("exportChat").onclick=async()=>{if(!TAURI){msg("Экспорт доступен в программе");return;}const format=$("exportFormat").value,d=el("div"),check=el("input");check.type="checkbox";const lab=el("label"," Включить оригиналы прикреплённых файлов");lab.prepend(check);d.append(el("p","История может содержать персональные данные."));if(format==="json")d.append(lab);if(!await confirmUi("Экспорт диалога",d,"Выбрать файл"))return;try{const r=await api("pick_export",{thread_id:thread.id,format,include_files:check.checked});if(r&&Object.keys(r).length)msg("Экспорт завершён");}catch(e){err(e);}};
 $("importChat").onclick=async()=>{if(run||busy||!TAURI)return;try{const p=await api("pick_import");if(!p.preview_token)return;const d=el("div");d.append(el("p","Диалогов в архиве: "+p.count));const mode=el("select");for(const [v,t] of [["merge","Добавить к истории"],["replace","Заменить всю историю"]]){const o=el("option",t);o.value=v;mode.append(o);}d.append(mode);if(await confirmUi("Импорт истории",d,"Импортировать")){if(mode.value==="replace"&&!await askText("Заменить всю историю?","Существующие диалоги будут удалены.","Заменить"))return;const r=await api("confirm_import",{preview_token:p.preview_token,mode:mode.value,confirmed:true});await historyList();await newThread();msg("Импортировано: "+r.imported);}}catch(e){err(e);}};
 $("attach").onclick=pick;$("mentionButton").onclick=openMentions;$("entityQuery").oninput=entities;$("sttSettings").onclick=configureStt;$("mic").onclick=mic;
-document.addEventListener("keydown",e=>{if(e.isComposing||e.repeat)return;if(e.ctrlKey&&e.key==="Enter"&&!$("modal").open){e.preventDefault();send();}else if(e.ctrlKey&&e.code==="KeyM"&&!$("modal").open){e.preventDefault();mic();}else if(e.key==="Escape"&&!$("modal").open){e.preventDefault();if(record)endVoice(true);else if(voiceProcessing){++voiceRev;voiceProcessing=false;msg("Результат распознавания будет отброшен");}else if(!$("mentions").hidden)$("mentions").hidden=true;else if(!$("history").hidden)$("history").hidden=true;else closeChat();}});
+document.addEventListener("keydown",e=>{if(e.isComposing||e.repeat)return;if(e.ctrlKey&&e.key==="Enter"&&!$("modal").open){e.preventDefault();send();}else if(e.ctrlKey&&e.code==="KeyM"&&!$("modal").open){e.preventDefault();mic(e);}else if(e.key==="Escape"&&!$("modal").open){e.preventDefault();if(record)endVoice(true);else if(voiceProcessing){++voiceRev;voiceProcessing=false;msg("Результат распознавания будет отброшен");}else if(!$("mentions").hidden)$("mentions").hidden=true;else if(!$("history").hidden)$("history").hidden=true;else closeChat();}});
 if(TAURI)TAURI.event.listen("chat_close_requested",closeChat);
 window.addEventListener("pagehide",()=>endVoice(true));
 (async()=>{try{const p=await api("chat_prefs_get");if(TAURI)stt={...stt,...await api("chat_stt_get")};$("retention").value=String(p.retention_days??90);const list=await api("chat_history_list");const globalThread=list.threads?.find(t=>t.mode==="global");if(globalThread)await selectThread(globalThread.id);if(!TAURI){const c=new URLSearchParams(location.search).get("context");if(c)await openContext(JSON.parse(c));}await shellTick();if(!thread)await newThread();setInterval(shellTick,650);}catch(e){err(e);}})();

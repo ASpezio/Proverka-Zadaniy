@@ -342,6 +342,56 @@ pub fn grade_schema() -> Json {
         )
 }
 
+/// Validate the keywords used in our own grade schema, without coercing model
+/// strings or booleans to numbers. Paths contain schema keys/indices only,
+/// never student text. Compatibility mode checks every supplied field but
+/// leaves missing fields to the established semantic/manual-review gate.
+pub fn grade_schema_error(value: &Json, schema: &Json, required: bool) -> Option<String> {
+    fn check(v: &Json, s: &Json, path: &str, required: bool) -> Option<String> {
+        let matches_type = |name| match name {
+            Some("object") => matches!(v, Json::Obj(_)),
+            Some("array") => matches!(v, Json::Arr(_)),
+            Some("integer") => matches!(v, Json::Num(n) if n.is_finite() && n.fract() == 0.),
+            Some("number") => matches!(v, Json::Num(n) if n.is_finite()),
+            Some("string") => matches!(v, Json::Str(_)),
+            Some("boolean") => matches!(v, Json::Bool(_)),
+            Some("null") => v.is_null(),
+            _ => false,
+        };
+        let ty = s.get("type");
+        let ok = matches_type(ty.as_str()) || ty.as_arr().iter().any(|t| matches_type(t.as_str()));
+        if !ok || (!s.get("enum").is_null() && !s.get("enum").as_arr().contains(v)) {
+            return Some(path.to_owned());
+        }
+        match v {
+            Json::Num(n) if s.get("minimum").as_f64().is_some_and(|min| *n < min)
+                || s.get("maximum").as_f64().is_some_and(|max| *n > max) => Some(path.to_owned()),
+            Json::Obj(obj) => {
+                if required {
+                    for key in s.get("required").as_arr().iter().filter_map(Json::as_str) {
+                        if !obj.iter().any(|(name, _)| name == key) {
+                            return Some(format!("{path}.{key}"));
+                        }
+                    }
+                }
+                for (key, field) in s.get("properties").as_obj() {
+                    if let Some((_, child)) = obj.iter().find(|(name, _)| name == key) {
+                        if let Some(err) = check(child, field, &format!("{path}.{key}"), required) {
+                            return Some(err);
+                        }
+                    }
+                }
+                None
+            }
+            Json::Arr(items) => items.iter().enumerate().find_map(|(i, item)| {
+                check(item, s.get("items"), &format!("{path}[{i}]"), required)
+            }),
+            _ => None,
+        }
+    }
+    check(value, schema, "$", required)
+}
+
 /// Число из настройки или None (пустое поле — «как у сервера»).
 fn opt_f(j: &Json, k: &str) -> Option<f64> {
     j.get(k).as_f64().or_else(|| j.get(k).as_str().and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok()))

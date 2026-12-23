@@ -1,0 +1,12 @@
+name: Предложение
+description: Новый сценарий преподавателя или улучшение документации.
+title: "[Идея] "
+body:
+  - type: textarea
+    id: task
+    attributes: {label: "Что вы хотели сделать?", description: "Назовите действие и объясните, что сейчас мешает. Без персональных данных."}
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes: {label: "Как проверить результат?", placeholder: "Открываю учебную группу, выбираю … и вижу …"}
+    validations: {required: true}

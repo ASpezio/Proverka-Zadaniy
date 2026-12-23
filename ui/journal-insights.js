@@ -68,6 +68,60 @@ window.JournalInsights = (() => {
     localStorage.setItem("jexpPresentation",JSON.stringify(appearance));
   }
 
+  // One group at a time: an identical name or topic in another group must
+  // never contribute to this baseline. Compare only observed journal marks.
+  function studentProfile(host, group, topics, state) {
+    if (!host) return;
+    if (!group || !group.students.length) {
+      host.textContent = "Для персонального графика выберите одну группу со студентами.";
+      return;
+    }
+    const students = group.students;
+    if (!students.some(p => p.name === state.student)) state.student = "";
+    if (!topics.some(t => t.code === state.topic)) state.topic = "";
+    const topicLabel = t => [...new Set([journalCode(t), t.title, t.subject, t.semester].filter(Boolean))].join(" · ");
+    host.innerHTML = `<div class="ji-profile-head"><div><h3>Студент и группа по темам</h3>
+      <p class="small muted">Сопоставьте оценку с результатами остальных студентов той же группы.</p></div>
+      <label>Студент<select class="input select" data-ji-student><option value="">Выберите студента</option>${students.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("")}</select></label>
+      <label>Тема<select class="input select" data-ji-topic><option value="">Все темы выборки</option>${topics.map(t => `<option value="${esc(t.code)}">${esc(topicLabel(t))}</option>`).join("")}</select></label></div>
+      <div class="ji-profile-result" data-ji-profile-result></div>`;
+    const student = host.querySelector("[data-ji-student]"), topic = host.querySelector("[data-ji-topic]");
+    student.value = state.student;
+    topic.value = state.topic;
+    const value = (s,t) => {
+      const c = s.cells?.[t.code];
+      return c && !c.returned && !c.stale_grade && !c.missing_two
+        && Number.isFinite(c.grade) && c.grade >= 2 && c.grade <= 5 ? c.grade : null;
+    };
+    const number = n => Number(n.toFixed(2)).toLocaleString("ru-RU");
+    const redraw = () => {
+      const area = host.querySelector("[data-ji-profile-result]");
+      const person = students.find(s => s.name === student.value);
+      state.student = student.value;
+      state.topic = topic.value;
+      if (!person) { area.replaceChildren(); return; }
+      const others = students.filter(s => s !== person), selected = topics.filter(t => !topic.value || t.code === topic.value);
+      let count = 0;
+      const mark = n => n == null ? "—" : number(n);
+      const chart = (n,css) => n == null ? "" : `<span aria-hidden="true" class="ji-profile-track"><i class="${css}" style="width:${(n/5)*100}%"></i></span>`;
+      const rows = selected.map(t => {
+        const mine = value(person,t);
+        if (mine != null) count++;
+        const vals = others.map(s => value(s,t)).filter(x => x != null);
+        const avg = vals.length ? vals.reduce((sum,n) => sum+n,0)/vals.length : null;
+        return `<tr><th scope="row">${esc(topicLabel(t))}</th>
+          <td>${mark(mine)}${chart(mine,"mine")}</td><td>${mark(avg)}${chart(avg,"peers")}</td>
+          <td>${vals.length} из ${others.length}</td></tr>`;
+      }).join("");
+      area.innerHTML = `<p><b>${esc(person.name)}</b> · оценено тем: ${count} из ${selected.length}.</p>
+        <div class="ji-scroll" tabindex="0" role="region" aria-label="Оценки по темам"><table class="tp-table"><thead><tr>
+        <th>Тема</th><th>Студент</th><th>Среднее остальных</th><th>У остальных есть оценка</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <p class="small muted">Шкала столбцов от 0 до 5. Прочерк означает, что нет оценки для сравнения. Берутся показанные в журнале оценки от 2 до 5; возвраты, прежние попытки и подставленные двойки за пропуск не учитываются. Это срез ячеек, не формула аттестации. Персональный выбор не меняет групповые графики и выгрузки.</p>`;
+    };
+    student.onchange = topic.onchange = redraw;
+    redraw();
+  }
+
   async function refreshGrade(options) {
     try { rememberExport(options); } catch { /* нет хранилища */ }
     if (S.view !== "journal") return;
@@ -291,7 +345,7 @@ window.JournalInsights = (() => {
   /* @end */
   return {matrix, options,
     /* @edition journal */
-    rememberExport, refreshGrade, gradeButton, calculation,
+    rememberExport, refreshGrade, gradeButton, calculation, studentProfile,
     /* @end */
     /* @edition checking */
     feedback,

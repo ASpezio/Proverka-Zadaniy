@@ -81,10 +81,69 @@ fn has_odbc(core: &Core) -> bool {
         })
     })
 }
+// Do not store consent in subject presets, imported settings, or gradebook data.
+pub(super) const EXECUTION_OPT_IN: &str = "student-execution-v1.enabled";
+const CONSENT: &[u8] = b"appcontainer-only-v1";
+fn native_student_host() -> bool {
+    crate::NATIVE_DESKTOP_HOST && cfg!(all(windows, target_arch = "x86_64"))
+}
+fn consented(root: &std::path::Path) -> bool {
+    use std::{fs, io::Read};
+    let path = root.join(EXECUTION_OPT_IN);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 8192 {
+        return false;
+    }
+    let mut blob = Vec::new();
+    if fs::File::open(path)
+        .and_then(|f| f.take(8193).read_to_end(&mut blob))
+        .is_err()
+        || blob.len() > 8192
+    {
+        return false;
+    }
+    super::crypto::unprotect_key(&blob).is_some_and(|plain| plain == CONSENT)
+}
+pub(super) fn student_enabled(core: &Core) -> bool {
+    native_student_host() && consented(&core.data_dir)
+}
+#[cfg(not(feature = "journal-only"))]
+pub(super) fn set_execution_policy(core: &Core, p: &Json) -> Result<Json, String> {
+    let Json::Bool(enabled) = p.get("enabled") else {
+        return Err("Для разрешения запуска требуется логическое значение.".into());
+    };
+    if *enabled && !native_student_host() {
+        return Err(
+            "Запуск студенческого Python разрешается только в настольном приложении Windows x64."
+                .into(),
+        );
+    }
+    write_consent(&core.data_dir, *enabled)?;
+    Ok(status(core))
+}
+#[cfg(any(test, not(feature = "journal-only")))]
+pub(super) fn write_consent(root: &std::path::Path, enabled: bool) -> Result<(), String> {
+    let path = root.join(EXECUTION_OPT_IN);
+    if enabled {
+        let blob = super::crypto::protect_key(CONSENT)
+            .ok_or("Не удалось сохранить разрешение для этой учётной записи Windows")?;
+        super::vault::write_import_file(&path, &blob, false).map_err(|e| e.to_string())
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
 pub fn status(core: &Core) -> Json {
     Json::obj()
         .with("supported", cfg!(all(windows, target_arch = "x86_64")))
         .with("installed", ready(core))
+        .with("student_supported", native_student_host())
+        .with("student_enabled", student_enabled(core))
         .with("odbc", has_odbc(core))
         .with("path", home(core).to_string_lossy().to_string())
         .with("version", VERSION)
@@ -331,6 +390,9 @@ mod windows {
 pub use windows::install;
 #[cfg(windows)]
 pub fn execute(core: &Core, job: &Json, files: &[(&str, &[u8])]) -> Result<Json, String> {
+    if matches!(job.get("mode").as_str(), Some("pytest" | "script")) && !student_enabled(core) {
+        return Err("Запуск студенческого кода не разрешён в этом профиле.".into());
+    }
     let exe = installed_python(core)?;
     // Установленные до 2.0.2 среды уже проверены. Добавляем только чтение для
     // второго профиля, без повторного скачивания.
@@ -481,5 +543,72 @@ def test_isolated():
         test_workers(&PathBuf::from(
             std::env::var_os("PV_SUBJECT_PYTHON").unwrap(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod execution_policy_tests {
+    use super::*;
+    use std::fs;
+    #[cfg(not(feature = "journal-only"))]
+    use std::sync::Arc;
+
+    #[test]
+    fn execution_policy_is_local_explicit_strict_and_revocable() {
+        let root = std::env::temp_dir().join(format!(
+            "pv-consent-{}",
+            vault::hex(&crypto::random(8).unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        assert!(!consented(&root));
+        fs::write(root.join(EXECUTION_OPT_IN), b"").unwrap();
+        assert!(!consented(&root));
+        fs::write(root.join(EXECUTION_OPT_IN), [CONSENT, b"extra"].concat()).unwrap();
+        assert!(!consented(&root));
+        write_consent(&root, true).unwrap();
+        assert!(consented(&root));
+        write_consent(&root, false).unwrap();
+        write_consent(&root, false).unwrap();
+        assert!(!consented(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(feature = "journal-only"))]
+    #[test]
+    fn execution_policy_through_settings_api_no_devserver_execution() {
+        use super::super::{api, http::StdHttp};
+        let root = std::env::temp_dir().join(format!(
+            "pv-allow-api-{}",
+            vault::hex(&crypto::random(8).unwrap())
+        ));
+        let core = Core::new(root.clone(), Arc::new(StdHttp), Arc::new(|_, _| {}));
+        let status = |r: String| {
+            super::super::json::parse(&r)
+                .unwrap()
+                .get("student_enabled")
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!status(
+            api::dispatch(&core, "subject_status", "{}").unwrap()
+        ));
+        assert!(api::dispatch(&core, "subject_execution_policy", r#"{"enabled":"yes"}"#).is_err());
+        let enabled = api::dispatch(&core, "subject_execution_policy", r#"{"enabled":true}"#);
+        if native_student_host() {
+            assert!(status(enabled.unwrap()));
+        } else {
+            assert!(enabled.is_err());
+            // Copying a profile must not turn a devserver into a Python host.
+            write_consent(&root, true).unwrap();
+            assert!(!student_enabled(&core));
+            for mode in ["script", "pytest"] {
+                assert!(execute(&core, &Json::obj().with("mode", mode), &[]).is_err());
+            }
+        }
+        assert!(!status(
+            api::dispatch(&core, "subject_execution_policy", r#"{"enabled":false}"#).unwrap()
+        ));
+        assert!(!consented(&root));
+        fs::remove_dir_all(root).unwrap();
     }
 }

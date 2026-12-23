@@ -1,5 +1,4 @@
-//! Ядро приложения «Проверка заданий». Написано на чистом Rust без внешних
-//! зависимостей, поэтому собирается и тестируется отдельно от оболочки Tauri
+//! Ядро приложения «Проверка заданий». На Rust; криптографические примитивы берутся из RustCrypto, поэтому собирается и тестируется отдельно от оболочки Tauri
 //! (см. tools/devserver).
 
 
@@ -25,7 +24,9 @@ mod agreement;
 mod validation;
 pub mod assign;
 pub mod core;
+mod photo_edit;
 pub mod detect;
+pub mod diagnostics;
 mod evidence;
 mod grading_gate;
 mod free_rubric;
@@ -66,6 +67,8 @@ pub mod vault;
 pub mod perf;
 pub mod http;
 pub mod journal;
+#[cfg(not(feature = "checking-only"))]
+mod journal_sqlite;
 mod attestation;
 mod submission;
 pub mod json;
@@ -108,3 +111,6 @@ pub mod zip;
 
 #[cfg(not(feature = "journal-only"))]
 pub mod chat;
+
+#[cfg(test)]
+mod parser_compatibility;

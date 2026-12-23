@@ -131,11 +131,14 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
             let folder = format!("Данные-{}", i + 1);
             let target = staging.join(&folder);
             let copied = if *whole {
-                copy_backup_entry(source, &target)?
+                copy_backup_entry(source, &target, true)?
             } else {
                 fs::create_dir(&target)?;
                 for name in super::core::DATA_ENTRIES {
-                    copy_backup_entry(&source.join(name), &target.join(name))?;
+                    if super::diagnostics::local_entry(std::ffi::OsStr::new(name)) { continue; }
+                    if !matches!(*name, super::core::CHAT_SEND_CONSENT_FILE | super::subject_runtime::EXECUTION_OPT_IN) {
+                        copy_backup_entry(&source.join(name), &target.join(name), false)?;
+                    }
                 }
                 true
             };
@@ -150,7 +153,7 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
         fs::create_dir(&key_dir)?;
         for key in keys {
             if let Some(name) = key.file_name() {
-                copy_backup_entry(key, &key_dir.join(name))?;
+                copy_backup_entry(key, &key_dir.join(name), false)?;
             }
         }
         sources.push_str("\nДля восстановления закройте приложение и скопируйте содержимое нужной папки «Данные-N» в его папку данных. Если требуется файл ключа, укажите его при входе или возьмите копию из папки «Ключи».\n");
@@ -163,11 +166,11 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
     result
 }
 
-fn copy_backup_entry(source: &Path, dest: &Path) -> std::io::Result<bool> {
+fn copy_backup_entry(source: &Path, dest: &Path, profile_root: bool) -> std::io::Result<bool> {
     use std::fs;
     match fs::symlink_metadata(source) {
         Ok(meta) => {
-            copy_backup_entry_with_meta(source, dest, meta)?;
+            copy_backup_entry_with_meta(source, dest, meta, profile_root)?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -175,7 +178,7 @@ fn copy_backup_entry(source: &Path, dest: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metadata) -> std::io::Result<()> {
+fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metadata, profile_root: bool) -> std::io::Result<()> {
     use std::{fs, io};
     #[cfg(windows)]
     {
@@ -188,9 +191,12 @@ fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metada
         fs::create_dir(dest)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
+            if profile_root && super::diagnostics::local_entry(&entry.file_name()) { continue; }
+            if profile_root && (entry.file_name() == super::core::CHAT_SEND_CONSENT_FILE
+                || entry.file_name() == super::subject_runtime::EXECUTION_OPT_IN) { continue; }
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
-            copy_backup_entry_with_meta(&path, &dest.join(entry.file_name()), metadata)?;
+            copy_backup_entry_with_meta(&path, &dest.join(entry.file_name()), metadata, false)?;
         }
     } else if meta.is_file() {
         let mut input = fs::File::open(source)?;
@@ -521,6 +527,13 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
                 files.push(Json::obj().with("orig", p).with("entry", entry).with("mtime", mtime));
             }
+            // Only explicitly included works and only packs with originals carry
+            // OCR input pixels. The session itself contains content references.
+            for name in super::photo_edit::refs(&sess)? {
+                let b=read_component(&dd.join("pages").join(name))?;
+                super::photo_edit::verify(name,&b)?;
+                z.add(&format!("prepared/{name}"),&b)?;
+            }
         }
         z.add("session.json", sess.to_string().as_bytes())?;
         counts.set("tasks", sess.get("tasks").as_arr().len());
@@ -837,6 +850,7 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         ("fonts", want.looks && has.looks),
     ];
     let mut bundled = Vec::new();
+    let mut prepared = Vec::new();
     let session = if want.session && has.session {
         use std::collections::{HashMap, HashSet};
         let mut files = HashMap::new();
@@ -869,6 +883,15 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         if has.files {
             if let Some(p) = paths.iter().find(|p| !files.contains_key(**p)) {
                 return Err(format!("В полной копии не хватает файла «{p}»"));
+            }
+        }
+        if has.files {
+            for name in super::photo_edit::refs(&doc)? {
+                let entry=format!("prepared/{name}"); let b=checked_entry(&z,&entry)?;
+                super::photo_edit::verify(name,&b)?;
+                let dest=Path::new("pages").join(name);
+                import_target(&dd,&dest,false)?;
+                prepared.push((entry,dest));
             }
         }
         let session = remap_session(doc, &files, &known)?;
@@ -939,10 +962,18 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         // вернуть пустой справочник после импорта только учебных данных.
         core.try_save_settings()?;
     }
+    core.forget_chat_send_consent()?;
+    #[cfg(not(feature = "journal-only"))]
+    if incoming_settings.is_some() && core.checking_enabled() {
+        super::subject_runtime::write_consent(&core.data_dir, false)?;
+    }
     core.snapshot("импорт из файла")?;
     let mut done: Vec<&str> = Vec::new();
     // Файлы работ всегда изолируются в новой папке импорта.
     if let Some(session) = session {
+        for (entry,relative) in prepared {
+            let b=checked_entry(&z,&entry)?;write_import(&dd,&relative,&b,true)?;
+        }
         let total = bundled.len();
         for (i, (name, rel, mt)) in bundled.into_iter().enumerate() {
             if i % 5 == 0 {
@@ -1425,6 +1456,22 @@ mod tests {
 
 
     #[test]
+    fn diagnostics_are_excluded_from_all_uninstall_backups() {
+        let root=std::env::temp_dir().join(format!("pz-backup-diag-{}",std::process::id()));
+        let src=root.join("profile"); std::fs::create_dir_all(&src).unwrap();
+        let names=[super::super::diagnostics::CONSENT,super::super::diagnostics::PANIC,super::super::diagnostics::PARSE];
+        for n in names {std::fs::write(src.join(n),"local").unwrap();}
+        std::fs::write(src.join("journal.json"),"fixture").unwrap();
+        for whole in [false,true] {
+            let dest=root.join(whole.to_string());
+            super::backup_snapshot(&dest,&[(src.clone(),whole)],&[]).unwrap();
+            let copy=dest.join("Данные-1");
+            assert!(copy.join("journal.json").exists());
+            for n in names {assert!(!copy.join(n).exists());}
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn uninstall_backup_publishes_only_complete_snapshot() {
         let root = std::env::temp_dir().join(format!("pv-uninstall-{}-{}", std::process::id(), super::now_s()));
         let source = root.join("source");
@@ -1433,6 +1480,8 @@ mod tests {
         std::fs::create_dir_all(work.parent().unwrap()).unwrap();
         std::fs::write(&work, "Вымышленная работа").unwrap();
         std::fs::write(source.join("vault.json"), "{").unwrap();
+        std::fs::write(source.join(crate::engine::core::CHAT_SEND_CONSENT_FILE), b"local opt-in").unwrap();
+        std::fs::write(source.join(crate::engine::subject_runtime::EXECUTION_OPT_IN), b"local opt-in").unwrap();
         let dirs = [(source.clone(), true)];
         let key = root.join("test.pvkey");
         std::fs::write(&key, "имитация файла ключа").unwrap();
@@ -1444,6 +1493,8 @@ mod tests {
         assert!(super::backup_snapshot(&source.join("inside"), &dirs, &[]).is_err());
 
         super::backup_snapshot(&dest, &dirs, &[key]).unwrap();
+        assert!(!dest.join("Данные-1").join(crate::engine::core::CHAT_SEND_CONSENT_FILE).exists());
+        assert!(!dest.join("Данные-1").join(crate::engine::subject_runtime::EXECUTION_OPT_IN).exists());
         assert_eq!(std::fs::read_to_string(dest.join("Данные-1/moodle/work.txt")).unwrap(), "Вымышленная работа");
         assert_eq!(std::fs::read_to_string(dest.join("Данные-1/vault.json")).unwrap(), "{");
         assert!(dest.join("Состав копии.txt").is_file());

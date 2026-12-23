@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::Ordering, Arc};
 
 const FILE: &str = "validation.json";
-const CONFIDENCE: &str = "Дополнительно верни grade_confidence — число от 0 до 1, твою уверенность, что оценка по содержанию отличается от справедливой меньше чем на один балл. Это не ai_confidence.";
+const CONFIDENCE: &str = "Дополнительно верни grade_confidence — число от 0 до 1, твою уверенность, что оценка по содержанию отличается от справедливой меньше чем на один балл. Это не ai_confidence. Если не можешь оценить уверенность, оставь grade_confidence пустым (null) или не указывай. Без рубрики верни rubric: [].";
 
 fn load(core: &Core) -> Result<Json, String> {
     if vault::is_locked_in(&core.data_dir) {
@@ -442,13 +442,16 @@ fn assess(core: &Arc<Core>, plan: &Plan, v: &Json, case: &Json) -> Result<(f64, 
     let mut schema = llm::grade_schema();
     schema.get_mut("properties").unwrap().set(
         "grade_confidence",
-        Json::obj().with("type", "number").with("minimum", 0).with("maximum", 1),
+        Json::obj().with("type", vec!["number".to_string(), "null".into()]).with("minimum", 0).with("maximum", 1),
     );
-    schema.get_mut("required").unwrap().push("grade_confidence");
+    // Self-reported confidence is optional, not evidence that the grade is correct.
     let reply = request(core, &plan.provider, &system, user, Some(&schema))?;
     let args = json::extract_object(&reply).ok_or("Нет JSON с оценкой")?;
     if !matches!(args.get("grade"), Json::Num(n) if (2.0..=5.0).contains(n)) {
         return Err("Нет числовой оценки 2–5".into());
+    }
+    if let Some(path) = llm::grade_schema_error(&args, &schema, true) {
+        return Err(format!("Ответ паспорта не соответствует JSON-схеме: {path}"));
     }
     let mut checked = evidence::prepare(&text, &args, plan.half);
     rubric.apply(&mut checked, plan.half);
@@ -827,7 +830,11 @@ fn execute(core: &Arc<Core>, mut plan: Plan) -> Result<Json, String> {
                 .collect::<Vec<_>>(),
         );
     } else {
-        run.set("a", metrics(&a));
+        let mut summary = metrics(&a);
+        if plan.mode == "passport" {
+            summary.set("bootstrap", super::agreement::passport_intervals(&a));
+        }
+        run.set("a", summary);
         if plan.mode == "ab" {
             run.set("b", metrics(&b));
         }
@@ -860,9 +867,9 @@ mod tests {
             } else if !system.contains("grade_confidence") {
                 "1. X=5\n2. 18"
             } else if system.contains("ВЕРСИЯ-Б") {
-                r#"{"grade":2,"rubric":[{"name":"Точность","points":10}]}"#
+                r#"{"variant":"1","grade":2,"completeness":100,"tasks":[{"n":"1","status":"верно","comment":""}],"ai_detected":false,"ai_confidence":0,"ai_evidence":[],"errors":[],"summary":"Проверено.","rubric":[{"name":"Точность","points":10,"quote":"","comment":"Проверено."}]}"#
             } else {
-                r#"{"grade":4,"grade_confidence":0.76,"ai_confidence":0.99}"#
+                r#"{"variant":"1","grade":4,"grade_confidence":0.76,"completeness":100,"tasks":[{"n":"1","status":"верно","comment":""}],"ai_detected":false,"ai_confidence":0.99,"ai_evidence":[],"errors":[],"summary":"Проверено.","rubric":[]}"#
             };
             let reply = Json::obj()
                 .with("message", Json::obj().with("content", text))

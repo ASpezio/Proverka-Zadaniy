@@ -24,6 +24,7 @@ BOOK = [
     ("20-checking", "checking", "Проверка работ", "От файла до оценки", "Разберите импорт, рубрику, два прохода моделей и решение преподавателя.", "branch", "violet"),
     ("30-journal", "journal", "Журнал", "Как считается результат", "Различайте оценки, долги и аттестацию. Найдите правило, отвечающее за конкретное число.", "grid", "sienna"),
     ("40-platform", "platform", "Сборка и сопровождение", "От исходников до Windows", "Поднимите среду, выберите редакцию, запустите проверки и разберитесь со сбоями.", "terminal", "blue"),
+    ("50-handbook", "handbook", "Преподавателю", "От первого файла до ведомости", "Пользовательский справочник: установка, подключение модели, проверка и журнал.", "book", "blue"),
 ]
 ICONS = {
     "arrow": '<path d="M5 12h14m-6-6 6 6-6 6"/>', "up": '<path d="m6 18 12-12M6 6h12v12"/>',
@@ -124,7 +125,7 @@ def run(out):
     # Copy only explicitly approved local media, never student folders or arbitrary uploads.
     media_dir=out/'assets'/'media'
     media_dir.mkdir(exist_ok=True)
-    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','report-teacher.png','subject-checks.png','model.png','look.png','settings.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png','drawio-preview.png','legacy-doc.png','legacy-xls.png','legacy-ppt.png','open-rtf.png','open-ods.png','open-odp.png','export-result.png','visio-preview.png','xmind-preview.png','ai-assistant-entry.png','ai-assistant-workspace.png','ai-assistant-conversation.png')),('media',('journal-export.gif','journal-practice.gif'))]:
+    for folder,files in [('screenshots',('works.png','check.png','docview.png','report.png','journal.png','attendance.png','stats.png','competencies.png','tasks.png','report-dark.png','report-teacher.png','subject-checks.png','model.png','look.png','settings.png','generator.png','passport.png','mcplog.png','task-photo.png','model-checkers.png','drawio-preview.png','legacy-doc.png','legacy-xls.png','legacy-ppt.png','open-rtf.png','open-ods.png','open-odp.png','export-result.png','visio-preview.png','xmind-preview.png','ai-assistant-entry.png','ai-assistant-workspace.png','ai-assistant-conversation.png','provider-wizard.png','handwritten-photo-editor.png','journal-student.png','passport-intervals.png')),('media',('journal-export.gif','journal-practice.gif'))]:
         for filename in files:shutil.copyfile(REPO/'docs'/folder/filename, media_dir/filename)
     for filename in ('style-notebook.webp', 'style-liquid.webp', 'style-glass.webp', 'style-fluent.webp', 'style-swiss.webp', 'style-soft.webp', 'style-brutal.webp', 'style-news.webp', 'style-terminal.webp', 'style-neon.webp', 'style-archive.webp', 'style-orbit.webp', 'style-draft.webp', 'styles-gallery.webp', 'settings-phone.webp', 'settings-wide.webp'):
         shutil.copyfile(REPO/'docs'/'screenshots'/filename,media_dir/filename)

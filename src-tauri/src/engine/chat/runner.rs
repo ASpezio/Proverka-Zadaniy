@@ -246,6 +246,7 @@ pub(super) fn run(core: Arc<Core>, rid: String, plan: Plan, cancel: Arc<AtomicBo
                 .with("status", "done")
                 .with("usage", usage.clone())
                 .with("external_safe", plan.off_device)
+                .with("send_scope", &plan.consent_scope)
                 .with(
                     "transfer_targets",
                     plan.targets

@@ -35,14 +35,15 @@ pub fn rubric_schema() -> Json {
         .with(
             "confidence",
             Json::obj()
-                .with("type", "number")
+                .with("type", vec!["number".to_string(), "null".into()])
                 .with("minimum", 0)
                 .with("maximum", 1)
-                .with("description", "Уверенность в оценке критерия"),
+                .with("description", "Необязательная самооценка модели по критерию, не измеренная вероятность правильности"),
         );
     let fields = props
         .as_obj()
         .iter()
+        .filter(|(k, _)| k != "confidence")
         .map(|(k, _)| k.clone())
         .collect::<Vec<_>>();
     Json::obj()
@@ -347,6 +348,18 @@ pub fn prepare(text: &str, args: &Json, half: bool) -> Json {
         .with("response_checked", true);
     if let Some(reason) = super::grading_gate::response_issue(args) {
         llm.set("response_issue", reason);
+    } else if args.get("_structured_mismatch").bool_or(false) {
+        llm.set(
+            "response_issue",
+            "Ответ не соответствует запрошенной JSON-схеме. Проверьте разбор вручную.",
+        );
+    } else if let Some(path) =
+        super::llm::grade_schema_error(args, &super::llm::grade_schema(), false)
+    {
+        llm.set(
+            "response_issue",
+            format!("Ответ не соответствует JSON-схеме в {path}. Проверьте разбор вручную."),
+        );
     }
     let Some(raw) = super::grading_gate::grade(args) else {
         return llm;

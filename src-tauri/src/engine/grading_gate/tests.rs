@@ -389,3 +389,73 @@ fn ai_decision_undo_and_checkpoint_never_insert_an_unconfirmed_grade() {
     assert!(c.journal.lock().unwrap().entries.is_empty());
     fs::remove_dir_all(&c.data_dir).unwrap();
 }
+
+#[test]
+fn response_schema_validates_before_coercion_and_reports_only_field_paths() {
+    use super::super::llm::{grade_schema, grade_schema_error};
+    let schema = grade_schema();
+    let base = answer()
+        .with("variant", "")
+        .with("rubric", Vec::<Json>::new());
+    assert_eq!(grade_schema_error(&base, &schema, true), None);
+    assert_eq!(
+        grade_schema_error(&answer(), &schema, true).as_deref(),
+        Some("$.variant")
+    );
+    let crit = Json::obj()
+        .with("name", "Полнота")
+        .with("points", 1)
+        .with("quote", "")
+        .with("comment", "");
+    assert_eq!(
+        grade_schema_error(
+            &base.clone().with("rubric", vec![crit.clone()]),
+            &schema,
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        grade_schema_error(
+            &base
+                .clone()
+                .with("rubric", vec![crit.clone().with("confidence", Json::Null)]),
+            &schema,
+            true
+        ),
+        None
+    );
+    for value in [Json::from("0.8"), Json::from(true), Json::from(1.1)] {
+        let bad = base
+            .clone()
+            .with("rubric", vec![crit.clone().with("confidence", value)]);
+        assert_eq!(
+            grade_schema_error(&bad, &schema, true).as_deref(),
+            Some("$.rubric[0].confidence")
+        );
+        let prepared = evidence::prepare("", &bad, false);
+        assert!(prepared
+            .get("response_issue")
+            .as_str()
+            .unwrap()
+            .contains("$.rubric[0].confidence"));
+        assert!(prepared.get("rubric").idx(0).get("confidence").is_null());
+    }
+    let bad = base.clone().with(
+        "tasks",
+        vec![Json::obj()
+            .with("n", "1")
+            .with("status", "неизвестно")
+            .with("comment", "")],
+    );
+    assert_eq!(
+        grade_schema_error(&bad, &schema, true).as_deref(),
+        Some("$.tasks[0].status")
+    );
+    assert!(
+        evidence::prepare("", &base.with("_structured_mismatch", true), false)
+            .get("response_issue")
+            .as_str()
+            .is_some()
+    );
+}
