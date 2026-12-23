@@ -251,7 +251,17 @@ function fakeProvider(calls) {
     const localPlan=await api("check_privacy",{action:"start_check",ids:[picId]});
     assert.equal(localPlan.image_access,true);
     await api("start_check",{ids:[picId],privacy_proof:localPlan.proof});
-    await page.waitForFunction(async id=>(await api("state")).works.find(w=>w.id===id)?.outcome.status==="done",picId);
+    // The browser's async waitForFunction predicate can settle on a truthy
+    // Promise before its HTTP request finishes. Poll the real engine from Node
+    // and only inspect captured requests after a terminal result is observed.
+    const deadline=Date.now()+30000;let outcome;
+    while(Date.now()<deadline){
+      outcome=(await api("state")).works.find(w=>w.id===picId)?.outcome;
+      if(outcome?.status==="done")break;
+      if(outcome?.status==="error")throw Error("Проверка PPT завершилась ошибкой: "+JSON.stringify(outcome));
+      await new Promise(resolve=>setTimeout(resolve,80));
+    }
+    assert.equal(outcome?.status,"done","Не завершилась проверка PPT: "+JSON.stringify(outcome));
     const rasterCalls=calls.flatMap(r=>(r.messages||[]).flatMap(m=>Array.isArray(m.content)?m.content.filter(p=>p.type==="image_url"):[]));
     assert.deepEqual(rasterCalls.map(p=>p.image_url.url),[oldPic.src],"Один используемый PNG, два слайда: штатный vision-канал видит исходные байты один раз");
     const graded=calls.flatMap(r=>(r.messages||[])).some(m=>typeof m.content==="string"&&m.content.includes("Две фигуры")&&m.content.includes("оранжевый круг"));
