@@ -35,5 +35,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parser-fuzz-corpus"
           cp fuzz/seeds/* "$RUNNER_TEMP/parser-fuzz-corpus/"
           cargo +nightly-2026-12-23 fetch --locked --manifest-path fuzz/Cargo.toml
-          CARGO_NET_OFFLINE=true cargo +nightly-2026-12-23 fuzz run --codegen-units 16 parser_formats "$RUNNER_TEMP/parser-fuzz-corpus/" -- -max_len=4097 -runs=10000 -max_total_time=120 -timeout=5 -rss_limit_mb=1024
+          # The harness never uses SQLite; avoid expensive C compiler optimisation of the bundled library.
+          CFLAGS=-O0 CARGO_NET_OFFLINE=true cargo +nightly-2026-12-23 fuzz run --codegen-units 16 parser_formats "$RUNNER_TEMP/parser-fuzz-corpus/" -- -max_len=4097 -runs=10000 -max_total_time=120 -timeout=5 -rss_limit_mb=1024
           git diff --exit-code -- fuzz/Cargo.lock
