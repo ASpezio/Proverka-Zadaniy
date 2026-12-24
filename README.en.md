@@ -18,6 +18,8 @@ The fourth submission has a proposed **5 out of 5**, but one of the model's two 
 4. In **Нейросеть и MCP** (Model & MCP), use the setup wizard for OpenAI, Anthropic or local Ollama. Check the destination before sending any material and start the review.
 5. In **Ведомость** (Results), open a submission. Choose **Обсудить с моделью** to ask, for example, “How did the student calculate the 120-ruble discount?” [See the conversation](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat). Verify the result before transferring the grade.
 
+**Gradebook storage (current development branch):** JSON remains the default. An unencrypted gradebook can be explicitly migrated to SQLite with a verified backup and a return path. Protected profiles are not moved to an unencrypted database. [Details in Russian](https://aspezio.github.io/Proverka-Zadaniy/platform.html#sqlite-working-storage).
+
 Already keeping grades in Excel? Open **Журнал группы → Из Excel…** and review the column and semester mapping before importing.
 
 [Topic index](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Report a vulnerability](SECURITY.md)

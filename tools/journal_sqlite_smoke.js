@@ -50,6 +50,29 @@ const { chromium } = require("playwright");
     const clean=await server(path.join(temp,"imported"));
     await clean.api("import_all",{path:pack,parts});
     assert.equal(await grade(clean.api),5);
+    // Настоящие кнопки: отмена не создаёт БД, подтверждение переключает источник,
+    // обратный переход берёт новую оценку из базы, а не сохранённый перед миграцией JSON.
+    await page.locator("#journalStorage summary").click();
+    const status=page.locator("#journalStorageStatus");
+    await page.getByText(/Текущий формат: JSON/).waitFor();
+    await page.locator("#journalToSql").click();
+    await page.locator('.ask-veil.on [data-a="0"]').click();
+    assert.equal((await api("journal_storage_status")).backend,"json");
+    assert.equal(fs.existsSync(path.join(data,"journal-storage.sqlite3")),false);
+    const change=async button=>{
+      await page.locator(button).click();
+      await page.locator('.ask-veil.on [data-a="1"]').click();
+    };
+    await change("#journalToSql");
+    await page.waitForFunction(()=>document.querySelector("#journalStorageStatus")?.textContent.includes("Текущий формат: SQLite."));
+    assert.ok(await page.locator("#journalToSql").isDisabled());
+    await set(3);
+    await change("#journalToJson");
+    await page.waitForFunction(()=>document.querySelector("#journalStorageStatus")?.textContent.includes("Текущий формат: JSON."));
+    assert.ok((await status.innerText()).includes("сверены"));
+    assert.equal(await grade(api),3);
+    const current=JSON.parse(fs.readFileSync(path.join(data,"journal.json"),"utf8"));
+    assert.equal(current.entries.find(row=>row.student===student).grade,3);
     // App-level encrypted profile: completed rehearsal never replaces/reseals original.
     await api("vault_enable");
     unchanged=fs.readFileSync(path.join(data,"journal.json"));
@@ -58,6 +81,11 @@ const { chromium } = require("playwright");
     assert.equal(result.entries,1);
     assert.ok(result.rollback && result.backup && result.identical && result.mode==="wal");
     assert.deepEqual(fs.readFileSync(path.join(data,"journal.json")),unchanged);
-    console.log("OK: settings → SQLite → WAL/rollback/verified backup, unchanged profile, JSON restore/undo/transfer, encrypted journal.");
+    await page.locator("#journalStorage summary").click();
+    await page.locator("#journalStorage summary").click();
+    await page.getByText(/Шифрование профиля сохранено/).waitFor();
+    assert.ok(await page.locator("#journalToSql").isDisabled());
+    assert.deepEqual(errors,[]);
+    console.log("OK: settings → rehearsal, actual JSON/SQLite migration buttons, cancel/reverse/current grade, backups/undo/transfer and encrypted-profile guard.");
   } finally { await browser?.close(); await close(); fs.rmSync(temp,{recursive:true,force:true}); }
 })().catch(err=>{console.error(err);process.exitCode=1;});

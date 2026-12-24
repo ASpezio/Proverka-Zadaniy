@@ -15,6 +15,7 @@ sha2 = "=0.10.9"
 zeroize = "=1.9.1"
 
 [features]
+journal-crash-test = []
 # Независимые бинарники. Без этих флагов — полное приложение с выбором режима.
 journal-only = []
 checking-only = []

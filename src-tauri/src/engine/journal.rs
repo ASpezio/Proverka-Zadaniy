@@ -470,6 +470,10 @@ pub struct Journal {
     pub read_error: Option<String>,
     pub save_error: Option<String>,
     pub path: PathBuf,
+    pub(super) legacy_digest: Option<[u8;32]>,
+    pub(super) lossy_source: bool,
+    pub(super) storage_revision: Option<super::journal_store::Revision>,
+    pub(super) source_projection: Option<std::sync::Arc<(Json, Json)>>,
     pub groups: Vec<GroupInfo>,
     /// группа → список студентов (порядок = номер варианта, если так принято)
     pub rosters: BTreeMap<String, Vec<String>>,
@@ -578,6 +582,11 @@ impl Journal {
 
     pub fn parse_document(text: &str) -> Result<Json, String> {
         let doc = json::parse(text)?;
+        Self::validate_document(&doc)?;
+        Ok(doc)
+    }
+
+    pub(super) fn validate_document(doc: &Json) -> Result<(), String> {
         if !matches!(doc.get("entries"), Json::Arr(rows) if rows.iter().all(|row| matches!(row, Json::Obj(_)))) {
             return Err("нет корректного списка оценок".into());
         }
@@ -599,18 +608,20 @@ impl Journal {
                 return Err(format!("повреждён раздел «{}»", key));
             }
         }
-        Ok(doc)
+        Ok(())
     }
 
     pub fn try_load(dir: &Path) -> Result<Journal, String> {
         let path = dir.join("journal.json");
         let mut j = Journal { path: path.clone(), variant_is_number: true, ..Default::default() };
-        let text = match super::vault::read_to_string(&path) {
-            Ok(text) => text,
+        let (doc,rev,exact,hash) = match super::journal_store::load(&path) {
+            Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(j),
             Err(e) => return Err(format!("Не удалось открыть журнал: {}", e)),
         };
-        let doc = Self::parse_document(&text).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
+        j.storage_revision = rev;
+        j.lossy_source = !exact;
+        j.legacy_digest = hash;
         for (g, list) in doc.get("rosters").as_obj() {
             j.rosters.insert(g.clone(), list.str_list());
         }
@@ -676,6 +687,8 @@ impl Journal {
             .map(|g| GroupInfo { name: g.get("name").str_or(""), program: g.get("program").str_or(""), note: g.get("note").str_or("") })
             .filter(|g| !g.name.is_empty())
             .collect();
+        let model = j.model_document();
+        if model != doc { j.source_projection = Some(std::sync::Arc::new((doc,model))); }
         Ok(j)
     }
 
@@ -686,7 +699,17 @@ impl Journal {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn document(&self) -> Json {
+        self.checked_document().expect("test fixture preserves all journal fields")
+    }
+    pub(super) fn checked_document(&self) -> Result<Json,String> {
+        if self.lossy_source {return Err("Исходный JSON не сохраняется без потерь; файл не изменён.".into())}
+        let current = self.model_document();
+        match &self.source_projection {Some(p)=>super::journal_store::overlay(&p.0,&p.1,&current,""),None=>Ok(current)}
+    }
+
+    fn model_document(&self) -> Json {
         let mut ro = Json::obj();
         for (g, l) in &self.rosters {
             ro.set(g, l.clone());
@@ -772,14 +795,26 @@ impl Journal {
     pub fn save(&mut self) -> Result<(), String> {
         self.ensure_readable()?;
         if self.preview_only { return Ok(()); }
-        let doc = self.document();
+        if self.lossy_source {
+            let e="Исходный JSON содержит повторные ключи или число, которое программа округлила бы. Запись заблокирована, оригинал не изменён.".to_string();
+            self.save_error=Some(e.clone());return Err(e)
+        }
+        let doc = self.checked_document().inspect_err(|e| self.save_error=Some(e.clone()))?;
         #[cfg(feature = "checking-only")]
         let doc = match super::edition::roster_only(&self.path, &doc) {
             Ok(Some(merged)) => merged,
             Ok(None) => { self.save_error = None; return Ok(()); }
             Err(e) => { self.save_error = Some(e.clone()); return Err(e); }
         };
-        let result = super::vault::write_sealed_atomic(&self.path, doc.pretty().as_bytes())
+        let result = super::journal_store::save_typed(&self.path,&doc,self.storage_revision,self.legacy_digest)
+            .map(|(rev,hash)| {
+                self.legacy_digest = hash;
+                self.storage_revision = rev;
+                // Новая база сопоставления относится только к зафиксированному
+                // документу: удалённая строка не воскресает при новом вводе.
+                let known = self.model_document();
+                self.source_projection = (known != doc).then(||std::sync::Arc::new((doc,known)));
+            })
             .map_err(|e| format!("Не удалось сохранить журнал: {}. Изменения остались в памяти. Повторите запись до выхода из программы.", e));
         self.save_error = result.as_ref().err().cloned();
         result

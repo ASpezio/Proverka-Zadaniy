@@ -156,13 +156,21 @@ pub(super) fn run(core: &Core, confirmed: bool) -> Result<Json, String> {
     // Read the committed file rather than reserializing the model, silently
     // discarding unknown fields, or flushing unsaved state into the user's file.
     let path = core.data_dir.join("journal.json");
-    let plain = vault::read_document(path).map_err(|e| {
+    let plain = if super::journal_store::active(&core.data_dir)? {
+        super::journal_store::read(&path).map(String::into_bytes)
+    } else {
+        vault::read_document(&path)
+    }
+    .map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "Сохранённого журнала ещё нет".to_owned()
         } else {
             format!("Не удалось прочитать сохранённый журнал: {e}")
         }
     })?;
+    if plain.len() > (128 << 20) {
+        return Err("Журнал превышает 128 МиБ".into());
+    }
     let scratch = tempfile::Builder::new()
         .prefix("pv-journal-rehearsal-")
         .tempdir()

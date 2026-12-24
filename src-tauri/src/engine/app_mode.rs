@@ -42,7 +42,7 @@ impl Mode {
         }
         // Установщик не выбирает заново режим уже настроенного приложения.
         // В частности, отсутствие ключа от старого журнала не означает новую установку.
-        if ["settings.json", "session.json", "journal.json", "vault.json", "data_dir.txt"]
+        if ["settings.json", "session.json", "journal.json", "journal-storage.sqlite3", "vault.json", "data_dir.txt"]
             .iter()
             .any(|name| data.join(name).exists())
         {
@@ -194,7 +194,7 @@ mod tests {
         fs::write(&marker, "unexpected").unwrap();
         assert_eq!(startup(), Mode::Full);
         fs::write(&marker, "journal\r\n").unwrap();
-        for old in ["settings.json", "session.json", "journal.json", "vault.json", "data_dir.txt"] {
+        for old in ["settings.json", "session.json", "journal.json", "journal-storage.sqlite3", "vault.json", "data_dir.txt"] {
             fs::write(data.join(old), "{}").unwrap();
             assert_eq!(startup(), Mode::Full);
             assert!(!data.join(PROFILE).exists());

@@ -67,6 +67,7 @@ pub mod vault;
 pub mod perf;
 pub mod http;
 pub mod journal;
+mod journal_store;
 #[cfg(not(feature = "checking-only"))]
 mod journal_sqlite;
 mod attestation;

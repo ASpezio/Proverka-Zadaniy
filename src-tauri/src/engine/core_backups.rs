@@ -3,10 +3,27 @@ use super::{
     now_s, settings, ymd, Core, Journal, Json, Ordering, Path, PathBuf, Workspace,
     CHAT_SEND_CONSENT_FILE,
 };
-use crate::engine::json;
+use crate::engine::{journal_store, json};
+
+/// journal.json в снимке — переносимый документ, а в рабочей папке может быть маркером.
+fn copy_component(from: &Path, to: &Path, name: &str) -> std::io::Result<()> {
+    if name == "journal.json" {
+        journal_store::portable_snapshot(&from.join(name), &to.join(name))
+    } else {
+        crate::engine::vault::copy_snapshot_file(from.join(name), to.join(name))
+    }
+}
 
 impl Core {
     // -------------------------------------------------------------- резервные копии и «Отменить»
+
+    pub(in crate::engine) fn ensure_backup_scope(&self) -> Result<(), String> {
+        let sqlite = journal_store::active(&self.data_dir)?;
+        if cfg!(feature = "checking-only") && sqlite {
+            return Err("Полную копию журнала SQLite, восстановление и отмену выполняйте в редакции с журналом. Оценки не изменены.".into());
+        }
+        Ok(())
+    }
 
     const SAVED_FILES: [&'static str; 3] = ["session.json", "journal.json", "settings.json"];
 
@@ -77,6 +94,7 @@ impl Core {
     /// Сначала собираем все части отдельно. Предыдущую копию не удаляем до успешной замены.
     pub(in crate::engine) fn backup_local(&self, force: bool) -> Result<(), String> {
         use std::fs;
+        self.ensure_backup_scope()?;
         self.ensure_loaded()?;
         let day = ymd(now_s() as i64 + crate::engine::report::TZ_MIN.load(Ordering::Relaxed) * 60);
         let root = self.data_dir.join("backups");
@@ -117,11 +135,8 @@ impl Core {
                     .map_err(err)?;
                     continue;
                 }
-                crate::engine::vault::copy_snapshot_file(
-                    self.data_dir.join(name),
-                    staging.join(name),
-                )
-                .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
+                copy_component(&self.data_dir, &staging, name)
+                    .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
             }
             crate::engine::vault::write_sealed_atomic(&staging.join("complete"), b"1")
                 .map_err(err)?;
@@ -156,6 +171,7 @@ impl Core {
     /// Раз в день — локальный снимок и, если настроена, независимая внешняя копия.
     pub fn backup_daily(&self) {
         if self.restoring.load(Ordering::SeqCst)
+            || self.ensure_backup_scope().is_err()
             || self
                 .journal
                 .lock()
@@ -177,6 +193,7 @@ impl Core {
     /// «Проверка заданий ГГГГ-ММ-ДД.proverka» (настройки без ключей, работы, журнал, кэш).
     /// Восстанавливается обычным «Импортом». Хранятся последние `keep` файлов.
     pub fn backup_external(&self, force: bool) -> Result<Option<String>, String> {
+        self.ensure_backup_scope()?;
         let b = self.settings().get("backup").clone();
         let dir = b.get("dir").str_or("");
         if dir.trim().is_empty() {
@@ -291,6 +308,26 @@ impl Core {
         }
     }
 
+    /// Явная замена при импорте и откате обязана видеть тот же экземпляр БД и
+    /// ревизию, что были у текущего окна. Иначе откат затёр бы чужую новую оценку.
+    pub(in crate::engine) fn replace_journal_document(
+        &self,
+        doc: &Json,
+        merge_base: Option<&str>,
+    ) -> Result<(), String> {
+        let path = self.data_dir.join("journal.json");
+        let mut live = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        if let (None, Some(before)) = (live.storage_revision, merge_base) {
+            journal_store::write_if_current(&path, before, doc)?;
+        } else {
+            journal_store::save(&path, doc, live.storage_revision)?;
+        }
+        // После успешного commit кэш старого документа уже нельзя записать обратно,
+        // в том числе если следующим шагом откажет запись сессии или настроек.
+        *live = Journal::load(&self.data_dir);
+        live.ensure_readable()
+    }
+
     fn restore_component(&self, dir: &Path, name: &str) -> Result<(), String> {
         if name == "settings.json" {
             self.forget_chat_send_consent()?;
@@ -300,7 +337,6 @@ impl Core {
             }
         }
         let source = dir.join(name);
-        let target = self.data_dir.join(name);
         if !source.try_exists().map_err(|e| format!("{name}: {e}"))? {
             return Ok(());
         }
@@ -310,25 +346,28 @@ impl Core {
             crate::engine::edition::preserve_hidden(&mut next, &self.settings());
             return self.write_settings_file(&next);
         }
-        #[cfg(feature = "checking-only")]
         if name == "journal.json" {
-            let saved = crate::engine::vault::read_to_string(source).map_err(|e| e.to_string())?;
+            // Архивный journal.json — самостоятельный документ, не рабочий профиль.
+            // Не создаём lock-файлы (старая копия может быть на диске только для чтения).
+            let saved = crate::engine::vault::read_to_string(&source).map_err(|e| e.to_string())?;
             let doc = Journal::parse_document(&saved)?;
-            if let Some(merged) = crate::engine::edition::roster_only(&target, &doc)? {
-                crate::engine::vault::write_sealed_atomic(&target, merged.pretty().as_bytes())
-                    .map_err(|e| e.to_string())?;
-            }
-            return Ok(());
+            #[cfg(feature = "checking-only")]
+            let doc = match crate::engine::edition::roster_only(&self.data_dir.join(name), &doc)? {
+                Some(merged) => merged,
+                None => return Ok(()),
+            };
+            return self.replace_journal_document(&doc, None);
         }
         if cfg!(feature = "journal-only") && name == "session.json" {
             return Ok(());
         }
-        crate::engine::vault::copy_snapshot_file(source, target)
+        copy_component(dir, &self.data_dir, name)
             .map_err(|e| format!("не удалось восстановить {}: {}", name, e))
     }
 
     /// Восстановить резервную копию дня `name`. Текущее состояние сначала запоминается для «Отменить».
     pub fn restore_backup(&self, name: &str) -> Result<(), String> {
+        self.ensure_backup_scope()?;
         if !Self::backup_day(name) {
             return Err("неверное имя копии".into());
         }
@@ -338,7 +377,7 @@ impl Core {
         }
         Self::backup_counts(&dir)?;
         self.snapshot(&format!("восстановление копии от {}", name))?;
-        for f in Self::SAVED_FILES {
+        for f in ["session.json", "settings.json", "journal.json"] {
             self.restore_component(&dir, f)?;
         }
         self.reload_from_disk();
@@ -352,8 +391,57 @@ impl Core {
         Ok(())
     }
 
+    fn undo_guard(&self) -> Result<std::fs::File, String> {
+        let root = self.data_dir.join("backups");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".undo-publish.lock"))
+            .map_err(|e| e.to_string())?;
+        file.try_lock()
+            .map_err(|e| format!("Другой процесс обновляет снимок для отмены: {e}"))?;
+        Ok(file)
+    }
+
+    /// Вызывать только под undo_guard. Публикация прервалась между двумя
+    /// rename: используем прежний снимок, а не незавершённый временный.
+    fn recover_undo(&self) -> Result<bool, String> {
+        let target = self.data_dir.join("undo");
+        let root = self.data_dir.join("backups");
+        let previous = root.join(".undo-previous");
+        let stage = root.join(".undo-stage");
+        let had_previous = previous.try_exists().map_err(|e| e.to_string())?;
+        let staged = stage.try_exists().map_err(|e| e.to_string())?;
+        if had_previous {
+            if target.try_exists().map_err(|e| e.to_string())? {
+                std::fs::remove_dir_all(&previous).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::rename(&previous, &target).map_err(|e| e.to_string())?;
+            }
+        }
+        if staged {
+            std::fs::remove_dir_all(stage).map_err(|e| e.to_string())?;
+        }
+        Ok(had_previous || staged)
+    }
+
+    pub(in crate::engine) fn tidy_startup_undo(&self) -> Result<(), String> {
+        let _lock = self.undo_guard()?;
+        if !self.recover_undo()? {
+            let path = self.data_dir.join("undo");
+            if path.try_exists().map_err(|e| e.to_string())? {
+                std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Снимок перед удалением: «Отменить» возвращает именно это состояние.
     pub fn snapshot(&self, what: &str) -> Result<(), String> {
+        self.ensure_backup_scope()?;
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -365,37 +453,62 @@ impl Core {
             }
         }
         self.try_save_session()?;
-        let dir = self.data_dir.join("undo");
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| format!("Не удалось обновить копию для отмены: {}", e))?;
-        }
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Не удалось создать папку для отмены: {}", e))?;
-        for f in Self::SAVED_FILES {
-            if self
-                .data_dir
-                .join(f)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            {
-                crate::engine::vault::copy_snapshot_file(self.data_dir.join(f), dir.join(f))
-                    .map_err(|e| format!("Не удалось сделать копию {} для отмены: {}", f, e))?;
+        let target = self.data_dir.join("undo");
+        let backups = self.data_dir.join("backups");
+        let _lock = self.undo_guard()?;
+        self.recover_undo()?;
+        let stage = backups.join(".undo-stage");
+        let previous = backups.join(".undo-previous");
+        std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            for name in Self::SAVED_FILES {
+                if self
+                    .data_dir
+                    .join(name)
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                {
+                    copy_component(&self.data_dir, &stage, name)
+                        .map_err(|e| format!("Не удалось сделать копию {name} для отмены: {e}"))?;
+                }
             }
+            std::fs::write(stage.join("what.txt"), what)
+                .map_err(|e| format!("Не удалось сохранить описание отмены: {e}"))?;
+            let had_previous = target.try_exists().map_err(|e| e.to_string())?;
+            if had_previous {
+                std::fs::rename(&target, &previous).map_err(|e| e.to_string())?;
+            }
+            if let Err(e) = std::fs::rename(&stage, &target) {
+                if had_previous {
+                    std::fs::rename(&previous, &target).map_err(|err| format!(
+                        "Не удалось вернуть предыдущую копию для отмены: {err}; копия оставлена в backups."
+                    ))?;
+                }
+                return Err(e.to_string());
+            }
+            if had_previous {
+                let _ = std::fs::remove_dir_all(previous);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&stage);
         }
-        std::fs::write(dir.join("what.txt"), what)
-            .map_err(|e| format!("Не удалось сохранить описание отмены: {}", e))
+        result
     }
 
     /// Вернуть состояние до последнего удаления. Возвращает, что было отменено.
     pub fn undo(&self) -> Result<String, String> {
+        self.ensure_backup_scope()?;
+        let _lock = self.undo_guard()?;
+        self.recover_undo()?;
         let dir = self.data_dir.join("undo");
-        Journal::try_load(&dir)?;
         let what = std::fs::read_to_string(dir.join("what.txt"))
             .map_err(|_| "Отменять нечего".to_string())?;
+        Self::backup_counts(&dir)?;
         #[cfg(not(feature = "journal-only"))]
         crate::engine::chat::store::check_undo(self)?;
-        for f in Self::SAVED_FILES {
+        for f in ["journal.json", "session.json", "settings.json"] {
             self.restore_component(&dir, f)?;
         }
         self.reload_from_disk();
