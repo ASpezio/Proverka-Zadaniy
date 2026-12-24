@@ -7,6 +7,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const {execFileSync} = require("node:child_process");
 const ui = path.resolve(__dirname, "../ui");
 
 function select(source, edition, file) {
@@ -38,10 +39,11 @@ function prepare(edition, destination) {
     throw Error("node tools/prepare_edition_ui.js checking|journal <папка сборки>");
   const dist = path.resolve(destination);
   const files = new Map();
+  const isModule = name => /^modules\/(?:start|(?:checking|journal)\/[a-z][a-z0-9-]*)\.mjs$/.test(name);
   function add(name) {
-    if (!/^(?:(?:vendor|fonts)\/)?[\w][\w.-]*$/.test(name)) throw Error("Неверное имя ресурса: " + name);
+    if (!isModule(name) && !/^(?:(?:vendor|fonts)\/)?[\w][\w.-]*$/.test(name)) throw Error("Неверное имя ресурса: " + name);
     const data = fs.readFileSync(path.join(ui,name));
-    if (name.includes("/")) return files.set(name,data);
+    if (name.includes("/") && !isModule(name)) return files.set(name,data);
     let code = select(data.toString("utf8"),edition,name);
     if (name === "app-modes.js") {
       const slot = '/* @fixed */ ""';
@@ -49,6 +51,7 @@ function prepare(edition, destination) {
       code = code.replace(slot, JSON.stringify(edition));
     }
     if (name.endsWith(".js")) new vm.Script(code,{filename:name});
+    if (isModule(name)) execFileSync(process.execPath, ["--input-type=module","--check"], {input:code});
     files.set(name,Buffer.from(code));
   }
   // Точкой входа служит сам index.html, а не неявное копирование всей папки.
@@ -59,6 +62,10 @@ function prepare(edition, destination) {
     return html;
   }
   const index = addEntry("index.html");
+  if (!files.has("modules/start.mjs")) throw Error("Нет точки входа ES-модулей");
+  // В полной редакции браузер импортирует обе области. Здесь включаем только
+  // свою: даже исходник просмотрщика не должен оказаться в пакете журнала.
+  for (const leaf of fs.readdirSync(path.join(ui,"modules",edition))) add("modules/" + edition + "/" + leaf);
   // Отдельное окно помощника входит только в редакцию проверки.
   // journal-only физически не содержит страницу и её ресурсы.
   if (edition === "checking") addEntry("chat.html");
@@ -85,7 +92,7 @@ function prepare(edition, destination) {
     for (const file of fs.readdirSync(dist,{recursive:true})) {
       const name = file.split(path.sep).join("/");
       const st = fs.lstatSync(path.join(dist,file));
-      if (st.isSymbolicLink() || st.isDirectory() && !["fonts","vendor"].includes(name))
+      if (st.isSymbolicLink() || st.isDirectory() && !["fonts","vendor","modules","modules/checking","modules/journal"].includes(name))
         throw Error("Неожиданный ресурс: " + file);
       if (!st.isDirectory() && !files.has(name)) {
         if (!fs.existsSync(path.join(ui,name))) throw Error("Посторонний файл: " + file);

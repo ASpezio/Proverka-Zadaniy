@@ -93,6 +93,16 @@ const path = require("node:path");
       assert.equal(await mode(),name);
     };
 
+    // Сначала закрывается окно приложения, потом его локальное ядро. Шапка
+    // журнала появляется до ответа journal; проверяем, что до выключения
+    // реально отрисовались оценки. Ошибки работающего окна не игнорируем.
+    const stopApp=async()=>{
+      if(await mode()==="journal") await page.locator(".jt td.cell").first().waitFor();
+      assert.deepEqual(errors,[]);
+      await page.goto("about:blank");
+      await source.stop();
+    };
+
     await open("journal",true);
     assert.deepEqual(await steps(),["journal"]);
     assert.equal(await page.locator("#jAdd:visible,#modelPill:visible").count(),0);
@@ -151,7 +161,7 @@ const path = require("node:path");
     const restored=await api("import_all",{path:archive,parts});
     assert.equal(restored.settings.app_mode,"checking");
     assert.equal(restored.settings.teacher,"Примеров Ян");
-    await source.stop();
+    await stopApp();
 
     // Установщик заменил exe и начальный маркер, но не режим уже выбранного профиля.
     seed("full");
@@ -169,12 +179,12 @@ const path = require("node:path");
     await page.click('[data-view="report"]');
     await page.locator("#toJournal").waitFor();
     await change("journal");
-    await source.stop();
+    await stopApp();
     seed("checking");
     source=await server(data,installed);
     await open("journal");
     assert.deepEqual(await grades(),[4]);
-    await source.stop();
+    await stopApp();
     source=await server(path.join(temp,"new-checking"),installed);
     await open("checking",true);
     assert.ok((await steps()).includes("check"));

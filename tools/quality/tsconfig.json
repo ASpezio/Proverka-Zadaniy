@@ -1,7 +1,24 @@
 {
   "compilerOptions": {
-    "allowJs": true, "checkJs": true, "noEmit": true, "strict": true,
-    "target": "ES2022", "lib": ["ES2022", "DOM"], "types": []
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": []
   },
-  "files": ["../../ui/appearance-shape.js"]
+  "files": [
+    "../../ui/appearance-shape.js"
+  ],
+  "include": [
+    "../../ui/modules/checking/workbook-grid.mjs",
+    "../../ui/modules/checking/document-markdown.mjs",
+    "../../ui/modules/checking/office-charts.mjs",
+    "../../ui/modules/checking/word-edits.mjs",
+    "../../ui/modules/journal/*.mjs"
+  ]
 }

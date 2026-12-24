@@ -7,6 +7,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const vm = require("node:vm");
+const {execFileSync} = require("node:child_process");
+const {pathToFileURL} = require("node:url");
 const {prepare,select} = require("./prepare_edition_ui");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(),"proverka-ui-"));
 const dist = path.join(tmp,"edition-ui");
@@ -18,7 +20,7 @@ const inventory = dir => fs.readdirSync(dir,{recursive:true})
 const size = dir => inventory(dir).reduce((n,name)=>n+fs.statSync(path.join(dir,name)).size,0);
 
 const checking = {
-  files:["chat.html","chat.js","chat.css","chat-appearance.js","chat-markdown.js","chat-sounds.js","chat-dictation.js","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
+  files:["modules/checking/document-workspace.mjs","modules/checking/office-renderer.mjs","modules/checking/office-charts.mjs","modules/checking/word-edits.mjs","modules/checking/workbook-grid.mjs","modules/checking/document-markdown.mjs","modules/checking/picture-gallery.mjs","chat.html","chat.js","chat.css","chat-appearance.js","chat-markdown.js","chat-sounds.js","chat-dictation.js","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
     "evidence-workspace.js","evidence-workspace.css","excel-review.js","excel-review.css",
     "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css","check-safety.js","check-safety.css",
     "vendor/pdf-lib.min.js","vendor/pdf-lib.LICENSE.md"],
@@ -29,7 +31,7 @@ const checking = {
   css:[".prov-model {", ".q-item {", ".dv-veil .dv-modal {"]
 };
 const journal = {
-  files:["journal-preview.js","attestation.js","attestation.css"],
+  files:["modules/journal/charts.mjs","journal-preview.js","attestation.js","attestation.css"],
   views:["journal"],
   source:["function renderJournal(","function openJournalStats(","function openPracticeChart(","function exportJournal(",
     'api("journal_preview"', 'api("journal_export"', 'id="jAttestation"', 'id="jImp"', 'part("journal",'],
@@ -42,6 +44,12 @@ function inspect(edition,present,absent) {
   assert.equal(names.length,built.files);
   assert.ok(built.bytes<size(ui));
   const html=read(dist,"index.html");
+  assert.match(html, /<script src="modules\/start\.mjs" type="module"><\/script>/);
+  const entry=read(dist,"modules/start.mjs");
+  const other=edition==="checking" ? "journal" : "checking";
+  assert.ok(entry.includes('"./'+edition+'/'),edition+": нет импорта своего модуля");
+  assert.ok(!entry.includes('"./'+other+'/'),edition+": импорт чужой редакции");
+  assert.ok(!names.some(n=>n.startsWith("modules/"+other+"/")),edition+": остались ES-модули чужой редакции");
   assert.ok(!html.includes('id="docsBtn"'),edition+": документация осталась на главном экране");
   assert.ok(read(dist,"app.js").includes('id="docsBtn"'),edition+": кнопка документации не попала в сборку");
   if(edition==="checking") {
@@ -50,7 +58,19 @@ function inspect(edition,present,absent) {
   } else {
     assert.ok(!names.some(n=>/^chat(?:[.-]|$)/i.test(n)), "journal: ресурсы чата попали в пакет");
   }
-  const script=names.filter(s=>!s.includes("/") && s.endsWith(".js")).map(s=>read(dist,s)).join("\n");
+  // Свежий процесс: проверяется реальный граф ES-импортов после каждой
+  // пересборки. Синтаксической проверки или поиска ссылки в HTML недостаточно.
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    let starts = 0;
+    globalThis.startApp = features => {
+      starts++;
+      assert.deepEqual(Object.keys(features), process.argv[1] === "journal" ? ["journalCharts"] : ["createDocumentWorkspace"]);
+    };
+    await import(process.argv[2]);
+    assert.equal(starts, 1);
+  `, edition, pathToFileURL(path.join(dist,"modules/start.mjs")).href]);
+  const script=names.filter(s=>(!s.includes("/") && s.endsWith(".js")) || s.endsWith(".mjs")).map(s=>read(dist,s)).join("\n");
   const css=names.filter(s=>s.endsWith(".css")).map(s=>read(dist,s)).join("\n");
   assert.doesNotMatch(html+script+css,/@edition|@end|@fixed|set_app_mode|id="sMode"|id="toJournal"|id="jAdd"|function transferGrades\(|finish_checkpoint|moodle_ws_grades|moodle_ws_push/);
   assert.deepEqual([...html.matchAll(/data-view="(\w+)"/g)].map(m=>m[1]),present.views);
