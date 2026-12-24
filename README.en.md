@@ -1,23 +1,23 @@
 # Assignment Review & Gradebook
 
-[Download for Windows x64](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe) · [Teacher handbook (Russian)](https://aspezio.github.io/Proverka-Zadaniy/handbook.html) · [Русский](README.md)
+[![CI: main branch build and checks](https://img.shields.io/github/actions/workflow/status/ASpezio/Proverka-Zadaniy/release.yml?branch=main&label=CI)](https://github.com/ASpezio/Proverka-Zadaniy/actions/workflows/release.yml?query=branch%3Amain) [![Latest release](https://img.shields.io/github/v/release/ASpezio/Proverka-Zadaniy?label=release)](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) · [Русский](README.md)
 
-A Russian-language desktop app for teachers. Collect student work, check a model's comments against the submitted document, and review the proposed grade before it goes into the gradebook. No model is needed for attendance, manual grading or spreadsheet export.
+A Russian-language Windows app for teachers. Review submissions against an assignment and rubric, check comments against the student's file, then record the grade in your class gradebook. The model suggests a grade; you decide. Attendance, manual grades and Excel export work without a model.
 
-[![Assignment review workspace with the assistant entry in the sidebar](docs/screenshots/ai-assistant-workspace.png)](https://aspezio.github.io/Proverka-Zadaniy/#demo)
+**[Download for Windows x64](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe)** · [Explore the interface](https://aspezio.github.io/Proverka-Zadaniy/#demo) · [Teacher handbook (Russian)](https://aspezio.github.io/Proverka-Zadaniy/handbook.html)
 
-**Try one submission**
+<a href="docs/screenshots/report.png"><img src="docs/screenshots/report.png" width="680" alt="Results for eight sample submissions. The fourth has a proposed grade of five and a warning about an unverified quotation."></a>
 
-1. Install the full build on Windows 10/11 x64 with WebView2. [Separate gradebook-only, review-only and standalone executables](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
-2. Open **Задания** (Assignments) and add a task and optional reference, or choose **Без задания** to review without a task.
-3. In **Работы студентов** add a fictional sample file. Check its author, group and semester.
-4. In **Нейросеть и MCP** use the OpenAI, Anthropic or Ollama setup wizard and test the connection. Review the destination and material before running a check.
-5. In **Ведомость** inspect the evidence and transfer the confirmed grade. **Обсудить с моделью** opens a conversation about the selected work; ask which line supports a particular comment. [Worked example](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat).
+The fourth submission has a proposed **5 out of 5**, but one of the model's two quotations wasn’t found in the work. Open that row to check the original before recording the grade. All students shown in screenshots and examples are fictional.
 
-**Handwritten work:** [crop, rotate or adjust contrast](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-photo-editor) without changing the original. [Student and topic analytics](https://aspezio.github.io/Proverka-Zadaniy/journal.html#journal-student-themes) reveal gaps.
+### Try one submission
 
-Already using Excel? Open **Журнал группы → Из Excel…** and review the column and semester mapping before applying.
+1. Install the app on Windows 10/11 x64 with WebView2. [Gradebook-only and review-only editions](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
+2. In **Задания** (Assignments), add the task and an optional reference answer. For a review without an assignment, choose **Без задания**.
+3. Open **Работы студентов** (Submissions), add a sample file and check its author, group and semester.
+4. In **Нейросеть и MCP** (Model & MCP), use the setup wizard for OpenAI, Anthropic or local Ollama. Check the destination before sending any material and start the review.
+5. In **Ведомость** (Results), open a submission. Choose **Обсудить с моделью** to ask, for example, “How did the student calculate the 120-ruble discount?” [See the conversation](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat). Verify the result before transferring the grade.
 
-[Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+Already keeping grades in Excel? Open **Журнал группы → Из Excel…** and review the column and semester mapping before importing.
 
-Students in photos, screenshots and examples are fictional. Any resemblance is coincidental.
+[Topic index](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Report a vulnerability](SECURITY.md)
