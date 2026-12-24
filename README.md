@@ -1,23 +1,23 @@
 # Проверка заданий
 
-[Скачать для Windows x64](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe) · [Справочник преподавателя](https://aspezio.github.io/Proverka-Zadaniy/handbook.html) · [English](README.en.md)
+[![CI: сборка и проверки основной ветки](https://img.shields.io/github/actions/workflow/status/ASpezio/Proverka-Zadaniy/release.yml?branch=main&label=CI)](https://github.com/ASpezio/Proverka-Zadaniy/actions/workflows/release.yml?query=branch%3Amain) [![Последний выпуск](https://img.shields.io/github/v/release/ASpezio/Proverka-Zadaniy?label=release)](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) · [English](README.en.md)
 
-Программа для преподавателя: собирает работы группы, сравнивает их с заданием и показывает, чем обоснована оценка. Модель предлагает балл; вы сверяете замечания с оригиналом и решаете, что попадёт в журнал. Для посещаемости, ручных оценок и выгрузки в Excel нейросеть не нужна.
+Программа для преподавателей на Windows: проверяйте работы по условию и рубрике, сверяйте замечания с исходным файлом и переносите оценки в журнал группы. Модель предлагает балл, последнее слово за вами. Посещаемость, ручные оценки и экспорт в Excel работают без модели.
 
-[![Проверка работы и кнопка «Написать ИИ» в левой панели](docs/screenshots/ai-assistant-workspace.png)](https://aspezio.github.io/Proverka-Zadaniy/#demo)
+**[Скачать для Windows x64](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest/download/Proverka-Setup.exe)** · [Посмотреть программу в действии](https://aspezio.github.io/Proverka-Zadaniy/#demo) · [Справочник преподавателя](https://aspezio.github.io/Proverka-Zadaniy/handbook.html)
 
-**Первая работа за пять шагов**
+<a href="docs/screenshots/report.png"><img src="docs/screenshots/report.png" width="680" alt="Ведомость восьми работ: у четвёртой предложена пятёрка, но одна цитата не подтвердилась"></a>
 
-1. Установите полную программу для Windows 10/11 x64 с WebView2. Если нужен один модуль, есть отдельные [журнал и проверка, в том числе без установки](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest).
-2. В «Заданиях» добавьте условие и эталон. Нет эталона? Можно начать с режима «Без задания».
-3. В «Работах студентов» добавьте файл, укажите студента, группу и семестр. Для первой пробы возьмите вымышленную работу.
-4. В «Нейросеть и MCP» пройдите мастер OpenAI, Anthropic или Ollama и проверьте связь. Сверьте адрес и состав отправки, затем запустите «Проверку».
-5. Откройте результат в «Ведомости». Сопоставьте замечания с текстом и перенесите подтверждённую оценку в журнал. Кнопка **«Обсудить с моделью»** помогает задать точный вопрос: «В какой строке студент объяснил скидку 10 %?» [Пример диалога](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat).
+В четвёртой строке предложена «5», но одна из двух цитат не нашлась в работе. Откройте строку и сверьтесь с оригиналом, прежде чем записать оценку. На снимке и во всех примерах вымышленные студенты.
 
-**Фото рукописи:** [обрежьте, поверните или улучшите контраст](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-photo-editor) перед проверкой. Оригинал сохраняется. [Аналитика по темам и студентам](https://aspezio.github.io/Proverka-Zadaniy/journal.html#journal-student-themes) помогает увидеть пробелы.
+### Первая проверка за пять шагов
 
-**Уже ведёте Excel?** Начните с «Журнал группы → Из Excel…»: до импорта проверьте сопоставление колонок и семестров.
+1. Установите приложение на Windows 10/11 x64 с WebView2. Нужен только журнал или только проверка? [Выберите отдельную редакцию](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest).
+2. В **Заданиях** добавьте условие и, если есть, эталон. Для свободной проверки выберите **Без задания**.
+3. В **Работах студентов** добавьте пробный файл. Проверьте автора, группу и семестр.
+4. В **Нейросеть и MCP** подключите OpenAI, Anthropic или локальную Ollama через мастер. Проверьте, куда уйдут материалы, затем запустите проверку.
+5. В **Ведомости** откройте результат. Кнопка **Обсудить с моделью** позволяет уточнить: «Как студент получил скидку 120 ₽?» [Пример диалога](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat). После сверки перенесите оценку в журнал.
 
-[Указатель тем](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Архитектура](ARCHITECTURE.md) · [Как помочь](CONTRIBUTING.md) · [Планы](ROADMAP.md) · [Изменения](CHANGELOG.md)
+Ведёте журнал в Excel? Откройте **Журнал группы → Из Excel…** и проверьте соответствие колонок и семестров перед импортом.
 
-Все студенты на фотографиях, скриншотах и в примерах вымышлены. Любые совпадения случайны.
+[Указатель тем](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Архитектура](ARCHITECTURE.md) · [Как помочь](CONTRIBUTING.md) · [Планы](ROADMAP.md) · [Изменения](CHANGELOG.md) · [Сообщить об уязвимости](SECURITY.md)

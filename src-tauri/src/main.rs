@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod model_transport;
 /// Only the native desktop host may opt into running student programs.
 const NATIVE_DESKTOP_HOST: bool = true;
 #[cfg(not(feature = "journal-only"))]
@@ -32,15 +33,12 @@ impl HttpClient for UreqClient {
         use std::{io::Read,sync::atomic::Ordering};
         let local=engine::llm::local_http_address(url);
         if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
-        let agent=ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(8))
-            .timeout_read(Duration::from_secs(timeout_s.max(5))).timeout(Duration::from_secs(timeout_s.max(5)+60))
-            .try_proxy_from_env(!local).build();
-        let mut req=agent.request(method,url);
-        for (k,v) in headers {req=req.set(k,v);}
-        let r=match match body {Some(b)=>req.send_string(b),None=>req.call()} {
-            Ok(r)=>r,Err(ureq::Error::Status(_,r))=>r,Err(e)=>return Err(friendly(&e.to_string()))
-        };
-        let status=r.status(); if !(200..300).contains(&status) { return Ok(status); } let mut reader=r.into_reader();
+        let seconds = timeout_s.max(5);
+        let agent = model_transport::agent(!local, 8, Some(seconds), None, seconds.saturating_add(60));
+        let r = model_transport::send(&agent, method, url, &[], headers, body.map(str::as_bytes)).map_err(|e| friendly(&e))?;
+        let status = r.status().as_u16();
+        if !(200..300).contains(&status) { return Ok(status); }
+        let mut reader = r.into_body().into_reader();
         let mut total=0usize;let mut buf=[0u8;8192];
         loop {
             if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
@@ -79,49 +77,25 @@ impl HttpClient for UreqClient {
     #[cfg(not(feature = "journal-only"))]
     fn get_raw(&self, url: &str, headers: &[(String, String)], max_bytes: usize, timeout_s: u64) -> Result<RawResponse, String> {
         use std::io::Read;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(timeout_s.max(5)))
-            .timeout(Duration::from_secs(timeout_s.max(5)))
-            .redirects(0)
-            .try_proxy_from_env(!engine::llm::local_http_address(url))
-            .build();
-        let mut req = agent
-            .get(url)
-            .set("User-Agent", "proverka-zadaniy")
-            .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.6");
-        for (k, v) in headers {
-            req = req.set(k, v);
-        }
-        let r = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(e) => return Err(friendly(&e.to_string())),
-        };
-        let status = r.status();
-        // все значения (Set-Cookie обычно приходит несколько раз)
-        let mut names = r.headers_names();
-        names.sort();
-        names.dedup();
-        let hdrs: Vec<(String, String)> = names.iter().flat_map(|n| r.all(n).into_iter().map(move |v| (n.to_lowercase(), v.to_string()))).collect();
+        let seconds = timeout_s.max(5);
+        let agent = model_transport::agent(!engine::llm::local_http_address(url), 10, Some(seconds), None, seconds);
+        let defaults = [("User-Agent", "proverka-zadaniy"),
+            ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.6")];
+        let r = model_transport::send(&agent, "GET", url, &defaults, headers, None).map_err(|e| friendly(&e))?;
+        let status = r.status().as_u16();
+        // HeaderMap iteration includes repeated values, e.g. each Set-Cookie.
+        let hdrs = r.headers().iter().filter_map(|(name, val)| val.to_str().ok().map(|v| (name.as_str().to_owned(), v.to_owned()))).collect();
         let mut body = Vec::new();
-        r.into_reader().take(max_bytes as u64 + 1).read_to_end(&mut body).map_err(|e| format!("обрыв загрузки: {}", e))?;
+        r.into_body().into_reader().take(max_bytes as u64 + 1).read_to_end(&mut body).map_err(|e| format!("обрыв загрузки: {}", e))?;
         Ok(RawResponse { status, headers: hdrs, body })
     }
 
     fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64) -> Result<HttpResponse, String> {
         let local = engine::llm::local_http_address(url);
-        let mut agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(if local { 3 } else { 8 }))
-            .timeout_read(Duration::from_secs(timeout_s.max(5)))
-            .timeout_write(Duration::from_secs(60))
-            .timeout(Duration::from_secs(timeout_s.max(5).saturating_add(60)))
-            .redirects(0);
-        if local {
-            agent = agent.try_proxy_from_env(false);
-        }
-        let agent = agent.build();
+        let seconds = timeout_s.max(5);
+        // The ureq 2 request client did not opt into an environment proxy, even for remote models.
+        let agent = model_transport::agent(false, if local { 3 } else { 8 }, Some(seconds), Some(60), seconds.saturating_add(60));
         // Локальные серверы на Windows обычно слушают IPv4.
         let local_url;
         let url = if url.starts_with("http://localhost:") || url.starts_with("http://localhost/") {
@@ -130,36 +104,21 @@ impl HttpClient for UreqClient {
         } else {
             url
         };
-        let mut req = agent.request(method, url);
-        for (k, v) in headers {
-            req = req.set(k, v);
-        }
-        let res = match body {
-            Some(b) => req.send_string(b),
-            None => req.call(),
-        };
-        match res {
-            Ok(r) => {
-                let status = r.status();
-                let text = r.into_string().map_err(|e| e.to_string())?;
-                Ok(HttpResponse { status, body: text })
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                let text = r.into_string().unwrap_or_default();
-                Ok(HttpResponse { status: code, body: text })
-            }
-            Err(e) => Err(friendly(&e.to_string())),
-        }
+        let mut r = model_transport::send(&agent, method, url, &[], headers, body.map(str::as_bytes)).map_err(|e| friendly(&e))?;
+        let status = r.status().as_u16();
+        let text = if status >= 400 { r.body_mut().read_to_string().unwrap_or_default() }
+                   else { r.body_mut().read_to_string().map_err(|e| e.to_string())? };
+        Ok(HttpResponse { status, body: text })
     }
 
     fn download(&self, url: &str, dest: &std::path::Path, progress: &dyn Fn(u64, u64)) -> Result<u64, String> {
         use std::io::{Read, Write};
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).redirects(8).build();
-        let r = agent.get(url).set("User-Agent", "proverka-zadaniy").call().map_err(|e| format!("не удалось скачать: {}", e))?;
-        let len: u64 = r.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(Duration::from_secs(120))).max_redirects(8).build());
+        let r = agent.get(url).header("User-Agent", "proverka-zadaniy").call().map_err(|e| format!("не удалось скачать: {}", e))?;
+        let len: u64 = r.headers().get("Content-Length").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
         let tmp = dest.with_extension("part");
         let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut rd = r.into_reader();
+        let mut rd = r.into_body().into_reader();
         let mut buf = vec![0u8; 1 << 20];
         let mut got: u64 = 0;
         let mut last = std::time::Instant::now();

@@ -1,0 +1,76 @@
+name: Dependabot routine updates
+on:
+  # Metadata only. NEVER check out the PR, run its scripts or read its artifacts.
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions: {}
+jobs:
+  classify:
+    if: >-
+      github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/') && github.event.pull_request.commits == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.policy.outputs.eligible }}
+    steps:
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0; verifies bot commit/signature
+        id: meta
+        with:
+          github-token: ${{ github.token }}
+      - id: policy
+        env:
+          UPDATES: ${{ steps.meta.outputs.updated-dependencies-json }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/files" > "$RUNNER_TEMP/dep-files.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          rules = {
+              'cargo-routine': ({'tempfile','tauri-plugin-dialog','tauri-plugin-notification','tauri-plugin-single-instance'},
+                               {f'{d}/Cargo.{s}' for d in ('src-tauri','tools/devserver','tools/devserver/fuzz') for s in ('toml','lock')}),
+              'quality-routine': ({'typescript'}, {'tools/quality/package.json','tools/quality/package-lock.json'}),
+          }
+          deps = json.loads(os.environ['UPDATES'] or '[]')
+          pages = json.loads((Path(os.environ['RUNNER_TEMP']) / 'dep-files.json').read_text())
+          files = [f for page in pages for f in page]
+          group = deps[0].get('dependencyGroup') if deps else None
+          names, allowed_paths = rules.get(group, (set(), set()))
+          def version(value):
+              m = re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', value or '')
+              return tuple(map(int, m.groups())) if m else None
+          def compatible(dep):
+              a, b = version(dep.get('prevVersion')), version(dep.get('newVersion'))
+              return (dep.get('dependencyGroup') == group and dep.get('dependencyName') in names and
+                      not dep.get('maintainerChanges') and dep.get('updateType') in
+                      ('version-update:semver-patch','version-update:semver-minor') and
+                      a and b and a < b and a[0] == b[0] and (a[0] > 0 or a[1] == b[1] > 0))
+          eligible = bool(group in rules and deps and files and all(compatible(d) for d in deps) and
+                          all(f['status'] == 'modified' and f['filename'] in allowed_paths for f in files))
+          print('Eligible routine update' if eligible else 'Manual review (outside routine policy)')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('eligible=' + str(eligible).lower(), file=out)
+          PY
+  enable:
+    needs: classify
+    if: needs.classify.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable native auto-merge (required checks and reviews still apply)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"

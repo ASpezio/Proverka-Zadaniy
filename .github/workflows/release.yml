@@ -73,8 +73,10 @@ jobs:
       - name: Локальный отчёт об ошибке без персональных данных
         run: node tools/diagnostics_smoke.js
 
-      - name: Состав отдельных интерфейсов
-        run: node tools/test_edition_ui.js
+      - name: ES-модули и состав отдельных интерфейсов
+        run: |
+          node --test tools/ui_modules.test.mjs
+          node tools/test_edition_ui.js
 
       - name: Ядро и интерфейс каждой сборки, переход между ними
         env:

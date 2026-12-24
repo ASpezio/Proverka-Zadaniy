@@ -486,7 +486,30 @@ mod tests {
             assert!(probe.get("ready").bool_or(false), "{probe:?}");
             test_workers(&python);
         }
-        std::fs::remove_dir_all(dest).unwrap();
+        // После проверки тайм-аута Windows может ещё освобождать файлы Python.
+        // Повторяем только удаление тестовой копии, не сам тест и не запуск кода.
+        let mut retries = 0;
+        loop {
+            match std::fs::remove_dir_all(&dest) {
+                Ok(()) => break,
+                Err(e)
+                    if cfg!(windows)
+                        && retries < 50
+                        && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) =>
+                {
+                    if retries == 0 {
+                        eprintln!("Ожидание освобождения тестовой среды Python: {e}");
+                    }
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => panic!(
+                    "Не удалось удалить тестовую среду {} (попыток: {}): {e}",
+                    dest.display(),
+                    retries + 1
+                ),
+            }
+        }
     }
 
     #[cfg(windows)]
