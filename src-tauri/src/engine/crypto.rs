@@ -80,23 +80,22 @@ pub fn argon_key(password: &[u8], salt: &[u8]) -> Result<[u8; 32], String> {
 }
 
 pub fn seal(v2: bool, key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
-    let msg = Payload { msg: plain, aad };
-    let out = if v2 {
-        aes_gcm::Aes256Gcm::new(key.into()).encrypt(nonce.into(), msg)
+    if v2 {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        aes_gcm::Aes256Gcm::new(key.into()).encrypt(nonce.into(), Payload { msg: plain, aad }).ok()
     } else {
-        chacha20poly1305::ChaCha20Poly1305::new(key.into()).encrypt(nonce.into(), msg)
-    };
-    out.map_err(|_| "не удалось запечатать данные".into())
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        chacha20poly1305::ChaCha20Poly1305::new(key.into()).encrypt(nonce.into(), Payload { msg: plain, aad }).ok()
+    }.ok_or_else(|| "не удалось запечатать данные".into())
 }
 
 pub fn open(v2: bool, key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
-    let msg = Payload { msg: sealed, aad };
     if v2 {
-        aes_gcm::Aes256Gcm::new(key.into()).decrypt(nonce.into(), msg).ok()
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        aes_gcm::Aes256Gcm::new(key.into()).decrypt(nonce.into(), Payload { msg: sealed, aad }).ok()
     } else {
-        chacha20poly1305::ChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), msg).ok()
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        chacha20poly1305::ChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg: sealed, aad }).ok()
     }
 }
 

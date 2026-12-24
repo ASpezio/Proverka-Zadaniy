@@ -48,6 +48,8 @@ Excel / Word                                             условие и ру�
 
 ## Новые границы и точки входа
 
+- [model_transport.rs](src-tauri/src/model_transport.rs) — общий HTTP-адаптер моделей и диктовки на ureq 3: явная обработка статусов и редиректов, отключение прокси для локального адреса.
+
 - [photo_edit.rs](src-tauri/src/engine/photo_edit.rs) — подготовленная копия фото; версия исходного файла и неизменность оригинала.
 - [journal_sqlite.rs](src-tauri/src/engine/journal_sqlite.rs) — проверка временной SQLite-копии, не переключение рабочего хранилища. [ADR](docs/decisions/0003-journal-storage.md).
 - [api_journal_sheets.rs](src-tauri/src/engine/api_journal_sheets.rs) — выгрузки журнала; [core_backups.rs](src-tauri/src/engine/core_backups.rs) — резервные копии и отмена.

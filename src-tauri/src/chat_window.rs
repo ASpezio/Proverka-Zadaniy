@@ -698,14 +698,14 @@ pub async fn chat_transcribe(
         let boundary=format!("proverka-{:x}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
         let mut multipart=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.{ext}\"\r\nContent-Type: {}\r\n\r\n",mime.split(';').next().unwrap_or("")).into_bytes();
         multipart.extend_from_slice(&body); multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let agent=ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(120)).try_proxy_from_env(!loopback).build();
+        let agent=crate::model_transport::agent(loopback, 10, None, None, 120);
         let mut url=endpoint;
         if url.starts_with("http://localhost:") {url=url.replacen("http://localhost:","http://127.0.0.1:",1);}
-        let mut req=agent.post(&url).set("Content-Type",&format!("multipart/form-data; boundary={boundary}"));
-        if !key.is_empty() { req=req.set("Authorization",&format!("Bearer {key}")); }
-        let response=req.send_bytes(&multipart).map_err(|_|"Сервис распознавания недоступен или отверг аудиозапись")?;
-        if !(200..300).contains(&response.status()) {return Err("Распознавание не удалось".into());}
-        let mut text=String::new(); response.into_reader().take(1024*1024+1).read_to_string(&mut text).map_err(|_|"Некорректный ответ STT")?;
+        let mut headers=vec![("Content-Type".into(),format!("multipart/form-data; boundary={boundary}"))];
+        if !key.is_empty() { headers.push(("Authorization".into(),format!("Bearer {key}"))); }
+        let response=crate::model_transport::send(&agent,"POST",&url,&[],&headers,Some(&multipart)).map_err(|_|"Сервис распознавания недоступен или отверг аудиозапись")?;
+        if !response.status().is_success() {return Err("Распознавание не удалось".into());}
+        let mut text=String::new(); response.into_body().into_reader().take(1024*1024+1).read_to_string(&mut text).map_err(|_|"Некорректный ответ STT")?;
         if text.len()>1024*1024 {return Err("Ответ STT слишком велик".into());}
         let transcript=json::parse(&text)?.get("text").str_or("");
         Ok(Json::obj().with("text",transcript).to_string())
