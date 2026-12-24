@@ -58,6 +58,15 @@ const { chromium } = require("playwright");
     });
     await page.goto(source.base + (first ? "/?firstrun" : "/"));
     await page.waitForFunction(mode => document.body.dataset.appMode === mode, name);
+    const modules = await page.evaluate(() => ({
+      viewer: typeof window.openDocView === "function", charts: typeof window.svgBars === "function",
+      files: performance.getEntriesByType("resource").map(r => new URL(r.name).pathname),
+    }));
+    assert.equal(modules.viewer, name !== "journal", name+": окно просмотра");
+    assert.equal(modules.charts, name !== "checking", name+": диаграммы журнала");
+    assert.ok(modules.files.includes("/modules/start.mjs"), name+": нет нативной точки входа");
+    assert.equal(modules.files.some(p=>p.startsWith("/modules/checking/")), modules.viewer);
+    assert.equal(modules.files.some(p=>p.startsWith("/modules/journal/")), modules.charts);
     if (first) {
       await page.locator("#frOk").waitFor();
       if (name === "journal") assert.equal(await page.locator('input[name="frP"]:visible').count(), 0);
