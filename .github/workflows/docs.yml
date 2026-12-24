@@ -12,13 +12,6 @@ on:
       - '.github/workflows/docs.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'docs/dev-portal/**'
-      - 'ui/fonts/**'
-      - 'docs/screenshots/**'
-      - 'docs/media/**'
-      - 'src-tauri/Cargo.toml'
-      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 permissions:
