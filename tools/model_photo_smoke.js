@@ -92,7 +92,7 @@ const {once}=require("node:events"),{chromium}=require("playwright"),testServers
     assert.deepEqual(wires,[jpeg.split(",")[1]]);assert.deepEqual(fs.readFileSync(pic),original);
     const welcome=await testServersGroup.server(path.join(tmp,"first-run"));
     await welcome.api("set_settings",{settings:{onboarded:false,updates:{mode:"manual"}}});
-    await page.goto(welcome.base+"/?firstrun=1");await page.locator("#frModelSetup").click();
+    await page.goto(welcome.base+"/?firstrun=1");await page.locator("#frOk").click();await page.locator("#frModelSetup").click();
     await page.locator('[data-profile="ollama"]').click();assert.equal(await page.locator("#msUrl").inputValue(),"http://localhost:11434");
     await welcome.stop();
     console.log("OK — first-run + settings entry, 3 provider profiles; invalid host and failed probe do not write; explicit save preserves prior profile; real UI crop/rotate/contrast, reset, stale guard, restart, originals-only transfer and exact OCR bytes.");

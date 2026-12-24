@@ -67,6 +67,9 @@ jobs:
       - name: SQLite — проверка копии, откат и перенос
         run: node tools/journal_sqlite_smoke.js
 
+      - name: Первый запуск преподавателя
+        run: node tools/first_run_smoke.js
+
       - name: Подключение модели и подготовка снимка перед отправкой
         run: node tools/model_photo_smoke.js
 

@@ -15,6 +15,7 @@
     "../../ui/appearance-shape.js"
   ],
   "include": [
+    "../../ui/modules/first-run.mjs",
     "../../ui/modules/checking/workbook-grid.mjs",
     "../../ui/modules/checking/document-markdown.mjs",
     "../../ui/modules/checking/office-charts.mjs",
