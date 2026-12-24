@@ -65,7 +65,7 @@ function inspect(edition,present,absent) {
     let starts = 0;
     globalThis.startApp = features => {
       starts++;
-      assert.deepEqual(Object.keys(features), process.argv[1] === "journal" ? ["journalCharts"] : ["createDocumentWorkspace"]);
+      assert.deepEqual(Object.keys(features), process.argv[1] === "journal" ? ["showFirstRun","journalCharts"] : ["showFirstRun","createDocumentWorkspace"]);
     };
     await import(process.argv[2]);
     assert.equal(starts, 1);
