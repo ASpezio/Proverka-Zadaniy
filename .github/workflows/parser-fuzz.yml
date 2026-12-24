@@ -2,10 +2,6 @@ name: Passive parser fuzz
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'src-tauri/src/engine/**'
-      - 'tools/devserver/**'
-      - '.github/workflows/parser-fuzz.yml'
   push:
     branches: [main]
     paths:
