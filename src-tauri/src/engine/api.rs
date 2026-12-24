@@ -71,6 +71,7 @@ pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String,
 
 /// Команды, которые меняют то, что сейчас проверяется. Во время проверки они запрещены.
 const LOCKED_WHILE_RUNNING: &[&str] = &[
+    "journal_storage_switch",
     "operation_apply",
     "operation_restore",
     "operation_preview",
@@ -133,6 +134,8 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "feedback_pdf",
     "import_all",
     "update_apply",
+    "data_dir_move",
+    "portable_enable",
     "rubric_set",
     "subject_save",
     "mcp_local_save",
@@ -185,7 +188,7 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             return Err(LOCK_MESSAGE.into());
         }
     }
-    if (method.starts_with("journal") && method != "journal_retry") || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
+    if (method.starts_with("journal") && !matches!(method, "journal_retry" | "journal_storage_status" | "journal_storage_switch")) || matches!(method, "group_save" | "group_delete" | "moodle_ws_push") {
         core.journal.lock().unwrap_or_else(|e| e.into_inner()).ensure_readable()?;
     }
     // Снимки для интерфейса не хешируют все работы на каждом обновлении.
@@ -315,9 +318,16 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
 
         #[cfg(not(feature = "checking-only"))]
+        "journal_storage_status" => super::journal_store::status(core),
+        #[cfg(not(feature = "checking-only"))]
+        "journal_storage_switch" => super::journal_store::switch(core, p.get("target").as_str().unwrap_or(""),p.get("confirmed").bool_or(false)),
+        #[cfg(not(feature = "checking-only"))]
         "journal_sqlite_rehearsal" => super::journal_sqlite::run(core, p.get("confirmed").bool_or(false)),
 
-        "backups" => Ok(Json::obj().with("list", core.backups()).with("dir", core.data_dir.join("backups").to_string_lossy().to_string())),
+        "backups" => {
+            core.ensure_backup_scope()?;
+            Ok(Json::obj().with("list", core.backups()).with("dir", core.data_dir.join("backups").to_string_lossy().to_string()))
+        }
 
         "backup_restore" => {
             core.restore_backup(&p.get("name").str_or(""))?;
@@ -4082,50 +4092,40 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             if to.starts_with(&core.data_dir) {
                 return Err("Нельзя перенести данные внутрь их же папки".into());
             }
+            if super::journal_store::active(&core.data_dir)? {
+                return Err("Для смены папки сначала верните журнал из SQLite в JSON в настройках копирования.".into());
+            }
             std::fs::create_dir_all(&to).map_err(|e| format!("Не удалось создать папку {}: {}", to.display(), e))?;
+            if super::journal_store::active(&to)? {
+                return Err("Папка назначения уже содержит рабочий журнал SQLite; данные не скопированы.".into());
+            }
             if to != std_dir && to.join("settings.json").exists() && !p.get("use_existing").bool_or(false) {
                 return Ok(Json::obj().with("exists", true).with("dir", to.to_string_lossy().to_string()));
             }
-            core.save_session();
-            core.save_settings();
+            core.try_save_session()?;
+            core.try_save_settings()?;
             core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
-            let mut n = 0;
-            if !(to.join("settings.json").exists() && p.get("use_existing").bool_or(false)) {
-                fn copy_dir(a: &std::path::Path, b: &std::path::Path, skip: &std::path::Path) -> usize {
-                    let _ = std::fs::create_dir_all(b);
-                    let mut n = 0;
-                    if let Ok(rd) = std::fs::read_dir(a) {
-                        for e in rd.flatten() {
-                            if super::diagnostics::local_entry(&e.file_name()) { continue; }
-                            let p = e.path();
-                            if p == skip || e.file_name() == "moved_to.txt" {
-                                continue;
-                            }
-                            let t = b.join(e.file_name());
-                            if p.is_dir() {
-                                n += copy_dir(&p, &t, skip);
-                            } else if std::fs::copy(&p, &t).is_ok() {
-                                n += 1;
-                            }
+            let n = super::journal_store::with_inactive_guard(&core.data_dir, || {
+                super::journal_store::with_inactive_guard(&to, || {
+                    let n = if to.join("settings.json").exists() && p.get("use_existing").bool_or(false) {
+                        0
+                    } else {
+                        super::transfer::copy_legacy_profile(&core.data_dir, &to)?
+                    };
+                    std::fs::create_dir_all(&std_dir).map_err(|e| e.to_string())?;
+                    let pointer = std_dir.join("moved_to.txt");
+                    if to == std_dir && super::core::installer_data_dir().is_none() {
+                        match std::fs::remove_file(pointer) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                            _ => {}
                         }
+                    } else {
+                        super::vault::write_import_file(&pointer, to.to_string_lossy().as_bytes(), false)
+                            .map_err(|e| format!("Не удалось запомнить папку данных: {e}"))?;
                     }
-                    n
-                }
-                n = copy_dir(&core.data_dir, &to, &to);
-                // прежняя папка — чтобы пути в сессии поправились при первом запуске из новой
-                let _ = std::fs::write(to.join("data_dir.txt"), core.data_dir.to_string_lossy().as_bytes());
-            }
-            let _ = std::fs::create_dir_all(&std_dir);
-            if to == std_dir {
-                // папка из установщика главнее «ничего не выбрано» — явно указываем стандартную
-                if super::core::installer_data_dir().is_some() {
-                    std::fs::write(std_dir.join("moved_to.txt"), std_dir.to_string_lossy().as_bytes()).map_err(|e| format!("Не удалось запомнить папку: {}", e))?;
-                } else {
-                    let _ = std::fs::remove_file(std_dir.join("moved_to.txt"));
-                }
-            } else {
-                std::fs::write(std_dir.join("moved_to.txt"), to.to_string_lossy().as_bytes()).map_err(|e| format!("Не удалось запомнить новую папку: {}", e))?;
-            }
+                    Ok(n)
+                })
+            })?;
             core.log(&format!("Папка данных: {} → {} (после перезапуска)", core.data_dir.display(), to.display()));
             Ok(Json::obj().with("dir", to.to_string_lossy().to_string()).with("files", n).with("restart", true))
         }
@@ -4186,31 +4186,22 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             if dest.join("settings.json").exists() {
                 return Err(format!("В папке «{}» уже есть данные — переносной режим включится сам при следующем запуске", dest.display()));
             }
-            std::fs::create_dir_all(&dest).map_err(|e| format!("Не удалось создать папку рядом с программой ({}): {}. Переносной режим работает, если программа лежит в папке, куда можно писать (например, на флешке).", dest.display(), e))?;
-            core.save_session();
-            core.save_settings();
-            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
-            fn copy_dir(a: &std::path::Path, b: &std::path::Path) -> usize {
-                let _ = std::fs::create_dir_all(b);
-                let mut n = 0;
-                if let Ok(rd) = std::fs::read_dir(a) {
-                    for e in rd.flatten() {
-                        if super::diagnostics::local_entry(&e.file_name()) { continue; }
-                        let p = e.path();
-                        let t = b.join(e.file_name());
-                        if p.is_dir() {
-                            n += copy_dir(&p, &t);
-                        } else if std::fs::copy(&p, &t).is_ok() {
-                            n += 1;
-                        }
-                    }
-                }
-                n
+            if super::journal_store::active(&core.data_dir)? || (dest.is_dir() && super::journal_store::active(&dest)?) {
+                return Err("Перед включением переносного режима верните журнал из SQLite в JSON. Исходная папка не изменена.".into());
             }
-            let n = copy_dir(&core.data_dir, &dest);
-            // прежняя папка — чтобы пути в сессии поправились при первом запуске из «Данных»
-            let _ = std::fs::write(dest.join("data_dir.txt"), core.data_dir.to_string_lossy().as_bytes());
-            let _ = std::fs::write(exe_dir.join("portable.txt"), "Переносной режим «Проверки заданий»: данные лежат в папке «Данные» рядом с программой.\r\nЧтобы вернуться к обычному режиму, удалите этот файл и папку «Данные» (сначала сделайте экспорт).\r\n");
+            std::fs::create_dir_all(&dest).map_err(|e| format!("Не удалось создать папку рядом с программой ({}): {}. Переносной режим работает, если программа лежит в папке, куда можно писать (например, на флешке).", dest.display(), e))?;
+            core.try_save_session()?;
+            core.try_save_settings()?;
+            core.journal.lock().unwrap_or_else(|e| e.into_inner()).save()?;
+            let n = super::journal_store::with_inactive_guard(&core.data_dir, || {
+                super::journal_store::with_inactive_guard(&dest, || {
+                    let n = super::transfer::copy_legacy_profile(&core.data_dir, &dest)?;
+                    super::vault::write_import_file(&exe_dir.join("portable.txt"),
+                        "Переносной режим. Данные в папке «Данные» рядом с программой.".as_bytes(), false)
+                        .map_err(|e| e.to_string())?;
+                    Ok(n)
+                })
+            })?;
             Ok(Json::obj().with("dir", dest.to_string_lossy().to_string()).with("files", n))
         }
 
@@ -5513,6 +5504,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
         }
         "vault_encrypt_now" => {
             let n = super::vault::migrate(&core.data_dir);
+            super::journal_store::migration_backups(&core.data_dir,true)?;
             Ok(Json::obj().with("encrypted", n))
         }
 

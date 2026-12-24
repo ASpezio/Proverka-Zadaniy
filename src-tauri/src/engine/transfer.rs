@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 mod curriculum;
 #[cfg(test)]
 mod tests_curriculum;
+#[cfg(test)]
+mod sqlite_tests;
 
 pub const KIND: &str = "proverka-export";
 
@@ -130,12 +132,22 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
         for (i, (source, whole)) in dirs.iter().enumerate() {
             let folder = format!("Данные-{}", i + 1);
             let target = staging.join(&folder);
+            if source.try_exists()? {
+                let active = super::journal_store::active(source).map_err(Error::other)?;
+                if cfg!(feature = "checking-only") && active {
+                    return Err(Error::other("Для полной копии профиля SQLite используйте редакцию с журналом."));
+                }
+            }
             let copied = if *whole {
                 copy_backup_entry(source, &target, true)?
             } else {
                 fs::create_dir(&target)?;
                 for name in super::core::DATA_ENTRIES {
-                    if super::diagnostics::local_entry(std::ffi::OsStr::new(name)) { continue; }
+                    if super::diagnostics::local_entry(std::ffi::OsStr::new(name)) || super::core::sqlite_physical(std::ffi::OsStr::new(name)) { continue; }
+                    if *name == "journal.json" {
+                        copy_backup_journal(&source.join(name), &target.join(name))?;
+                        continue;
+                    }
                     if !matches!(*name, super::core::CHAT_SEND_CONSENT_FILE | super::subject_runtime::EXECUTION_OPT_IN) {
                         copy_backup_entry(&source.join(name), &target.join(name), false)?;
                     }
@@ -156,7 +168,7 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
                 copy_backup_entry(key, &key_dir.join(name), false)?;
             }
         }
-        sources.push_str("\nДля восстановления закройте приложение и скопируйте содержимое нужной папки «Данные-N» в его папку данных. Если требуется файл ключа, укажите его при входе или возьмите копию из папки «Ключи».\n");
+        sources.push_str("\nДля восстановления закройте приложение и скопируйте содержимое нужной папки «Данные-N» в НОВУЮ пустую папку данных. Журнал в копии переносимый (JSON); не накладывайте его поверх существующего профиля SQLite. Для действующего профиля используйте импорт .proverka. Если требуется файл ключа, укажите его при входе или возьмите копию из папки «Ключи».\n");
         super::vault::write_atomic(&staging.join("Состав копии.txt"), sources.as_bytes())?;
         fs::rename(&staging, &dest)
     })();
@@ -166,11 +178,38 @@ fn backup_snapshot(dest: &Path, dirs: &[(PathBuf, bool)], keys: &[PathBuf]) -> s
     result
 }
 
+/// Проверяем тот же regular-file/reparse-порог, что при копировании других файлов,
+/// но читаем журнал через единый backend, а не физически копируем marker или WAL.
+fn copy_backup_journal(source: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(source) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = source.parent().filter(|p| p.is_dir()) {
+                if super::journal_store::active(dir).map_err(std::io::Error::other)? {
+                    return Err(std::io::Error::other("Журнал изменился в процессе копирования; повторите операцию."));
+                }
+            }
+            Ok(())
+        }
+        Ok(meta) if plain_file(&meta) => super::journal_store::portable_snapshot(source, dest),
+        Ok(_) => Err(std::io::Error::other("Нельзя копировать перенаправленный журнал")),
+        Err(e) => Err(e),
+    }
+}
+
+fn plain_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    meta.file_type().is_file()
+}
+
 fn copy_backup_entry(source: &Path, dest: &Path, profile_root: bool) -> std::io::Result<bool> {
     use std::fs;
     match fs::symlink_metadata(source) {
         Ok(meta) => {
-            copy_backup_entry_with_meta(source, dest, meta, profile_root)?;
+            copy_backup_entry_with_meta(source, dest, meta, profile_root, !profile_root && source.file_name() == Some("backups".as_ref()))?;
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -178,7 +217,7 @@ fn copy_backup_entry(source: &Path, dest: &Path, profile_root: bool) -> std::io:
     }
 }
 
-fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metadata, profile_root: bool) -> std::io::Result<()> {
+fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metadata, profile_root: bool, backups_root: bool) -> std::io::Result<()> {
     use std::{fs, io};
     #[cfg(windows)]
     {
@@ -189,14 +228,20 @@ fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metada
     }
     if meta.is_dir() {
         fs::create_dir(dest)?;
+        if profile_root {
+            copy_backup_journal(&source.join("journal.json"), &dest.join("journal.json"))?;
+        }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            if profile_root && super::diagnostics::local_entry(&entry.file_name()) { continue; }
+            if backups_root && entry.file_name() == ".undo-publish.lock" { continue; }
+            if profile_root && (super::diagnostics::local_entry(&entry.file_name())
+                || super::core::sqlite_physical(&entry.file_name())) { continue; }
+            if profile_root && entry.file_name() == "journal.json" { continue; }
             if profile_root && (entry.file_name() == super::core::CHAT_SEND_CONSENT_FILE
                 || entry.file_name() == super::subject_runtime::EXECUTION_OPT_IN) { continue; }
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
-            copy_backup_entry_with_meta(&path, &dest.join(entry.file_name()), metadata, false)?;
+            copy_backup_entry_with_meta(&path, &dest.join(entry.file_name()), metadata, false, profile_root && entry.file_name() == "backups")?;
         }
     } else if meta.is_file() {
         let mut input = fs::File::open(source)?;
@@ -213,10 +258,65 @@ fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metada
     Ok(())
 }
 
+/// Перенос обычного профиля в другую папку: вызывается только под блокировками
+/// ОБОИХ каталогов и после проверки, что ни в одном не выбран SQLite.
+/// settings.json копируется последним: неполная «Данные» не включает portable.
+pub(super) fn copy_legacy_profile(from: &Path, to: &Path) -> Result<usize, String> {
+    use std::{fs, io};
+    fn copy(from: &Path, to: &Path, backups_root: bool) -> io::Result<usize> {
+        let meta = fs::symlink_metadata(from)?;
+        if plain_file(&meta) {
+            copy_backup_entry_with_meta(from, to, meta, false, false)?;
+            return Ok(1);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return Err(io::Error::other("Путь перенаправлен")); }
+        }
+        if !meta.file_type().is_dir() { return Err(io::Error::other("Ожидалась обычная папка данных")); }
+        fs::create_dir(to)?;
+        let mut n = 0;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            if backups_root && entry.file_name() == ".undo-publish.lock" { continue; }
+            n += copy(&entry.path(), &to.join(entry.file_name()), false)?;
+        }
+        Ok(n)
+    }
+    let source = from.canonicalize().map_err(|e| e.to_string())?;
+    let target = to.canonicalize().map_err(|e| e.to_string())?;
+    if source.starts_with(&target) || target.starts_with(&source) {
+        return Err("Исходная и новая папки данных не могут быть вложенными.".into());
+    }
+    let result = (|| -> io::Result<usize> {
+        let mut n = 0;
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if super::core::sqlite_physical(&name) || super::diagnostics::local_entry(&name)
+                || matches!(name.to_str(), Some("moved_to.txt" | "data_dir.txt" | "settings.json"
+                    | super::core::CHAT_SEND_CONSENT_FILE | super::subject_runtime::EXECUTION_OPT_IN)) { continue; }
+            n += copy(&entry.path(), &target.join(&name), name == "backups")?;
+        }
+        super::vault::write_import_file(&target.join("data_dir.txt"), from.to_string_lossy().as_bytes(), false)?;
+        // Не создаём settings.json в выбранной папке до полной записи и проверки файла.
+        let settings = tempfile::Builder::new().prefix(".profile-settings-").tempdir_in(&target)?;
+        n += copy(&source.join("settings.json"), &settings.path().join("settings.json"), false)?;
+        fs::rename(settings.path().join("settings.json"), target.join("settings.json"))?;
+        Ok(n)
+    })();
+    result.map_err(|e| format!("Перенос не завершён: {e}. Исходная папка не изменена. Для повторной попытки выберите пустую папку."))
+}
+
 /// Журнал только выбранных групп.
 fn journal_only(doc: &Json, groups: &[String]) -> Json {
     let keep = |g: &str| groups.iter().any(|x| x == g);
-    let mut out = doc.clone();
+    // В будущих секциях могут находиться записи других групп. Только
+    // полный пакет имеет право переносить такие расширения без изменений.
+    let mut out = Json::obj();
+    if let Some(version) = doc.get("version").as_f64() { out.set("version",version); }
+    if let Some(flag) = doc.get("variant_is_number").as_bool() { out.set("variant_is_number",flag); }
     for k in JOURNAL_BY_GROUP {
         let mut o = Json::obj();
         for (g, v) in doc.get(k).as_obj() {
@@ -231,7 +331,13 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
     // календарь семестров: общие периоды и периоды выбранных групп
     out.set(
         "semester_periods",
-        Json::Arr(doc.get("semester_periods").as_arr().iter().filter(|p| { let gs = p.get("groups").str_list(); gs.is_empty() || gs.iter().any(|g| keep(g)) }).cloned().collect()),
+        Json::Arr(doc.get("semester_periods").as_arr().iter().filter_map(|p| {
+            let mut period = super::journal::SemPeriod::from_json(p);
+            if period.groups.is_empty() { period.groups = groups.to_vec(); }
+            else { period.groups.retain(|g| keep(g)); }
+            if period.groups.is_empty() { return None; }
+            Some(period.to_json())
+        }).collect()),
     );
     out
 }
@@ -240,10 +346,10 @@ fn journal_only(doc: &Json, groups: &[String]) -> Json {
 const JOURNAL_BY_GROUP: [&str; 14] = ["unassigned_rules", "assigned_subjects", "attestation_history", "profile_names", "topics", "averages", "calcs", "assigned", "teams", "emails", "rosters", "lessons", "attendance", "aliases"];
 
 /// Журнал из пакета — поверх текущего: группы из пакета заменяются, остальные остаются.
-fn journal_merge(cur: &Json, inc: &Json) -> Json {
+fn journal_merge(cur: &Json, inc: &Json, partial_groups: bool) -> Json {
     let inc_groups: Vec<String> = {
         let mut g: Vec<String> = inc.get("groups").as_arr().iter().map(|x| x.get("name").str_or("")).collect();
-        for k in ["rosters", "topics", "lessons", "attendance", "assigned_subjects","unassigned_rules"] {
+        for k in JOURNAL_BY_GROUP {
             g.extend(inc.get(k).as_obj().iter().map(|(k, _)| k.clone()));
         }
         g.extend(inc.get("entries").as_arr().iter().map(|e| e.get("group").str_or("")));
@@ -271,9 +377,38 @@ fn journal_merge(cur: &Json, inc: &Json) -> Json {
     let mut entries: Vec<Json> = cur.get("entries").as_arr().iter().filter(|e| !ours(&e.get("group").str_or(""))).cloned().collect();
     entries.extend(inc.get("entries").as_arr().iter().cloned());
     out.set("entries", Json::Arr(entries));
-    // календарь семестров: периоды из файла заменяют одноимённые свои
-    let mut per: Vec<Json> = cur.get("semester_periods").as_arr().iter().filter(|p| !inc.get("semester_periods").as_arr().iter().any(|q| q.get("name").str_or("") == p.get("name").str_or(""))).cloned().collect();
-    per.extend(inc.get("semester_periods").as_arr().iter().cloned());
+    let incoming = inc.get("semester_periods").as_arr();
+    let mut per = Vec::new();
+    if partial_groups {
+        // Из адресного пакета нельзя заменять семестр всех остальных групп.
+        // Старые пакеты могут содержать глобальный период с пустым groups.
+        for old in cur.get("semester_periods").as_arr() {
+            let prior = old.get("groups").str_list();
+            if !prior.is_empty() && incoming.iter().any(|q| q.get("name") == old.get("name")) {
+                let left: Vec<_> = prior.into_iter().filter(|g| !ours(g)
+                    || incoming.iter().any(|q| ["name","start","end"].iter().all(|k| old.get(k) == q.get(k)) && {
+                        let same = q.get("groups").str_list(); same.is_empty() || same.contains(g)
+                    })).collect();
+                if !left.is_empty() { let mut row = old.clone(); row.set("groups",left); per.push(row); }
+            } else { per.push(old.clone()); }
+        }
+        for item in incoming {
+            let mut include = item.get("groups").str_list();
+            if include.is_empty() { include.clone_from(&inc_groups); }
+            else { include.retain(|g| ours(g)); }
+            if include.is_empty() { continue; }
+            if let Some(same) = per.iter_mut().find(|p| ["name","start","end"].iter().all(|k| p.get(k) == item.get(k))) {
+                let mut existing = same.get("groups").str_list();
+                if !existing.is_empty() {
+                    for g in include { if !existing.contains(&g) { existing.push(g); } }
+                    same.set("groups",existing);
+                }
+            } else { let mut row = item.clone(); row.set("groups",include); per.push(row); }
+        }
+    } else {
+        per.extend(cur.get("semester_periods").as_arr().iter().filter(|p| !incoming.iter().any(|q| q.get("name") == p.get("name"))).cloned());
+        per.extend(incoming.iter().cloned());
+    }
     out.set("semester_periods", Json::Arr(per));
     if out.get("version").is_null() {
         out.set("version", inc.get("version").clone());
@@ -426,6 +561,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     if (parts.session || parts.journal || parts.results || parts.curriculum || parts.chat_history) && super::vault::is_locked_in(&core.data_dir) {
         return Err("откройте хранилище перед экспортом данных".into());
     }
+    if parts.journal { core.ensure_backup_scope()?; }
     busy(core, "Сохраняю текущие данные", 0, 0);
     if parts.session {
         core.ensure_loaded().map_err(|e| format!("Не удалось сохранить session.json: {e}"))?;
@@ -542,7 +678,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     }
     if parts.journal {
         busy(core, "Добавляю журнал и архив", 0, 0);
-        let text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {e}"))?;
+        let text = super::journal_store::read(&dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {e}"))?;
         let mut journal = super::journal::Journal::parse_document(&text)?;
         if let Some(g) = &parts.groups {
             journal = journal_only(&journal, g);
@@ -553,7 +689,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
     if parts.journal && (automatic || !cfg!(feature = "journal-only")) {
         // Сверка с оценками преподавателя и архив прошлых лет — часть истории журнала.
         let calibration = dd.join("calibration.json");
-        if !originals.contains(&calibration) && calibration.try_exists().map_err(|e| format!("calibration.json: {e}"))? {
+        if parts.groups.is_none() && !originals.contains(&calibration) && calibration.try_exists().map_err(|e| format!("calibration.json: {e}"))? {
             z.add("data/calibration.json", &read_component(&calibration)?)?;
         }
         counts.set("archive", add_dir(&mut z, &dd.join("archive"), "data/archive", parts.groups.as_deref(), &originals)?);
@@ -583,6 +719,7 @@ fn export_inner(core: &Core, dest: &str, parts: &Parts, automatic: bool) -> Resu
                 .with("results", parts.results && parts.works.is_none())
                 .with("looks", parts.looks)
                 .with("files", parts.session && parts.files)
+                .with("journal_partial", parts.groups.is_some())
                 .with("partial", parts.works.is_some() || parts.groups.is_some()),
         )
         .with("counts", counts.clone())
@@ -962,6 +1099,11 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         // вернуть пустой справочник после импорта только учебных данных.
         core.try_save_settings()?;
     }
+    if incoming_journal.is_some() {
+        import_target(&dd, Path::new("journal.json"), false)?;
+        super::journal_store::active(&dd)?;
+    }
+    core.ensure_backup_scope()?;
     core.forget_chat_send_consent()?;
     #[cfg(not(feature = "journal-only"))]
     if incoming_settings.is_some() && core.checking_enabled() {
@@ -999,13 +1141,15 @@ pub fn import(core: &Core, path: &str, want: Parts, code: impl FnOnce() -> Resul
         done.push("работы и результаты");
     }
     if let Some(incoming) = incoming_journal {
-        let doc = if want.merge_journal.unwrap_or(want.merge) {
-            let text = super::vault::read_to_string(dd.join("journal.json")).map_err(|e| format!("Не удалось открыть журнал: {}", e))?;
-            journal_merge(&super::journal::Journal::parse_document(&text)?, &incoming)
+        let target = import_target(&dd, Path::new("journal.json"), false)?;
+        if want.merge_journal.unwrap_or(want.merge) {
+            let text = super::journal_store::read(&target).map_err(|e| format!("Не удалось открыть журнал: {e}"))?;
+            let partial = m.get("parts").get("journal_partial").bool_or(m.get("parts").get("partial").bool_or(false));
+            let merged = journal_merge(&super::journal::Journal::parse_document(&text)?, &incoming, partial);
+            core.replace_journal_document(&merged, Some(&text))?;
         } else {
-            incoming
-        };
-        write_import(&dd, Path::new("journal.json"), doc.pretty().as_bytes(), true)?;
+            core.replace_journal_document(&incoming, None)?;
+        }
         done.push("журнал групп");
     }
     let unpack = |section: &str| -> Result<usize, String> {
@@ -1153,7 +1297,7 @@ mod tests {
         assert!(subset.get("attestation_history").get("Б").is_null());
         let mut altered=doc.clone();
         let existing=altered.get_mut("unassigned_rules").unwrap();existing.set("Б",rule.clone().with("kind","exam"));existing.remove("А");
-        let merged=journal_merge(&altered,&subset);assert_eq!(merged.get("unassigned_rules").get("А"),&rule);
+        let merged=journal_merge(&altered,&subset,true);assert_eq!(merged.get("unassigned_rules").get("А"),&rule);
         assert_eq!(merged.get("unassigned_rules").get("Б").get("kind").as_str(),Some("exam"));
         assert!(super::super::journal::Journal::parse_document(&merged.to_string()).is_ok());
         j.rename_group("А","В");assert!(j.unassigned_rules.contains_key("В") && !j.unassigned_rules.contains_key("А"));

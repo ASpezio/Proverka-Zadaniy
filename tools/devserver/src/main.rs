@@ -6,7 +6,20 @@
 #[path = "../../../src-tauri/src/engine/mod.rs"]
 mod engine;
 /// Only the native desktop host may opt into running student programs.
+#[cfg(feature="journal-crash-test")]
+fn journal_storage_full_fixture(d:&std::path::Path)->bool{d.join(".qa-full").is_file()}
+#[cfg(not(feature="journal-crash-test"))]
+fn journal_storage_full_fixture(_: &std::path::Path) -> bool { false }
 const NATIVE_DESKTOP_HOST: bool = false;
+#[cfg(feature="journal-crash-test")]
+fn journal_storage_fault(dir:&std::path::Path, at:&str) {
+    if std::fs::read_to_string(dir.join(".crash-armed")).ok().as_deref().map(str::trim)==Some(at) {
+        std::fs::write(dir.join(".crash-ready"),at).expect("fixture barrier");
+        loop { std::thread::park(); }
+    }
+}
+#[cfg(not(feature="journal-crash-test"))]
+fn journal_storage_fault(_: &std::path::Path, _: &str) {}
 #[cfg(all(test, not(feature = "journal-only")))]
 #[path = "../../../src-tauri/src/chat_mic_permission.rs"]
 mod chat_mic_permission;

@@ -396,6 +396,8 @@ pub(super) fn init_slot(dir: &Path) {
 /// Включить шифрование: новый ключ (защищён учётной записью Windows), все файлы с
 /// персональными данными шифруются. Возвращает код восстановления — его нужно записать.
 pub fn enable_in(dir: &Path) -> Result<String, String> {
+    let _journal_guard = super::journal_store::allow_encryption(dir)?;
+    super::journal_store::migration_backups(dir,false)?;
     let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     if key_in(dir)?.is_some() {
         return Err("шифрование уже включено".into());
@@ -411,6 +413,14 @@ pub fn enable_in(dir: &Path) -> Result<String, String> {
     set_slot(dir, Some(k), false);
     drop(_writes);
     migrate(dir);
+    if let Err(e)=super::journal_store::migration_backups(dir,true) {
+        // Ключ уже сохранён: не отзываем его и не теряем зашифрованные файлы.
+        // Код ещё не был показан; при следующем запуске остаётся напоминание.
+        let _writes=FILE_WRITES.lock().unwrap_or_else(|e|e.into_inner());
+        let mut m=meta_in(dir);m.shown=false;
+        if !write_meta(dir,&k,&m){return Err(format!("{e} Не удалось сохранить отметку показа кода восстановления."))}
+        return Err(e);
+    }
     Ok(crypto::to_code(&k))
 }
 
@@ -464,6 +474,7 @@ pub fn disable_in(dir: &Path, pw: &str) -> Result<usize, String> {
         }
         n += 1;
     }
+    super::journal_store::require_plain_migration_backups(dir)?;
     std::fs::remove_file(meta_path(dir)).map_err(|e| format!("не удалось удалить ключ: {}", e))?;
     set_slot(dir, None, false);
     ABSENT.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1061,8 +1072,13 @@ pub fn migrate(dir: &Path) -> usize {
             return;
         }
         if let Ok(b) = std::fs::read(p) {
-            if !is_sealed(&b) && write(p, &b).is_ok() {
-                n += 1;
+            if !is_sealed(&b) {
+                let migration_source = name == "journal.json" && p.parent().and_then(Path::file_name)
+                    .is_some_and(|n|n.to_string_lossy().starts_with("journal-before-sqlite-"));
+                // Эта копия — точные исходные байты до миграции. Не обрезаем
+                // оригинал при нехватке места или аварии в ходе шифрования.
+                let saved = if migration_source { write_sealed_atomic(p,&b) } else { write(p,&b) };
+                if saved.is_ok() { n += 1; }
             }
         }
     };
@@ -1196,6 +1212,7 @@ pub fn unlock(code: &str, key_file: &str) -> Result<(), String> {
 }
 
 pub fn unlock_in(dir: &Path, code: &str, key_file: &str) -> Result<(), String> {
+    let _journal_guard = super::journal_store::allow_encryption(dir)?;
     let _writes = FILE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let k: [u8; 32] = if !key_file.trim().is_empty() {
         match read_key_file(key_file) {

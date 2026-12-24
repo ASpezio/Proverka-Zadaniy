@@ -65,7 +65,9 @@ jobs:
         run: node tools/excel_to_journal_e2e.js
 
       - name: SQLite — проверка копии, откат и перенос
-        run: node tools/journal_sqlite_smoke.js
+        run: |
+          node tools/journal_sqlite_smoke.js
+          node tools/journal_storage_ui.js
 
       - name: Первый запуск преподавателя
         run: node tools/first_run_smoke.js
@@ -89,6 +91,7 @@ jobs:
           cargo build --release --manifest-path tools/devserver/Cargo.toml --features journal-only --target-dir tools/devserver/target/journal
           node tools/specialized_smoke.js
           CARGO_TARGET_DIR="$PWD/tools/devserver/target/journal" node tools/journal_sqlite_smoke.js
+          PV_UI_DIR="$PWD/ui" node tools/journal_storage_editions.js tools/devserver/target/release/devserver tools/devserver/target/checking/release/devserver tools/devserver/target/journal/release/devserver
 
       - name: Проверка интерфейса
         run: |
@@ -120,6 +123,15 @@ jobs:
           node tools/chat_sound_smoke.js
           node tools/sound_settings_smoke.js
 
+      - name: SQLite — аварийное завершение, нехватка места и единственный источник
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cp tools/devserver/target/release/devserver "$RUNNER_TEMP/pv-stock-devserver"
+          cargo build --locked --release --features journal-crash-test --manifest-path tools/devserver/Cargo.toml
+          python3 -B tools/journal_sqlite_recovery.py --ci --bin "$RUNNER_TEMP/pv-stock-devserver" \
+            --crash-bin tools/devserver/target/release/devserver
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -147,6 +159,18 @@ jobs:
       - name: Тесты ядра на Windows
         working-directory: tools/devserver
         run: cargo test --release
+      - name: SQLite — проверка восстановления на Windows
+        shell: pwsh
+        run: |
+          cargo build --locked --release --manifest-path tools/devserver/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $stock = Join-Path $env:RUNNER_TEMP "pv-stock-devserver.exe"
+          Copy-Item tools/devserver/target/release/devserver.exe $stock
+          cargo build --locked --release --features journal-crash-test --manifest-path tools/devserver/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tools/journal_sqlite_recovery.py --ci --bin $stock --crash-bin tools/devserver/target/release/devserver.exe
+          exit $LASTEXITCODE
+
       - name: Проверка трёх сборок Tauri
         working-directory: src-tauri
         shell: pwsh

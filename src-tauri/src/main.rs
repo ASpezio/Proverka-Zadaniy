@@ -7,8 +7,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+fn journal_storage_fault(_: &std::path::Path, _: &str) {}
 mod model_transport;
 /// Only the native desktop host may opt into running student programs.
+fn journal_storage_full_fixture(_: &std::path::Path) -> bool { false }
 const NATIVE_DESKTOP_HOST: bool = true;
 #[cfg(not(feature = "journal-only"))]
 mod chat_window;
