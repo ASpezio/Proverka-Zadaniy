@@ -82,7 +82,7 @@ fn snapshot(c: &Core) -> Result<Json, String> {
         if let Some(err) = &j.save_error {
             return Err(err.clone());
         }
-        j.document()
+        j.checked_document()?
     };
     // Только правила оценивания. Поставщики, токены, сеть, вид и другие
     // настройки не записываются в историю и никогда не заменяются при откате.
@@ -435,11 +435,7 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
     #[cfg(feature = "checking-only")]
     let journal = merged.as_ref().unwrap_or(&Json::Null);
     if !journal.is_null() {
-        vault::write_sealed_atomic(
-            &c.data_dir.join("journal.json"),
-            journal.pretty().as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
+        c.replace_journal_document(journal, None)?;
     }
     if !session.is_null() {
         vault::write_sealed_atomic(
@@ -450,9 +446,6 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
         c.reload_from_disk();
         c.ensure_loaded()?;
     } else {
-        if !journal.is_null() {
-            *c.journal.lock().unwrap_or_else(|e| e.into_inner()) = Journal::try_load(&c.data_dir)?;
-        }
         if restore_settings {
             *c.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }

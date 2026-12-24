@@ -12133,6 +12133,12 @@ async function loadSettings({ installSubject = false } = {}) {
       <div id="batchHistory" class="bk-list"><div class="spinner"></div></div>
       <!-- @edition journal -->
       ${AppModules.journal() ? `<details class="field"><summary>Проверить совместимость журнала с SQLite</summary><p class="small">Репетиция на локальной временной копии. Проверим запись, отмену транзакции и восстановление из копии. Рабочий журнал останется в прежнем формате.</p><button class="btn sm" id="bkSqlite" type="button">Проверить копию журнала</button><p class="small" role="status" id="bkSqliteResult"></p></details>` : ""}
+      ${AppModules.journal() ? `<details class="field" id="journalStorage"><summary>Формат рабочего журнала</summary>
+        <p>JSON остаётся по умолчанию. На локальном диске можно перенести незашифрованный журнал в SQLite. Программа сверит все записи и сохранит исходный JSON в резервных копиях. В защищённом профиле журнал остаётся в JSON. В редакции «Только проверка» доступен только состав групп; формат можно поменять в редакции с журналом.</p>
+        <p class="small" role="status" id="journalStorageStatus">Определяем формат…</p>
+        <button type="button" class="btn sm" id="journalToSql" disabled>Перейти на SQLite</button>
+        <button type="button" class="btn sm" id="journalToJson" disabled>Вернуть в JSON</button>
+        <p class="small">Перед запуском прежней версии приложения или сменой папки верните журнал в JSON: новые оценки попадут в тот же файл.</p></details>` : ""}
       <!-- @end -->
       <h4>Копии по дням</h4>
       <div id="bkList" class="bk-list"><div class="spinner"></div></div>
@@ -12249,6 +12255,35 @@ async function loadSettings({ installSubject = false } = {}) {
   };
   $("#bkNow").onclick = manualBackup;
   /* @edition journal */
+  const storagePanel=$("#journalStorage");
+  if(storagePanel) {
+    const status=$("#journalStorageStatus"), toSql=$("#journalToSql"), toJson=$("#journalToJson");
+    let working=false, confirming=false;
+    const refresh=async(message="")=>{
+      try {
+        const s=await api("journal_storage_status",{});
+        const label=s.backend==="sqlite"?"SQLite":s.backend==="json"?"JSON":"требуется восстановление";
+        status.textContent=[message,`Текущий формат: ${label}.`,s.protected?"Шифрование профиля сохранено; переход в SQLite недоступен.":"",s.issue||""].filter(Boolean).join(" ");
+        toSql.disabled=working || s.protected || s.backend==="sqlite";
+        toJson.disabled=working || s.protected || (s.backend==="json"&&!s.cleanup);
+      } catch(e){status.textContent=String(e);toSql.disabled=toJson.disabled=true;}
+    };
+    storagePanel.addEventListener("toggle",()=>{if(storagePanel.open&&!working)refresh();});
+    const change=async(target)=>{
+      if(working || confirming)return;
+      // Второй щелчок может прийти до первого кадра модального окна.
+      confirming=true;
+      try {
+        if(!await askConfirm(target==="sqlite"?"Перенести журнал в SQLite? Программа сохранит отдельную копию JSON и проверит записи. Прежде чем открыть профиль в прежней версии, потребуется вернуть его в JSON.":"Сверить и вернуть все актуальные записи в JSON? После проверки рабочая БД SQLite будет удалена.",{title:target==="sqlite"?"Перенести журнал в SQLite?":"Вернуть журнал в JSON?",ok:target==="sqlite"?"Перенести журнал":"Вернуть в JSON"}))return;
+      } finally {confirming=false;}
+      working=true;toSql.disabled=toJson.disabled=true;status.textContent="Проверяем и переносим записи…";
+      let message;
+      try{const r=await api("journal_storage_switch",{target,confirmed:true});message=r.backup?`Готово. Исходная копия: backups/${r.backup}/journal.json.`:"Записи сверены.";}
+      catch(e){message=String(e);}
+      finally{working=false;await refresh(message);}
+    };
+    toSql.onclick=()=>change("sqlite");toJson.onclick=()=>change("json");
+  }
   $("#bkSqlite")?.addEventListener("click", async (e) => {
     const button = e.currentTarget, result = $("#bkSqliteResult");
     button.disabled = true;

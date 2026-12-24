@@ -703,7 +703,11 @@ pub fn default_data_dir() -> PathBuf {
         .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|_| std::env::temp_dir());
     let dir = base.join("proverka");
-    migrate_data_dir(&base.join("ru.pspu.proverka"), &dir);
+    let old = base.join("ru.pspu.proverka");
+    // У старой установки с действующей SQLite или незавершённым переходом
+    // не меняем расположение базы за спиной уже работающего экземпляра.
+    if keep_old_profile(&old, &dir) { return old; }
+    migrate_data_dir(&old, &dir);
     // папку данных можно перенести (Настройки → «О программе» → «Сменить папку»):
     // в стандартной папке остаётся только указатель `moved_to.txt` (выбор в приложении главнее установщика)
     if let Some(p) = moved_dir(&dir) {
@@ -757,9 +761,38 @@ pub(super) const CHAT_SEND_CONSENT_FILE: &str = "chat-send-consent-v1.bin";
 pub const DATA_ENTRIES: &[&str] = &[
     super::diagnostics::CONSENT, super::diagnostics::PANIC, super::diagnostics::PARSE,
     super::app_mode::PROFILE, "profile-mode.txt.tmp", "settings.json", "session.json", "session.json.tmp", "journal.json", "journal.json.tmp", "lessons.json", "remarks.json", "validation.json", "vault.json", "vault.json.tmp", "vault-rotation.json", "vault-rotation.json.tmp",
+    "journal-storage.sqlite3", "journal-storage.sqlite3-shm", "journal-storage.sqlite3-wal", "journal-storage.sqlite3-journal", "journal-storage.lock",
     "speed.json", "calibration.json", "data_dir.txt", "moved_to.txt", "app-icon.png", "results", "pages", "moodle", "imported", "undo", "backups",
     "archive", "fonts", "tasks_text", "llama.cpp", "updates", "открытые-файлы", "chat", CHAT_SEND_CONSENT_FILE, super::subject_runtime::EXECUTION_OPT_IN,
 ];
+
+/// Физическое состояние SQLite (включая незавершённую миграцию) никогда
+/// не копируется пофайлово. Для чтения/архива нужен логический снимок.
+pub(super) fn sqlite_physical(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy().to_ascii_lowercase();
+    matches!(n.as_str(), "journal-storage.sqlite3" | "journal-storage.sqlite3-wal"
+        | "journal-storage.sqlite3-shm" | "journal-storage.sqlite3-journal" | "journal-storage.lock")
+        || n.starts_with("journal-storage-stage.")
+}
+
+fn sqlite_artifacts(dir: &Path, lock_counts: bool) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut d) => d.any(|e| e.map_or(true, |v| {
+            let name = v.file_name();
+            sqlite_physical(&name) && (lock_counts || name != "journal-storage.lock")
+        })),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn keep_old_profile(old: &Path, new: &Path) -> bool {
+    !profile_present(new) && (sqlite_artifacts(old, true) || super::journal_store::active(old).unwrap_or(true))
+}
+
+fn profile_present(dir: &Path) -> bool {
+    ["settings.json", "session.json", "journal.json", "moved_to.txt"]
+        .iter().any(|name| dir.join(name).try_exists().unwrap_or(true)) || sqlite_artifacts(dir, false)
+}
 
 /// Папки, содержимое которых удаляет программа удаления.
 #[allow(dead_code, reason = "Вход установщика Windows из Tauri отсутствует у devserver")]
@@ -772,7 +805,7 @@ pub(super) fn uninstall_data_dirs() -> Vec<(PathBuf, bool)> {
     });
     for path in moved.into_iter().chain(installer) {
         if !dirs.iter().any(|(dir, _)| dir == &path) && path.is_dir()
-            && ["settings.json", "journal.json", "session.json"].iter().any(|name| path.join(name).exists())
+            && profile_present(&path)
         {
             dirs.push((path, false));
         }
@@ -876,7 +909,7 @@ pub fn rewrite_old_dir(text: String, data_dir: &Path) -> String {
 
 /// Перенос данных из старой папки: переименованием, а если не вышло — копированием.
 pub fn migrate_data_dir(old: &Path, new: &Path) {
-    if !old.is_dir() || new.join("settings.json").exists() || new.join("session.json").exists() || new.join("journal.json").exists() {
+    if !old.is_dir() || keep_old_profile(old,new) || profile_present(new) {
         return;
     }
     if !new.exists() && std::fs::rename(old, new).is_ok() {
@@ -965,9 +998,14 @@ impl Core {
             }
             core.backup_daily();
             // «Отменить» живёт до перезапуска: после него удалённые файлы Moodle уже не нужны
-            let _ = std::fs::remove_dir_all(core.data_dir.join("undo"));
+            let journal_access = core.ensure_backup_scope().is_ok();
+            if journal_access {
+                if let Err(e) = core.tidy_startup_undo() {
+                    core.log(&format!("Не удалось проверить снимок для отмены: {e}"));
+                }
+            }
             core.cleanup_moodle();
-            let migrated = super::vault::migrate(&core.data_dir);
+            let migrated = if journal_access { super::vault::migrate(&core.data_dir) } else { 0 };
             if migrated > 0 {
                 core.log(&format!("Зашифровано файлов с персональными данными: {}", migrated));
             }
@@ -4373,6 +4411,27 @@ mod data_dir_tests {
     }
 
     use super::*;
+    #[test]
+    fn old_sqlite_profile_is_not_replaced_by_a_new_empty_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("ru.pspu.proverka");
+        let new = root.path().join("proverka");
+        std::fs::create_dir(&old).unwrap();
+        let marker = b"PV-JOURNAL-SQLITE:1\n";
+        // Ни сбой с одним маркером, ни полная пара с базой не означают «нет журнала».
+        std::fs::write(old.join("journal.json"), marker).unwrap();
+        for has_db in [false, true] {
+            if has_db { std::fs::write(old.join("journal-storage.sqlite3"),b"fixture").unwrap(); }
+            assert!(keep_old_profile(&old, &new));
+            migrate_data_dir(&old,&new);
+            assert!(!new.exists());
+            assert_eq!(std::fs::read(old.join("journal.json")).unwrap(),marker);
+        }
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("journal-storage.lock"),b"").unwrap();
+        assert!(keep_old_profile(&old,&new)); // старый пустой lock — не новый профиль
+    }
+
     #[test]
     fn migrates_old_folder() {
         let base = std::env::temp_dir().join(format!("proverka-mig-{}", std::process::id()));

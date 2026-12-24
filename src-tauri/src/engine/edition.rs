@@ -69,7 +69,7 @@ pub(super) fn preserve_hidden(next: &mut Json, current: &Json) {
 /// ещё неизвестные поля из текущего файла без обратной сериализации типов.
 #[cfg(feature = "checking-only")]
 pub(super) fn roster_only(path: &std::path::Path, incoming: &Json) -> Result<Option<Json>, String> {
-    let (mut current, mut changed) = match super::vault::read_to_string(path) {
+    let (mut current, mut changed) = match super::journal_store::read(path) {
         Ok(text) => (super::journal::Journal::parse_document(&text)?, false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
             (Json::obj().with("entries", Json::arr()), true),
