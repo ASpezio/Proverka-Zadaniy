@@ -698,7 +698,7 @@ pub async fn chat_transcribe(
         let boundary=format!("proverka-{:x}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
         let mut multipart=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.{ext}\"\r\nContent-Type: {}\r\n\r\n",mime.split(';').next().unwrap_or("")).into_bytes();
         multipart.extend_from_slice(&body); multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let agent=crate::model_transport::agent(loopback, 10, None, None, 120);
+        let agent=crate::model_transport::agent(!loopback, 10, None, None, 120);
         let mut url=endpoint;
         if url.starts_with("http://localhost:") {url=url.replacen("http://localhost:","http://127.0.0.1:",1);}
         let mut headers=vec![("Content-Type".into(),format!("multipart/form-data; boundary={boundary}"))];

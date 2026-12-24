@@ -34,7 +34,7 @@ impl HttpClient for UreqClient {
         let local=engine::llm::local_http_address(url);
         if cancel.load(Ordering::Acquire) {return Err(engine::http::CANCELLED.into());}
         let seconds = timeout_s.max(5);
-        let agent = model_transport::agent(local, 8, Some(seconds), None, seconds.saturating_add(60));
+        let agent = model_transport::agent(!local, 8, Some(seconds), None, seconds.saturating_add(60));
         let r = model_transport::send(&agent, method, url, &[], headers, body.map(str::as_bytes)).map_err(|e| friendly(&e))?;
         let status = r.status().as_u16();
         if !(200..300).contains(&status) { return Ok(status); }
@@ -78,7 +78,7 @@ impl HttpClient for UreqClient {
     fn get_raw(&self, url: &str, headers: &[(String, String)], max_bytes: usize, timeout_s: u64) -> Result<RawResponse, String> {
         use std::io::Read;
         let seconds = timeout_s.max(5);
-        let agent = model_transport::agent(engine::llm::local_http_address(url), 10, Some(seconds), None, seconds);
+        let agent = model_transport::agent(!engine::llm::local_http_address(url), 10, Some(seconds), None, seconds);
         let defaults = [("User-Agent", "proverka-zadaniy"),
             ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
             ("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.6")];
@@ -94,7 +94,8 @@ impl HttpClient for UreqClient {
     fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&str>, timeout_s: u64) -> Result<HttpResponse, String> {
         let local = engine::llm::local_http_address(url);
         let seconds = timeout_s.max(5);
-        let agent = model_transport::agent(local, if local { 3 } else { 8 }, Some(seconds), Some(60), seconds.saturating_add(60));
+        // The ureq 2 request client did not opt into an environment proxy, even for remote models.
+        let agent = model_transport::agent(false, if local { 3 } else { 8 }, Some(seconds), Some(60), seconds.saturating_add(60));
         // Локальные серверы на Windows обычно слушают IPv4.
         let local_url;
         let url = if url.starts_with("http://localhost:") || url.starts_with("http://localhost/") {
@@ -112,7 +113,7 @@ impl HttpClient for UreqClient {
 
     fn download(&self, url: &str, dest: &std::path::Path, progress: &dyn Fn(u64, u64)) -> Result<u64, String> {
         use std::io::{Read, Write};
-        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(Duration::from_secs(120))).max_redirects(8).build());
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(Duration::from_secs(120))).max_redirects(8).build());
         let r = agent.get(url).header("User-Agent", "proverka-zadaniy").call().map_err(|e| format!("не удалось скачать: {}", e))?;
         let len: u64 = r.headers().get("Content-Length").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
         let tmp = dest.with_extension("part");

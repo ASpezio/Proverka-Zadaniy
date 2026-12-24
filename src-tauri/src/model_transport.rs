@@ -4,7 +4,7 @@ use std::time::Duration;
 use ureq::{http, Agent, Body};
 
 pub(crate) fn agent(
-    local: bool,
+    allow_env_proxy: bool,
     connect: u64,
     read: Option<u64>,
     write: Option<u64>,
@@ -17,7 +17,9 @@ pub(crate) fn agent(
         .timeout_per_read(read.map(Duration::from_secs))
         .timeout_per_write(write.map(Duration::from_secs))
         .timeout_global(Some(Duration::from_secs(total)));
-    if local {
+    // 3.x discovers the proxy by default. In 2.x only the callers that explicitly
+    // used try_proxy_from_env(true) did so; never broaden that network route.
+    if !allow_env_proxy {
         config = config.proxy(None);
     }
     config.build().into()
@@ -66,6 +68,15 @@ mod tests {
     };
 
     #[test]
+    fn only_explicitly_enabled_routes_may_use_an_environment_proxy() {
+        assert!(agent(false, 2, None, None, 4).config().proxy().is_none());
+        assert_eq!(
+            agent(true, 2, None, None, 4).config().proxy().is_some(),
+            ureq::Proxy::try_from_env().is_some()
+        );
+    }
+
+    #[test]
     fn model_client_keeps_redirect_and_error_body_and_does_not_retry() {
         for (code, status) in [(302, "Found"), (401, "Unauthorized")] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -90,7 +101,7 @@ mod tests {
                 assert!(h.contains("x-test: actual"));
                 write!(socket, "HTTP/1.1 {code} {status}\r\nLocation: /must-not-follow\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhint").unwrap();
             });
-            let client = agent(true, 2, Some(2), Some(2), 4);
+            let client = agent(false, 2, Some(2), Some(2), 4);
             assert!(client.config().proxy().is_none());
             let mut r = send(
                 &client,
