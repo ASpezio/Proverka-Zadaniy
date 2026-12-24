@@ -652,4 +652,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Перенаправленный вывод Windows CI может использовать cp1252 вместо UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     main()

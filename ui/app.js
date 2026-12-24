@@ -12258,7 +12258,7 @@ async function loadSettings({ installSubject = false } = {}) {
   const storagePanel=$("#journalStorage");
   if(storagePanel) {
     const status=$("#journalStorageStatus"), toSql=$("#journalToSql"), toJson=$("#journalToJson");
-    let working=false;
+    let working=false, confirming=false;
     const refresh=async(message="")=>{
       try {
         const s=await api("journal_storage_status",{});
@@ -12270,8 +12270,12 @@ async function loadSettings({ installSubject = false } = {}) {
     };
     storagePanel.addEventListener("toggle",()=>{if(storagePanel.open&&!working)refresh();});
     const change=async(target)=>{
-      if(working)return;
-      if(!await askConfirm(target==="sqlite"?"Перенести журнал в SQLite? Программа сохранит отдельную копию JSON и проверит записи. Прежде чем открыть профиль в прежней версии, потребуется вернуть его в JSON.":"Сверить и вернуть все актуальные записи в JSON? После проверки рабочая БД SQLite будет удалена.",{title:target==="sqlite"?"Перенести журнал в SQLite?":"Вернуть журнал в JSON?",ok:target==="sqlite"?"Перенести журнал":"Вернуть в JSON"}))return;
+      if(working || confirming)return;
+      // Второй щелчок может прийти до первого кадра модального окна.
+      confirming=true;
+      try {
+        if(!await askConfirm(target==="sqlite"?"Перенести журнал в SQLite? Программа сохранит отдельную копию JSON и проверит записи. Прежде чем открыть профиль в прежней версии, потребуется вернуть его в JSON.":"Сверить и вернуть все актуальные записи в JSON? После проверки рабочая БД SQLite будет удалена.",{title:target==="sqlite"?"Перенести журнал в SQLite?":"Вернуть журнал в JSON?",ok:target==="sqlite"?"Перенести журнал":"Вернуть в JSON"}))return;
+      } finally {confirming=false;}
       working=true;toSql.disabled=toJson.disabled=true;status.textContent="Проверяем и переносим записи…";
       let message;
       try{const r=await api("journal_storage_switch",{target,confirmed:true});message=r.backup?`Готово. Исходная копия: backups/${r.backup}/journal.json.`:"Записи сверены.";}
