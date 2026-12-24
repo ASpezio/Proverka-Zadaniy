@@ -12,7 +12,7 @@ The fourth submission has a proposed **5 out of 5**, but one of the model's two 
 
 ### Try one submission
 
-1. Install the app on Windows 10/11 x64 with WebView2. [Gradebook-only and review-only editions](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
+1. Install the app on Windows 10/11 x64 with WebView2. On first launch choose **Проверить работы** (Review work) and how to protect your data. A gradebook needs no model. [Gradebook-only and review-only editions](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
 2. In **Задания** (Assignments), add the task and an optional reference answer. For a review without an assignment, choose **Без задания**.
 3. Open **Работы студентов** (Submissions), add a sample file and check its author, group and semester.
 4. In **Нейросеть и MCP** (Model & MCP), use the setup wizard for OpenAI, Anthropic or local Ollama. Check the destination before sending any material and start the review.

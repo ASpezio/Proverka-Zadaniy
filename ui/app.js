@@ -317,15 +317,15 @@ function renderTrial() {
 /* @end */
 
 /** Простое окно поверх всего: возвращает { el, close }. */
-function simpleModal(title, body, { width = 640, foot = "" } = {}) {
+function simpleModal(title, body, { width = 640, foot = "", canDismiss = () => true } = {}) {
   const m = document.createElement("div");
   m.className = "modal-veil";
   m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(${width}px,100%)">
     <div class="modal-head"><h2>${esc(title)}</h2><button class="btn ghost sm" data-close aria-label="Закрыть">${ICON.x}</button></div>
     <div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ""}</div>`;
-  const close = mountKeyboardDialog(m,{onEscape:()=>close()});
-  m.querySelector("[data-close]").onclick = close;
-  m.onclick = (e) => { if (e.target === m) close(); };
+  const close = mountKeyboardDialog(m,{onEscape:()=>close(),canEscape:canDismiss});
+  m.querySelector("[data-close]").onclick = () => { if (canDismiss()) close(); };
+  m.onclick = (e) => { if (e.target === m && canDismiss()) close(); };
   return { el: m, close };
 }
 
@@ -11433,149 +11433,45 @@ function askPackKey(msg) {
     new MutationObserver((_, ob) => { if (!md.el.isConnected) { ob.disconnect(); if (!done) resolve(null); } }).observe(document.body, { childList: true });
   });
 }
-let firstRunActive = false;
-/** Первый запуск: где хранить данные, шифрование, обновления, уведомления, оформление, загрузка прежних данных. */
+let firstRunActive = false, firstRunWizard;
 async function openFirstRun() {
   if (firstRunActive) return;
   firstRunActive = true;
-  const resume = () => {
-    firstRunActive = false;
-    /* @edition checking */
-    takeSubjectRequest();
-    /* @end */
-  };
-  let info = {};
-  try { info = await api("portable_info"); } catch (e) { /* в браузере без папки */ }
-  let newDir = "";
-  let vOn = false;
-  try { vOn = !!(await api("vault_status")).on; } catch (e) { /* нет шифрования */ }
-  const st = settings();
-  const md = simpleModal("Добро пожаловать в «Проверку заданий»", `
-    <p style="margin-top:0">Несколько настроек перед началом. Всё можно поменять потом — в «Настройках» (внизу слева).</p>
-    <div class="fr-grid">
-      <section class="fr-sec"><h4>Где хранить данные</h4>
-        <p class="small muted">Задания, работы студентов, журналы, результаты проверки и настройки.</p>
-        <div class="fr-path" id="frPath">${esc(info.data_dir || "папка приложения")}</div>
-        <div class="section-actions" style="margin:6px 0 0"><button class="btn sm" id="frDir" ${info.portable ? "disabled title=\"Включён переносной режим: данные — в папке «Данные» рядом с программой\"" : ""}>Выбрать другую папку…</button></div>
-        <p class="small muted" id="frDirNote">${info.installer ? "Папка выбрана при установке." : "Например, на диск D:, если на C: мало места."}</p></section>
-      <section class="fr-sec"><h4>Шифрование</h4>
-        <label class="radio-row"><input type="radio" name="frV" value="off" ${vOn ? "" : "checked"}> <span><b>Выключено</b> — данные лежат обычными файлами, как в любой программе</span></label>
-        <label class="radio-row"><input type="radio" name="frV" value="on" ${vOn ? "checked" : ""}> <span><b>Включить</b> — данные студентов открываются только под вашей учётной записью Windows; пароль и флешку с ключом можно добавить потом</span></label></section>
-      <section class="fr-sec"><h4>Обновления</h4>
-        <select class="select input" id="frUpd">${[["start", "проверять при каждом запуске"], ["weekly", "проверять раз в неделю"], ["manual", "только вручную"]].map(([v, t]) => `<option value="${v}" ${(st.updates?.mode || "start") === v ? "selected" : ""}>${t}</option>`).join("")}</select>
-        <label class="switch" style="margin-top:8px"><input type="checkbox" id="frNtf" ${st.notify?.enabled !== false ? "checked" : ""}><span class="track"></span><span class="lbl"><b>Уведомления Windows</b><small>${AppModules.checking() ? "Проверка закончилась, " : ""}${AppModules.journal() ? "сроки сдачи, " : ""}обновления</small></span></label></section>
-      <!-- @edition checking -->
-      ${AppModules.checking() ? `<section class="fr-sec"><h4>Первая нейросеть</h4><p class="small muted">Выберите провайдера и проверьте его на коротком вопросе без студенческих работ. Можно пропустить и настроить позже.</p><button class="btn sm" id="frModelSetup">Мастер подключения</button></section><section class="fr-sec"><h4>Производительность</h4>
-        <p class="small muted" style="margin:0 0 6px">Анимации, картинки для модели, сколько работ проверять сразу. Каждую настройку можно поменять потом — «Настройки → Производительность».</p>
-        ${Object.entries(PERF_PRESETS).map(([k, p]) => `<label class="radio-row"><input type="radio" name="frP" value="${k}" ${(perfProfile() === "custom" ? "normal" : perfProfile()) === k ? "checked" : ""}> <span><b>${esc(p.name)}</b> — ${esc(p.hint)}</span></label>`).join("")}
-        <p class="small muted" id="frPerfHint" style="margin:6px 0 0"></p></section>` : ""}
-      <!-- @end -->
-    </div>
-    <section class="fr-sec fr-wide"><h4>Оформление</h4>
-      <p class="small muted" style="margin:0 0 8px">Меняется сразу — выбирайте, глядя на это окно.</p>
-      <div class="fr-styles">${STYLES.map((x) => `<button class="fr-st" data-frs="${x.id}" title="${esc(x.note)}">${esc(x.name)}</button>`).join("")}</div>
-      <div class="fr-ths" id="frThs">${[THEME_AUTO, ...["paper", "sky", "mint", "lavender", "sage", "sand", "folio", "porcelain", "iris", "uv", "midnight", "graphite", "ocean", "forest", "contrast", "mulberry", "patina", "observatory"].map((id) => THEMES.find((t) => t.id === id)).filter(Boolean)].map((t) => `<button class="fr-th" data-frt="${t.id}" title="${esc(t.note || "")}">${themeSwatch(t)}<span>${esc(t.name)}</span></button>`).join("")}</div>
-      <p class="small muted" id="frThNote" style="margin:6px 0 0"></p>
-      <p class="small muted" style="margin:6px 0 0">Ещё схемы, свои цвета и шрифты — «Настройки → Оформление».</p></section>
-    <section class="fr-sec fr-wide"><h4>Уже работали в приложении?</h4>
-      <p class="small muted" style="margin:0 0 6px">Загрузите файл переноса или копию, которую программа удаления сохранила в «Документы» (<i>Проверка заданий — копия данных.proverka</i>): вернутся задания, работы, журналы и настройки — можно выбрать, что именно.</p>
-      <button class="btn sm" id="frImp">Загрузить данные из файла…</button></section>`,
-    { width: 860, foot: `<button class="btn ghost" id="frSkip">Пропустить</button><span style="flex:1"></span><button class="btn primary" id="frOk">Готово</button>` });
-  // оформление: выбор сразу виден; «Пропустить» возвращает как было
-  const look0 = { theme: st.theme || "paper", style: styleOf(st.look_style).id, font_ui: st.font_ui, font_head: st.font_head };
-  const look = { ...look0 };
-  const syncLook = () => {
-    const sx = styleOf(look.style);
-    $$("[data-frs]", md.el).forEach((b) => b.classList.toggle("on", b.dataset.frs === look.style));
-    $$("[data-frt]", md.el).forEach((b) => b.classList.toggle("on", b.dataset.frt === look.theme));
-    $("#frThs", md.el).classList.toggle("off", !sx.palette);
-    $("#frThNote", md.el).textContent = sx.palette ? "" : `У стиля «${sx.name}» свои цвета — цветовая схема к нему не применяется.`;
-    applyTheme(look.theme, look.style);
-    applyFonts({ ...settings(), font_ui: look.font_ui, font_head: look.font_head });
-  };
-  $$("[data-frs]", md.el).forEach((b) => (b.onclick = () => {
-    const x = styleOf(b.dataset.frs);
-    look.style = x.id; look.font_ui = firstFont(x.ui); look.font_head = firstFont(x.head);
-    if (x.palette && x.theme && look.theme === "paper") look.theme = x.theme;
-    if (x.id === "notebook") look.theme = look.theme === "lavender" || look.theme === "sky" || look.theme === "mono" || look.theme === "nord" ? "paper" : look.theme;
-    syncLook();
-  }));
-  $$("[data-frt]", md.el).forEach((b) => (b.onclick = () => {
-    look.theme = b.dataset.frt;
-    if (!styleOf(look.style).palette) { const x = styleOf("notebook"); look.style = x.id; look.font_ui = firstFont(x.ui); look.font_head = firstFont(x.head); }
-    syncLook();
-  }));
-  syncLook();
+  const routes = [];
   /* @edition checking */
-  const firstModelSetup = $("#frModelSetup", md.el);
-  if (firstModelSetup) firstModelSetup.onclick = openModelSetup;
-  const perfHint = () => {
-    const k = $('input[name="frP"]:checked', md.el)?.value || "normal", p = PERF_PRESETS[k];
-    $("#frPerfHint", md.el).textContent = `${p.concurrency === 1 ? "Одна работа за раз" : `${p.concurrency} работы сразу`}, картинок модели — до ${p.max_images}, анимации ${p.animations ? "включены" : "выключены"}.`;
-    applyPerfUi({ ...settings(), animations: p.animations, perf: { ...(settings().perf || {}), effects: p.effects } });
-  };
-  $$('input[name="frP"]', md.el).forEach((x) => (x.onchange = perfHint));
-  if (AppModules.checking()) perfHint();
+  if (AppModules.checking()) routes.push({ id:"tasks", title:"Проверить работы", hint:"Начните с условия задания. Работы студентов и модель добавляются отдельно.",
+    start:"Открыть задания", lead:"Дальше откроется раздел «Задания». До запуска проверки вы сможете сверить файлы и выбрать нейросеть.",
+    model:()=>openModelSetup({ stay:true }) });
   /* @end */
-  $("#frDir", md.el).onclick = async () => {
-    const d = await pickFiles({ directory: true, multiple: false, title: "Папка для данных приложения" });
-    if (!d.length) return;
-    try {
-      let r = await api("data_dir_move", { dir: d[0] });
-      if (r.exists) {
-        const use = await askChoice(`В папке «${r.dir}» уже есть данные приложения`, [["use", "Работать с ними"], ["no", "Выбрать другую"]]);
-        if (use !== "use") return;
-        r = await api("data_dir_move", { dir: d[0], use_existing: true });
-      }
-      newDir = r.dir;
-      $("#frPath", md.el).textContent = r.dir;
-      $("#frDirNote", md.el).innerHTML = "<b>Применится после перезапуска</b> — приложение предложит перезапуститься, когда нажмёте «Готово».";
-    } catch (e) { toast(String(e), "err"); }
+  /* @edition journal */
+  if (AppModules.journal()) routes.push({ id:"journal", title:"Вести журнал", hint:"Откройте группу или перенесите список из Excel. Для журнала не нужна нейросеть.",
+    start:"Открыть журнал", lead:"Дальше откроется журнал группы. Мастер не добавляет студентов и не выставляет оценки." });
+  /* @end */
+  const readVault = async () => {
+    const status = await api("vault_status");
+    if (typeof status.on !== "boolean") throw Error("Нет ответа о защите профиля.");
+    return status.on;
   };
-  let finished = false;
-  // закрыли крестиком — оформление и анимации как были
-  new MutationObserver((_, ob) => {
-    if (md.el.isConnected) return;
-    ob.disconnect();
-    if (!finished) {
-      const now = settings();
-      applyTheme(now.theme || "paper", now.look_style); applyFonts(now); applyPerfUi(now);
-      resume();
-    }
-  }).observe(document.body, { childList: true, subtree: true });
-  const finish = async (save, restore = false) => {
-    if (finished) return;
-    finished = true;
-    let patch = { onboarded: true };
-    if (save) {
+  const [info, vault] = await Promise.all([api("portable_info").catch(()=>({})),readVault().catch(()=>null)]);
+  firstRunWizard({
+    routes, preferred:settings().first_run_route, dataDir:info.data_dir, vault,
+    modal:simpleModal, esc, refreshVault:readVault,
+    enable:async()=>{
+      const result = await api("vault_enable");
+      await new Promise(resolve=>vaultEnabledModal(result.code, resolve));
+      S.state = await api("state"); applyVaultUi();
+    },
+    save:id=>saveSettings({ onboarded:true, first_run_route:id }),
+    leave:async id=>{
+      firstRunActive = false;
+      if (id === "settings") await openSettings();
+      else if (id === "import") await openImport();
+      else if (id && AppModules.allowed(id)) go(id);
       /* @edition checking */
-      const pk = $('input[name="frP"]:checked', md.el)?.value;
-      if (pk && pk !== perfProfile()) patch = { ...patch, ...perfPatch(PERF_PRESETS[pk]) };
+      await takeSubjectRequest();
       /* @end */
-      patch.updates = { mode: $("#frUpd", md.el).value };
-      patch.notify = { ...(settings().notify || {}), enabled: $("#frNtf", md.el).checked };
-      Object.assign(patch, { theme: look.theme, look_style: look.style, font_ui: look.font_ui, font_head: look.font_head });
-    }
-    await saveSettings(patch);
-    const now = settings();
-    applyTheme(now.theme || "paper", now.look_style);
-    applyFonts(now);
-    applyPerfUi(now);
-    md.close();
-    if (save && !vOn && $('input[name="frV"]:checked', md.el)?.value === "on") {
-      try { const r = await api("vault_enable"); S.state = await api("state"); applyVaultUi(); await new Promise((res) => vaultEnabledModal(r.code, res)); } catch (e) { toast(String(e), "err"); }
-    }
-    if (newDir) {
-      if (await askConfirm(`Данные будут храниться в «${newDir}». Перезапустить приложение сейчас?`, { ok: "Перезапустить", cancel: "Позже" })) {
-        try { if ((await api("app_restart")).restarting) return; } catch (e) { toast(`${e}. Закройте и откройте приложение.`, "err"); }
-      }
-    }
-    try { if (restore) await openImport(); }
-    finally { resume(); }
-  };
-  $("#frSkip", md.el).onclick = () => finish(false);
-  $("#frOk", md.el).onclick = () => finish(true);
-  $("#frImp", md.el).onclick = () => finish(true, true);
+    },
+  });
 }
 
 /** Импорт: по каждой части — оставить своё, добавить из файла или заменить своё; заменённое можно удалить с концами. */
@@ -11793,7 +11689,11 @@ function vaultEnabledModal(code, after) {
           { width: 580, foot: `<button class="btn" id="enCopy">Копировать</button><button class="btn" id="enSave">${ICON.down}Сохранить файл ключа…</button><span style="flex:1"></span><button class="btn primary" data-close2>Готово</button>` });
   $("#enCopy", md.el).onclick = () => copyText(code);
   $("#enSave", md.el).onclick = async () => { const path = await pickSave("Проверка заданий — ключ шифрования.pvkey", "pvkey"); if (!path) return; try { await api("vault_save_key", { path }); showSavedKey(path); } catch (e) { toast(String(e), "err"); } };
-  $("[data-close2]", md.el).onclick = () => { md.close(); after && after(); };
+  $("[data-close2]", md.el).onclick = md.close;
+  // Escape и крестик тоже закрывают показ уже сохранённого ключа.
+  if (after) new MutationObserver((_, ob) => {
+    if (!md.el.isConnected) { ob.disconnect(); after(); }
+  }).observe(document.body, { childList: true });
 }
 
 // ---------------------------------------------------------------- шифрование данных (152-ФЗ)
@@ -12256,7 +12156,8 @@ async function loadSettings({ installSubject = false } = {}) {
       <div class="section-actions" style="margin-top:10px">
         <button type="button" class="btn sm" id="diagnosticOpen">Локальный отчёт об ошибке…</button>
         <button type="button" class="btn sm" id="docsBtn" title="Открыть справочник проекта в браузере">Документация</button>
-        ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span><button class="btn sm ghost" id="sFirstRun" title="Папка данных, шифрование, обновления, оформление, загрузка прежних данных">Первоначальная настройка…</button>` : ""}
+        ${info.data_dir ? `<button class="btn sm" id="sData">Открыть папку данных</button><button class="btn sm" id="sDataMove" title="Например, на диск D: или в папку Яндекс.Диска">Сменить папку…</button><span id="sDataStd"></span>` : ""}
+        <button class="btn sm ghost" id="sFirstRun" title="Выбрать первый экран и защиту данных">Первоначальная настройка…</button>
         ${info.exe ? `<button class="btn sm" id="sHelp">Открыть инструкцию</button>` : ""}
       </div>
     </div>`);
@@ -12433,6 +12334,7 @@ document.addEventListener("click", (e) => {
 /* @end */
 
 async function startApp(features) {
+  firstRunWizard = features.showFirstRun;
   /* @edition checking */
   ({
     photoPath, stopThumbnails, workThumbnails, openPictures, openDocView, dvPlaceFloats, dvBlocks,
@@ -12480,7 +12382,8 @@ async function startApp(features) {
   setupDragDrop();
   /* @end */
   const st = S.state;
-  go(AppModules.home());
+  const startView = settings().first_run_route;
+  go(["tasks", "journal"].includes(startView) && AppModules.allowed(startView) ? startView : AppModules.home());
   splashDone();
   /* @edition checking */
   if (AppModules.checking()) extractPdfs();

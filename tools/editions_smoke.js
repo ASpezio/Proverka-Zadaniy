@@ -77,6 +77,8 @@ const path = require("node:path");
         await page.locator("#frOk").waitFor();
         if (name==="journal") assert.equal(await page.locator('input[name="frP"]:visible').count(),0);
         await page.click("#frOk");
+      if(await page.locator('input[name="frV"][value="off"]').count())await page.check('input[name="frV"][value="off"]');
+      await page.click("#frOk");
         await page.locator("#frOk").waitFor({state:"detached"});
       }
       await page.locator("#view .page-head").waitFor();

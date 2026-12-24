@@ -1,6 +1,6 @@
 // Проверяет черновик подключения. Существующие профили и активная модель
 // не меняются, пока преподаватель не нажмёт последнюю кнопку.
-function openModelSetup() {
+function openModelSetup({stay=false} = {}) {
   const profiles = {
     ollama: {name:"Ollama", url:"http://localhost:11434", help:"Запустите Ollama и скачайте нужную модель. Мастер увидит установленные модели, но не скачивает их и не запускает установку."},
     openai: {name:"OpenAI", url:"https://api.openai.com/v1", help:"Создайте ключ API в кабинете OpenAI. Потребуется доступ к API и выбранной модели. Подписка на чат не заменяет ключ."},
@@ -46,7 +46,7 @@ function openModelSetup() {
       };
       save.onclick=async()=>{if(!passed||save.disabled)return;save.disabled=true;
         const p=draft();const ok=await saveSettings({providers:[...(settings().providers||[]),p],active_provider:p.id});key="";p.api_key="";
-        if(ok){md.close();go("model");toast("Основная модель: "+model);}else {passed=false;step=2;draw();one("#msStatus").textContent="Не удалось сохранить. Проверьте подключение ещё раз.";}
+        if(ok){md.close();if(!stay)go("model");toast("Основная модель: "+model);}else {passed=false;step=2;draw();one("#msStatus").textContent="Не удалось сохранить. Проверьте подключение ещё раз.";}
       };
     }
     const back=one("#msBack");if(back)back.onclick=()=>{if(step===2)key="";step--;passed=false;draw();};
