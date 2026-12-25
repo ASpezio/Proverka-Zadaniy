@@ -298,7 +298,9 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
         return `<div class="dv-shape" style="${box}"><table class="dv-tbl dv-ptbl"><colgroup>${(sh.cols||[]).map(c=>`<col style="width:${dvNum(c)/tw*100}%">`).join("")}</colgroup><tbody>${sh.rows.map(r=>`<tr>${r.filter(c=>!c.merged).map(c=>`<td colspan="${Math.max(1,dvNum(c.span,1))}" rowspan="${Math.max(1,dvNum(c.rspan,1))}" style="background:${dvColor(c.fill)}"><div class="dv-txt">${dvPptParas(c.paras,scale)}</div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
       }
       const css=[box],fill=dvPaint(sh.paint)||dvColor(sh.fill), line=dvColor(sh.line),sw=line?Math.max(.5,dvNum(sh.linePt,1)*scale):0;
-      const geom=sh.geom||"rect", simple=["rect","ellipse"].includes(geom) && !sh.customGeom && !sh.head && !sh.tail && !sh.dash;
+      // A theme may declare a normal solid stroke and explicitly set its ends
+      // to "none". These are equivalent to the defaults, not custom geometry.
+      const geom=sh.geom||"rect", simple=["rect","ellipse"].includes(geom) && !sh.customGeom && (!sh.head || sh.head==="none") && (!sh.tail || sh.tail==="none") && (!sh.dash || sh.dash==="solid");
       let drawing="";
       if(simple){
         if(fill) css.push(`background:${fill}`);
