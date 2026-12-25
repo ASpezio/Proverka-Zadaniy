@@ -40,6 +40,9 @@ jobs:
           fi
           convert -version
 
+      - name: Согласованность версии и описание выпуска
+        run: python3 tools/release_notes.py
+
       - name: Тесты ядра
         working-directory: tools/devserver
         env:
@@ -249,6 +252,8 @@ jobs:
         shell: pwsh
         run: |
           $v = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          python -B tools/release_notes.py --out release-notes.md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $d = Get-Date -Format "dd.MM.yyyy"
           [IO.File]::WriteAllText("src-tauri/build_info.txt", "v$v · $d", (New-Object System.Text.UTF8Encoding $false))
           "VERSION=$v" >> $env:GITHUB_ENV
@@ -409,6 +414,7 @@ jobs:
             dist/Proverka-Setup.exe
             dist/Proverka-Journal-Setup.exe
             dist/Proverka-Checking-Setup.exe
+          body_path: release-notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
 

@@ -13,6 +13,8 @@ python3 docs/dev-portal/security_check.py docs/dev-portal/site
 python3 -m http.server 8000 --bind 127.0.0.1 --directory docs/dev-portal/site
 ```
 
+Проверка мобильной вёрстки в CI открывает готовые страницы Chromium, а не только проверяет CSS. Для такого же прогона локально установите Playwright 1.47.2, выполните `npx playwright install chromium` и `node docs/dev-portal/tools/check-mobile.cjs`. При сборке самого сайта Node не нужен.
+
 В Windows вместо `python3` используйте `py -3`. Откройте **http://127.0.0.1:8000/**. Работу по HTTP рекомендуем и для локального просмотра: браузеры по-разному трактуют политику безопасности и доступ к буферу обмена на `file://`. Сайт не подключается к API приложения и не читает данные преподавателя.
 
 ## Где вносить изменения

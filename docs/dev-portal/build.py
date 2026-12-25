@@ -100,6 +100,52 @@ def read_part(src):
         raise ValueError(f'Invalid {f.name}: expected one h1; dangerous attributes or repeated IDs: {p.bad}')
     if not any(x['tag']=='h2' for x in p.records):raise ValueError(f'No h2 sections: {f.name}')
     return text,p
+def responsive_tables(content):
+    """Add phone reading order at build time; keep one copy of each answer and link.
+
+    Our authored chapters use flat tables, not arbitrary imported HTML. Complex
+    matrices keep their native table layout inside a keyboard-scrollable region.
+    """
+    def matrix(markup):
+        return ('<div class="matrix-shell"><p class="matrix-tip">Проведите влево, чтобы увидеть все столбцы →</p>'
+                '<div class="matrix-scroll" role="region" aria-label="Сравнительная таблица, с горизонтальной прокруткой" '
+                'tabindex="0">' + markup + '</div></div>')
+
+    def convert(match):
+        table = match.group()
+        if 'class="coverage-table"' in table:
+            return table  # already has its own accessible, single-column reading order
+        head = re.search(r'<thead\b[^>]*>(.*?)</thead>', table, re.S)
+        if not head:
+            # Handbook installation choices and galleries are layout, not data matrices.
+            return table.replace('<table>', '<table class="handbook-gallery" role="presentation">', 1)
+        headers = [plain(label) for label in re.findall(r'<th\b[^>]*>(.*?)</th>', head[1], re.S)]
+        if len(headers) not in (2, 3) or re.search(r'\b(?:rowspan|colspan)\s*=', table):
+            return matrix(table)
+
+        def label_row(row):
+            if not re.search(r'<td(?=[\s>])', row[1]):
+                return row.group()  # the header row
+            cells = list(re.finditer(r'<(t[dh])(\s[^>]*)?>(.*?)</\1>', row[1], re.S))
+            if len(cells) != len(headers):
+                raise ValueError('Table row does not match its headings')
+            return '<tr role="row">' + ''.join(
+                '<' + cell[1] + ' role="' + ('rowheader' if cell[1] == 'th' else 'cell') + '"'
+                + (cell[2] or '') + '><span class="entry-label" aria-hidden="true">'
+                + E(headers[i]) + '</span>' + cell[3] + '</' + cell[1] + '>'
+                for i, cell in enumerate(cells)
+            ) + '</tr>'
+
+        # Explicit roles preserve table semantics when narrow screens use block/grid display.
+        table = table.replace('<table>', '<table class="entry-table" role="table">', 1)
+        table = re.sub(r'<(thead|tbody)>', r'<\1 role="rowgroup">', table)
+        table = re.sub(r'<tr>(.*?)</tr>', label_row, table, flags=re.S)
+        table = table.replace('<tr>', '<tr role="row">')
+        return re.sub(r'<th(?! role=)(?=[\s>])', '<th role="columnheader"', table)
+
+    return re.sub(r'<table\b[^>]*>.*?</table>', convert, content, flags=re.S)
+
+
 def normalize_links(files,out):
     for name,p in files.items():
         for link in p.links:
@@ -177,7 +223,7 @@ def run(out):
     body=tpl('home.html',SPATIAL_HERO=tpl('spatial-hero.html'),LIVING_HERO=tpl('living-hero.html'),LIVE_REVIEW=tpl('live-review.html'),DECK=''.join(deck),SIDE_NAV=side_nav(''),ICON_CHEV=icon('chev'),NODES=''.join(nodes),TRACES=''.join(traces),COUNT=topics(len(records)-len(BOOK)),VERSION=BASE_VERSION,MEDIA=tpl('media.html'),DEMO=tpl('demo.html'),LAB=tpl('lab.html'),ICON_ARROW=icon('arrow'),ICON_UP=icon('up'),GH=GH)
     write('index.html',shell('Проверка заданий · Руководство разработчика','Интерактивный путеводитель: первый вклад, код проверки, предметные правила журнала и выпуск приложения.',body,'home'))
     for i,(src,slug,label,headline,desc,ico,tint) in enumerate(BOOK,1):
-        html_part,p=parts[slug]; toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')
+        html_part,p=parts[slug]; html_part=responsive_tables(html_part); toc=''.join(f'<a href="#{E(r["id"],quote=True)}">{E(r["head"])}</a>' for r in p.records if r['tag']=='h2')
         chapter_link=lambda direction,entry: f'<a class="turn" href="{entry[1]}.html"><span>{direction}</span><strong>{E(entry[2])} {icon("arrow")}</strong></a>'
         prev=chapter_link('Предыдущая глава',BOOK[i-2]) if i>1 else '<a class="turn" href="index.html"><span>В начало</span><strong>Обзор документации</strong></a>'
         nxt=chapter_link('Следующая глава',BOOK[i]) if i<len(BOOK) else '<a class="turn" href="search.html"><span>Дальше</span><strong>Все темы '+icon('arrow')+'</strong></a>'
