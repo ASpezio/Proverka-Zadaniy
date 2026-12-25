@@ -84,6 +84,7 @@ jobs:
       - name: ES-модули и состав отдельных интерфейсов
         run: |
           node --test tools/ui_modules.test.mjs
+          node tools/test_ppt_geometry.mjs
           node tools/test_edition_ui.js
 
       - name: Ядро и интерфейс каждой сборки, переход между ними

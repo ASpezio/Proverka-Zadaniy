@@ -1,3 +1,4 @@
+import {pptGeometry,pptTextBounds} from "./ppt-geometry.mjs";
 import {officeChart} from "./office-charts.mjs";
 import {dvOrig, dvParaEdits} from "./word-edits.mjs";
 // Word, Excel и PowerPoint: рисование документа и сбор только изменённых абзацев.
@@ -157,6 +158,7 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
     if (r.i) s = `<i>${s}</i>`;
     if (r.b) s = `<b>${s}</b>`;
     const css = [];
+    if (r.font && /^[\p{L}\p{N} _.-]{1,96}$/u.test(r.font)) css.push(`font-family:'${r.font}',Calibri,Carlito,sans-serif`);
     if (r.color && !r.hidden) css.push(`color:${dvColor(r.color)}`);
     if (r.sz && !r.hidden) css.push(`font-size:${(r.sz * 1.333 * scale).toFixed(1)}px`);
     if (r.bg) css.push(`background:${dvColor(r.bg)}`);
@@ -270,7 +272,76 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
     }).join("");
   }
 
+  // Градиент задаётся числами и шестизначными цветами. Строки CSS из файла не исполняются.
+  const dvNum=(n,d=0)=>Number.isFinite(n)?n:d;
+  function dvPaint(p){
+    if (!p || p.none) return "";
+    if (typeof p.image === "string" && /^data:image\/(?:png|jpeg|gif|bmp|webp|avif);base64,[A-Za-z0-9+/=]+$/.test(p.image)) return `url('${p.image}') center/100% 100% no-repeat`;
+    const stops=(p.stops||[]).filter(s=>dvColor(s.color)).map(s=>`${dvColor(s.color)} ${dvNum(s.pos)}%`);
+    if(stops.length>1) return p.radial?`radial-gradient(ellipse at center,${stops.join(",")})`:`linear-gradient(${(dvNum(p.angle)+90)%360}deg,${stops.join(",")})`;
+    return dvColor(p.color);
+  }
+
+  function dvPptx(s,M,width){
+    const scale=width/(M.wpt||960);
+    const render=(sh,aw,ah)=>{
+      const w=Math.max(.1,aw*sh.w/100),h=Math.max(.1,ah*sh.h/100);
+      const transform=[sh.rot?`rotate(${dvNum(sh.rot)}deg)`:"",sh.flipH?"scaleX(-1)":"",sh.flipV?"scaleY(-1)":""].filter(Boolean).join(" ");
+      const box=`left:${dvNum(sh.x)}%;top:${dvNum(sh.y)}%;width:${dvNum(sh.w)}%;height:${dvNum(sh.h)}%;${transform?`transform:${transform};`:""}`;
+      if(sh.t==="group" || (sh.t==="smart" && sh.children?.length))return `<div class="dv-shape" style="${box}"${sh.t==="smart"?` role="img" aria-label="${esc(sh.objectText||"SmartArt")}"`:""}>${sh.children.map(c=>render(c,w,h)).join("")}</div>`;
+      if(sh.t==="pic")return sh.src?`<img class="dv-shape" style="${box}object-fit:fill" src="${esc(sh.src)}" alt="Встроенный рисунок">`:`<div class="dv-shape dv-obj" style="${box}">Не удалось отобразить рисунок</div>`;
+      if(sh.t==="chart") return `<div class="dv-shape dv-ppt-chart" title="Построено по сохранённым данным. Точные значения доступны в режиме «Текст слайда»." style="${box}" role="img" aria-label="${esc(sh.objectText||"Диаграмма")}">${officeChart(sh.chart,w/scale,h/scale,esc)}</div>`;
+      if(sh.t==="smart" && sh.smart?.items?.length)return `<div class="dv-shape dv-ppt-structure" style="${box}" aria-label="Структура SmartArt">${dvSmartHtml(sh.smart)}</div>`;
+      if(sh.t==="obj" || sh.t==="objectText") return `<div class="dv-shape dv-ppt-structure" style="${box}" aria-label="Сведения об объекте">${esc(sh.objectText||"Предпросмотр объекта недоступен")}</div>`;
+      if(sh.t==="tbl"){
+        const tw=(sh.cols||[]).reduce((a,b)=>a+b,0)||1;
+        return `<div class="dv-shape" style="${box}"><table class="dv-tbl dv-ptbl"><colgroup>${(sh.cols||[]).map(c=>`<col style="width:${dvNum(c)/tw*100}%">`).join("")}</colgroup><tbody>${sh.rows.map(r=>`<tr>${r.filter(c=>!c.merged).map(c=>`<td colspan="${Math.max(1,dvNum(c.span,1))}" rowspan="${Math.max(1,dvNum(c.rspan,1))}" style="background:${dvColor(c.fill)}"><div class="dv-txt">${dvPptParas(c.paras,scale)}</div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+      }
+      const css=[box],fill=dvPaint(sh.paint)||dvColor(sh.fill), line=dvColor(sh.line),sw=line?Math.max(.5,dvNum(sh.linePt,1)*scale):0;
+      const geom=sh.geom||"rect", simple=["rect","ellipse"].includes(geom) && !sh.customGeom && !sh.head && !sh.tail && !sh.dash;
+      let drawing="";
+      if(simple){
+        if(fill) css.push(`background:${fill}`);
+        if(line) css.push(`border:${sw}px solid ${line}`);
+        if(geom==="ellipse")css.push("border-radius:50%");
+      }else if(fill||line){
+        const paths=pptGeometry(sh,w,h);
+        let defs="",paint=dvColor(sh.paint?.color)||dvColor(sh.fill)||"none";
+        const id=`ppt${++DV_SH_ID}`;
+        if(sh.paint?.stops?.length>1){
+          const stops=sh.paint.stops.filter(st=>dvColor(st.color)).map(st=>`<stop offset="${dvNum(st.pos)}%" stop-color="${dvColor(st.color)}"/>`).join("");
+          const rad=dvNum(sh.paint.angle)*Math.PI/180,dx=Math.cos(rad)/2,dy=Math.sin(rad)/2;
+          defs=sh.paint.radial?`<radialGradient id="${id}">${stops}</radialGradient>`:`<linearGradient id="${id}" x1="${.5-dx}" y1="${.5-dy}" x2="${.5+dx}" y2="${.5+dy}">${stops}</linearGradient>`;
+          paint=`url(#${id})`;
+        }
+        if(sh.paint?.image && fill.startsWith("url(")){
+          const data=esc(sh.paint.image);
+          defs+=`<pattern id="${id}img" width="1" height="1" patternContentUnits="objectBoundingBox"><image x="0" y="0" width="1" height="1" preserveAspectRatio="none" href="${data}"/></pattern>`;
+          paint=`url(#${id}img)`;
+        }
+        let ends="";
+        for(const [name,attr] of [["head","start"],["tail","end"]]){
+          const tip=sh[name]; if(!line||!tip||tip==="none")continue;
+          const el=tip==="oval"?'<circle cx="5" cy="5" r="4"/>':tip==="diamond"?'<path d="M0 5 5 0 10 5 5 10Z"/>':tip==="arrow"?'<path d="M0 0 10 5 0 10" fill="none" stroke-width="2"/>':'<path d="M0 0 10 5 0 10Z"/>';
+          defs+=`<marker id="${id}${attr}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse" fill="${line}" stroke="${line}">${el}</marker>`;
+          ends+=` marker-${attr}="url(#${id}${attr})"`;
+        }
+        const dash=sh.dash && sh.dash!=="solid"?` stroke-dasharray="${sw*(/dot/i.test(sh.dash)?1:4)} ${sw*2}"`:"";
+        drawing=paths?`<svg class="dv-ppt-path" aria-hidden="true" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs>${defs}</defs>${paths.map(p=>`<path d="${p.d}" fill="${p.fill==="none"?"none":paint}" stroke="${p.stroke?line||"none":"none"}" stroke-width="${sw}"${dash}${ends}/>`).join("")}</svg>`:`<small class="dv-ppt-missing" title="Откройте оригинал для точной сверки">Контур недоступен: ${esc(geom)}</small>`;
+      }
+      const anchor=sh.anchor==="ctr"?"center":sh.anchor==="b"?"flex-end":"flex-start";
+      const pad=(sh.insets||[3.6,7.2,3.6,7.2]).map(v=>(dvNum(v)*scale).toFixed(2)+"px").join(" ");
+      const area=sh.paras?.length && pptTextBounds(sh,w,h) || {x:0,y:0,w,h};
+      const textBox=`position:absolute;left:${area.x}px;top:${area.y}px;width:${area.w}px;height:${area.h}px;display:flex;flex-direction:column;justify-content:${anchor};box-sizing:border-box;padding:${pad}`;
+      return `<div class="dv-shape" data-ppt-geom="${esc(geom)}" style="${css.join(";")}">${drawing}${sh.paras?`<div class="dv-txt" style="${textBox}">${dvPptParas(sh.paras,scale)}</div>`:""}</div>`;
+    };
+    const h=width*M.ratio;
+    const bg=dvPaint(s.background)||dvColor(s.bg)||"#fff";
+    return `<div class="dv-slide dv-openxml-slide" style="width:${width}px;height:${h.toFixed(0)}px;background:${bg}">${s.shapes.map(sh=>render(sh,width,h)).join("")}</div>`;
+  }
+
   function dvSlide(s, M, width) {
+    if(M.kind === "pptx") return dvPptx(s,M,width);
     const scale = width / (M.wpt || 960);
     const shapes = s.shapes.map((sh) => {
       const box = `left:${sh.x}%;top:${sh.y}%;width:${sh.w}%;height:${sh.h}%`;

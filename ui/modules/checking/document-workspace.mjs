@@ -387,20 +387,32 @@ export function createDocumentWorkspace({
       const denseText = legacy && !!s && (s.paragraphs.reduce((n,t)=>n+t.length,0)>65536 ||
         s.paragraphs.reduce((n,t)=>n+t.split("\n",513).length,0)>512);
       const hasLayout = !!s?.shapes.length && !denseText;
-      const textMode = legacy && (st.pptText === true || !hasLayout);
+      const textMode = !st.edit && (st.pptText === true || (legacy && !hasLayout));
+      const slideWords=(shapes,out=[])=>{
+        for(const sh of shapes||[]){
+          if(sh.objectText)out.push(sh.objectText);
+          else if(sh.children)slideWords(sh.children,out);
+          for(const ps of [sh.paras,...(sh.rows||[]).flatMap(r=>r.map(c=>c.paras))]){
+            if(ps)for(const p of ps){const t=(p.runs||[]).map(r=>r.t||"").join("");if(t.trim())out.push(t);}
+          }
+        }
+        return out;
+      };
       body.innerHTML = `<div class="dv-deck${narrow ? " dv-compact-deck" : ""}"><div class="dv-thumbs" role="group" aria-label="Слайды">${M.slides.map((x, i) => {
-        const first = (x.shapes.find((sh) => sh.paras?.some((p) => p.runs?.some((r) => trimText((r.t || ""))))) || {}).paras;
+        const options=x.shapes.filter(sh=>!sh.template && sh.paras?.length);
+        const first=(options.find(sh=>sh.ph==="title"||sh.ph==="ctrTitle") ||
+          options.find(sh=>sh.paras.some(p=>p.runs?.some(r=>/[\p{L}\p{N}]{2}/u.test(r.t||"")))) || options[0])?.paras;
         const t = (x.title || (first ? trimText(first.slice(0,4).map((p) => (p.runs || []).slice(0,4).map((r) => (r.t || "").slice(0,60)).join("")).join(" ")) : "")).slice(0, 60);
         return `<button class="dv-thumb ${i === st.slide ? "on" : ""}" data-sl="${i}" aria-pressed="${i === st.slide}"><b>${i + 1}</b><span>${esc(t || "без текста")}</span>${x.hidden ? `<small class="muted">скрыт</small>` : ""}</button>`;
       }).join("")}</div>
-      <div class="dv-stage">${s && legacy ? `<div class="lo-slide-status"><span>Слайд ${st.slide+1} из ${M.slides.length}</span>${hasLayout ? `<button class="btn sm ghost lock-ok" id="dvPptText" aria-pressed="${textMode}">${textMode ? "К макету слайда" : "Текст слайда"}</button>` : ""}</div>` : ""}
+      <div class="dv-stage">${s && !st.edit ? `<div class="lo-slide-status"><span>Слайд ${st.slide+1} из ${M.slides.length}</span>${hasLayout ? `<button class="btn sm ghost lock-ok" id="dvPptText" aria-pressed="${textMode}">${textMode ? "К макету слайда" : "Текст слайда"}</button>` : ""}</div>` : ""}
         ${!s ? `<p class="muted">В презентации нет слайдов.</p>` : textMode ? `<article class="lo-paper dv-page lo-slide-text" aria-label="Содержание слайда" style="--lo-size:${st.zoom}"></article>` : dvSlide(s, M, W)}
         ${s?.notes ? `<div class="dv-notes"><b>Заметки докладчика</b><div>${esc(s.notes).replace(/\n/g, "<br>")}</div></div>` : ""}</div></div>`;
-      if (legacy && s) {
+      if (s && !st.edit) {
         if (textMode) {
           const page = $(".lo-slide-text",body);
-          page.textContent = s.paragraphs.join("\n\n") || "На слайде нет доступного текста.";
-        } else {
+          page.textContent = (legacy?s.paragraphs:slideWords(s.shapes)).join("\n\n") || "На слайде нет доступного текста.";
+        } else if(legacy) {
           for (const img of $$("[data-ppt-img]",body)) img.src = M.pictures[img.dataset.pptImg];
         }
         $("#dvPptText",body)?.addEventListener("click",()=>{st.pptText=!textMode;drawSlides();$("#dvPptText",body)?.focus({preventScroll:true});});
@@ -437,7 +449,8 @@ export function createDocumentWorkspace({
       // обновить модель, чтобы при возврате на слайд правки были видны
       const s = st.M.slides[st.slide];
       const all = [];
-      s.shapes.forEach((sh) => { if (sh.paras) all.push(sh.paras); (sh.rows || []).forEach((r) => r.forEach((c) => all.push(c.paras))); });
+      const collect = sh => { if (sh.paras) all.push(sh.paras); (sh.rows || []).forEach((r) => r.forEach((c) => all.push(c.paras))); (sh.children||[]).forEach(collect); };
+      s.shapes.forEach(collect);
       for (const list of all) {
         for (let k = list.length - 1; k >= 0; k--) {
           const e = cur.get(list[k].pi);

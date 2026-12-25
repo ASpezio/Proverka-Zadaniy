@@ -570,19 +570,30 @@ pub struct PlagPair {
     pub score: f64,
 }
 
-const K: usize = 6;
+mod comparison;
+pub(crate) use comparison::{Material, MIN_FEATURES};
 
-/// Отпечатки текста (как при поиске списывания) — для архива прошлых лет.
+/// Отпечатки исходного текста без служебной разметки Excel.
 pub fn shingle_set(text: &str) -> HashSet<u64> {
-    shingles(&text::words(text))
+    let mut set = Material::new(text, false, &[]).hashes();
+    if text.contains("Лист «") {
+        set.extend(Material::new(text, true, &[]).hashes());
+    }
+    set
+}
+
+/// Формат отпечатков архива не версионирован. Архив прошлых лет читаем и
+/// пополняем прежним способом, не сравнивая старые отпечатки с новыми.
+pub fn archive_shingles(raw: &str) -> HashSet<u64> {
+    shingles(&text::words(raw))
 }
 
 fn shingles(words: &[String]) -> HashSet<u64> {
     let mut set = HashSet::new();
-    if words.len() < K {
+    if words.len() < comparison::N {
         return set;
     }
-    for w in words.windows(K) {
+    for w in words.windows(comparison::N) {
         let mut h: u64 = 1469598103934665603;
         for x in w {
             for b in x.as_bytes() {
@@ -599,18 +610,8 @@ fn shingles(words: &[String]) -> HashSet<u64> {
 
 /// Ищет пары работ с подозрительно большим общим текстом.
 /// Текст заданий и фразы, общие для многих работ, исключаются.
-pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Vec<PlagPair> {
-    let mut task_sh: HashSet<u64> = HashSet::new();
-    for t in task_texts {
-        task_sh.extend(shingles(&text::words(t)));
-    }
-    let sets: Vec<HashSet<u64>> = works
-        .iter()
-        .map(|w| {
-            let s = shingles(&text::words(w));
-            s.difference(&task_sh).copied().collect()
-        })
-        .collect();
+pub fn plagiarism(mut sets: Vec<HashSet<u64>>, mut ignored: HashSet<u64>, threshold: f64) -> (Vec<PlagPair>, HashSet<u64>) {
+    for s in &mut sets { s.retain(|h| !ignored.contains(h)); }
     // почти одинаковые работы (копии) считаются за одну: иначе три-четыре
     // копии в небольшой группе приняли бы за «шаблонные фразы» и пропустили
     let mut root: Vec<usize> = (0..sets.len()).collect();
@@ -625,7 +626,7 @@ pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Ve
     for i in 0..sets.len() {
         for j in i + 1..sets.len() {
             let m = sets[i].len().min(sets[j].len());
-            if m >= 25 && sets[i].intersection(&sets[j]).count() as f64 / m as f64 >= 0.85 {
+            if m >= MIN_FEATURES && sets[i].intersection(&sets[j]).count() as f64 / m as f64 >= 0.85 {
                 let (a, b) = (find(&mut root, i), find(&mut root, j));
                 root[a] = b;
             }
@@ -642,7 +643,8 @@ pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Ve
             }
         }
     }
-    let limit = ((works.len() as f64) * 0.25).ceil().max(3.0) as usize;
+    let limit = ((sets.len() as f64) * 0.25).ceil().max(3.0) as usize;
+    ignored.extend(freq.iter().filter(|(_,count)| **count >= limit).map(|(h,_)| *h));
     let sets: Vec<HashSet<u64>> = sets
         .into_iter()
         .map(|s| s.into_iter().filter(|h| freq.get(h).copied().unwrap_or(0) < limit).collect())
@@ -652,7 +654,7 @@ pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Ve
         for j in i + 1..sets.len() {
             let (a, b) = (&sets[i], &sets[j]);
             let m = a.len().min(b.len());
-            if m < 25 {
+            if m < MIN_FEATURES {
                 continue;
             }
             let inter = a.intersection(b).count();
@@ -663,91 +665,8 @@ pub fn plagiarism(works: &[String], task_texts: &[String], threshold: f64) -> Ve
         }
     }
     res.sort_by(|x, y| y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal));
-    res
+    (res, ignored)
 }
-
-
-// ------------------------------------------------------------------ сравнение двух работ
-
-/// Слова текста с позициями: (начало, конец в байтах, нормализованное слово).
-fn words_at(text: &str) -> Vec<(usize, usize, String)> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, c) in text.char_indices() {
-        if c.is_alphanumeric() {
-            if start.is_none() {
-                start = Some(i);
-            }
-        } else if let Some(st) = start.take() {
-            out.push((st, i, text[st..i].to_lowercase().replace('ё', "е")));
-        }
-    }
-    if let Some(st) = start {
-        out.push((st, text.len(), text[st..].to_lowercase().replace('ё', "е")));
-    }
-    out
-}
-
-/// Разметка совпадений для показа двух работ рядом: куски текста с пометкой
-/// 0 — своё, 1 — совпадает с другой работой, 2 — совпадает, но это текст условия.
-/// Возвращает (куски A, куски B, доля совпавших слов A).
-pub fn compare_marks(a: &str, b: &str, task: &str) -> (Vec<(String, u8)>, Vec<(String, u8)>, f64) {
-    const N: usize = 5;
-    let wa = words_at(a);
-    let wb = words_at(b);
-    let wt = words_at(task);
-    let key = |w: &[(usize, usize, String)]| w.iter().map(|x| x.2.as_str()).collect::<Vec<_>>().join(" ");
-    let set_of = |w: &Vec<(usize, usize, String)>| -> HashSet<String> { if w.len() < N { HashSet::new() } else { (0..=w.len() - N).map(|i| key(&w[i..i + N])).collect() } };
-    let (sa, sb, st) = (set_of(&wa), set_of(&wb), set_of(&wt));
-    let mark = |w: &Vec<(usize, usize, String)>, other: &HashSet<String>| -> Vec<u8> {
-        let mut m = vec![0u8; w.len()];
-        if w.len() >= N {
-            for i in 0..=w.len() - N {
-                let k = key(&w[i..i + N]);
-                if other.contains(&k) {
-                    let kind = if st.contains(&k) { 2 } else { 1 };
-                    for x in m.iter_mut().skip(i).take(N) {
-                        if *x != 1 {
-                            *x = kind;
-                        }
-                    }
-                }
-            }
-        }
-        m
-    };
-    let segments = |text: &str, w: &Vec<(usize, usize, String)>, m: &[u8]| -> Vec<(String, u8)> {
-        let mut out: Vec<(String, u8)> = Vec::new();
-        let mut pos = 0;
-        for (i, (st, en, _)) in w.iter().enumerate() {
-            // промежуток перед словом относится к тому же куску, если соседи одного вида
-            let gap = &text[pos..*st];
-            let kind = m[i];
-            let prev_kind = out.last().map(|x| x.1);
-            if !gap.is_empty() {
-                let gk = if prev_kind == Some(kind) { kind } else { 0 };
-                push_seg(&mut out, gap, gk);
-            }
-            push_seg(&mut out, &text[*st..*en], kind);
-            pos = *en;
-        }
-        if pos < text.len() {
-            push_seg(&mut out, &text[pos..], 0);
-        }
-        out
-    };
-    let (ma, mb) = (mark(&wa, &sb), mark(&wb, &sa));
-    let share = if wa.is_empty() { 0.0 } else { ma.iter().filter(|x| **x == 1).count() as f64 / wa.len() as f64 };
-    (segments(a, &wa, &ma), segments(b, &wb, &mb), share)
-}
-
-fn push_seg(out: &mut Vec<(String, u8)>, t: &str, kind: u8) {
-    match out.last_mut() {
-        Some(last) if last.1 == kind => last.0.push_str(t),
-        _ => out.push((t.to_string(), kind)),
-    }
-}
-
 
 // ------------------------------------------------------------------ стиль студента
 
@@ -835,7 +754,7 @@ mod plag_tests {
         for k in 0..6 {
             works.push((0..60).map(|i| format!("слово{}_{}", k, i)).collect::<Vec<_>>().join(" "));
         }
-        let res = super::plagiarism(&works, &[], 0.6);
+        let (res, _) = super::plagiarism(works.iter().map(|w| super::shingle_set(w)).collect(), Default::default(), 0.6);
         assert_eq!(res.len(), 3, "три копии — три пары");
     }
 }
@@ -979,25 +898,6 @@ mod excel_tests {
         assert_eq!(super::task_chart("Добавьте диаграмму по данным таблицы"), Some(vec![]));
         assert_eq!(super::task_chart("Постройте диаграмму вариантов использования"), None);
         assert_eq!(super::task_chart("Заполните таблицу"), None);
-    }
-}
-
-#[cfg(test)]
-mod compare_tests {
-    use super::*;
-    #[test]
-    fn marks_common_parts() {
-        let a = "Протокол TCP обеспечивает надёжную доставку данных между узлами сети. Своя мысль студента.";
-        let b = "Как известно, протокол TCP обеспечивает надёжную доставку данных между узлами сети и не только.";
-        let (sa, sb, share) = compare_marks(a, b, "");
-        assert!(sa.iter().any(|(t, k)| *k == 1 && t.contains("обеспечивает надёжную доставку")));
-        assert!(sb.iter().any(|(t, k)| *k == 1 && t.contains("TCP")));
-        assert!(sa.iter().any(|(t, k)| *k == 0 && t.contains("Своя мысль")));
-        assert!(share > 0.5 && share < 1.0);
-        assert_eq!(sa.iter().map(|x| x.0.as_str()).collect::<String>(), a);
-        // текст условия помечается отдельно
-        let (sa, _, _) = compare_marks(a, b, "Протокол TCP обеспечивает надёжную доставку данных");
-        assert!(sa.iter().any(|(_, k)| *k == 2));
     }
 }
 

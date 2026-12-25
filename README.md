@@ -20,6 +20,10 @@
 
 **Хранение журнала:** JSON остаётся по умолчанию. В настройках можно явно перенести незашифрованный журнал в SQLite с проверенной копией и обратным переносом. Защищённые профили не переводятся в открытую БД. [Подробнее](https://aspezio.github.io/Proverka-Zadaniy/platform.html#sqlite-working-storage).
 
+**Просмотр презентаций:** фон, цвета, фигуры, SmartArt и сохранённые данные диаграмм можно сверять в приложении и режиме «Текст слайда». [Что поддерживается](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-presentation).
+
+**Сравнение работ:** различия значений в книгах Excel видны по адресам ячеек. Общие формулы и служебные подписи не доказывают списывание. [Как сверять работы](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-comparison).
+
 Ведёте журнал в Excel? Откройте **Журнал группы → Из Excel…** и проверьте соответствие колонок и семестров перед импортом.
 
 [Указатель тем](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Архитектура](ARCHITECTURE.md) · [Как помочь](CONTRIBUTING.md) · [Планы](ROADMAP.md) · [Изменения](CHANGELOG.md) · [Сообщить об уязвимости](SECURITY.md)

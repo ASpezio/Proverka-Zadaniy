@@ -42,7 +42,7 @@ pub fn tool_defs() -> Vec<(String, String, Json)> {
         t("get_answer_key", "Эталонные ответы преподавателя для варианта работы и строка «Признаки ИИ» из ключа.", schema(wid_max(), &["work_id"])),
         t("get_ai_traps", "Скрытые ловушки против нейросетей, внедрённые в условие варианта (белый текст 1 пт), и слова-маркеры.", schema(wid(), &["work_id"])),
         t("scan_work", "Автоматическая проверка работы без нейросети: найденные ловушки, утечки скрытого текста, признаки ответа чат-бота, вариант по содержанию.", schema(wid(), &["work_id"])),
-        t("check_plagiarism", "Совпадения текста этой работы с работами других студентов (возможное списывание).", schema(wid(), &["work_id"])),
+        t("check_plagiarism", "Совпадения для ручной сверки: идентичность файлов или сходство проверяемого текста. Не доказательство списывания.", schema(wid(), &["work_id"])),
         t("get_grading_criteria", "Критерии оценивания преподавателя и дополнительные указания. С work_id — ещё и рубрика задания (баллы по критериям), если преподаватель её задал, и примеры, где преподаватель исправлял оценку нейросети за это задание.", schema(wid(), &[])),
         t("get_teacher_examples", "Примеры похожих работ за это задание, где преподаватель не согласился с оценкой нейросети: что поставила модель, что преподаватель и почему. Оценивай в его манере.", schema(wid(), &["work_id"])),
         t("get_work_links", "Содержимое ссылок из работы (Google Документы/Таблицы/Презентации, Google и Яндекс Диск, GitHub, сайты), если преподаватель разрешил их открывать.", schema(wid(), &["work_id"])),
@@ -381,12 +381,18 @@ impl McpServer {
             }
             "check_plagiarism" => {
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
-                let info = core.plag_info(&ws, &wid);
-                let list = info.list.clone();
+                let w = ws.works.iter().find(|w| w.id == wid).ok_or("Работа не найдена")?;
+                let list: Vec<Json> = ws.plag.iter().filter_map(|(a,b,score)| {
+                    let peer = if a == &wid { b } else if b == &wid { a } else { return None };
+                    let x = ws.works.iter().find(|w| &w.id == peer)?;
+                    let basis = if w.same_files_as(x) { "identical_files" } else { "text_fragments" };
+                    let name = if x.group.is_empty() { x.name.clone() } else { format!("{}/{}",x.group,x.name) };
+                    Some(Json::obj().with("work",name).with("basis",basis).with("similarity_percent",(score*100.0).round()))
+                }).collect();
                 Ok(Json::obj()
                     .with("threshold_percent", (core.settings().get("penalties").get("plagiarism_threshold").f64_or(0.6) * 100.0).round())
-                    .with("note", if list.is_empty() { "" } else { "Совпадение проверяет преподаватель. Оценивай только содержание, не снижай за сходство." })
-                    .with("matches", Json::Arr(list.iter().map(|(n, s)| Json::obj().with("work", n.as_str()).with("similarity_percent", (s * 100.0).round())).collect())))
+                    .with("note", if list.is_empty() { "" } else { "Сверку проводит преподаватель. identical_files: файлы одинаковы. text_fragments: доля общих шестисловных фрагментов в меньшем наборе после исключений. Сходство не доказывает списывание; оценивай содержание без штрафа." })
+                    .with("matches", Json::Arr(list)))
             }
             "get_grading_criteria" => {
                 let free = core.free_check(&wid);

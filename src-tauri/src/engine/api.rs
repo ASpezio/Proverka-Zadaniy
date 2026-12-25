@@ -432,6 +432,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                         ws.works.clear();
                         ws.outcomes.clear();
                         ws.plag.clear();
+                        ws.comparison_ignored.clear();
                     }
                 }
                 removed=(prior_works.into_iter().filter(|id|!ws.works.iter().any(|w|&w.submission_id==id)).collect::<Vec<_>>(),prior_sets.into_iter().filter(|id|!ws.sets.iter().any(|s|&s.id==id)).collect::<Vec<_>>());
@@ -3469,21 +3470,36 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let wa = ws.works.iter().find(|w| w.id == a).ok_or("работа не найдена")?;
             let wb = ws.works.iter().find(|w| w.id == b).ok_or("работа не найдена")?;
-            let task: String = [core.set_for_work(&ws, wa), core.set_for_work(&ws, wb)]
-                .iter()
-                .flatten()
-                .flat_map(|s| s.variants.values().map(|v| v.task_visible.clone()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let (sa, sb, share_a) = super::detect::compare_marks(&wa.visible, &wb.visible, &task);
-            let (_, _, share_b) = super::detect::compare_marks(&wb.visible, &wa.visible, &task);
-            let seg = |v: Vec<(String, u8)>| Json::Arr(v.into_iter().map(|(t, k)| Json::Arr(vec![Json::Str(t), Json::from(k as i64)])).collect());
-            let side = |w: &super::core::Work, segs: Json, share: f64| {
-                let (student, _) = core.student_of(&ws, w);
-                Json::obj().with("id", w.id.as_str()).with("name", w.name.as_str()).with("group", w.group.as_str()).with("student", student).with("segments", segs).with("share", (share * 100.0).round())
+            if wa.id == wb.id || wa.semester != wb.semester {
+                return Err("Для сравнения выберите две разные работы за один семестр.".into());
+            }
+            let left = wa.comparison_material();
+            let right = wb.comparison_material();
+            let ignored = ws.comparison_ignored.get(&wa.semester).map(AsRef::as_ref)
+                .ok_or("Сравнение ещё не подготовлено. Откройте карточку после обработки работ.")?;
+            let usable = |m: &super::detect::Material| {
+                let mut set = m.hashes();
+                set.retain(|h| !ignored.contains(h));
+                set
             };
-            let score = ws.plag.iter().find(|(x, y, _)| (x == &a && y == &b) || (x == &b && y == &a)).map(|x| (x.2 * 100.0).round());
-            Ok(Json::obj().with("a", side(wa, seg(sa), share_a)).with("b", side(wb, seg(sb), share_b)).with("score", score))
+            let (ha,hb) = (usable(&left),usable(&right));
+            let common: std::collections::HashSet<u64> = ha.intersection(&hb).copied().collect();
+            let denominator = ha.len().min(hb.len());
+            let left_files = wa.bundle();
+            let right_files = wb.bundle();
+            let exact = left_files.is_some() && left_files == right_files;
+            let shared = !exact && left_files.iter().flatten().any(|f| right_files.as_ref().is_some_and(|files| files.binary_search(f).is_ok()));
+            let score = (!shared && denominator >= super::detect::MIN_FEATURES)
+                .then(|| (100.0 * common.len() as f64 / denominator as f64).round());
+            let side = |w: &super::core::Work, m: &super::detect::Material, other: &super::detect::Material, count: usize| {
+                let (student, _) = core.student_of(&ws, w);
+                let segs = m.marks(other,&common,ignored).into_iter().map(|(t,k)| Json::Arr(vec![Json::Str(t),Json::from(k as i64)])).collect();
+                Json::obj().with("id", w.id.as_str()).with("name", w.name.as_str()).with("group", w.group.as_str())
+                    .with("student", student).with("segments", Json::Arr(segs)).with("fragments",count)
+            };
+            Ok(Json::obj().with("a", side(wa,&left,&right,ha.len())).with("b", side(wb,&right,&left,hb.len()))
+                .with("score",score).with("shared",shared).with("common",common.len()).with("denominator",denominator)
+                .with("minimum",super::detect::MIN_FEATURES).with("sheet",left.is_sheet() || right.is_sheet()).with("exact",exact))
         }
 
         "roster_import" => {
@@ -4026,7 +4042,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 let set = ws.sets.iter().find(|s| s.topic() == code);
                 (
-                    set.map(|s| s.variants.values().flat_map(|v| super::detect::shingle_set(&format!("{}\n{}", v.task_visible, v.key))).collect()).unwrap_or_default(),
+                    set.map(|s| s.variants.values().flat_map(|v| super::detect::archive_shingles(&format!("{}\n{}", v.task_visible, v.key))).collect()).unwrap_or_default(),
                     set.map(|s| s.title.clone()).unwrap_or_default(),
                 )
             };
@@ -4058,7 +4074,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     student,
                     date,
                     hash: format!("{:x}", super::core::fnv(&bytes)),
-                    shingles: super::detect::shingle_set(&text).difference(&task_sh).copied().collect(),
+                    shingles: super::detect::archive_shingles(&text).difference(&task_sh).copied().collect(),
                     ..Default::default()
                 });
             }
