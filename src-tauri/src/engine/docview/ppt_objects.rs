@@ -68,18 +68,25 @@ fn diagram(data: &El) -> Diagram {
         .map(|(i, p)| (p.0.as_str(), i))
         .collect();
     let mut edges = vec![vec![]; pts.len()];
-    let mut child = vec![false; pts.len()];
+    let mut incoming = vec![0usize; pts.len()];
+    let mut links = HashSet::new();
+    let mut lost_parent = false;
     if let Some(list) = data.kid("cxnLst") {
         for cx in list.kids_named("cxn").take(MAX_LABELS * 8) {
             if cx.attr("type").as_deref().is_some_and(|s| s != "parOf") {
                 continue;
             }
             let (Some(a), Some(b)) = (cx.attr("srcId"), cx.attr("destId")) else {
+                lost_parent = true;
                 continue;
             };
             if let (Some(&a), Some(&b)) = (indices.get(a.as_str()), indices.get(b.as_str())) {
-                edges[a].push((cx.num("srcOrd") as usize, b));
-                child[b] = true;
+                if links.insert((a, b)) {
+                    edges[a].push((cx.num("srcOrd") as usize, b));
+                    incoming[b] += 1;
+                }
+            } else {
+                lost_parent = true;
             }
         }
     }
@@ -88,10 +95,33 @@ fn diagram(data: &El) -> Diagram {
     }
     // Сначала корни в порядке файла, затем несвязанные точки. Циклы, повторы
     // связей и повреждённые идентификаторы не размножают подписи.
+    let mut degree = incoming.clone();
+    let mut queue: Vec<usize> = (0..degree.len()).filter(|&i| degree[i] == 0).collect();
+    let mut visited = 0;
+    while let Some(i) = queue.pop() {
+        visited += 1;
+        for &(_, j) in &edges[i] {
+            degree[j] -= 1;
+            if degree[j] == 0 {
+                queue.push(j);
+            }
+        }
+    }
+    let tree_known = !lost_parent
+        && visited == pts.len()
+        && indices.len() == pts.len()
+        && incoming.iter().all(|n| *n <= 1);
     let mut seen = HashSet::new();
     let mut items = Vec::new();
-    let mut text = "Схема SmartArt:".to_string();
-    let roots = (0..pts.len()).filter(|&i| !child[i]).chain(0..pts.len());
+    let mut text = if tree_known {
+        "Схема SmartArt:"
+    } else {
+        "Схема SmartArt: иерархия неоднозначна; ниже перечислены подписи без уровней:"
+    }
+    .to_string();
+    let roots = (0..pts.len())
+        .filter(|&i| tree_known && incoming[i] == 0)
+        .chain(0..pts.len());
     for r in roots {
         let mut stack = vec![(r, 0usize)];
         while let Some((i, d)) = stack.pop() {
@@ -105,11 +135,17 @@ fn diagram(data: &El) -> Diagram {
                     text.push_str("\n… список сокращён");
                     return Diagram { items, text };
                 }
-                let d = d.min(12);
                 // Grading normalizes leading whitespace, so keep the hierarchy
                 // explicit in text as well as in the visual node model.
-                text.push_str(&format!("\n• Уровень {}: {}", d + 1, s.trim()));
-                items.push(Json::obj().with("d", d).with("t", s.trim()));
+                if tree_known {
+                    text.push_str(&format!("\n• Уровень {}: {}", d + 1, s.trim()));
+                } else {
+                    text.push_str(&format!("\n• {}", s.trim()));
+                }
+                items.push(Json::obj().with("d", d.min(12)).with("t", s.trim()));
+            }
+            if !tree_known {
+                continue;
             }
             stack.extend(
                 edges[i]
@@ -489,6 +525,7 @@ fn read_object(
     kind: char,
     budget: &mut usize,
     colors: Option<&HashMap<String, String>>,
+    owner: (&str, &HashMap<String, String>),
 ) -> Option<ReadObject> {
     let xml = read_xml(zip, path, budget)?;
     let tree = checked_tree(&xml).ok()?;
@@ -503,17 +540,78 @@ fn read_object(
         mut items,
         mut text,
     } = diagram(root);
-    let drawing = root
-        .deep("dataModelExt")
-        .and_then(|ext| ext.attr("relId"))
+    // MS-ODRAWXML 2.1.3: relId может принадлежать слайду/макету/образцу,
+    // а у других производителей — самому diagramData. rId локален для части:
+    // не берём произвольный drawing по имени, номеру или первой найденной связи.
+    let mut extensions = Vec::new();
+    if let Some(list) = root.kid("extLst") {
+        list.all("dataModelExt", &mut extensions);
+    }
+    let ids: HashSet<_> = extensions
+        .into_iter()
+        .filter(|e| e.attr("_pvDiagramDrawing").as_deref() == Some("true"))
+        .filter_map(|e| e.attr("relId"))
+        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .collect();
+    let drawing = (ids.len() == 1)
+        .then(|| ids.into_iter().next())
+        .flatten()
         .and_then(|id| {
             let (dir, rp) = rels_path(path);
-            let target = super::super::office::ppt_rels(zip, &rp).remove(&id)?;
-            let p = super::super::office::ppt_part(&dir, &target)?;
-            let xml = read_xml(zip, &p, budget)?;
-            let tree = checked_tree(&xml).ok()?;
-            tree.path(&["drawing", "spTree"])?;
-            Some((p, tree))
+            let local = super::super::office::ppt_rels(zip, &rp);
+            let mut found = None;
+            let mut seen = HashSet::new();
+            for (dir, rels) in [owner, (dir.as_str(), &local)] {
+                let Some(p) = rels
+                    .get(&id)
+                    .and_then(|target| super::super::office::ppt_part(dir, target))
+                else {
+                    continue;
+                };
+                if !p.to_ascii_lowercase().ends_with(".xml") || !seen.insert(p.clone()) {
+                    continue;
+                }
+                let Some(tree) = read_xml(zip, &p, budget).and_then(|xml| checked_tree(&xml).ok())
+                else {
+                    continue;
+                };
+                let Some(st) = tree
+                    .kid("drawing")
+                    .filter(|d| d.attr("_pvDiagramDrawing").as_deref() == Some("true"))
+                    .and_then(|d| d.kid("spTree"))
+                else {
+                    continue;
+                };
+                // При коллизии rId разные объекты на одном слайде не должны
+                // получить рисунок соседа. modelId связывает чертёж с точками
+                // его собственной модели. При отсутствии меток остаётся явная связь.
+                let ids: HashSet<_> = root
+                    .kid("ptLst")
+                    .into_iter()
+                    .flat_map(|l| l.kids_named("pt"))
+                    .take(MAX_LABELS * 8)
+                    .filter_map(|pt| pt.attr("modelId"))
+                    .map(|id| id.to_ascii_lowercase())
+                    .collect();
+                let mut shapes = Vec::new();
+                st.all("sp", &mut shapes);
+                let mut tagged = shapes
+                    .into_iter()
+                    .take(MAX_LABELS * 4)
+                    .filter_map(|s| s.attr("modelId"))
+                    .peekable();
+                if !ids.is_empty()
+                    && tagged.peek().is_some()
+                    && !tagged.any(|v| ids.contains(&v.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                } // два разных кэша с одинаковым rId — не угадываем
+                found = Some((p, tree));
+            }
+            found
         });
     if items.is_empty() {
         if let Some((_, tree)) = &drawing {
@@ -558,13 +656,14 @@ fn read_object(
 pub(in super::super) fn evidence(
     zip: &ZipArchive<'_>,
     dir: &str,
-    target: Option<&String>,
+    rels: &HashMap<String, String>,
+    rid: &str,
     kind: char,
     budget: &mut usize,
 ) -> String {
-    target
+    rels.get(rid)
         .and_then(|t| super::super::office::ppt_part(dir, t))
-        .and_then(|path| read_object(zip, &path, kind, budget, None))
+        .and_then(|path| read_object(zip, &path, kind, budget, None, (dir, rels)))
         .map_or_else(
             || fallback(kind, "нет доступной внутренней части; сверьте оригинал."),
             |o| o.obj,
@@ -627,7 +726,7 @@ pub(super) fn object(ctx: &mut PCtx, frame: &El) -> Json {
     let (k, id) = if let Some(c) = frame.deep("chart") {
         ('C', c.attr("r:id"))
     } else if let Some(d) = frame.deep("relIds") {
-        ('D', d.attr("r:dm"))
+        ('D', d.attr("_pvResolvedDm").filter(|id| !id.is_empty()))
     } else {
         return Json::obj().with("t", "obj").with(
             "objectText",
@@ -644,6 +743,7 @@ pub(super) fn object(ctx: &mut PCtx, frame: &El) -> Json {
             k,
             &mut ctx.object_budget,
             Some(&ctx.colors),
+            (&ctx.dir, &ctx.rels),
         )
     }) else {
         return fallback(k, "нет доступной внутренней части; сверьте оригинал.");
@@ -777,6 +877,229 @@ mod tests {
     }
 
     #[test]
+    fn slide_owned_smartart_cache_keeps_original_grid_and_semantics() {
+        let bytes = package(false);
+        let source = ZipArchive::open(&bytes).unwrap();
+        let mut out = ZipWriter::new();
+        for path in source.names() {
+            if path == "ppt/slides/_rels/slide1.xml.rels" {
+                let s = source.read_string(path).unwrap().replace("</Relationships>", r#"<Relationship Id="layout" Target="../diagrams/foreign-name.xml" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"/></Relationships>"#);
+                out.add_str(path, &s);
+            } else {
+                out.add(path, &source.read(path).unwrap());
+            }
+        }
+        let cells = [(0,0),(500,0),(0,500),(500,500)].map(|(x,y)|format!(r#"<x:sp><x:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="450" cy="450"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="BC3310"/></a:solidFill></x:spPr></x:sp>"#)).join("");
+        out.add_str("ppt/diagrams/foreign-name.xml",&format!(r#"<x:drawing xmlns:x="http://schemas.microsoft.com/office/drawing/2008/diagram"><x:spTree><x:grpSpPr><a:xfrm><a:chOff x="0" y="0"/><a:chExt cx="1000" cy="1000"/></a:xfrm></x:grpSpPr>{cells}</x:spTree></x:drawing>"#));
+        let out = out.finish();
+        let model = super::super::model("grid.pptx", &out).unwrap();
+        let smart = model.get("slides").idx(0).get("shapes").idx(1);
+        assert!(smart.get("objectText").str_or("").contains("Результат"));
+        let shapes = smart.get("children").as_arr();
+        assert_eq!(shapes.len(), 4);
+        for (s, (x, y)) in shapes
+            .iter()
+            .zip([(0., 0.), (50., 0.), (0., 50.), (50., 50.)])
+        {
+            assert_eq!(s.get("geom").as_str(), Some("rect"));
+            assert_eq!(s.get("fill").str_or("").to_ascii_lowercase(), "#bc3310");
+            assert_eq!(
+                (s.get("x").as_f64(), s.get("y").as_f64()),
+                (Some(x), Some(y))
+            );
+        }
+        assert!(docx::extract("grid.pptx", &out)
+            .visible()
+            .contains("Уровень 2: Результат"));
+    }
+
+    #[test]
+    fn alternate_saved_art_is_visual_only_and_keeps_model_labels() {
+        let bytes = package(false);
+        let source = ZipArchive::open(&bytes).unwrap();
+        let mut out = ZipWriter::new();
+        for path in source.names() {
+            if path == "ppt/slides/slide1.xml" {
+                let s = source.read_string(path).unwrap();
+                let pivot = s.find("<dgm:relIds").unwrap();
+                let first = s[..pivot].rfind("<p:graphicFrame>").unwrap();
+                let last = pivot
+                    + s[pivot..].find("</p:graphicFrame>").unwrap()
+                    + "</p:graphicFrame>".len();
+                let shape = r#"<p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="200"/></a:xfrm><a:prstGeom prst="roundRect"/></p:spPr></p:sp>"#;
+                let wrapped=format!("<mc:AlternateContent><mc:Choice>{}</mc:Choice><mc:Fallback>{shape}{shape}</mc:Fallback></mc:AlternateContent>",&s[first..last]);
+                out.add_str(path, &format!("{}{wrapped}{}", &s[..first], &s[last..]));
+            } else {
+                out.add(path, &source.read(path).unwrap());
+            }
+        }
+        let bytes = out.finish();
+        let model = super::super::model("alternate.pptx", &bytes).unwrap();
+        let group = model.get("slides").idx(0).get("shapes").idx(1);
+        assert!(group
+            .get("objectText")
+            .str_or("")
+            .contains("Исходные данные"));
+        assert_eq!(group.get("children").as_arr().len(), 2);
+        assert!(group
+            .get("children")
+            .as_arr()
+            .iter()
+            .all(
+                |c| c.get("geom").as_str() == Some("roundRect") && c.get("template").bool_or(false)
+            ));
+        assert!(!docx::extract("alternate.pptx", &bytes)
+            .visible()
+            .contains("roundRect"));
+    }
+
+    #[test]
+    fn two_diagrams_do_not_borrow_geometry_even_when_relation_ids_collide() {
+        let bytes = package(false);
+        let source = ZipArchive::open(&bytes).unwrap();
+        for local_cache in [true, false] {
+            let mut out = ZipWriter::new();
+            for path in source.names() {
+                let original = source.read_string(path).unwrap();
+                let s=match path {
+                    "ppt/slides/slide1.xml"=>{
+                        let at=original.find("<dgm:relIds").unwrap();let a=original[..at].rfind("<p:graphicFrame>").unwrap();let b=at+original[at..].find("</p:graphicFrame>").unwrap()+"</p:graphicFrame>".len();
+                        let dup=original[a..b].replace(r#"<dgm:relIds r:dm="d"/>"#,r#"<alt:relIds xmlns:alt="http://purl.oclc.org/ooxml/drawingml/diagram" xmlns:rels="http://purl.oclc.org/ooxml/officeDocument/relationships" rels:dm="two"/>"#);
+                        format!("{}{}{}",&original[..b],dup,&original[b..])
+                    },
+                    "ppt/slides/_rels/slide1.xml.rels"=>original.replace("</Relationships>",r#"<Relationship Id="layout" Target="../diagrams/one.xml"/><Relationship Id="two" Target="../diagrams/two-data.xml"/></Relationships>"#),
+                    _=>original
+                };
+                out.add_str(path, &s);
+            }
+            out.add_str(
+                "ppt/diagrams/one.xml",
+                &DRAW.replace("<dsp:sp>", r#"<dsp:sp modelId="n1">"#),
+            );
+            out.add_str(
+                "ppt/diagrams/two-data.xml",
+                &DIAGRAM
+                    .replace("n1", "two1")
+                    .replace("n2", "two2")
+                    .replace("Результат", "Другой результат"),
+            );
+            if local_cache {
+                out.add_str("ppt/diagrams/_rels/two-data.xml.rels",r#"<Relationships><Relationship Id="layout" Target="different.xml"/></Relationships>"#);
+                out.add_str(
+                    "ppt/diagrams/different.xml",
+                    &DRAW
+                        .replace("<dsp:sp>", r#"<dsp:sp modelId="two1">"#)
+                        .replace("hexagon", "ellipse"),
+                );
+            }
+            let bytes = out.finish();
+            let model = super::super::model("две схемы.pptx", &bytes).unwrap();
+            let shapes = model.get("slides").idx(0).get("shapes");
+            assert_eq!(
+                shapes.idx(1).get("children").idx(0).get("geom").as_str(),
+                Some("hexagon")
+            );
+            let second = shapes.idx(2);
+            assert!(second
+                .get("objectText")
+                .str_or("")
+                .contains("Другой результат"));
+            assert_eq!(
+                second.get("children").idx(0).get("geom").as_str(),
+                if local_cache { Some("ellipse") } else { None }
+            );
+            let visible = docx::extract("две схемы.pptx", &bytes).visible();
+            assert!(visible.contains("Уровень 2: Другой результат"));
+        }
+    }
+
+    #[test]
+    fn nested_cached_group_positions_are_not_slide_absolute() {
+        let bytes = package(true);
+        let source = ZipArchive::open(&bytes).unwrap();
+        let mut out = ZipWriter::new();
+        for path in source.names() {
+            if path == "ppt/diagrams/drawing1.xml" {
+                let xfrm = |offx: i32, offy: i32, w: i32, h: i32, cw: i32, ch: i32| {
+                    format!(
+                        r#"<dsp:grpSpPr><a:xfrm><a:off x="{offx}" y="{offy}"/><a:ext cx="{w}" cy="{h}"/><a:chOff x="0" y="0"/><a:chExt cx="{cw}" cy="{ch}"/></a:xfrm></dsp:grpSpPr>"#
+                    )
+                };
+                let sp = r#"<dsp:sp><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr></dsp:sp>"#;
+                out.add_str(path,&format!("<dsp:drawing><dsp:spTree>{}<dsp:grpSp>{}<dsp:grpSp>{}{sp}</dsp:grpSp></dsp:grpSp></dsp:spTree></dsp:drawing>",xfrm(0,0,1000,1000,1000,1000),xfrm(100,200,600,400,300,200),xfrm(50,50,100,100,100,100)));
+            } else {
+                out.add(path, &source.read(path).unwrap());
+            }
+        }
+        let m = super::super::model("группы.pptx", &out.finish()).unwrap();
+        let smart = m.get("slides").idx(0).get("shapes").idx(1);
+        let sh = smart.get("children").idx(0);
+        assert_eq!(
+            (
+                sh.get("x").as_f64(),
+                sh.get("y").as_f64(),
+                sh.get("w").as_f64(),
+                sh.get("h").as_f64()
+            ),
+            (Some(20.), Some(30.), Some(20.), Some(20.))
+        );
+        assert!(smart.get("objectText").str_or("").contains("Результат"));
+    }
+
+    #[test]
+    fn uncertain_hierarchy_does_not_invent_depth_or_repeat_nodes() {
+        let read = |graph: &str| diagram(checked_tree(graph).unwrap().kid("dataModel").unwrap());
+        for graph in [
+            DIAGRAM.replace(
+                "</dgm:cxnLst>",
+                r#"<dgm:cxn srcId="n2" destId="n1"/></dgm:cxnLst>"#,
+            ),
+            DIAGRAM.replace(
+                "</dgm:cxnLst>",
+                r#"<dgm:cxn srcId="root" destId="n2"/></dgm:cxnLst>"#,
+            ),
+            DIAGRAM.replace(r#"modelId="n2""#, r#"modelId="n1""#),
+        ] {
+            let result = read(&graph);
+            assert_eq!(result.items.len(), 2);
+            assert!(!result.text.contains("Уровень"));
+            assert!(result.text.contains("иерархия неоднозначна"));
+            assert_eq!(result.text.matches("Результат").count(), 1);
+        }
+        let dup = read(&DIAGRAM.replace(
+            "</dgm:cxnLst>",
+            r#"<dgm:cxn srcId="n1" destId="n2"/></dgm:cxnLst>"#,
+        ));
+        assert!(dup.text.contains("Уровень 2: Результат"));
+    }
+
+    #[test]
+    fn alternate_prefix_or_duplicate_foreign_attr_does_not_fake_a_relationship() {
+        use super::super::ppt_namespaces::Scopes;
+        let xml = r#"<p:sld xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:x="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><d:relIds x:dm="correct"/><d:relIds xmlns:x="urn:other" x:dm="foreign"/><d:relIds x:dm="restored"/><junk:relIds xmlns:junk="urn:other" x:dm="foreign"/><d:relIds xmlns:y="http://schemas.openxmlformats.org/officeDocument/2006/relationships" x:dm="ambiguous" y:dm="another"/></p:sld>"#;
+        let mut sc = Scopes::default();
+        let mut result = Vec::new();
+        for t in xml_iter(xml) {
+            if let Tok::Tag(t) = t {
+                sc.tag(&t);
+                if ln(t.name) == "relIds" {
+                    result.push(sc.data_id(&t));
+                }
+            }
+        }
+        assert_eq!(
+            result,
+            vec![
+                Some("correct".into()),
+                None,
+                Some("restored".into()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
     fn chart_respects_series_and_point_colours_and_authored_legend() {
         let colors = HashMap::from([
             ("accent1".into(), "9AB123".into()),
@@ -892,7 +1215,8 @@ mod tests {
         let s = evidence(
             &archive,
             "ppt/slides",
-            Some(&"../charts/c.xml".into()),
+            &HashMap::from([("c".into(), "../charts/c.xml".into())]),
+            "c",
             'C',
             &mut 4usize,
         );

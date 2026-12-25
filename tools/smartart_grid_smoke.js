@@ -1,0 +1,12 @@
+const fs=require("node:fs"),path=require("node:path"),os=require("node:os"),assert=require("node:assert/strict");const {chromium}=require("playwright"),servers=require("./audit_smoke_server")(),dir=fs.mkdtempSync(path.join(os.tmpdir(),"pv-grid-e2e-"));
+(async()=>{let b;try{const {base,api}=await servers.server(dir);
+await api("set_settings",{settings:{onboarded:true,updates:{mode:"manual"},sound:false,animations:false}});
+const file=path.join(__dirname,"fixtures","pptx-fidelity","smartart-grid.pptx"); const {added_ids:[id]}=await api("add_paths",{kind:"works",paths:[file],group:"Синтетическая группа",free_check:true});
+const prompt=(await api("prompt_preview",{id})).user; assert.ok(prompt.includes("Финансовые показатели"));
+b=await chromium.launch({executablePath:process.env.PV_CHROMIUM});const pg=await b.newPage({viewport:{width:1600,height:940},reducedMotion:"reduce"});await pg.goto(base);await pg.click('[data-view="works"]');await pg.click('tr[data-id="'+id+'"] .item-title');
+const view=pg.locator("#wkReader");await view.locator(".dv-slide").waitFor();
+const cells=view.locator('.dv-slide [data-ppt-geom="rect"]').filter({hasText:/Обзор рынка|Финансовые показатели|Угрозы|Выбор стратегии/});
+assert.equal(await cells.count(),4);const positions=await cells.evaluateAll(ns=>ns.map(n=>[n.offsetLeft,n.offsetTop,getComputedStyle(n).backgroundColor]));
+assert.ok(positions[0][0]===positions[2][0]&&positions[1][0]>positions[0][0]&&positions[1][1]===positions[0][1]&&positions[3][1]>positions[1][1]);assert.ok(positions.every(p=>p[2]==="rgb(188, 51, 16)"));
+if(process.env.PV_SMARTART_SHOTS)await view.screenshot({path:path.join(process.env.PV_SMARTART_SHOTS,"smartart-cache.png")});await view.locator('[data-sl="1"]').click();await view.locator(".dv-structure-label").waitFor();if(process.env.PV_SMARTART_SHOTS)await view.screenshot({path:path.join(process.env.PV_SMARTART_SHOTS,"smartart-no-drawing.png")});
+console.log("PASS real work card cache",JSON.stringify(positions),"and honest no-drawing state.");}finally{await b?.close();await servers.close();fs.rmSync(dir,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exitCode=1;});

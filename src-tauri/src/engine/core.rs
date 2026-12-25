@@ -2989,7 +2989,7 @@ impl Core {
         // под ключом нового вложения, заменённого во время генерации.
         // Изменилось извлечение PPTX и сравнение: при повторной проверке
         // не используем старый ответ по тем же байтам. Историю и ручные решения не меняем.
-        let mut parts: Vec<String> = vec!["cache-v4".into(), super::evidence::PROMPT_VERSION.into(), w.revision.clone()];
+        let mut parts: Vec<String> = vec!["cache-v5".into(), super::evidence::PROMPT_VERSION.into(), w.revision.clone()];
         if !w.semester.is_empty() {
             parts.push(format!("semester:{}", w.semester));
         }

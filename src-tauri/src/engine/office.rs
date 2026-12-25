@@ -1076,6 +1076,7 @@ pub fn from_xlsx(bytes: &[u8]) -> Extracted {
 type Embeds = Vec<(char, String)>;
 
 fn slide_text(xml: &str) -> (String, usize, usize, bool, Embeds) {
+    let mut ppt_ns = super::docview::ppt_namespaces::Scopes::default();
     let mut embeds: Embeds = Vec::new();
     let mut fallback = 0usize; // mc:Fallback — запасная копия того же объекта
     let mut out = String::new();
@@ -1088,7 +1089,8 @@ fn slide_text(xml: &str) -> (String, usize, usize, bool, Embeds) {
     let mut is_title_shape = false;
     for tok in xml_iter(xml) {
         if let Tok::Tag(t) = &tok {
-            if t.name == "mc:Fallback" && !t.self_closing {
+            ppt_ns.tag(t);
+            if ln(t.name) == "Fallback" && !t.self_closing {
                 fallback = if t.closing { fallback.saturating_sub(1) } else { fallback + 1 };
                 continue;
             }
@@ -1104,7 +1106,7 @@ fn slide_text(xml: &str) -> (String, usize, usize, bool, Embeds) {
                     }
                 }
                 "relIds" if !t.closing => {
-                    if let Some(r) = t.attr("r:dm") {
+                    if let Some(r) = ppt_ns.data_id(&t) {
                         embeds.push(('D', r));
                     }
                 }
@@ -1182,10 +1184,12 @@ pub fn from_pptx(bytes: &[u8]) -> Extracted {
     let pres = zip.read_string("ppt/presentation.xml").unwrap_or_default();
     let prels = ppt_rels(&zip, "ppt/_rels/presentation.xml.rels");
     let mut order: Vec<String> = Vec::new();
+    let mut pres_ns = super::docview::ppt_namespaces::Scopes::default();
     for tok in xml_iter(&pres) {
         if let Tok::Tag(t) = tok {
+            pres_ns.tag(&t);
             if ln(t.name) == "sldId" {
-                if let Some(target) = t.attr("r:id").and_then(|r| prels.get(&r).cloned()) {
+                if let Some(target) = pres_ns.rel_attr(&t,"id").and_then(|r| prels.get(&r).cloned()) {
                     if let Some(part) = ppt_part("ppt", &target) { order.push(part); }
                 }
             }
@@ -1257,7 +1261,7 @@ pub fn from_pptx(bytes: &[u8]) -> Extracted {
         for (k, r) in &embeds {
             match k {
                 'C' | 'D' => {
-                    out.push_str(&super::docview::ppt_objects::evidence(&zip, dir, srels.get(r), *k, &mut object_budget));
+                    out.push_str(&super::docview::ppt_objects::evidence(&zip, dir, &srels, r, *k, &mut object_budget));
                     out.push('\n');
                 }
                 _ => out.push_str(&format!("[На слайде {}]\n", r)),

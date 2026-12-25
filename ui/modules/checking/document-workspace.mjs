@@ -1,3 +1,4 @@
+import { createPptReference } from "./ppt-reference-controls.mjs";
 import { createPictureGallery } from "./picture-gallery.mjs";
 import { createOfficeRenderer } from "./office-renderer.mjs";
 import { xlCol, xlRef, xlPos, xlPreviewMerges } from "./workbook-grid.mjs";
@@ -107,6 +108,7 @@ export function createDocumentWorkspace({
     const dispose = () => {
       if (st.disposed) return;
       st.disposed = true;
+      pptRef.dispose();
       document.removeEventListener("keydown", key, true);
       window.removeEventListener("resize", resize);
       // Сбои освобождения ресурсов не должны удерживать окно или фокус.
@@ -161,7 +163,9 @@ export function createDocumentWorkspace({
       }
     };
 
+    const pptRef = createPptReference({root:m, body, st, esc, api, askConfirm, b64ToBytes, draw:()=>drawSlides()});
     const load = async () => {
+      pptRef.reset();
       try { st.M = inline ? {...inline.model, editable:false} : await api("doc_view", { path }); } catch (e) { if (st.disposed) return; if (criterion) return jumpToCriterion(); body.innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
       if (st.disposed) return;
       st.dirty = false; st.cells = {};
@@ -206,6 +210,7 @@ export function createDocumentWorkspace({
       ${M.editable ? `<button class="btn sm primary" id="dvSave" ${st.dirty ? "" : "disabled"}>Сохранить</button><button class="btn sm ghost" id="dvSaveAs" ${st.dirty ? "" : "disabled"} title="Сохранить исправленную копию, исходный файл не трогать">Сохранить как…</button>` : ""}`;
       $("#dvEdit", tools)?.addEventListener("click", () => {
         if (st.saving) return;
+        pptRef.reset();
         st.edit = !st.edit;
         if (st.M.kind === "pdf" && st.pdf.doc) { drawTools(); body.classList.toggle("dv-editing", st.edit); drawPdf(); return; }
         if (st.edit && (st.M.kind === "code" || st.M.kind === "html")) st.codeTab = "code";
@@ -388,6 +393,8 @@ export function createDocumentWorkspace({
         s.paragraphs.reduce((n,t)=>n+t.split("\n",513).length,0)>512);
       const hasLayout = !!s?.shapes.length && !denseText;
       const textMode = !st.edit && (st.pptText === true || (legacy && !hasLayout));
+      const ref = !criterion && !legacy && !st.edit && !st.dirty && !!s;
+      const shot = ref && pptRef.src();
       const slideWords=(shapes,out=[])=>{
         for(const sh of shapes||[]){
           if(sh.objectText)out.push(sh.objectText);
@@ -405,9 +412,13 @@ export function createDocumentWorkspace({
         const t = (x.title || (first ? trimText(first.slice(0,4).map((p) => (p.runs || []).slice(0,4).map((r) => (r.t || "").slice(0,60)).join("")).join(" ")) : "")).slice(0, 60);
         return `<button class="dv-thumb ${i === st.slide ? "on" : ""}" data-sl="${i}" aria-pressed="${i === st.slide}"><b>${i + 1}</b><span>${esc(t || "без текста")}</span>${x.hidden ? `<small class="muted">скрыт</small>` : ""}</button>`;
       }).join("")}</div>
-      <div class="dv-stage">${s && !st.edit ? `<div class="lo-slide-status"><span>Слайд ${st.slide+1} из ${M.slides.length}</span>${hasLayout ? `<button class="btn sm ghost lock-ok" id="dvPptText" aria-pressed="${textMode}">${textMode ? "К макету слайда" : "Текст слайда"}</button>` : ""}</div>` : ""}
-        ${!s ? `<p class="muted">В презентации нет слайдов.</p>` : textMode ? `<article class="lo-paper dv-page lo-slide-text" aria-label="Содержание слайда" style="--lo-size:${st.zoom}"></article>` : dvSlide(s, M, W)}
+      <div class="dv-stage">${s && !st.edit ? `<div class="lo-slide-status"><span>Слайд ${st.slide+1} из ${M.slides.length}${ref?" · "+(textMode?"Текст слайда":pptRef.label()):""}</span>${ref?pptRef.bar():""}${hasLayout || ref ? `<button class="btn sm ghost lock-ok" id="dvPptText" aria-pressed="${textMode}">${textMode ? "К макету слайда" : "Текст слайда"}</button>` : ""}</div>` : ""}
+        ${ref?pptRef.panel():""}
+        ${!s ? `<p class="muted">В презентации нет слайдов.</p>` : textMode ? `<article class="lo-paper dv-page lo-slide-text" aria-label="Содержание слайда" style="--lo-size:${st.zoom}"></article>` : shot ? `<img class="dv-reference-img" alt="Статический вид слайда ${st.slide+1}" width="${W}" src="${esc(shot)}">` : dvSlide(s, M, W)}
         ${s?.notes ? `<div class="dv-notes"><b>Заметки докладчика</b><div>${esc(s.notes).replace(/\n/g, "<br>")}</div></div>` : ""}</div></div>`;
+      if (ref) pptRef.bind();
+      const hid = $("#dvHid", tools);
+      if (hid) hid.disabled = !!shot;
       if (s && !st.edit) {
         if (textMode) {
           const page = $(".lo-slide-text",body);
@@ -419,6 +430,7 @@ export function createDocumentWorkspace({
       }
       const changeSlide = i => {
         if (st.edit) collectSlide();
+        if(i!==st.slide)pptRef.invalidate();
         st.slide = i; drawSlides();
         const thumb = $(`[data-sl="${i}"]`,body);
         thumb?.focus({preventScroll:true}); thumb?.scrollIntoView({block:"nearest",inline:"nearest"});
