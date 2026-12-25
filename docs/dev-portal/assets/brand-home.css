@@ -178,17 +178,6 @@
 .ask-case .ask-case-figure figcaption{font-size:.86rem;color:var(--muted);max-width:72ch;line-height:1.5;margin:.65rem 0 0}
 @media(max-width:740px){.ask-case-layout{grid-template-columns:minmax(0,1fr);gap:1.25rem}.ask-case .ask-case-heading{font-size:.72rem}.ask-case .ask-case-notes h2 br{display:none}.ask-case .ask-case-notes h2{letter-spacing:-.04em}.ask-case .ask-chapter{padding-block:.35rem}}
 
-/* The home mast has its own padding and brand typeface. Reserve real space
-   for its two words instead of letting the subject-index link paint over them. */
-@media screen and (max-width:520px){
- .product-home .mast .wrap.header-inner{display:flex;flex-wrap:wrap;width:calc(100% - 1rem);max-width:none;padding:.25rem 0;gap:.25rem .2rem}
- .product-home .mast .header-inner .brand{gap:.3rem;flex:0 0 auto}
- .product-home .mast .header-inner .brand-mark{width:24px;height:24px}
- .product-home .mast .header-inner .brand strong{max-width:min-content;white-space:normal}
- .product-home .mast .header-inner .topnav,.product-home .mast .header-inner .tools{flex:0 0 auto}
- .product-home .mast .header-inner .topnav{margin-left:auto}
-}
-
 @media screen and (max-width:520px){
  .product-home .ex .ex-control{grid-template-columns:repeat(2,minmax(0,1fr)) 44px;gap:.45rem .25rem;padding-block:.65rem}
  .product-home .ex .ex-control .tab{height:100%;padding:.32rem .4rem;font-size:.86rem;line-height:1.28}

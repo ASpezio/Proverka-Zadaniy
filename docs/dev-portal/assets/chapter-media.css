@@ -190,13 +190,17 @@
 .prose .visual-drawing figcaption,.prose .chapter-film figcaption{padding:1rem clamp(.8rem,2.4vw,1.35rem) .55rem;margin:0;color:var(--ink);font:650 clamp(1.05rem,2.2vw,1.36rem)/1.28 "Golos Text",sans-serif}
 .visual-drawing-surface{padding:.35rem .7rem .45rem}
 .prose .visual-drawing-surface svg{display:block;width:100%;height:auto;margin:0;color:var(--ink)}
+/* The enlarged SVG is a clone outside the chapter. Its palette and type must
+   match the inline drawing, especially light labels on dark node fills. */
+#figure-view #figure-canvas.is-drawing svg{background:var(--panel);color:var(--ink)}
 .vd-box{fill:var(--panel);stroke:var(--hair);stroke-width:1.5}.vd-tint{fill:var(--soft);stroke:var(--hair);stroke-width:1.5}
+.vd-accent-wire{stroke:var(--accent)}
 .vd-line{stroke:var(--muted);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-.visual-drawing-surface text{fill:var(--ink);font:500 17px "Golos Text",sans-serif}
-.visual-drawing-surface .vd-head{font-weight:680}
-.visual-drawing-surface .vd-small{fill:var(--muted);font:520 15px "Golos Text",sans-serif}
-.visual-drawing-surface .vd-mono{font:500 17px var(--mono)}
-.visual-drawing-surface .vd-value{fill:var(--accent);font:660 47px "Golos Text",sans-serif;font-variant-numeric:tabular-nums}
+:is(.visual-drawing-surface,#figure-canvas.is-drawing) text{fill:var(--ink);font:500 17px "Golos Text",sans-serif}
+:is(.visual-drawing-surface,#figure-canvas.is-drawing) .vd-head{font-weight:680}
+:is(.visual-drawing-surface,#figure-canvas.is-drawing) .vd-small{fill:var(--muted);font:520 15px "Golos Text",sans-serif}
+:is(.visual-drawing-surface,#figure-canvas.is-drawing) .vd-mono{font:500 17px var(--mono)}
+:is(.visual-drawing-surface,#figure-canvas.is-drawing) .vd-value{fill:var(--accent);font:660 47px "Golos Text",sans-serif;font-variant-numeric:tabular-nums}
 .prose .visual-drawing-list{display:none}
 .prose .visual-drawing-note,.prose .chapter-film>p{margin:0;padding:.85rem clamp(.8rem,2.4vw,1.35rem) 1rem;border-top:1px solid var(--hair);font-size:.92rem;line-height:1.55;color:var(--muted)}
 .prose .chapter-film video{display:block;width:100%;height:auto;margin:.5rem 0 0;background:#171c32}
@@ -246,6 +250,11 @@
 .md-art .md-t23{font:650 23px var(--serif);fill:currentColor}
 .md-art .md-zone-on{color:var(--md-accent)}
 .md-art .md-zone-on .md-key{fill:var(--md-accent)}
+/* Keep the table neutral: selecting a check highlights its own row, not the grid.
+   A stale value stays legible; its exclusion is stated next to the number. */
+.md-grade-grid .md-rule{fill:none;stroke:currentColor;stroke-width:.7;opacity:.5}
+.md-grade-grid .md-status-box{fill:none;stroke:currentColor;stroke-width:1;stroke-dasharray:2 1.5}
+.md-grade-grid .md-status{text-anchor:middle}
 .md-controls{padding:.75rem clamp(.7rem,2vw,1.25rem);align-self:center;min-width:0}
 .prose .md-controls p{margin:0 0 .45rem;font-size:.81rem;color:var(--muted)}
 .md-choices{display:grid}
@@ -333,7 +342,11 @@
 }
 @media print{.md-transport,.ch-trace,.md-nib{display:none!important}}
 
+/* Give the link (and its keyboard focus ring) the full bounds of the image,
+   not the text-line baseline at the bottom of an inline replaced element. */
+.prose :is(p,td)>a:has(>img){display:inline-block;max-inline-size:100%;vertical-align:middle}
+.prose :is(p,td)>a>img{display:block;max-inline-size:100%;height:auto}
 .prose .chat-doc-shot{margin:1rem 0 1.65rem;max-width:100%;padding:0;background:transparent;border:0}
-.prose .chat-doc-shot>a{display:block;border:1px solid var(--hair);border-radius:5px;overflow:hidden}
-.prose .chat-doc-shot img{display:block;width:100%;height:auto}
+.prose .chat-doc-shot>a{display:block;width:fit-content;max-width:100%;border:1px solid var(--hair);border-radius:5px;overflow:hidden}
+.prose .chat-doc-shot img,.prose .specimen-open>img{display:block;width:auto;max-width:100%;height:auto;margin-inline:auto}
 .prose .chat-doc-shot figcaption{font-size:.875rem;line-height:1.55;padding:.55rem 0 0;color:var(--muted)}

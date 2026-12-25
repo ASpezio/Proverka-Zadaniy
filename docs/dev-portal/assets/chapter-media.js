@@ -70,7 +70,8 @@
       big.width = Number(thumb.getAttribute('width')); big.height = Number(thumb.getAttribute('height'));
       big.addEventListener('load',paint,{once:true}); big.src = l.href;
       const sheet=node('div','cg-sheet');sheet.append(big);
-      const box=mapFor(thumb,thumb.parentElement);
+      const crop=thumb.closest('.specimen-crop');
+      const box=crop && mapFor(thumb,crop);
       if (box) {sheet.append(box.map);focusX=box.x;focusY=box.y;}
       stage.replaceChildren(sheet); zoom = false; paint(); dialog.showModal();
       close.focus({preventScroll:true});
