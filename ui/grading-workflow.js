@@ -92,8 +92,7 @@ function workRemarks(w, workspace) {
     return {text:String(text || ""),item:item || {},books:paths,cells,source};
   };
   const proof = (text,item) => workspace?.proof(reference(text,null,item)) || "";
-  const render = (text, mark = null, source = null, item = null) => {
-    const info = reference(text,source,item);
+  const actionsFor = (info,mark,compact) => {
     const why = workspace?.proof(info) || "";
     const targets = [];
     if (!info.item.hallucinated && info.books.length === 1) {
@@ -102,9 +101,20 @@ function workRemarks(w, workspace) {
         targets.push([`data-cell-jump="${index}"`, "→ " + (cell.sheet ? cell.sheet+"!" : "") + cell.ref]);
       }
     }
-    if (mark && !info.item.hallucinated) targets.push([`data-mark="${esc(mark)}"`, "→ показать в тексте"]);
-    if (!targets.length) return esc(text) + why;
-    return targets.map(([attrs,caption],i)=>`<button type="button" class="remark-link lock-ok${attrs.startsWith("data-mark")?" to-mark":""}" ${attrs}>${i===0?esc(text)+" ":""}<span>${esc(caption)}</span></button>`).join(" ") + why;
+    if (mark && !info.item.hallucinated) targets.push([`data-mark="${esc(mark)}"`, compact ? "Показать в тексте" : "→ показать в тексте"]);
+    if (!targets.length) return (compact ? "" : esc(info.text)) + why;
+    return targets.map(([attrs,caption],i)=>`<button type="button" class="remark-link lock-ok${attrs.startsWith("data-mark")?" to-mark":""}" ${attrs}>${i===0&&!compact?esc(info.text)+" ":""}<span>${esc(caption)}</span></button>`).join(" ") + why;
+  };
+  const render = (text,mark=null,source=null,item=null) => actionsFor(reference(text,source,item),mark,false);
+  const taskRow = (t,mark) => {
+    // n бывает и номером, и полным заголовком: не восстанавливаем название из комментария.
+    const name = [t.title,t.name].find(v=>typeof v==="string" && v.trim())?.trim();
+    const title = [t.n.trim(),name].filter((v,i,a)=>v && a.indexOf(v)===i).join(" · ");
+    const short = /^\d{1,4}[.)]?$/u.test(title);
+    const ok = t.status === "верно";
+    const actions = ok ? "" : actionsFor(reference(t.comment,null,t),mark,true);
+    const comment = esc(t.comment) + quoteWarning(t);
+    return `<div class="task-row${short ? " task-numbered" : ""}"><b class="task-title">${esc(title)}</b><span class="task-status chip ${ok?"ok":t.status==="не выполнено"?"bad":"warn"}">${esc(t.status)}</span>${comment?`<div class="task-comment">${comment}</div>`:""}${actions?`<div class="task-actions">${actions}</div>`:""}</div>`;
   };
   const bind = root => $$("[data-cell-jump]",root).forEach(button=>button.onclick=()=>{
     const jump = jumps[+button.dataset.cellJump];
@@ -112,7 +122,7 @@ function workRemarks(w, workspace) {
     if (workspace) workspace.show(jump.path, {cell:jump.cell});
     else openDocView(jump.path,{targetCell:jump.cell});
   });
-  return {render,proof,bind};
+  return {render,taskRow,proof,bind};
 }
 
 function remarkCells(message,source) {

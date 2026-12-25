@@ -25,3 +25,13 @@
 .dv-compact-deck .dv-thumb { max-width:145px; }
 .lo-slide-status { display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%; color:var(--ink-2); font:500 12px var(--font-ui); }
 .lo-slide-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+
+.lo-slide-status{flex-wrap:wrap}
+.lo-slide-status>span:first-child{margin-inline-end:auto}
+.dv-reference-panel{width:100%;box-sizing:border-box;padding:.65rem .9rem;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--panel)}
+.dv-reference-panel p{margin:.25rem 0 .45rem}
+.dv-reference-panel [role=status]:empty{display:none}
+.dv-reference-actions{display:flex;flex-wrap:wrap;gap:.45rem}
+.dv-reference-img{display:block;height:auto;max-width:none;object-fit:contain;filter:none;background:transparent;box-shadow:0 2px 14px rgb(0 0 0/.20)}
+.dv-structure-label{display:block;color:#444;font:600 .85em/1.4 sans-serif}
+.dv-ppt-structure .dv-outline-node{display:block;max-width:100%;margin:0;border:0;border-radius:0;background:none;color:#222;line-height:1.35;box-shadow:none}

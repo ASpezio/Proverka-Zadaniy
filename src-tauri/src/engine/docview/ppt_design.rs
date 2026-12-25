@@ -124,10 +124,47 @@ pub(super) fn colors(theme: &El, master: &El, layout: &El, slide: &El) -> HashMa
     m
 }
 
-fn fill(e: &El, colors: &HashMap<String, String>) -> Json {
+// Preserve opacity independently of the theme RGB (which is also used to
+// decide text visibility). A shape with a translucent fill is not itself
+// translucent: its text, outline and the objects below it stay independent.
+fn color_alpha(holder: &El, inherited: f64) -> f64 {
+    let Some(c) = holder
+        .els()
+        .find(|c| matches!(c.local(), "srgbClr" | "schemeClr" | "sysClr" | "prstClr"))
+    else {
+        return 1.;
+    };
+    let mut a = if c.local() == "schemeClr" && c.attr("val").as_deref() == Some("phClr") {
+        inherited
+    } else {
+        1.
+    };
+    for m in c.els() {
+        let v = m.num("val") / 100000.;
+        a = match m.local() {
+            "alpha" => v,
+            "alphaMod" => a * v,
+            "alphaOff" => a + v,
+            _ => continue,
+        }
+        .clamp(0., 1.);
+    }
+    a
+}
+
+fn paint_color(e: &El, colors: &HashMap<String, String>, inherited: f64) -> Option<String> {
+    let mut rgb = dml_color(Some(e), colors)?;
+    let alpha = (255. * color_alpha(e, inherited)).round() as u8;
+    if alpha != 255 {
+        rgb.push_str(&format!("{alpha:02x}"));
+    }
+    Some(rgb)
+}
+
+fn fill(e: &El, colors: &HashMap<String, String>, inherited: f64) -> Json {
     match e.local() {
         "noFill" => Json::obj().with("none", true),
-        "solidFill" => dml_color(Some(e), colors)
+        "solidFill" => paint_color(e, colors, inherited)
             .map(|v| Json::obj().with("color", v))
             .unwrap_or(Json::Null),
         "gradFill" => {
@@ -140,7 +177,7 @@ fn fill(e: &El, colors: &HashMap<String, String>) -> Json {
                 .filter_map(|s| {
                     Some((
                         s.num("pos").clamp(0., 100000.) / 1000.,
-                        dml_color(Some(s), colors)?,
+                        paint_color(s, colors, inherited)?,
                     ))
                 })
                 .collect();
@@ -168,7 +205,7 @@ fn fill(e: &El, colors: &HashMap<String, String>) -> Json {
         "pattFill" => e
             .kid("bgClr")
             .or_else(|| e.kid("fgClr"))
-            .and_then(|x| dml_color(Some(x), colors))
+            .and_then(|x| paint_color(x, colors, inherited))
             .map(|v| Json::obj().with("color", v))
             .unwrap_or(Json::Null),
         _ => Json::Null,
@@ -179,7 +216,7 @@ fn paint_element(e: &El) -> Option<&El> {
     e.els().find(|c| {
         matches!(
             c.local(),
-            "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill"
+            "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
         )
     })
 }
@@ -203,10 +240,51 @@ fn ref_paint(e: &El, ctx: &PCtx, line: bool) -> Json {
     }
     if line {
         paint_element(node)
-            .map(|el| fill(el, &c))
+            .map(|el| fill(el, &c, color_alpha(e, 1.)))
             .unwrap_or(Json::Null)
     } else {
-        fill(node, &c)
+        fill(node, &c, color_alpha(e, 1.))
+    }
+}
+
+// Only uniform group paint can be reused as individual shape paint. An
+// image/gradient mapped to the whole group must not be repeated in every child.
+pub(super) fn group_fill(shape: &El, ctx: &PCtx) -> Json {
+    match shape.kid("grpSpPr").and_then(paint_element) {
+        Some(p) if p.local() == "grpFill" => ctx.group_fill.clone(),
+        Some(p) if matches!(p.local(), "solidFill" | "noFill") => fill(p, &ctx.colors, 1.),
+        _ => Json::Null,
+    }
+}
+
+pub(super) fn shape_stroke(j: &mut Json, shape: &El, ctx: &PCtx) {
+    let style = shape
+        .path(&["style", "lnRef"])
+        .map(|r| r.num("idx") as usize)
+        .filter(|i| (1..=999).contains(i))
+        .and_then(|i| ctx.theme.deep("lnStyleLst")?.els().nth(i - 1));
+    for ln in [style, shape.path(&["spPr", "ln"])].into_iter().flatten() {
+        if ln.attr("w").is_some() {
+            j.set("linePt", (ln.num("w") / 12700.).clamp(0., 512.));
+        }
+        if let Some(v) = ln.kid("prstDash").and_then(|d| d.attr("val")) {
+            j.set("dash", v);
+        }
+        for (src, key) in [("headEnd", "head"), ("tailEnd", "tail")] {
+            if let Some(end) = ln.kid(src) {
+                if let Some(v) = end.attr("type") {
+                    j.set(key, v);
+                }
+                for (attr, suffix) in [("w", "Width"), ("len", "Length")] {
+                    if let Some(v) = end
+                        .attr(attr)
+                        .filter(|v| matches!(v.as_str(), "sm" | "med" | "lg"))
+                    {
+                        j.set(&format!("{key}{suffix}"), v);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -216,7 +294,11 @@ pub(super) fn shape_paint(shape: &El, ctx: &PCtx, line: bool) -> Json {
         .and_then(|p| if line { p.kid("ln") } else { Some(p) })
         .and_then(paint_element);
     if let Some(p) = direct {
-        return fill(p, &ctx.colors);
+        return if p.local() == "grpFill" {
+            ctx.group_fill.clone()
+        } else {
+            fill(p, &ctx.colors, 1.)
+        };
     }
     shape
         .kid("style")
@@ -248,7 +330,7 @@ pub(super) fn background(ctx: &mut PCtx, part: &str, el: &El) -> Option<Json> {
     if f.local() == "blipFill" {
         image_bg(ctx.media.zip, part, f, &mut ctx.media.budget)
     } else {
-        Some(fill(f, &ctx.colors))
+        Some(fill(f, &ctx.colors, 1.))
     }
 }
 
@@ -375,7 +457,7 @@ mod tests {
         let decoration = format!(
             r#"<p:sp><p:spPr>{xfrm}<a:prstGeom prst="hexagon"/><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr><p:txBody><a:p><a:r><a:t>Знак образца</a:t></a:r></a:p></p:txBody></p:sp>"#
         );
-        zip.add_str("ppt/slideMasters/m.xml",&format!(r#"<p:sldMaster><p:cSld><p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"/></a:gs><a:gs pos="100000"><a:srgbClr val="17243C"/></a:gs></a:gsLst><a:lin ang="5400000"/></a:gradFill></p:bgPr></p:bg><p:spTree>{decoration}<p:sp>{ph}<p:spPr>{xfrm}</p:spPr><p:txBody><a:p><a:r><a:t>НЕ показывать текст образца</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMap tx1="lt1"/><p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="3600" b="1"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#));
+        zip.add_str("ppt/slideMasters/m.xml",&format!(r#"<p:sldMaster><p:cSld><p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"/></a:gs><a:gs pos="100000"><a:srgbClr val="17243C"/></a:gs></a:gsLst><a:lin ang="5400000"/></a:gradFill></p:bgPr></p:bg><p:spTree>{decoration}<p:sp>{ph}<p:spPr>{xfrm}<a:prstGeom prst="roundRect"/><a:solidFill><a:schemeClr val="accent1"><a:alpha val="40000"/></a:schemeClr></a:solidFill></p:spPr><p:txBody><a:p><a:r><a:t>НЕ показывать текст образца</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMap tx1="lt1"/><p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="3600" b="1"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#));
         zip.add_str("ppt/slideLayouts/l.xml",&format!("<p:sldLayout><p:cSld><p:spTree><p:sp>{ph}<p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"));
         zip.add_str("ppt/slides/slide2.xml",r#"<p:sld><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph idx="4"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>Отчёт</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#);
         let bytes = zip.finish();
@@ -395,6 +477,8 @@ mod tests {
         assert_eq!(templ.get("pi").f64_or(0.), -1.);
         assert!(templ.get("locked").bool_or(false));
         let shape = &shapes[1];
+        assert_eq!(shape.get("geom").as_str(), Some("roundRect"));
+        assert_eq!(shape.get("fill").as_str(), Some("#31628866"));
         assert_eq!(shape.get("x").f64_or(0.), 10.);
         let para = &shape.get("paras").as_arr()[0];
         let run = &para.get("runs").as_arr()[0];

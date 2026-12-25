@@ -3325,7 +3325,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
       <p class="small muted">Индикатор показывает уверенность модели. Нажмите «Почему так решил?», чтобы сверить источник с работой.</p>
       <table class="tp-table rub-table"><tbody>${llm.rubric.map((c,i) => rubricRow(c,i,remarks)).join("")}</tbody></table>
       <div class="small muted">${llm.rubric_total != null ? `По сумме баллов — «${fmtG(llm.rubric_grade)}»${llm.raw_grade == null && llm.model_grade != null && +llm.model_grade !== +llm.rubric_grade ? `; сама модель предлагала «${fmtG(llm.model_grade)}»` : ""}. ${w.free_check ? "" : "Пороги и критерии — кнопка «Рубрика» на карточке задания."}` : "Рубрика неполная. Итог по баллам не рассчитан. Проверьте оценку модели."}</div>` : ""}
-    ${llm.tasks?.length ? `<h3 class="sec" data-wk-remarks>Разбор по заданиям</h3>${llm.tasks.map((t,i) => `<div class="task-row"><b>${esc(t.n)}</b><span class="chip ${t.status === "верно" ? "ok" : t.status === "не выполнено" ? "bad" : "warn"}">${esc(t.status)}</span><span>${t.status==="верно" ? esc(t.comment) : remarks.render(t.comment,hl.taskIds[i],null,t)}${quoteWarning(t)}</span></div>`).join("")}` : ""}
+    ${llm.tasks?.length ? `<h3 class="sec" data-wk-remarks>Разбор по заданиям</h3><div class="wk-tasks">${llm.tasks.map((t,i) => remarks.taskRow(t,hl.taskIds[i])).join("")}</div>` : ""}
     ${details.length ? `<h3 class="sec" data-wk-remarks>Ошибки</h3><ul>${details.map((e,i) =>
       `<li>${e.type ? `<b>${esc(e.type)}</b> · ` : ""}${remarks.render(e.text,hl.errIds[i],null,e)}${quoteWarning(e)}</li>`).join("")}</ul>` : ""}
     <h3 class="sec">Признаки ИИ и списывания <span class="count">${ev.length + (w.plag || []).length + (w.archive_hits || []).length}</span></h3>

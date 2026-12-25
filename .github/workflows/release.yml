@@ -49,6 +49,9 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo test --release
 
+      - name: Статический вид PowerPoint — контракт безопасного экспорта (подставной Office)
+        run: python3 tools/test_ppt_native_helper.py pwsh
+
       - name: Сервер для интерфейса
         working-directory: tools/devserver
         env:

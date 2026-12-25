@@ -42,6 +42,8 @@ mod ctt;
 mod subject_windows;
 pub mod docx;
 pub mod docview;
+#[cfg(not(feature = "journal-only"))]
+mod ppt_native;
 mod drawio;
 mod source;
 mod legacy;

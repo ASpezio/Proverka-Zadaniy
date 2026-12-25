@@ -10,7 +10,7 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
   // абзацы и ячейки — остальное (стили, колонтитулы, ловушки) не трогается.
 
   // Значения из документов допускаются в CSS только в ожидаемом формате.
-  const dvColor = (value) => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : "";
+  const dvColor = (value) => typeof value === "string" && /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(value) ? value : "";
   const dvAlign = (value) => ["left", "right", "center", "justify"].includes(value) ? value : "";
 
   function dvText(t) {
@@ -285,13 +285,13 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
   function dvPptx(s,M,width){
     const scale=width/(M.wpt||960);
     const render=(sh,aw,ah)=>{
-      const w=Math.max(.1,aw*sh.w/100),h=Math.max(.1,ah*sh.h/100);
+      const w=Math.max(0,aw*sh.w/100),h=Math.max(0,ah*sh.h/100);
       const transform=[sh.rot?`rotate(${dvNum(sh.rot)}deg)`:"",sh.flipH?"scaleX(-1)":"",sh.flipV?"scaleY(-1)":""].filter(Boolean).join(" ");
       const box=`left:${dvNum(sh.x)}%;top:${dvNum(sh.y)}%;width:${dvNum(sh.w)}%;height:${dvNum(sh.h)}%;${transform?`transform:${transform};`:""}`;
       if(sh.t==="group" || (sh.t==="smart" && sh.children?.length))return `<div class="dv-shape" style="${box}"${sh.t==="smart"?` role="img" aria-label="${esc(sh.objectText||"SmartArt")}"`:""}>${sh.children.map(c=>render(c,w,h)).join("")}</div>`;
       if(sh.t==="pic")return sh.src?`<img class="dv-shape" style="${box}object-fit:fill" src="${esc(sh.src)}" alt="Встроенный рисунок">`:`<div class="dv-shape dv-obj" style="${box}">Не удалось отобразить рисунок</div>`;
       if(sh.t==="chart") return `<div class="dv-shape dv-ppt-chart" title="Построено по сохранённым данным. Точные значения доступны в режиме «Текст слайда»." style="${box}" role="img" aria-label="${esc(sh.objectText||"Диаграмма")}">${officeChart(sh.chart,w/scale,h/scale,esc)}</div>`;
-      if(sh.t==="smart" && sh.smart?.items?.length)return `<div class="dv-shape dv-ppt-structure" style="${box}" aria-label="Структура SmartArt">${dvSmartHtml(sh.smart)}</div>`;
+      if(sh.t==="smart" && sh.smart?.items?.length)return `<div class="dv-shape dv-ppt-structure" style="${box}" aria-label="Текст узлов SmartArt"><span class="dv-structure-label">SmartArt · только текст узлов</span>${sh.smart.items.map(n=>`<span class="dv-sm-node dv-outline-node" style="padding-inline-start:${Math.min(6,Math.max(0,dvNum(n.d)))*.65}em">${esc(n.t)}</span>`).join("")}</div>`;
       if(sh.t==="obj" || sh.t==="objectText") return `<div class="dv-shape dv-ppt-structure" style="${box}" aria-label="Сведения об объекте">${esc(sh.objectText||"Предпросмотр объекта недоступен")}</div>`;
       if(sh.t==="tbl"){
         const tw=(sh.cols||[]).reduce((a,b)=>a+b,0)||1;
@@ -322,12 +322,13 @@ export function createOfficeRenderer({ $, $$, trimText, esc }) {
         let ends="";
         for(const [name,attr] of [["head","start"],["tail","end"]]){
           const tip=sh[name]; if(!line||!tip||tip==="none")continue;
-          const el=tip==="oval"?'<circle cx="5" cy="5" r="4"/>':tip==="diamond"?'<path d="M0 5 5 0 10 5 5 10Z"/>':tip==="arrow"?'<path d="M0 0 10 5 0 10" fill="none" stroke-width="2"/>':'<path d="M0 0 10 5 0 10Z"/>';
-          defs+=`<marker id="${id}${attr}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse" fill="${line}" stroke="${line}">${el}</marker>`;
+          const arrowSize=s=>s==="sm"?2:s==="lg"?5:3;
+          const el=tip==="stealth"?'<path d="M0 0 10 5 0 10 3 5Z"/>':tip==="oval"?'<circle cx="5" cy="5" r="4"/>':tip==="diamond"?'<path d="M0 5 5 0 10 5 5 10Z"/>':tip==="arrow"?'<path d="M0 0 10 5 0 10" fill="none" stroke-width="2"/>':'<path d="M0 0 10 5 0 10Z"/>';
+          defs+=`<marker id="${id}${attr}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="${arrowSize(sh[name+"Length"])}" markerHeight="${arrowSize(sh[name+"Width"])}" preserveAspectRatio="none" orient="auto-start-reverse" fill="${line}" stroke="${line}">${el}</marker>`;
           ends+=` marker-${attr}="url(#${id}${attr})"`;
         }
         const dash=sh.dash && sh.dash!=="solid"?` stroke-dasharray="${sw*(/dot/i.test(sh.dash)?1:4)} ${sw*2}"`:"";
-        drawing=paths?`<svg class="dv-ppt-path" aria-hidden="true" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs>${defs}</defs>${paths.map(p=>`<path d="${p.d}" fill="${p.fill==="none"?"none":paint}" stroke="${p.stroke?line||"none":"none"}" stroke-width="${sw}"${dash}${ends}/>`).join("")}</svg>`:`<small class="dv-ppt-missing" title="Откройте оригинал для точной сверки">Контур недоступен: ${esc(geom)}</small>`;
+        drawing=paths?`<svg class="dv-ppt-path" aria-hidden="true" style="min-width:1px;min-height:1px" viewBox="0 0 ${Math.max(1,w)} ${Math.max(1,h)}" preserveAspectRatio="none"><defs>${defs}</defs>${paths.map(p=>`<path d="${p.d}" fill="${p.fill==="none"?"none":paint}" stroke="${p.stroke?line||"none":"none"}" stroke-width="${sw}"${dash}${ends}/>`).join("")}</svg>`:`<small class="dv-ppt-missing" title="Откройте оригинал для точной сверки">Контур недоступен: ${esc(geom)}</small>`;
       }
       const anchor=sh.anchor==="ctr"?"center":sh.anchor==="b"?"flex-end":"flex-start";
       const pad=(sh.insets||[3.6,7.2,3.6,7.2]).map(v=>(dvNum(v)*scale).toFixed(2)+"px").join(" ");
