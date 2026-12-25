@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 
-module.exports = async function checkEvidenceWorkspace(page) {
+module.exports = async function checkEvidenceWorkspace(page,shots) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),"pv-workspace-"));
   const text = path.join(temp,"Пример отчёта.txt");
   const access = path.join(temp,"Расчёт.accdb");
@@ -23,6 +23,7 @@ module.exports = async function checkEvidenceWorkspace(page) {
     work.source_paths = [access];
     work.outcome = {...work.outcome,status:"done",final_grade:4,llm:{
       summary:"Требуется пояснение.",
+      tasks:[{n:"Слайды 1–3 (титульный, оглавление, обзор результатов)",status:"верно",comment:"Тема, автор и основные выводы указаны. В тексте пояснения есть несколько обычных предложений, которые не должны идти по букве вниз."}],
       rubric:[{name:"Методика",points:3,max:5,comment:"Обоснуйте размер выборки.",quote:phrase}],
       error_details:[
         {text:"Неясно: «Первое повторение»."},
@@ -64,6 +65,15 @@ module.exports = async function checkEvidenceWorkspace(page) {
       assert.ok(b.right <= width && b.bottom <= 750);
       const overflow = await page.locator(".wk-bar,.wk-nav,.wk-details").evaluateAll(nodes=>nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.className));
       assert.deepEqual(overflow,[]);
+      const [title,chip,comment]=await page.locator(".wk-details .task-row").first().locator(":scope > *").evaluateAll(els=>els.map(e=>e.getBoundingClientRect().toJSON()));
+      assert(title.right<=chip.left+1 && comment.top>=title.bottom-1 && comment.width>=Math.min(190,b.width*.65),
+        "Название и статус в первой строке; пояснение занимает ширину второй строки");
+      if(shots && (width===1380 || width===390)){
+        fs.mkdirSync(shots,{recursive:true});
+        await page.locator(".wk-details .task-row").first().evaluate(e=>e.scrollIntoView({block:"center"}));
+        await page.waitForFunction(()=>!document.querySelector("#toasts")?.childElementCount,{},{timeout:20000});
+        await page.screenshot({path:path.join(shots,"review-"+width+".png")});
+      }
     }
     await page.setViewportSize(size);
     await page.click('[data-wk-go="wkGrade"]');

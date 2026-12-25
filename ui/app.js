@@ -3046,27 +3046,35 @@ async function loadAnalytics(group = groupsInWorks().includes(S.filters?.rGroup)
 
 /** Две работы рядом: совпадающие куски подсвечены, текст из условия — бледнее. */
 async function openCompare(a, b) {
+  const rev = drawerRevision, pending = Symbol("compare");
+  if (document.querySelector(".cmp-veil:not([inert])")) return;
   let r;
+  pendingAction(pending, "Сопоставляю работы…");
   try { r = await api("compare_works", { a, b }); } catch (e) { toast(String(e), "err"); return; }
-  const col = (x) => `<div class="cmp-col"><div class="cmp-head"><b>${esc(x.student || x.name)}</b><small>${esc(x.group ? x.group + " • " : "")}${esc(x.name)} • совпадает ${x.share} % текста</small></div>
-    <div class="cmp-text">${x.segments.map(([t, k]) => (k === 1 ? `<mark class="m-same">${esc(t)}</mark>` : k === 2 ? `<span class="m-task" title="Совпадает с текстом условия — не списывание">${esc(t)}</span>` : esc(t))).join("")}</div></div>`;
+  finally { pendingAction(pending); }
+  if (rev !== drawerRevision || document.querySelector(".cmp-veil:not([inert])")) return;
+  const col = (x, label) => `<section class="cmp-col" aria-label="${label}"><div class="cmp-head"><b>${esc(x.student || x.name)}</b><small>${esc(x.group ? x.group + " · " : "")}${esc(x.name)}</small></div>
+    <div class="cmp-text" tabindex="0" aria-label="Текст: ${label}">${x.segments.map(([t, k]) => (k === 1 ? `<mark class="m-same">${esc(t)}</mark>` : k === 2 ? `<span class="m-task" title="Исключено из расчёта">${esc(t)}</span>` : k === 3 ? `<span class="m-change" title="По этому адресу в другом файле другое значение">${esc(t)}</span>` : esc(t))).join("") || "Нет текста для сравнения."}</div></section>`;
   const m = document.createElement("div");
-  m.className = "modal-veil";
+  m.className = "modal-veil cmp-veil";
   m.innerHTML = `<div class="modal cmp-modal" role="dialog" aria-modal="true">
-    <div class="modal-head"><h2>Сравнение работ${r.score != null ? ` — совпадение ${r.score} %` : ""}</h2><button class="btn ghost sm" id="cmpClose">Закрыть</button></div>
-    <div class="cmp-legend small"><mark class="m-same">совпадает</mark> <span class="m-task">совпадает с условием задания</span> <span class="muted">— прокрутка синхронная</span></div>
-    <div class="cmp-body">${col(r.a)}${col(r.b)}</div></div>`;
-  document.body.appendChild(m);
-  requestAnimationFrame(() => m.classList.add("on"));
-  const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); document.removeEventListener("keydown", onKey); };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
-  document.addEventListener("keydown", onKey);
+    <div class="modal-head"><h2>Сравнение работ</h2><button class="btn ghost sm" id="cmpClose">Закрыть</button></div>
+    <div class="cmp-summary small">${r.exact ? "<b>Совпадают размеры и отпечатки всех файлов двух сдач.</b> " : ""}
+      ${r.shared ? "В сдачах есть один и тот же файл. Процент по всему комплекту не показан." : r.score == null ? `Процент не рассчитан: мало текста для сравнения (${r.denominator} из необходимых ${r.minimum} фрагментов).` :
+        `<b>Сходство текста: ${r.score} %.</b> Общих фрагментов: ${r.common} из ${r.denominator} в меньшем наборе.`}
+      <details><summary>Как считается сходство</summary>Фрагмент — шесть слов подряд. Повторы считаются один раз; текст заданий, образцов и частые фразы группы исключаются. Это не доказательство списывания.${r.sheet ? " В Excel сравнивается текст внутри ячеек. Адреса, числа, формулы и их результаты не увеличивают процент. Знак ƒ обозначает общую формулу, для которой доступен результат, но не её собственная запись." : ""}</details>
+    </div>
+    <div class="cmp-legend small"><mark class="m-same">Общий текст</mark> <span class="m-task">Условие или шаблон</span>
+      ${r.sheet ? '<span class="m-change">Значение по адресу отличается</span>' : ""}
+      <label><input id="cmpSync" type="checkbox" checked> Прокручивать вместе</label></div>
+    <div class="cmp-body">${col(r.a,"Первая работа")}${col(r.b,"Вторая работа")}</div></div>`;
+  const close = mountKeyboardDialog(m, {initial:"#cmpClose",onEscape:()=>close()});
   m.addEventListener("click", (e) => { if (e.target === m) close(); });
   $("#cmpClose", m).onclick = close;
   // синхронная прокрутка по доле высоты
   const [ta, tb] = m.querySelectorAll(".cmp-text");
   let lock = false;
-  const sync = (from, to) => () => { if (lock) return; lock = true; to.scrollTop = (from.scrollTop / Math.max(1, from.scrollHeight - from.clientHeight)) * (to.scrollHeight - to.clientHeight); requestAnimationFrame(() => (lock = false)); };
+  const sync = (from, to) => () => { if (lock || !$("#cmpSync", m).checked) return; lock = true; to.scrollTop = (from.scrollTop / Math.max(1, from.scrollHeight - from.clientHeight)) * (to.scrollHeight - to.clientHeight); requestAnimationFrame(() => (lock = false)); };
   ta.addEventListener("scroll", sync(ta, tb));
   tb.addEventListener("scroll", sync(tb, ta));
 }
@@ -3280,6 +3288,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
   if (Array.isArray(llm.tasks)) llm.tasks = llm.tasks.map((t) => ({ ...t, n: itemText(t.n), status: itemText(t.status), comment: itemText(t.comment) }));
   const hl = highlightWork(w.text || "", ev, llm, o);
   const details = llm.error_details?.length ? llm.error_details : llm.errors.map((text) => ({ text }));
+  const peers = works().filter(x => x.id !== id && (x.semester || "") === (w.semester || ""));
   const workspace = ReviewWorkspace.create(w);
   const remarks = workRemarks(w,workspace);
   openDrawer(`${workspace.panel(hl.legend, pipeTablesHtml(hl.html))}
@@ -3323,7 +3332,10 @@ async function openWork(id, order = works().map((w) => w.id)) {
     ${(w.archive_hits || []).map((h) => `<div class="ev"><span class="w medium"></span><div>Совпадение с работой прошлых лет: <b>${esc(h.who)}</b> — ${Math.round(h.score * 100)} %<small>Работа из архива («Работы студентов» → «Архив прошлых лет»). Оценку приложение само не снижает: решите, списана ли работа, и поставьте оценку вручную.</small></div></div>`).join("")}
     ${ev.map((e) => `<div class="ev"><span class="w ${e.weight}"></span><div>${esc(e.what)}${e.snippet ? `<small>${esc(e.snippet)}</small>` : ""}${remarks.proof(e.what,e)}</div></div>`).join("") || `<p class="muted">Ловушки не сработали, следов скрытого текста нет.</p>`}
     ${w.shared_files ? '<p class="small muted">В другой работе есть такой же файл, но комплекты различаются. За общий шаблон оценка не снижена.</p>' : ''}
-    ${(w.plag || []).map((p) => `<div class="ev"><span class="w strong"></span><div>Совпадение с работой «${esc(p.name)}»: ${p.score} %${p.id ? ` <button class="btn ghost sm lock-ok" data-cmp="${esc(p.id)}">Сравнить рядом</button>` : ""}</div></div>`).join("")}
+    ${(w.plag || []).map((p) => `<div class="ev"><span class="w strong"></span><div>${p.exact ? `Тот же комплект файлов: «${esc(p.name)}».` : `Общие фрагменты с работой «${esc(p.name)}»: ${p.score} % меньшего набора.`}${p.id ? ` <button class="btn ghost sm lock-ok" data-cmp="${esc(p.id)}">Сравнить рядом</button>` : ""}</div></div>`).join("")}
+    ${peers.length ? `<details class="cmp-pick"><summary>Сравнить с другой работой вручную</summary>
+      <label>Вторая работа <select class="input" id="cmpPeer">${peers.map((x,i) => `<option value="${esc(x.id)}">${i+1}. ${esc([x.student,x.group,x.name].filter(Boolean).join(" · "))}</option>`).join("")}</select></label>
+      <button class="btn sm" id="cmpManual">Сравнить рядом</button></details>` : ""}
     ${(() => {
       const all = llm.ai_evidence || [];
       const ok = all.filter((x) => (o.ai_evidence || []).includes(x));
@@ -3380,6 +3392,7 @@ async function openWork(id, order = works().map((w) => w.id)) {
     <div id="fbBox"><div class="section-actions"><button class="btn" id="fbOpen">Показать отзыв</button></div></div>
     </div></section>`);
   workspace.mount($("#drawerBody"));
+  $("#cmpManual")?.addEventListener("click", () => openCompare(id, $("#cmpPeer").value));
   $$("[data-cmp]").forEach((b) => (b.onclick = () => openCompare(id, b.dataset.cmp)));
   ReviewFilters.bindEditor(w);
   remarks.bind($("#drawerBody"));

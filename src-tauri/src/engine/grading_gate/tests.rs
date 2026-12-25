@@ -459,3 +459,41 @@ fn response_schema_validates_before_coercion_and_reports_only_field_paths() {
             .is_some()
     );
 }
+
+#[test]
+fn comparing_later_identical_submission_keeps_the_teachers_confirmed_decision() {
+    let c = fixture("confirmed-compare");
+    let a = add(&c, "Первая.txt", "Исходное короткое пояснение.", true);
+    let m = McpClient::new(c.clone(), "тест");
+    m.call("submit_grade", answer().with("work_id", &a))
+        .unwrap();
+    api(
+        &c,
+        "set_override",
+        Json::obj()
+            .with("id", &a)
+            .with("grade", 4.5)
+            .with("confirm_grade", true)
+            .with("comment", "Оценка подтверждена преподавателем."),
+    );
+    let before = outcome(&c, &a);
+    assert_eq!(before.journal_grade(), Some(4.5));
+    let b = add(&c, "Вторая.txt", "Исходное короткое пояснение.", true);
+    let pair = api(&c, "compare_works", Json::obj().with("a", &a).with("b", b));
+    assert!(pair.get("exact").bool_or(false) && pair.get("score").is_null());
+    let signal = m
+        .call("check_plagiarism", Json::obj().with("work_id", &a))
+        .unwrap();
+    assert_eq!(
+        signal.get("matches").idx(0).get("basis").as_str(),
+        Some("identical_files")
+    );
+    c.compute_plagiarism();
+    let after = outcome(&c, &a);
+    assert_eq!(after.journal_grade(), Some(4.5));
+    assert_eq!(before.review_confirmation, after.review_confirmation);
+    assert_eq!(before.review, after.review);
+    assert_eq!(before.plag, after.plag);
+    assert_eq!(before.override_comment, after.override_comment);
+    fs::remove_dir_all(&c.data_dir).unwrap();
+}

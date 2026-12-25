@@ -1917,7 +1917,11 @@ pub fn build_direct_prompt_with(client: &McpClient, wid: &str, max_chars: usize,
         }
     }
     for m in plag.get("matches").as_arr() {
-        tail.push_str(&format!("- Совпадение текста с работой «{}»: {} %\n", m.get("work").str_or(""), m.get("similarity_percent").i64_or(0)));
+        if m.get("basis").as_str() == Some("identical_files") {
+            tail.push_str(&format!("- Комплект файлов полностью совпадает с работой «{}».\n", m.get("work").str_or("")));
+        } else {
+            tail.push_str(&format!("- Общие текстовые фрагменты с работой «{}»: {} % меньшего набора.\n", m.get("work").str_or(""), m.get("similarity_percent").i64_or(0)));
+        }
     }
     if let Some(n) = plag.get("note").as_str().filter(|n| !n.is_empty()) {
         tail.push_str(&format!("- {}\n", n));

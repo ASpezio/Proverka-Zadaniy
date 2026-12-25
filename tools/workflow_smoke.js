@@ -203,6 +203,7 @@ async function remarkJumps(page) {
 module.exports = async page => {
   await remarkJumps(page);
   await require("./evidence_workspace_smoke")(page);
+  await require("./compare_works_smoke")(page);
   await batchProgress(page);
   await frozenHeaders(page);
   await practiceChart(page);

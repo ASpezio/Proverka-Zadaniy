@@ -20,7 +20,7 @@ const inventory = dir => fs.readdirSync(dir,{recursive:true})
 const size = dir => inventory(dir).reduce((n,name)=>n+fs.statSync(path.join(dir,name)).size,0);
 
 const checking = {
-  files:["modules/checking/document-workspace.mjs","modules/checking/office-renderer.mjs","modules/checking/office-charts.mjs","modules/checking/word-edits.mjs","modules/checking/workbook-grid.mjs","modules/checking/document-markdown.mjs","modules/checking/picture-gallery.mjs","chat.html","chat.js","chat.css","chat-appearance.js","chat-markdown.js","chat-sounds.js","chat-dictation.js","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
+  files:["modules/checking/ppt-geometry.mjs","modules/checking/ppt-presets.mjs","modules/checking/document-workspace.mjs","modules/checking/office-renderer.mjs","modules/checking/office-charts.mjs","modules/checking/word-edits.mjs","modules/checking/workbook-grid.mjs","modules/checking/document-markdown.mjs","modules/checking/picture-gallery.mjs","chat.html","chat.js","chat.css","chat-appearance.js","chat-markdown.js","chat-sounds.js","chat-dictation.js","blind-review.js","review-filters.js","free-rubric.js","review-modes.css","sound-studio.js",
     "evidence-workspace.js","evidence-workspace.css","excel-review.js","excel-review.css",
     "access-preview.js","access-preview.css","drawio-preview.js","drawio-preview.css","legacy-office.js","legacy-office.css","check-safety.js","check-safety.css",
     "vendor/pdf-lib.min.js","vendor/pdf-lib.LICENSE.md"],
@@ -116,6 +116,12 @@ try {
     assert.ok(inventory(ui).includes(file),"full: нет "+file);
     assert.ok(read(ui,"index.html").includes('"'+file+'"'),"full: не подключён "+file);
   }
+  for(const name of ["ppt-geometry.mjs","ppt-presets.mjs"]){
+    assert.ok(inventory(ui).includes("modules/checking/"+name),"full: нет "+name);
+  }
+  assert.ok(read(ui,"modules/checking/office-renderer.mjs").includes("./ppt-geometry.mjs"));
+  assert.ok(read(ui,"modules/checking/ppt-geometry.mjs").includes("./ppt-presets.mjs"));
+  assert.ok(read(ui,"modules/checking/ppt-presets.mjs").includes("Apache License"));
   console.log({full:size(ui)});
 } finally {
   fs.rmSync(tmp,{recursive:true,force:true});
