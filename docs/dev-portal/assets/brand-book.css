@@ -76,7 +76,7 @@
 .scene-doc .ix-row a:is(:hover,:focus-visible){background:var(--bk-glaze)}.scene-doc .ix-row a:is(:hover,:focus-visible) .ix-go{color:var(--bk-red-text)}
 .scene-doc footer{background:var(--bk-cover);color:var(--bk-cover-text);border-color:var(--bk-cover-rule)}.scene-doc .foot a,.scene-doc .footer-brand{color:var(--bk-cover-text)}.scene-doc .footnote{color:var(--bk-cover-muted);border-color:var(--bk-cover-rule)}
 /* Same drawer on the cover, in reading view, and in the finder. */
-.bk-menu-ready .nav-pop{color:var(--bk-ink);background:var(--bk-paper);border:0;border-bottom:2px solid var(--bk-cover);box-shadow:0 8px 20px #11193238;overscroll-behavior:contain;max-height:calc(100vh - 60px);max-height:calc(100dvh - 60px)}
+.bk-menu-ready .nav-pop{color:var(--bk-ink);background:var(--bk-paper);border:0;border-bottom:2px solid var(--bk-cover);box-shadow:0 8px 20px #11193238;overscroll-behavior:contain;max-height:calc(100vh - var(--mast-height,60px));max-height:calc(100dvh - var(--mast-height,60px))}
 .bk-menu-ready .nav-pop>.wrap{max-width:38rem;padding:.8rem 0 1.4rem}.bk-menu-panel{line-height:1.45}
 .bk-menu-heading{font:530 1.7rem/1.2 var(--bk-head);letter-spacing:-.039em;color:var(--bk-ink);margin:0 0 .6rem}
 .bk-menu-label{margin:.68rem 0 .22rem;color:var(--bk-muted);font:580 .78rem var(--bk-ui)}
@@ -109,14 +109,12 @@
  .scene-doc .book-layout .bk-opening h1,.scene-doc .book-layout .prose>h1{font-size:clamp(1.83rem,7.15vw,2.65rem);line-height:1.08;letter-spacing:-.051em}
  .scene-doc .prose .bk-opening>p{font-size:.95rem;line-height:1.48}.scene-doc .bk-running{font-size:.73rem}.scene-doc .prose>h2{font-size:clamp(1.56rem,5.2vw,2.1rem)}
 }
-@media screen and (max-width:360px){.js .bk-menu-ready .mast .search-trigger{position:absolute;width:1px;height:1px;min-width:0;min-height:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.js .bk-menu-ready .mast .search-trigger:focus-visible{position:fixed;top:.3rem;right:.4rem;width:auto;height:44px;min-width:44px;clip-path:none;background:var(--bk-cover);z-index:2}}
 @media screen and (prefers-reduced-motion:no-preference){.bk-menu-ready .nav-pop:not([hidden]) .bk-menu-panel{animation:bk-drawer-enter .19s cubic-bezier(.16,.7,.25,1) both}.bk-menu-ready .bk-menu-tabs button{transition:background .12s,color .12s}@keyframes bk-drawer-enter{from{opacity:.55;transform:translateY(-3px)}to{opacity:1;transform:none}}}
 @media(forced-colors:active){.bk-menu-tabs button[aria-pressed=true],.scene-doc .chapter-list .chapter-destination[aria-current=page]{outline:2px solid Highlight}.scene-doc .bk-opening{border:1px solid CanvasText}.bk-menu-ready .mast .nav-pop a[aria-current]{border-inline-start:3px solid Highlight}}
 @media print{.bk-opening,.bk-running{background:none;border:0;box-shadow:none}.bk-opening::before,.bk-menu-panel{display:none}.bk-opening>h1{font:600 23pt/1.18 var(--bk-head)}.bk-running{font-size:9pt}.bk-opening p{font-size:10.5pt}}
 
 .bk-topic-jump{display:none}
 @media screen and (max-width:1150px){.bk-running .bk-topic-count{display:none}.scene-doc .bk-topic-jump{display:inline-flex;align-items:center;min-height:44px;margin-block:-.6rem;padding:0 .2rem;color:var(--bk-red-text);font-weight:600;text-decoration:underline;text-underline-offset:.2em;text-decoration-color:var(--bk-margin)}.bk-topic-jump:hover{text-decoration-color:currentColor}}
-@media screen and (max-width:360px){.scene-doc .mast .brand strong{white-space:nowrap;font-size:.92rem}.scene-doc .mast .brand-mark{width:24px;height:24px}.scene-doc .mast .brand{gap:.24rem}}
 
 /* Use wide displays for diagrams, real screens and the two navigation rails.
    The prose retains a readable line measure instead of stretching edge-to-edge. */
@@ -137,11 +135,39 @@
  .mast .topnav .mast-index-link{display:inline-flex;align-items:center;min-height:44px;padding-inline:.35rem}
  .mast .header-inner .tools,.bk-menu-ready .mast .header-inner .tools{margin-left:0}
 }
+/* Reserve the actual painted words instead of fitting the brand in a fixed
+   number of ch (Bitter's Cyrillic is wider). Wrap groups, never hide search or
+   silently clip text when Android uses a larger font. Same markup on all pages. */
+@media screen{
+ .mast>.wrap.header-inner{flex-wrap:wrap;row-gap:.25rem}
+ .mast .header-inner :is(.brand,.topnav,.tools){flex-shrink:0;max-inline-size:100%}
+ .mast .header-inner .topnav{flex-wrap:wrap}
+}
+@media screen and (min-width:821px) and (max-width:1150px){
+ .mast .header-inner .brand small{display:none}
+ .mast .header-inner .topnav{gap:.65rem}
+ .mast>.wrap.header-inner{column-gap:.6rem}
+}
+@media screen and (max-width:820px){
+ .mast .wrap.header-inner,.product-home .mast .wrap.header-inner{
+   width:calc(100% - 1rem);max-width:none;padding:.25rem 0;gap:.25rem 4px
+ }
+ .mast .header-inner .brand{min-height:44px}
+ .mast .header-inner .tools,.bk-menu-ready .mast .header-inner .tools{gap:2px;margin-inline-start:auto}
+ .mast .header-inner .tools :is(.icon-btn,.search-trigger){min-width:44px;min-height:44px}
+ .mast .header-inner .topnav,.js .bk-menu-ready .mast .header-inner .topnav{margin-left:auto}
+}
 @media screen and (max-width:520px){
- .mast .header-inner .brand strong{white-space:normal;max-width:8ch;line-height:1.04}
+ .mast .header-inner .brand{gap:4px}
+ .mast .header-inner .brand-mark{flex:none;width:24px;height:24px}
+ .mast .header-inner .brand strong{min-width:min-content;max-width:min-content;white-space:normal;line-height:1.08}
+ .mast .header-inner .topnav,.js .bk-menu-ready .mast .header-inner .topnav{flex:1 0 min-content;justify-content:center}
+ .mast .header-inner .topnav .mast-index-link{white-space:normal;font-size:.82rem;padding-inline:.15rem;line-height:1.2}
  .js .bk-menu-ready .mast .menu-toggle.js-only{width:44px;min-width:44px;padding:0}
  .mast .menu-toggle .bk-menu-caption{display:none}
- .mast .header-inner .topnav .mast-index-link{font-size:.82rem;padding-inline:.15rem}
+}
+@media screen and (max-width:340px){
+ .mast .header-inner .brand-mark{display:none} /* wordmark stays visible and linked */
 }
 
 /* On a phone, read a descriptive row as a single entry. The heading text is

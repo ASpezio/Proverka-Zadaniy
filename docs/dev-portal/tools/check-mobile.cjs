@@ -133,5 +133,7 @@ async function testPhoneControls(page) {
       await ctx.close(); console.log(width+'px: all pages/light/dark OK');
     }
     console.log(count+' responsive page checks passed');
+    await require('./check-mast.cjs')(b,url,pages);
+    await require('./check-raster.cjs')(b,url,pages);
   }finally{await b.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
