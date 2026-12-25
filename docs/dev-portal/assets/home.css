@@ -1029,3 +1029,9 @@
 /* Tight around the chip itself, excluding unrelated cut-off text above. */
 .detail-3{--cutw:283px;--cutx:842px;--cuty:522px;--cuth:32px;--cw:283;--ch:32;--zoom:5.159011;--xpart:2.975265;--ypart:1.844523}
 .ex[data-step="2"] .ex-crop{--ex-w:283;--ex-h:32;--ex-x:2.975265;--ex-y:1.844523;--ex-zoom:5.159011}
+
+.packet-protocols{display:none}
+@media screen and (max-width:600px){
+ .packet-sketch .s2 text{display:none}
+ .packet-atlas .packet-protocols{display:block;margin:.25rem .35rem .7rem;font:450 .83rem/1.45 var(--sans);color:var(--packet-sub);text-align:center}
+}
