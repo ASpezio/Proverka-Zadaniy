@@ -426,7 +426,7 @@ fn dml_color(holder: Option<&El>, theme: &HashMap<String, String>) -> Option<Str
                     "bg2" => "lt2",
                     x => x,
                 };
-                theme.get(k).cloned().or_else(|| match k {
+                theme.get(&v).or_else(|| theme.get(k)).cloned().or_else(|| match k {
                     "dk1" => Some("000000".into()),
                     "lt1" => Some("FFFFFF".into()),
                     "accent1" => Some("4472C4".into()),
@@ -2407,6 +2407,13 @@ pub fn xlsx_save(bytes: &[u8], edits: &Json) -> Result<Vec<u8>, String> {
 
 // ------------------------------------------------------------------ PowerPoint
 
+#[path = "docview/ppt_design.rs"]
+mod ppt_design;
+#[path = "docview/ppt_geometry.rs"]
+mod ppt_geometry;
+#[path = "docview/ppt_objects.rs"]
+pub(super) mod ppt_objects;
+
 #[derive(Clone, Copy)]
 struct Xf {
     sx: f64,
@@ -2428,14 +2435,6 @@ fn ph_of(sp: &El) -> Option<(String, String)> {
     Some((ph.attr("type").unwrap_or_else(|| "body".into()), ph.attr("idx").unwrap_or_default()))
 }
 
-/// Положения заполнителей макета/образца: (тип, idx) → xfrm.
-fn ph_map(xml: &str) -> Vec<(String, String, (f64, f64, f64, f64))> {
-    let t = tree(xml);
-    let mut sps = Vec::new();
-    t.all("sp", &mut sps);
-    sps.iter().filter_map(|sp| Some((ph_of(sp)?.0, ph_of(sp)?.1, xfrm_of(sp)?))).collect()
-}
-
 fn ph_norm(t: &str) -> &str {
     match t {
         "ctrTitle" => "title",
@@ -2448,80 +2447,69 @@ struct PCtx<'a> {
     pi: HashMap<usize, usize>,
     rels: HashMap<String, String>,
     dir: String,
-    layout: Vec<(String, String, (f64, f64, f64, f64))>,
-    master: Vec<(String, String, (f64, f64, f64, f64))>,
+    layout: &'a El,
+    master: &'a El,
+    theme: &'a El,
+    defaults: Option<&'a El>,
+    theme_path: String,
+    colors: HashMap<String, String>,
+    template: bool,
+    object_budget: usize,
     media: Media<'a>,
     cw: f64,
     ch: f64,
 }
 
-fn a_color(e: Option<&El>) -> String {
-    e.and_then(|f| f.kid("solidFill")).and_then(|s| s.kid("srgbClr")).and_then(|c| c.attr("val")).filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(|v| format!("#{}", v)).unwrap_or_default()
-}
-
-fn a_paras(ctx: &PCtx, body: &El, def_sz: f64) -> Vec<Json> {
-    let scale = body.kid("bodyPr").and_then(|b| b.kid("normAutofit")).and_then(|n| n.attr("fontScale")).and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0).unwrap_or(1.0);
+fn a_paras(ctx: &PCtx, body: &El, def_sz: f64, ptype:&str, chain:&[&El]) -> Vec<Json> {
+    let bp=body.kid("bodyPr");
+    let scale = bp.and_then(|b| b.kid("normAutofit")).and_then(|n| n.attr("fontScale")).and_then(|v| v.parse::<f64>().ok()).map(|v| (v / 100000.0).clamp(0.01, 1.0)).unwrap_or(1.0);
+    let category=match ph_norm(ptype){"body"=>"bodyStyle","title"=>"titleStyle",_=>"otherStyle"};
+    let master=ctx.master.deep("txStyles").and_then(|m|m.kid(category));
     let mut out = Vec::new();
     for p in body.kids_named("p") {
-        let mut j = Json::obj().with("pi", ctx.pi.get(&p.start).copied().map(|x| x as f64).unwrap_or(-1.0));
-        let mut locked = false;
-        if let Some(ppr) = p.kid("pPr") {
-            if let Some(a) = ppr.attr("algn") {
-                j.set("align", match a.as_str() { "ctr" => "center", "r" => "right", "just" | "dist" => "justify", _ => "left" });
-            }
-            j.set("lvl", ppr.num("lvl"));
-            if let Some(b) = ppr.kid("buChar") {
-                j.set("list", b.attr("char").unwrap_or_else(|| "•".into()));
-            } else if ppr.kid("buAutoNum").is_some() {
-                j.set("list", "1.");
-            }
+        let ppr=p.kid("pPr");
+        let level=ppr.map(|v|v.num("lvl") as usize).unwrap_or(0).min(8);
+        let tag=format!("lvl{}pPr",level+1);
+        let mut props:Vec<(&El,bool)>=Vec::new();
+        for list in [ctx.defaults,master].into_iter().flatten(){
+            for pr in [list.kid("defPPr"),list.kid(&tag)].into_iter().flatten(){props.push((pr,false));}
         }
-        let mut runs = Vec::new();
-        let mut ri = 0usize;
-        for k in p.els() {
-            match k.local() {
-                "r" => {
-                    let rp = k.kid("rPr");
-                    let mut r = Json::obj().with("r", ri as f64).with("t", k.kid("t").map(|t| t.text()).unwrap_or_default());
-                    ri += 1;
-                    if let Some(rp) = rp {
-                        if rp.attr("b").as_deref() == Some("1") {
-                            r.set("b", true);
-                        }
-                        if rp.attr("i").as_deref() == Some("1") {
-                            r.set("i", true);
-                        }
-                        if rp.attr("u").map(|u| u != "none").unwrap_or(false) {
-                            r.set("u", true);
-                        }
-                        if rp.attr("strike").map(|u| u != "noStrike").unwrap_or(false) {
-                            r.set("s", true);
-                        }
-                        let sz = rp.num("sz") / 100.0;
-                        if sz > 0.0 {
-                            r.set("sz", (sz * scale * 10.0).round() / 10.0);
-                        }
-                        let c = a_color(Some(rp));
-                        if !c.is_empty() {
-                            r.set("color", c);
-                        }
-                    }
-                    runs.push(r);
-                }
-                "br" => runs.push(Json::obj().with("r", -1.0).with("t", "\n")),
-                "fld" => {
-                    locked = true;
-                    runs.push(Json::obj().with("r", -1.0).with("t", k.kid("t").map(|t| t.text()).unwrap_or_default()));
-                }
-                _ => {}
+        let mut inherited=Json::obj();
+        for sp in chain {
+            if let Some(fr)=sp.path(&["style","fontRef"]) {props.push((fr,true));}
+            if let Some(list)=sp.path(&["txBody","lstStyle"]){for pr in [list.kid("defPPr"),list.kid(&tag)].into_iter().flatten(){props.push((pr,false));}}
+        }
+        if chain.is_empty(){if let Some(list)=body.kid("lstStyle"){for pr in [list.kid("defPPr"),list.kid(&tag)].into_iter().flatten(){props.push((pr,false));}}}
+        if let Some(pr)=ppr{props.push((pr,false));}
+        let mut j=Json::obj().with("pi",ctx.pi.get(&p.start).copied().filter(|_|!ctx.template).map(|x|x as f64).unwrap_or(-1.0)).with("lvl",level as i64);
+        for (pr,fontref) in props {
+            if fontref{
+                if let Some(c)=dml_color(Some(pr),&ctx.colors){inherited.set("color",c);}
+                let family=if pr.attr("idx").as_deref()==Some("major"){"+mj-lt"}else{"+mn-lt"};
+                inherited.set("font",ppt_design::tx_font(ctx.theme,family));continue
+            }
+            if let Some(a)=pr.attr("algn"){j.set("align",match a.as_str(){"ctr"=>"center","r"=>"right","just"|"dist"=>"justify",_=>"left"});}
+            if let Some(b)=pr.kid("buChar"){j.set("list",b.attr("char").unwrap_or_else(||"•".into()));}
+            if pr.kid("buAutoNum").is_some(){j.set("list","1.");}
+            if pr.kid("buNone").is_some(){j.remove("list");}
+            if let Some(rpr)=pr.kid("defRPr"){ppt_design::text_props(&mut inherited,rpr,ctx,scale);}
+        }
+        let mut runs=Vec::new();let mut ri=0;let mut locked=ctx.template;
+        for k in p.els(){
+            match k.local(){
+              "r"|"fld"=>{
+                  let field=k.local()=="fld";locked|=field;
+                  let mut r=inherited.clone().with("r",if field{-1}else{ri}).with("t",k.kid("t").map(El::text).unwrap_or_default());
+                  if !field{ri+=1;}
+                  if let Some(rp)=k.kid("rPr"){ppt_design::text_props(&mut r,rp,ctx,scale);}
+                  runs.push(r);
+              }
+              "br"=>runs.push(Json::obj().with("r",-1).with("t","\n")),
+              _=>{}
             }
         }
-        j.set("sz", (def_sz * scale * 10.0).round() / 10.0);
-        j.set("runs", Json::Arr(runs));
-        if locked {
-            j.set("locked", true);
-        }
-        out.push(j);
+        j.set("sz",inherited.get("sz").f64_or(def_sz*scale));
+        j.set("runs",Json::Arr(runs)); if locked{j.set("locked",true);} out.push(j);
     }
     out
 }
@@ -2538,28 +2526,38 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
         match e.local() {
             "sp" | "cxnSp" => {
                 let ph = ph_of(e);
-                let geo = xfrm_of(e).or_else(|| {
-                    let (t, idx) = ph.clone()?;
-                    let find = |list: &Vec<(String, String, (f64, f64, f64, f64))>| list.iter().find(|x| !idx.is_empty() && x.1 == idx).or_else(|| list.iter().find(|x| ph_norm(&x.0) == ph_norm(&t))).map(|x| x.2);
-                    find(&ctx.layout).or_else(|| find(&ctx.master))
-                });
-                let Some((x, y, w, h)) = geo else { continue };
-                let mut j = pos(x, y, w, h, ctx).with("t", "sp");
-                let sppr = e.kid("spPr");
-                let fill = a_color(sppr);
-                if !fill.is_empty() {
-                    j.set("fill", fill);
-                }
-                if let Some(ln_) = sppr.and_then(|s| s.kid("ln")) {
-                    let c = a_color(Some(ln_));
-                    if !c.is_empty() {
-                        j.set("line", c);
+                if ctx.template && ph.is_some(){continue}
+                let lp=ph.as_ref().and_then(|p|ppt_design::placeholder(ctx.layout,p,true));
+                let inherited_ph=lp.and_then(ph_of).or_else(||ph.clone());
+                let mp=inherited_ph.as_ref().and_then(|p|ppt_design::placeholder(ctx.master,p,false));
+                let chain:Vec<_>=[mp,lp,Some(e)].into_iter().flatten().collect();
+                let Some((x,y,w,h))=chain.iter().rev().find_map(|s|xfrm_of(s)) else{continue};
+                let mut j=pos(x,y,w,h,ctx).with("t","sp");
+                if ctx.template{j.set("template",true);}
+                if let Some(x)=chain.iter().rev().find(|s|s.path(&["spPr","xfrm"]).is_some()){ppt_design::transform(&mut j,x);}
+                for sp in &chain {for (line,key,paint) in [(false,"fill","paint"),(true,"line","linePaint")] {
+                    let p=ppt_design::shape_paint(sp,ctx,line); if !p.is_null(){
+                        j.remove(key);if let Some(c)=p.get("color").as_str(){j.set(key,c);}
+                        j.set(paint,p);
+                    }
+                }}
+                // Some photographs are picture-filled AutoShapes, not p:pic.
+                if let Some(fill)=e.path(&["spPr","blipFill"]) {
+                    let path=fill.kid("blip").and_then(|b|b.attr("r:embed")).and_then(|id|ctx.rels.get(&id)).and_then(|t|super::office::ppt_part(&ctx.dir,t));
+                    if let Some(src)=path.and_then(|p|ppt_design::raster_part(ctx.media.zip,&p,&mut ctx.media.budget)){
+                        j.remove("fill");j.set("paint",Json::obj().with("image",src));
                     }
                 }
-                if let Some(g) = sppr.and_then(|s| s.kid("prstGeom")).and_then(|g| g.attr("prst")) {
-                    j.set("geom", g);
+                if let Some(ln)=e.path(&["spPr","ln"]) {
+                    if ln.attr("w").is_some(){j.set("linePt",(ln.num("w")/12700.).clamp(0.,512.));}
+                    if let Some(v)=ln.kid("prstDash").and_then(|v|v.attr("val")){j.set("dash",v);}
+                    for (n,k) in [("headEnd","head"),("tailEnd","tail")]{if let Some(v)=ln.kid(n).and_then(|x|x.attr("type")){j.set(k,v);}}
                 }
-                let ptype = ph.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                let sppr=chain.iter().rev().find_map(|s|s.kid("spPr").filter(|p|p.kid("prstGeom").or_else(||p.kid("custGeom")).is_some()));
+                ppt_geometry::set(&mut j,sppr);
+                if sppr.is_some_and(|p|p.kid("custGeom").is_some()){j.set("geomW",w);j.set("geomH",h);}
+                if e.local()=="cxnSp"&&j.get("geom").is_null(){j.set("geom","line");}
+                let ptype=inherited_ph.as_ref().map(|p|p.0.clone()).unwrap_or_default();
                 let def = match ptype.as_str() {
                     "title" => 40.0,
                     "ctrTitle" => 44.0,
@@ -2571,17 +2569,19 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                     j.set("ph", ptype.as_str());
                 }
                 if let Some(tb) = e.kid("txBody") {
-                    let anchor = tb.kid("bodyPr").and_then(|b| b.attr("anchor")).unwrap_or_else(|| if ptype.contains("itle") { "ctr".into() } else { "t".into() });
-                    j.set("anchor", anchor);
-                    j.set("paras", Json::Arr(a_paras(ctx, tb, def)));
+                    let prop=|key:&str|chain.iter().rev().find_map(|s|s.path(&["txBody","bodyPr"]).and_then(|pr|pr.attr(key)));
+                    let anchor=prop("anchor").unwrap_or_else(||if ptype.contains("itle"){"ctr".into()}else{"t".into()});
+                    j.set("anchor",anchor);
+                    j.set("insets",Json::Arr([("tIns",3.6),("rIns",7.2),("bIns",3.6),("lIns",7.2)].map(|(key,d)|Json::Num(prop(key).and_then(|v|v.parse::<f64>().ok()).map(|x|(x/12700.).clamp(0.,4096.)).unwrap_or(d))).to_vec()));
+                    j.set("paras", Json::Arr(a_paras(ctx, tb, def, &ptype, &chain)));
                 }
                 out.push(j);
             }
             "pic" => {
                 let Some((x, y, w, h)) = xfrm_of(e) else { continue };
                 let id = e.deep("blip").and_then(|b| b.attr("r:embed"));
-                let src = id.and_then(|i| ctx.rels.get(&i).cloned()).map(|t| resolve(&ctx.dir, &t)).map(|p| ctx.media.url(&p)).unwrap_or_default();
-                out.push(pos(x, y, w, h, ctx).with("t", "pic").with("src", src));
+                let src = id.and_then(|i| ctx.rels.get(&i)).and_then(|t| super::office::ppt_part(&ctx.dir,t)).and_then(|p|ppt_design::raster_part(ctx.media.zip,&p,&mut ctx.media.budget)).unwrap_or_default();
+                let mut j=pos(x,y,w,h,ctx).with("t","pic").with("src",src); ppt_design::transform(&mut j,e); out.push(j);
             }
             "graphicFrame" => {
                 let Some((x, y, w, h)) = xfrm_of(e) else { continue };
@@ -2602,11 +2602,11 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                                 if let Some(s) = tc.attr("rowSpan") {
                                     c.set("rspan", s.parse::<f64>().unwrap_or(1.0));
                                 }
-                                let fill = a_color(tc.kid("tcPr"));
+                                let fill = dml_color(tc.path(&["tcPr","solidFill"]),&ctx.colors).unwrap_or_default();
                                 if !fill.is_empty() {
                                     c.set("fill", fill);
                                 }
-                                c.set("paras", Json::Arr(tc.kid("txBody").map(|b| a_paras(ctx, b, 14.0)).unwrap_or_default()));
+                                c.set("paras", Json::Arr(tc.kid("txBody").map(|b| a_paras(ctx, b, 14.0, "", &[])).unwrap_or_default()));
                                 c
                             })
                             .collect();
@@ -2614,7 +2614,10 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                     }
                     out.push(pos(x, y, w, h, ctx).with("t", "tbl").with("cols", Json::Arr(cols)).with("rows", Json::Arr(rows)));
                 } else {
-                    out.push(pos(x, y, w, h, ctx).with("t", "obj"));
+                    let mut j=pos(x,y,w,h,ctx);
+                    for (k,v) in ppt_objects::object(ctx,e).as_obj(){j.set(k,v.clone());}
+                    ppt_design::transform(&mut j,e);
+                    out.push(j);
                 }
             }
             "grpSp" => {
@@ -2626,12 +2629,32 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                 let (cex, cey) = chext.map(|c| (c.num("cx"), c.num("cy"))).unwrap_or((ext.num("cx"), ext.num("cy")));
                 let sx = if cex > 0.0 { ext.num("cx") / cex } else { 1.0 };
                 let sy = if cey > 0.0 { ext.num("cy") / cey } else { 1.0 };
+                // Поворот и отражения группы применяются к уже собранному содержимому.
+                if gx.num("rot")!=0. || ["flipH","flipV"].iter().any(|k|matches!(gx.attr(k).as_deref(),Some("1"|"true"))) {
+                    let mut group=pos(off.num("x"),off.num("y"),ext.num("cx"),ext.num("cy"),ctx).with("t","group");
+                    ppt_design::transform(&mut group,e);
+                    let (ow,oh)=(ctx.cw,ctx.ch);ctx.cw=cex.max(1.);ctx.ch=cey.max(1.);
+                    let mut items=Vec::new();
+                    p_shapes(ctx,e,Xf{sx:1.,sy:1.,dx:-cox,dy:-coy},&mut items);
+                    ctx.cw=ow;ctx.ch=oh;group.set("children",Json::Arr(items));out.push(group);continue;
+                }
                 let inner = Xf { sx: xf.sx * sx, sy: xf.sy * sy, dx: xf.dx + xf.sx * (off.num("x") - cox * sx), dy: xf.dy + xf.sy * (off.num("y") - coy * sy) };
                 p_shapes(ctx, e, inner, out);
             }
             "AlternateContent" => {
-                if let Some(c) = e.kid("Choice").or_else(|| e.kid("Fallback")) {
-                    p_shapes(ctx, c, xf, out);
+                let start=out.len();
+                if let Some(c)=e.kid("Choice"){p_shapes(ctx,c,xf,out);}
+                // Prefer the package's saved fallback picture to an unsupported
+                // modern chart. The semantic transcript still belongs to the figure.
+                if let Some(fb)=e.kid("Fallback"){
+                    if out.len()==start{p_shapes(ctx,fb,xf,out);}
+                    else if out.len()==start+1 && out[start].get("t").as_str()==Some("objectText") && fb.deep("pic").is_some(){
+                        let mut saved=Vec::new();p_shapes(ctx,fb,xf,&mut saved);
+                        if saved.len()==1 && saved[0].get("t").as_str()==Some("pic") && !saved[0].get("src").str_or("").is_empty(){
+                            saved[0].set("objectText",out[start].get("objectText").clone());
+                            out[start]=saved.pop().unwrap();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2640,6 +2663,7 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
 }
 
 struct PDeck {
+    defaults: Option<El>,
     slides: Vec<String>,
     cw: f64,
     ch: f64,
@@ -2647,7 +2671,7 @@ struct PDeck {
 
 fn p_deck(zip: &ZipArchive) -> Result<PDeck, String> {
     let pres = zip.read_string("ppt/presentation.xml").ok_or("В файле нет ppt/presentation.xml — это не презентация")?;
-    let r = rels(zip, "ppt/_rels/presentation.xml.rels");
+    let r = super::office::ppt_rels(zip, "ppt/_rels/presentation.xml.rels");
     let t = checked_tree(&pres)?;
     let p = t.kid("presentation").ok_or("Не найдена презентация")?;
     let (cw, ch) = p.kid("sldSz").map(|s| (s.num("cx"), s.num("cy"))).unwrap_or((12192000.0, 6858000.0));
@@ -2655,11 +2679,11 @@ fn p_deck(zip: &ZipArchive) -> Result<PDeck, String> {
     if let Some(l) = p.kid("sldIdLst") {
         for s in l.kids_named("sldId") {
             if let Some(t) = s.attr("r:id").and_then(|id| r.get(&id).cloned()) {
-                slides.push(resolve("ppt", &t));
+                if let Some(path)=super::office::ppt_part("ppt",&t){slides.push(path);}
             }
         }
     }
-    Ok(PDeck { slides, cw: cw.max(1.0), ch: ch.max(1.0) })
+    Ok(PDeck { defaults:p.kid("defaultTextStyle").cloned(), slides, cw: cw.max(1.0), ch: ch.max(1.0) })
 }
 
 fn rels_path(part: &str) -> (String, String) {
@@ -2672,27 +2696,39 @@ pub fn pptx_model(bytes: &[u8]) -> Result<Json, String> {
     let deck = p_deck(&zip)?;
     let mut slides = Vec::new();
     let mut budget = 30usize << 20;
+    let mut object_budget=24usize<<20;
+    let mut parts=ppt_design::Parts::new();
+    if deck.slides.len()>1000{return Err("Презентация: больше 1000 слайдов".into())}
     for path in &deck.slides {
-        let Some(xml) = zip.read_string(path) else { continue };
         let (dir, rp) = rels_path(path);
-        let r = rels(&zip, &rp);
-        let layout_path = r.values().find(|t| t.contains("slideLayout")).map(|t| resolve(&dir, t)).unwrap_or_default();
-        let layout_xml = zip.read_string(&layout_path).unwrap_or_default();
-        let (ldir, lrp) = rels_path(&layout_path);
-        let master_path = rels(&zip, &lrp).values().find(|t| t.contains("slideMaster")).map(|t| resolve(&ldir, t)).unwrap_or_default();
-        let master_xml = zip.read_string(&master_path).unwrap_or_default();
-        let t = checked_tree(&xml)?;
+        let r = super::office::ppt_rels(&zip, &rp);
+        let layout_path=ppt_design::related(&zip,path,"slideLayout").unwrap_or_default();
+        let master_path=ppt_design::related(&zip,&layout_path,"slideMaster").unwrap_or_default();
+        let theme_path=ppt_design::related(&zip,&master_path,"theme").unwrap_or_default();
+        let layout=parts.get(&zip,&layout_path,true)?;
+        let master=parts.get(&zip,&master_path,true)?;
+        let theme=parts.get(&zip,&theme_path,true)?;
+        let t=parts.get(&zip,path,false)?;
         let mut ps = Vec::new();
         t.all("p", &mut ps);
         let ps: Vec<&El> = ps.into_iter().filter(|e| e.name.starts_with("a:") || e.name == "p").collect();
         let pi: HashMap<usize, usize> = ps.iter().enumerate().map(|(i, e)| (e.start, i)).collect();
-        let mut ctx = PCtx { pi, rels: r, dir: dir.clone(), layout: ph_map(&layout_xml), master: ph_map(&master_xml), media: Media { zip: &zip, budget, cache: HashMap::new() }, cw: deck.cw, ch: deck.ch };
-        let mut shapes = Vec::new();
-        if let Some(st) = t.path(&["sld", "cSld", "spTree"]) {
-            p_shapes(&mut ctx, st, Xf { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 }, &mut shapes);
+        let colors=ppt_design::colors(&theme,&master,&layout,&t);
+        let mut ctx=PCtx {pi:HashMap::new(),rels:HashMap::new(),dir:String::new(),layout:&layout,master:&master,theme:&theme,defaults:deck.defaults.as_ref(),colors,theme_path,template:true,object_budget,media:Media{zip:&zip,budget,cache:HashMap::new()},cw:deck.cw,ch:deck.ch};
+        let identity=Xf{sx:1.,sy:1.,dx:0.,dy:0.};
+        let mut shapes=Vec::new();
+        let allow_master=|p:&El|!p.els().next().and_then(|n|n.attr("showMasterSp")).is_some_and(|v|v=="0"||v=="false");
+        for (part,tree,allowed) in [(&master_path,&master,allow_master(&layout)&&allow_master(&t)),(&layout_path,&layout,allow_master(&t))]{
+            if !allowed{continue}
+            if let Some(st)=tree.els().next().and_then(|e|e.path(&["cSld","spTree"])){
+                let (d,rel)=rels_path(part);ctx.dir=d;ctx.rels=super::office::ppt_rels(&zip,&rel);
+                p_shapes(&mut ctx,st,identity,&mut shapes);
+            }
         }
-        budget = ctx.media.budget;
-        let bg = t.path(&["sld", "cSld", "bg", "bgPr"]).map(|b| a_color(Some(b))).unwrap_or_default();
+        let bg=[(path,&t),(&layout_path,&layout),(&master_path,&master)].into_iter().find_map(|(p,tree)|ppt_design::background(&mut ctx,p,tree)).unwrap_or(Json::Null);
+        ctx.template=false;ctx.dir=dir.clone();ctx.rels=r;ctx.pi=pi;
+        if let Some(st)=t.path(&["sld","cSld","spTree"]){p_shapes(&mut ctx,st,identity,&mut shapes);}
+        budget=ctx.media.budget;object_budget=ctx.object_budget;
         let hidden = t.kid("sld").and_then(|s| s.attr("show")).map(|v| v == "0").unwrap_or(false);
         // заметки докладчика
         let notes = ctx.rels.values().find(|t| t.contains("notesSlide")).map(|t| resolve(&dir, t)).and_then(|p| zip.read_string(&p)).map(|nx| {
@@ -2701,7 +2737,7 @@ pub fn pptx_model(bytes: &[u8]) -> Result<Json, String> {
             nt.all("sp", &mut sps);
             sps.iter().filter(|sp| ph_of(sp).map(|p| p.0 == "body").unwrap_or(false)).map(|sp| sp.kid("txBody").map(|b| b.kids_named("p").map(|p| p.text()).collect::<Vec<_>>().join("\n")).unwrap_or_default()).collect::<Vec<_>>().join("\n")
         });
-        slides.push(Json::obj().with("shapes", Json::Arr(shapes)).with("bg", bg).with("hidden", hidden).with("notes", notes.unwrap_or_default().trim()));
+        slides.push(Json::obj().with("shapes", Json::Arr(shapes)).with("bg", bg.get("color").str_or("")).with("background",bg).with("hidden", hidden).with("notes", notes.unwrap_or_default().trim()));
     }
     Ok(Json::obj().with("kind", "pptx").with("ratio", deck.ch / deck.cw).with("wpt", deck.cw / 12700.0).with("slides", Json::Arr(slides)))
 }
@@ -3119,9 +3155,9 @@ mod tests {
         assert!(styles[0].color.is_empty());
         assert_eq!(styles[1].align, "centerContinuous");
         let xml = r#"<shape><solidFill><srgbClr val="unsupported"/></solidFill></shape>"#;
-        assert!(a_color(tree(xml).kid("shape")).is_empty());
+        assert!(dml_color(tree(xml).path(&["shape","solidFill"]),&HashMap::new()).is_none());
         let xml = r#"<shape><solidFill><srgbClr val="cc5577"/></solidFill></shape>"#;
-        assert_eq!(a_color(tree(xml).kid("shape")), "#cc5577");
+        assert_eq!(dml_color(tree(xml).path(&["shape","solidFill"]),&HashMap::new()).as_deref(), Some("#cc5577"));
     }
 
     use super::*;

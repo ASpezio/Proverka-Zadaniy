@@ -23,3 +23,7 @@ The fourth submission has a proposed **5 out of 5**, but one of the model's two 
 Already keeping grades in Excel? Open **Журнал группы → Из Excel…** and review the column and semester mapping before importing.
 
 [Topic index](https://aspezio.github.io/Proverka-Zadaniy/search.html) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Report a vulnerability](SECURITY.md)
+
+Inspect slide backgrounds, theme colors, shapes, SmartArt and saved chart data in the PPTX preview. Complex layouts can be checked against the original. [Presentation guide (Russian)](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-presentation).
+
+Compare Excel submissions by cell address; shared formulas and extractor labels do not establish plagiarism. [Comparison guide (Russian)](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-comparison).

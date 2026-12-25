@@ -32,6 +32,33 @@ pub fn rels(zip: &ZipArchive, path: &str) -> HashMap<String, String> {
     m
 }
 
+/// Часть пакета PowerPoint. Адрес может быть относительным или начинаться с
+/// «/» (от корня OPC). Внешние адреса/фрагменты и выход за корень не читаем.
+pub(super) fn ppt_part(dir: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with("//") || target.contains([':', '\\', '?', '#']) || target.chars().any(char::is_control) { return None; }
+    let mut parts: Vec<&str> = if target.starts_with('/') { vec![] } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+    for seg in target.split('/') {
+        match seg { "" | "." => {}, ".." => { parts.pop()?; }, _ => parts.push(seg) }
+    }
+    (!parts.is_empty()).then(||parts.join("/"))
+}
+
+/// В отличие от ссылок в свойствах документа, объекты из внешних отношений
+/// не являются содержимым загруженной презентации.
+pub(super) fn ppt_rels(zip: &ZipArchive, path: &str) -> HashMap<String, String> {
+    let mut rels = HashMap::new();
+    let Some(bytes) = zip.read_exact_bounded(path, 512 * 1024) else { return rels };
+    let Ok(xml) = std::str::from_utf8(&bytes) else { return rels };
+    for tok in xml_iter(xml) {
+        if let Tok::Tag(t) = tok {
+            if !t.closing && ln(t.name) == "Relationship" && !t.attr("TargetMode").is_some_and(|m|m.eq_ignore_ascii_case("External")) {
+                if let (Some(id), Some(target)) = (t.attr("Id"), t.attr("Target")) { rels.insert(id, target); }
+            }
+        }
+    }
+    rels
+}
+
 /// «worksheets/sheet1.xml» относительно «xl/» → «xl/worksheets/sheet1.xml».
 pub fn resolve(base_dir: &str, target: &str) -> String {
     if let Some(abs) = target.strip_prefix('/') {
@@ -1071,7 +1098,7 @@ fn slide_text(xml: &str) -> (String, usize, usize, bool, Embeds) {
         }
         match tok {
             Tok::Tag(t) => match ln(t.name) {
-                "chart" if !t.closing && t.name.starts_with("c:") => {
+                "chart" if !t.closing => {
                     if let Some(r) = t.attr("r:id") {
                         embeds.push(('C', r));
                     }
@@ -1153,13 +1180,13 @@ pub fn from_pptx(bytes: &[u8]) -> Extracted {
         Err(e) => return Extracted { notes: vec![format!("Не удалось открыть презентацию: {}", e)], ..Default::default() },
     };
     let pres = zip.read_string("ppt/presentation.xml").unwrap_or_default();
-    let prels = rels(&zip, "ppt/_rels/presentation.xml.rels");
+    let prels = ppt_rels(&zip, "ppt/_rels/presentation.xml.rels");
     let mut order: Vec<String> = Vec::new();
     for tok in xml_iter(&pres) {
         if let Tok::Tag(t) = tok {
             if ln(t.name) == "sldId" {
                 if let Some(target) = t.attr("r:id").and_then(|r| prels.get(&r).cloned()) {
-                    order.push(resolve("ppt", &target));
+                    if let Some(part) = ppt_part("ppt", &target) { order.push(part); }
                 }
             }
         }
@@ -1173,6 +1200,7 @@ pub fn from_pptx(bytes: &[u8]) -> Extracted {
     let mut out = String::new();
     let (mut tr_count, mut anim_count, mut link_total, mut hidden_n) = (0usize, 0usize, 0usize, 0usize);
     let mut empty_slides = 0usize;
+    let mut object_budget = 24usize << 20;
     for (i, path) in order.iter().enumerate() {
         let Some(xml) = zip.read_string(path) else { continue };
         let (text, pics, links, animated, embeds) = slide_text(&xml);
@@ -1213,31 +1241,31 @@ pub fn from_pptx(bytes: &[u8]) -> Extracted {
         if hidden {
             tags.push("скрытый".into());
         }
-        if text.is_empty() && pics == 0 && embeds.is_empty() {
+        let geometry = super::docview::ppt_objects::shape_inventory(&xml);
+        if text.is_empty() && pics == 0 && embeds.is_empty() && geometry.is_empty() {
             empty_slides += 1;
         }
         out.push_str(&format!("\nСлайд {}{}:\n", i + 1, if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(", ")) }));
         let dir = path.rsplit_once('/').map(|x| x.0).unwrap_or("ppt/slides");
         let file = path.rsplit('/').next().unwrap_or("");
-        let srels = rels(&zip, &format!("{}/_rels/{}.rels", dir, file));
+        let srels = ppt_rels(&zip, &format!("{}/_rels/{}.rels", dir, file));
         let has_objects = embeds.iter().any(|e| e.0 != 'V');
         out.push_str(if text.is_empty() { if has_objects { "" } else { "(текста нет)" } } else { &text });
         out.push('\n');
+        if !geometry.is_empty() { out.push_str(&geometry); out.push('\n'); }
         // диаграммы, SmartArt, видео на слайде
         for (k, r) in &embeds {
             match k {
                 'C' | 'D' => {
-                    if let Some(x) = srels.get(r).and_then(|t| zip.read_string(&resolve(dir, t))) {
-                        out.push_str(&if *k == 'C' { chart_text(&x) } else { smartart_text(&x) });
-                        out.push('\n');
-                    }
+                    out.push_str(&super::docview::ppt_objects::evidence(&zip, dir, srels.get(r), *k, &mut object_budget));
+                    out.push('\n');
                 }
                 _ => out.push_str(&format!("[На слайде {}]\n", r)),
             }
         }
         // заметки докладчика
         if let Some(n) = srels.values().find(|t| t.contains("notesSlide")) {
-            if let Some(nx) = zip.read_string(&resolve(dir, n)) {
+            if let Some(nx) = ppt_part(dir, n).and_then(|p| zip.read_string(&p)) {
                 let (nt, _, _, _, _) = slide_text(&nx);
                 let nt: String = nt.lines().filter(|l| !l.trim().chars().all(|c| c.is_ascii_digit())).collect::<Vec<_>>().join(" ");
                 if !nt.trim().is_empty() {

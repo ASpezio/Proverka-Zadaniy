@@ -303,6 +303,22 @@ impl Outcome {
 pub const FREE_LABEL: &str = "Свободная проверка";
 
 impl Work {
+    pub(crate) fn same_files_as(&self, other: &Self) -> bool {
+        self.bundle().is_some_and(|bundle| other.bundle().as_ref() == Some(&bundle))
+    }
+
+    pub(crate) fn comparison_source(&self) -> &str {
+        if matches!(ext_of(&self.path).as_str(), "accdb" | "mdb") { return ""; }
+        if self.transcribed && self.embedded_pictures() && self.visible.split_whitespace().count() > 80 {
+            return self.visible.strip_suffix(&self.transcript).unwrap_or(&self.visible);
+        }
+        &self.visible
+    }
+
+    pub(crate) fn comparison_material(&self) -> detect::Material {
+        detect::Material::new(self.comparison_source(),detect::Material::is_workbook(&self.path),&self.sources)
+    }
+
     pub fn free_check(&self) -> bool {
         self.free_note.is_some()
     }
@@ -391,6 +407,8 @@ pub struct Workspace {
     pub review_presets: Vec<Json>,
     pub outcomes: HashMap<String, Outcome>,
     pub plag: Vec<(String, String, f64)>,
+    /// Исключения текущего семестра для той же подсветки, что при поиске пар.
+    pub comparison_ignored: HashMap<String, Arc<HashSet<u64>>>,
     /// Есть общий файл, но комплекты различаются. Это не доказательство списывания.
     pub shared_files: HashSet<String>,
     /// одинаковые работы напарников (одна работа пары, сданная двумя студентами)
@@ -2446,11 +2464,7 @@ impl Core {
         let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         // описания картинок внутри документов не сравниваем: у всех студентов
         // одни и те же скриншоты, а модель описывает их похожими словами
-        let texts: Vec<String> = ws
-            .works
-            .iter()
-            .map(|w| if matches!(ext_of(&w.path).as_str(),"accdb"|"mdb"){String::new()} else if w.transcribed && w.embedded_pictures() && w.visible.split_whitespace().count() > 80 { w.visible.strip_suffix(&w.transcript).unwrap_or(&w.visible).to_string() } else { w.visible.clone() })
-            .collect();
+        let hashes: Vec<HashSet<u64>> = ws.works.iter().map(|w| w.comparison_material().hashes()).collect();
         // Похожие работы и тексты заданий группируем по семестрам. Сверка
         // с архивом прошлых лет настраивается отдельно.
         let mut batches = std::collections::BTreeMap::<&str, Vec<usize>>::new();
@@ -2459,18 +2473,21 @@ impl Core {
         }
         let mut pairs = Vec::new();
         let mut task_sh = HashMap::new();
+        let mut comparison_ignored = HashMap::new();
         for (term, indices) in batches {
             let tasks: Vec<String> = ws.sets.iter().filter(|s| s.semester == term)
-                .flat_map(|s| s.variants.values().map(|v| format!("{}\n{}", v.task_visible, v.key))).collect();
-            let subset: Vec<_>;
-            let subset = if indices.len() == texts.len() { &texts } else {
-                subset = indices.iter().map(|&i| texts[i].clone()).collect();
-                &subset
-            };
-            for p in detect::plagiarism(subset, &tasks, threshold) {
+                .flat_map(|s| s.variants.values().flat_map(|v| [v.task_visible.clone(), v.key.clone()])
+                    .chain([s.example.clone(), s.general_key.clone()])).collect();
+            let task_set: HashSet<_> = tasks.iter().flat_map(|t| detect::shingle_set(t)).collect();
+            let subset = indices.iter().map(|&i| hashes[i].clone()).collect();
+            let (detected, ignored) = detect::plagiarism(subset, task_set, threshold);
+            comparison_ignored.insert(term.to_owned(), Arc::new(ignored));
+            for p in detected {
                 pairs.push((ws.works[indices[p.a]].id.clone(), ws.works[indices[p.b]].id.clone(), p.score));
             }
-            task_sh.insert(term.to_owned(), tasks.iter().flat_map(|t| detect::shingle_set(t)).collect::<HashSet<_>>());
+            let archive_tasks: HashSet<_> = ws.sets.iter().filter(|s| s.semester == term)
+                .flat_map(|s| s.variants.values().flat_map(|v| detect::archive_shingles(&format!("{}\n{}", v.task_visible, v.key)))).collect();
+            task_sh.insert(term.to_owned(), archive_tasks);
         }
         // Общее вложение может занимать почти весь извлечённый текст (например,
         // пустой отчёт Word и разные расчёты Excel). Не учитываем этот текст
@@ -2510,6 +2527,7 @@ impl Core {
             !same_team
         });
         ws.plag = pairs;
+        ws.comparison_ignored = comparison_ignored;
         ws.team_dups = team_dups;
         // архив прошлых лет: та же работа (шифр) у студентов прежних групп
         let arch = self.settings().get("archive").clone();
@@ -2517,10 +2535,10 @@ impl Core {
             let items: Vec<(String, String, String, HashSet<u64>)> = ws
                 .works
                 .iter()
-                .zip(texts.iter())
-                .map(|(w, t)| {
+                .map(|w| {
+                    let h = detect::archive_shingles(w.comparison_source());
                     let code = self.set_for_work(&ws, w).map(AssignmentSet::topic).unwrap_or_else(|| if w.free_check() { assign::semester_code(FREE_LABEL, &w.semester) } else { String::new() });
-                    let sh: HashSet<u64> = detect::shingle_set(t).difference(&task_sh[&w.semester]).copied().collect();
+                    let sh: HashSet<u64> = h.difference(&task_sh[&w.semester]).copied().collect();
                     (w.id.clone(), code, w.bundle_key(), sh)
                 })
                 .collect();
@@ -2550,7 +2568,7 @@ impl Core {
             let ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             ws.outcomes
                 .iter()
-                .filter(|(id, o)| o.status == "done" && !o.llm.is_null() && (o.violation == "plagiarism" || !o.plag.is_empty() || ws.plag.iter().any(|p| &p.0 == *id || &p.1 == *id)))
+                .filter(|(id, o)| o.status == "done" && !o.llm.is_null() && o.override_grade.is_none() && o.override_violation.is_empty() && o.ai_decision.is_empty() && o.review_confirmation.is_empty() && (o.violation == "plagiarism" || !o.plag.is_empty() || ws.plag.iter().any(|p| &p.0 == *id || &p.1 == *id)))
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -2612,7 +2630,8 @@ impl Core {
             (true, String::new())
         };
         let verify = list.iter().any(|(_,score)| *score >= 1.)
-            || ws.works.iter().any(|w| w.id == id && !w.sources.is_empty());
+            || ws.works.iter().any(|w| w.id == id && !w.sources.is_empty())
+            || ws.plag.iter().any(|(a,b,_)| (a == id || b == id) && ws.works.iter().any(|w| (&w.id == a || &w.id == b) && detect::Material::is_workbook(&w.name)));
         PlagInfo { list, penalize, note, verify }
     }
 
@@ -2968,7 +2987,9 @@ impl Core {
     pub fn fingerprint(&self, ws: &Workspace, w: &Work) -> String {
         // Всегда версия разобранного комплекта. Нельзя сохранить старый ответ
         // под ключом нового вложения, заменённого во время генерации.
-        let mut parts: Vec<String> = vec!["cache-v3".into(), super::evidence::PROMPT_VERSION.into(), w.revision.clone()];
+        // Изменилось извлечение PPTX и сравнение: при повторной проверке
+        // не используем старый ответ по тем же байтам. Историю и ручные решения не меняем.
+        let mut parts: Vec<String> = vec!["cache-v4".into(), super::evidence::PROMPT_VERSION.into(), w.revision.clone()];
         if !w.semester.is_empty() {
             parts.push(format!("semester:{}", w.semester));
         }
@@ -3614,7 +3635,7 @@ impl Core {
                         .filter_map(|(a, b, s)| {
                             let other = if a == &w.id { b } else if b == &w.id { a } else { return None };
                             let x = ws.works.iter().find(|x| &x.id == other)?;
-                            Some(Json::obj().with("id", x.id.as_str()).with("name", format!("{}{}", if x.group.is_empty() { String::new() } else { format!("{}/", x.group) }, x.name)).with("score", (s * 100.0).round()))
+                            Some(Json::obj().with("id", x.id.as_str()).with("exact",w.same_files_as(x)).with("name", format!("{}{}", if x.group.is_empty() { String::new() } else { format!("{}/", x.group) }, x.name)).with("score", (s * 100.0).round()))
                         })
                         .collect(),
                 ),
@@ -4016,7 +4037,7 @@ impl Core {
         if arch_on {
             for s in &ws.sets {
                 task_sh.entry(&s.semester).or_default().extend(
-                    s.variants.values().flat_map(|v| detect::shingle_set(&format!("{}\n{}", v.task_visible, v.key)))
+                    s.variants.values().flat_map(|v| detect::archive_shingles(&format!("{}\n{}", v.task_visible, v.key)))
                 );
             }
         }
@@ -4065,7 +4086,7 @@ impl Core {
                     student: who.join(", "),
                     date: if o.checked_at > 0 { o.checked_at } else { now_s() },
                     hash: w.bundle_key(),
-                    shingles: detect::shingle_set(&w.visible).difference(task_sh.entry(&w.semester).or_default()).copied().collect(),
+                    shingles: detect::archive_shingles(&w.visible).difference(task_sh.entry(&w.semester).or_default()).copied().collect(),
                     ..Default::default()
                 });
             }

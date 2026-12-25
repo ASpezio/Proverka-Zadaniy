@@ -42,7 +42,13 @@
 .wk-details .ev, .wk-details .field { grid-auto-columns:minmax(0,1fr); }
 .wk-details :is(.ev > div, .field > *, .task-row > *, .link-row, .link-row a) { min-width:0; }
 .wk-details :is(.btn,.chip,.seg button) { white-space:normal; overflow-wrap:anywhere; max-width:100%; }
-.wk-details .task-row { grid-template-columns: minmax(22px,auto) minmax(78px,24%) minmax(0,1fr); }
+/* Название задания приходит целой строкой, а не только номером. Статус
+   остаётся у заголовка; обоснование всегда занимает всю ширину панели. */
+.wk-details .task-row { grid-template-columns:minmax(0,1fr) fit-content(35%); gap:5px 12px; align-items:start; }
+.wk-details .task-row > :last-child { grid-column:1/-1; }
+.wk-details .task-row > :last-child:empty { display:none; }
+.wk-details .task-row b { line-height:1.45; }
+.wk-details .task-row .chip { justify-self:end; }
 .wk-details .rub-table tr {
   display:grid; grid-template-columns:minmax(0,1fr) minmax(100px,36%);
   align-items:center; padding:8px 0; border-top:1px dashed var(--line-2);
@@ -82,6 +88,4 @@
   .wk-bar { padding:6px 48px 6px 8px; }
   .wk-bar .seg button, .wk-bar .btn, .wk-nav .btn { font-size:12px; padding:5px 6px; }
   #wkFile { flex-basis:100%; padding-block:5px; }
-  .wk-details .task-row { grid-template-columns:30px minmax(0,1fr); }
-  .wk-details .task-row > :last-child { grid-column: 1/-1; }
 }
