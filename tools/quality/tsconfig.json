@@ -20,6 +20,7 @@
     "../../ui/modules/checking/document-markdown.mjs",
     "../../ui/modules/checking/office-charts.mjs",
     "../../ui/modules/checking/ppt-geometry.mjs",
+    "../../ui/modules/checking/ppt-reference.mjs",
     "../../ui/modules/checking/word-edits.mjs",
     "../../ui/modules/journal/*.mjs"
   ]

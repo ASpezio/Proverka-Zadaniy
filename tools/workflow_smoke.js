@@ -171,7 +171,7 @@ async function remarkJumps(page) {
       return {shown:pos.top>wrap.top+20 && pos.bottom<=wrap.bottom,still:getComputedStyle(td).animationName==="none"};
     });
     assert.ok(shown && still);
-    await links.filter({hasText:"Неверная формула"}).click();
+    await page.locator(".task-row").filter({hasText:"Неверная формула"}).locator("[data-cell-jump]").click();
     await page.locator('[data-jump-sheet="1"]').waitFor();
     assert.equal(await page.locator(".dv-grid td.on").count(),0);
     await page.click('[data-jump-sheet="1"]');

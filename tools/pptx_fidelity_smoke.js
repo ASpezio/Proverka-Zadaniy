@@ -74,6 +74,7 @@ const servers=require("./audit_smoke_server")(), dir=fs.mkdtempSync(path.join(os
     const payloads=calls.filter(c=>c.model==="ppt-fixture").map(c=>(c.messages||[]).filter(m=>m.role==="user").map(m=>typeof m.content==="string"?m.content:JSON.stringify(m.content)).join("\n"));
     assert.ok(payloads.some(t=>["Синтетический аналитический отчёт","А = 12","Б = 29","В = 17"].every(s=>t.includes(s))),"Первый PPTX не дошёл до проверяющей модели");
     assert.ok(payloads.some(t=>["Исходные данные","Результат","Сценарий А = 73","Сценарий Б = 41"].every(s=>t.includes(s))),"SmartArt и числовые ряды не дошли до модели");
+    require("node:child_process").execFileSync(process.execPath,[path.join(__dirname,"ppt_shape_paint_smoke.js")],{stdio:"inherit"});
     assert.deepEqual(errors,[]);console.log("PPTX OK: titles/backgrounds, real silhouettes, editable origin, cached data, diagrams, fallback hierarchy and grading prompts.");
   }finally{await browser?.close();await servers.close();if(provider.listening)await new Promise(resolve=>provider.close(resolve));fs.rmSync(dir,{recursive:true,force:true});}
 })().catch(err=>{console.error(err);process.exitCode=1;});

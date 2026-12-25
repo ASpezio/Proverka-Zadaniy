@@ -5536,6 +5536,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 .with("name", super::core::file_name(&path)).with("path", path).with("editable", false))
         }
         #[cfg(not(feature = "journal-only"))]
+        "ppt_native_slide" => super::ppt_native::dispatch(core, p),
+        #[cfg(not(feature = "journal-only"))]
         "doc_view" => {
             // документ для просмотра и правки в приложении
             let path = p.get("path").str_or("");
@@ -5549,6 +5551,9 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             m.set("name", super::core::file_name(&path));
             m.set("path", path.as_str());
             m.set("size", bytes.len());
+            if super::core::ext_of(&path) == "pptx" && bytes.len() <= super::ppt_native::SOURCE_LIMIT {
+                m.set("source_revision", super::operations::digest(&bytes));
+            }
             m.set("editable", matches!(kind, "docx" | "xlsx" | "pptx" | "pdf" | "csv" | "code" | "html") && !ro);
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             m.set("work", ws.works.iter().any(|w| w.contains_path(&path)));

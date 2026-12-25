@@ -46,6 +46,7 @@ fn tree(xml: &str) -> El {
 pub(super) fn checked_tree(xml: &str) -> Result<El, String> {
     let base = xml.as_ptr() as usize;
     let mut stack = vec![root(xml)];
+    let mut ppt_ns = ppt_namespaces::Scopes::default();
     for (count, tok) in xml_iter(xml).enumerate() {
         if count == MAX_XML_NODES {
             return Err("XML: превышен лимит элементов".into());
@@ -57,6 +58,7 @@ pub(super) fn checked_tree(xml: &str) -> Result<El, String> {
                 }
             }
             Tok::Tag(t) => {
+                ppt_ns.tag(&t);
                 let name_off = t.name.as_ptr() as usize - base;
                 let raw_end = t.raw.as_ptr() as usize - base + t.raw.len();
                 let gt = xml[raw_end..].find('>').map(|x| raw_end + x + 1).unwrap_or(xml.len());
@@ -76,7 +78,16 @@ pub(super) fn checked_tree(xml: &str) -> Result<El, String> {
                     if stack.len() > MAX_XML_DEPTH {
                         return Err("XML: превышена допустимая глубина вложенности".into());
                     }
-                    let e = El { name: t.name.to_string(), attrs: t.raw.to_string(), start: name_off - 1, end: gt, open_end: gt, self_closing: t.self_closing, kids: vec![] };
+                    let attrs = if ln(t.name) == "relIds" {
+                        // Нормализованный служебный атрибут первым — атрибут из
+                        // постороннего namespace и строка входа его не подменят.
+                        format!(" _pvResolvedDm=\"{}\" {}",esc(&ppt_ns.data_id(&t).unwrap_or_default()),t.raw)
+                    } else if matches!(ln(t.name),"dataModelExt"|"drawing") {
+                        format!(" _pvDiagramDrawing=\"{}\" {}",ppt_ns.is_diagram_drawing(&t),t.raw)
+                    } else if ln(t.name) == "sldId" {
+                        format!(" _pvSlideId=\"{}\" {}",esc(&ppt_ns.rel_attr(&t,"id").unwrap_or_default()),t.raw)
+                    } else { t.raw.to_string() };
+                    let e = El { name: t.name.to_string(), attrs, start: name_off - 1, end: gt, open_end: gt, self_closing: t.self_closing, kids: vec![] };
                     if t.self_closing {
                         stack.last_mut().unwrap().kids.push(Node::El(e));
                     } else {
@@ -2413,6 +2424,7 @@ mod ppt_design;
 mod ppt_geometry;
 #[path = "docview/ppt_objects.rs"]
 pub(super) mod ppt_objects;
+pub(super) mod ppt_namespaces;
 
 #[derive(Clone, Copy)]
 struct Xf {
@@ -2454,6 +2466,7 @@ struct PCtx<'a> {
     theme_path: String,
     colors: HashMap<String, String>,
     template: bool,
+    group_fill: Json,
     object_budget: usize,
     media: Media<'a>,
     cw: f64,
@@ -2548,11 +2561,7 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                         j.remove("fill");j.set("paint",Json::obj().with("image",src));
                     }
                 }
-                if let Some(ln)=e.path(&["spPr","ln"]) {
-                    if ln.attr("w").is_some(){j.set("linePt",(ln.num("w")/12700.).clamp(0.,512.));}
-                    if let Some(v)=ln.kid("prstDash").and_then(|v|v.attr("val")){j.set("dash",v);}
-                    for (n,k) in [("headEnd","head"),("tailEnd","tail")]{if let Some(v)=ln.kid(n).and_then(|x|x.attr("type")){j.set(k,v);}}
-                }
+                for sp in &chain {ppt_design::shape_stroke(&mut j,sp,ctx);}
                 let sppr=chain.iter().rev().find_map(|s|s.kid("spPr").filter(|p|p.kid("prstGeom").or_else(||p.kid("custGeom")).is_some()));
                 ppt_geometry::set(&mut j,sppr);
                 if sppr.is_some_and(|p|p.kid("custGeom").is_some()){j.set("geomW",w);j.set("geomH",h);}
@@ -2629,6 +2638,8 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                 let (cex, cey) = chext.map(|c| (c.num("cx"), c.num("cy"))).unwrap_or((ext.num("cx"), ext.num("cy")));
                 let sx = if cex > 0.0 { ext.num("cx") / cex } else { 1.0 };
                 let sy = if cey > 0.0 { ext.num("cy") / cey } else { 1.0 };
+                let group_paint = ppt_design::group_fill(e,ctx);
+                let outer_paint = std::mem::replace(&mut ctx.group_fill,group_paint);
                 // Поворот и отражения группы применяются к уже собранному содержимому.
                 if gx.num("rot")!=0. || ["flipH","flipV"].iter().any(|k|matches!(gx.attr(k).as_deref(),Some("1"|"true"))) {
                     let mut group=pos(off.num("x"),off.num("y"),ext.num("cx"),ext.num("cy"),ctx).with("t","group");
@@ -2636,23 +2647,35 @@ fn p_shapes(ctx: &mut PCtx, tree_el: &El, xf: Xf, out: &mut Vec<Json>) {
                     let (ow,oh)=(ctx.cw,ctx.ch);ctx.cw=cex.max(1.);ctx.ch=cey.max(1.);
                     let mut items=Vec::new();
                     p_shapes(ctx,e,Xf{sx:1.,sy:1.,dx:-cox,dy:-coy},&mut items);
-                    ctx.cw=ow;ctx.ch=oh;group.set("children",Json::Arr(items));out.push(group);continue;
+                    ctx.cw=ow;ctx.ch=oh;ctx.group_fill=outer_paint;group.set("children",Json::Arr(items));out.push(group);continue;
                 }
                 let inner = Xf { sx: xf.sx * sx, sy: xf.sy * sy, dx: xf.dx + xf.sx * (off.num("x") - cox * sx), dy: xf.dy + xf.sy * (off.num("y") - coy * sy) };
                 p_shapes(ctx, e, inner, out);
+                ctx.group_fill=outer_paint;
             }
             "AlternateContent" => {
                 let start=out.len();
-                if let Some(c)=e.kid("Choice"){p_shapes(ctx,c,xf,out);}
-                // Prefer the package's saved fallback picture to an unsupported
-                // modern chart. The semantic transcript still belongs to the figure.
+                for c in e.kids_named("Choice") {
+                    p_shapes(ctx,c,xf,out);
+                    if out.len()>start { break; }
+                }
                 if let Some(fb)=e.kid("Fallback"){
                     if out.len()==start{p_shapes(ctx,fb,xf,out);}
-                    else if out.len()==start+1 && out[start].get("t").as_str()==Some("objectText") && fb.deep("pic").is_some(){
-                        let mut saved=Vec::new();p_shapes(ctx,fb,xf,&mut saved);
-                        if saved.len()==1 && saved[0].get("t").as_str()==Some("pic") && !saved[0].get("src").str_or("").is_empty(){
-                            saved[0].set("objectText",out[start].get("objectText").clone());
-                            out[start]=saved.pop().unwrap();
+                    else if out.len()==start+1 && (out[start].get("t").as_str()==Some("objectText") || (out[start].get("t").as_str()==Some("smart") && out[start].get("children").as_arr().is_empty())) {
+                        // Некоторые редакторы кладут снимок/группу фигур в mc:Fallback
+                        // вместо drawing.xml. Геометрия уже в системе координат слайда;
+                        // семантика остаётся из Choice, альтернативные абзацы не редактируем.
+                        if (fb.deep("pic").is_some() || fb.deep("sp").is_some()) && fb.deep("graphicFrame").is_none() && fb.deep("oleObj").is_none() {
+                            let template=std::mem::replace(&mut ctx.template,true);
+                            let mut saved=Vec::new();p_shapes(ctx,fb,xf,&mut saved);
+                            ctx.template=template;
+                            if !saved.is_empty() && saved.iter().all(|s| match s.get("t").as_str(){
+                                Some("sp"|"group")=>true,Some("pic")=>!s.get("src").str_or("").is_empty(),_=>false
+                            }){
+                                let text=out[start].get("objectText").clone();
+                                out[start]=if saved.len()==1 {saved.pop().unwrap()} else {Json::obj().with("t","group").with("x",0).with("y",0).with("w",100).with("h",100).with("children",saved)};
+                                out[start].set("objectText",text);
+                            }
                         }
                     }
                 }
@@ -2678,7 +2701,7 @@ fn p_deck(zip: &ZipArchive) -> Result<PDeck, String> {
     let mut slides = Vec::new();
     if let Some(l) = p.kid("sldIdLst") {
         for s in l.kids_named("sldId") {
-            if let Some(t) = s.attr("r:id").and_then(|id| r.get(&id).cloned()) {
+            if let Some(t) = s.attr("_pvSlideId").and_then(|id| r.get(&id).cloned()) {
                 if let Some(path)=super::office::ppt_part("ppt",&t){slides.push(path);}
             }
         }
@@ -2714,7 +2737,7 @@ pub fn pptx_model(bytes: &[u8]) -> Result<Json, String> {
         let ps: Vec<&El> = ps.into_iter().filter(|e| e.name.starts_with("a:") || e.name == "p").collect();
         let pi: HashMap<usize, usize> = ps.iter().enumerate().map(|(i, e)| (e.start, i)).collect();
         let colors=ppt_design::colors(&theme,&master,&layout,&t);
-        let mut ctx=PCtx {pi:HashMap::new(),rels:HashMap::new(),dir:String::new(),layout:&layout,master:&master,theme:&theme,defaults:deck.defaults.as_ref(),colors,theme_path,template:true,object_budget,media:Media{zip:&zip,budget,cache:HashMap::new()},cw:deck.cw,ch:deck.ch};
+        let mut ctx=PCtx {pi:HashMap::new(),rels:HashMap::new(),dir:String::new(),layout:&layout,master:&master,theme:&theme,defaults:deck.defaults.as_ref(),colors,theme_path,template:true,group_fill:Json::Null,object_budget,media:Media{zip:&zip,budget,cache:HashMap::new()},cw:deck.cw,ch:deck.ch};
         let identity=Xf{sx:1.,sy:1.,dx:0.,dy:0.};
         let mut shapes=Vec::new();
         let allow_master=|p:&El|!p.els().next().and_then(|n|n.attr("showMasterSp")).is_some_and(|v|v=="0"||v=="false");
@@ -3344,7 +3367,7 @@ mod tests {
     #[test]
     fn pptx_roundtrip() {
         let mut w = ZipWriter::new();
-        w.add_str("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/></p:presentation>");
+        w.add_str("ppt/presentation.xml", "<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/></p:presentation>");
         w.add_str("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"rId2\" Target=\"slides/slide1.xml\"/></Relationships>");
         w.add_str("ppt/slides/slide1.xml", "<p:sld xmlns:a=\"a\" xmlns:p=\"p\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1219200\" y=\"685800\"/><a:ext cx=\"6096000\" cy=\"1371600\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang=\"ru-RU\" sz=\"3200\" b=\"1\"/><a:t>Сети</a:t></a:r><a:endParaRPr lang=\"ru-RU\"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>");
         let b = w.finish();
