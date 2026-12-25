@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -37,11 +37,12 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 20
-      - name: Check phone layouts in Chromium
+      - name: Check phone layouts and figures in Chromium
         run: |
           npm install --no-save --package-lock=false --ignore-scripts playwright@1.47.2
           npx --no-install playwright install --with-deps chromium
           node docs/dev-portal/tools/check-mobile.cjs
+          node docs/dev-portal/tools/check-diagrams.cjs
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4

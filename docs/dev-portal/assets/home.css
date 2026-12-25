@@ -1020,7 +1020,9 @@
 /* Each layer has its own measured crop including the complete visible control.
    Layer 4 uses a separate real training capture: the historical report ended
    midway through the grade buttons. */
-.ex .ex-origin .ex-crop{aspect-ratio:var(--ex-w)/var(--ex-h);width:min(100%,290px)}
+/* Keep the aperture, origin and scale in the same source coordinates. A
+   283-pixel detail in a 290-pixel slot must not pan across a capped bitmap. */
+.ex .ex-origin .ex-crop{box-sizing:content-box;aspect-ratio:var(--ex-w)/var(--ex-h);width:min(calc(100% - 2px),288px,calc(var(--ex-w) * 1px))}
 .ex .ex-origin .ex-crop img{width:min(1460px,calc(100cqw * var(--ex-zoom)))!important}
 .ex[data-step="0"] .ex-crop{--ex-w:560;--ex-h:104;--ex-x:1.267857;--ex-y:1.210714;--ex-zoom:2.607143}
 .ex[data-step="1"] .ex-crop{--ex-w:337;--ex-h:73;--ex-x:2.115727;--ex-y:.735905;--ex-zoom:4.332344}
