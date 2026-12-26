@@ -4545,7 +4545,9 @@ mod data_dir_tests {
             assert!(ws.works.iter().any(|w| Path::new(&w.path) == external && w.unavailable.is_empty()));
             let internal = ws.works.iter().find(|w| Path::new(&w.path) == new.join("imported/Основная.txt")).unwrap();
             assert!(internal.unavailable.is_empty());
-            assert_eq!(internal.sources, vec![new.join("imported/Дополнение.txt").to_str().unwrap()]);
+            let expected_attachment = new.join("imported").join("Дополнение.txt");
+            assert_eq!(internal.sources, vec![expected_attachment.to_str().unwrap()]);
+            assert_eq!(std::fs::read_to_string(&expected_attachment).unwrap(), "Синтетическое вложение");
             assert!(ws.works.iter().all(|w| w.free_note.as_deref() == Some(note.as_str())));
             drop(ws);
             let st = core.settings();
@@ -4562,12 +4564,15 @@ mod data_dir_tests {
         let old = base.join("ru.pspu.proverka");
         std::fs::create_dir_all(old.join("moodle")).unwrap();
         let p = old.join("moodle").join("a.docx").to_string_lossy().to_string();
+        std::fs::write(&p, b"synthetic legacy source").unwrap();
         std::fs::write(old.join("session.json"), Json::obj().with("works", Json::Arr(vec![Json::obj().with("path", p.as_str())])).to_string()).unwrap();
         let new = base.join("proverka");
         migrate_data_dir(&old, &new);
         assert!(new.join("session.json").exists() && !old.exists());
         let doc = profile_document(&super::super::vault::read_to_string(new.join("session.json")).unwrap(), &new).unwrap();
-        assert_eq!(doc.get("works").idx(0).get("path").as_str(), new.join("moodle/a.docx").to_str());
+        let expected = new.join("moodle").join("a.docx");
+        assert_eq!(doc.get("works").idx(0).get("path").as_str(), expected.to_str());
+        assert_eq!(std::fs::read(expected).unwrap(), b"synthetic legacy source");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
