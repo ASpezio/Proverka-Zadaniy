@@ -1,7 +1,7 @@
 {
   "identifier": "default",
   "description": "Разрешения главного окна",
-  "windows": [
+  "webviews": [
     "main"
   ],
   "permissions": [

@@ -216,10 +216,11 @@ const Attestation = (() => {
   }
 
   async function open(preferred = null, name = "", focusSemester = "") {
+    const requestedGroup = S.jGroup, host = $("#jBody");
     let journal;
-    try { journal = await api("journal"); }
+    try { journal = await withPendingAction("journal-attestation", "Загружаю аттестацию…", () => api("journal")); }
     catch (e) { toast(String(e),"err"); return; }
-    if (S.view !== "journal") return;
+    if (!journal || S.view !== "journal" || S.jGroup !== requestedGroup || $("#jBody") !== host) return;
     const activeGroup = () => journal.groups.find(g=>g.name===S.jGroup);
     const group = activeGroup();
     const all = unique([...(group?.assigned_subjects || []), ...(group?.topics || []).map(t=>t.subject),
@@ -246,11 +247,11 @@ const Attestation = (() => {
     const num = id => Number(value(id));
     const subject = () => value("atSubject");
     const saved = () => !subject() ? activeGroup()?.unassigned_rule ?? null : Object.hasOwn(journal.attestation_rules || {},subject()) ? journal.attestation_rules[subject()] : null;
-    const refresh = async () => {
+    const refresh = async () => withPendingAction(Symbol("journal-attestation-refresh"), "Пересчитываю аттестацию…", async () => {
       journal=await api("journal");
       await loadJournal();
       if (S.view==="journal") renderJournal();
-    };
+    });
     q("#atClose").onclick=md.close;
     const message = error => {
       const field = q("#atError");
@@ -330,7 +331,7 @@ const Attestation = (() => {
         const chosen=subject(), groupName=S.jGroup, rule=saved();
         let group=activeGroup();
         if(rule) {
-          pane.innerHTML='<p role="status">Загружаю результаты…</p>';
+          pane.innerHTML='<div class="thinking" role="status"><div class="spinner" aria-hidden="true"></div>Загружаю результаты…</div>';
           try {
             const scoped=await api("journal",{f_subject:chosen});
             if(request!==revision || !md.el.isConnected || chosen!==subject() || groupName!==S.jGroup)return;

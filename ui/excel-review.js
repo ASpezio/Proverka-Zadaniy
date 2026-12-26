@@ -481,6 +481,8 @@ const ExcelReview = (() => {
           if (!path || !modal.isConnected) return;
           if (!/\.(xlsx|xlsm|xltx)$/i.test(path)) throw Error("Выберите .xlsx, .xlsm или .xltx.");
           if (path===books[other]?.path) throw Error("Выберите другую книгу: этот файл уже открыт в соседней панели.");
+          buttons[i].textContent="Читаю книгу…";
+          buttons[i].setAttribute("aria-busy","true");
           const book=await api("doc_view",{path});
           if (!modal.isConnected) return;
           if (book.kind!=="xlsx" || !book.sheets?.length) throw Error("В этой книге нет доступных листов.");
@@ -489,7 +491,11 @@ const ExcelReview = (() => {
           align(books[other] && +selectors[other].value>=0 ? other : i);
         } catch(e) {
           if (modal.isConnected) notice.textContent="Не удалось выбрать книгу. "+(window.BlindReview?.active() ? "Проверьте файл Excel." : String(e));
-        } finally { buttons.forEach(b=>b.disabled=false); }
+        } finally {
+          buttons[i].removeAttribute("aria-busy");
+          buttons[i].textContent=books[i] ? "Изменить" : "Выбрать файл";
+          buttons.forEach(b=>b.disabled=false);
+        }
       };
     }
     refresh();

@@ -29,8 +29,10 @@ module.exports = async function checkExcelReview(page, files=null) {
     return {kind:"xlsx",path:answer?key:work,name:answer?"Ответ.xlsx":"Работа.xlsx",styles:[],editable:true,
       sheets:answer?[data,totals,big]:[totals,data,big,sheet("Особый",{})]};
   }
-  if (!files) await page.route(pattern,route=>{
+  let unhold, gate;
+  if (!files) await page.route(pattern,async route=>{
     const path=route.request().postDataJSON().path;
+    if (gate && path===key) await gate;
     return route.fulfill({json:fixture(path===key)});
   });
   const clickCell=async ref=>page.click('.dv-grid td[data-ref="'+ref+'"]');
@@ -40,7 +42,12 @@ module.exports = async function checkExcelReview(page, files=null) {
   };
   const pick=async (i,path)=>{
     page.once("dialog", d=>d.accept(path));
+    if (!files) gate=new Promise(resolve=>{unhold=resolve;});
     await page.click("#xrFile"+i);
+    if (!files) {
+      try { await page.locator("#xrFile"+i+'[aria-busy="true"]').filter({hasText:"Читаю книгу"}).waitFor(); }
+      finally { unhold(); gate=null; }
+    }
     await page.locator("#xrSheet"+i+":enabled").waitFor();
   };
   const counts=selector=>page.locator(selector).count();

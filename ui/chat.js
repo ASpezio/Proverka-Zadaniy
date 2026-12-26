@@ -8,12 +8,45 @@ const presets={
  review:["Почему снят балл по критериям?","Придумай вопрос для устной защиты","Смягчи формулировку отзыва"],
  global:["Помоги составить рубрику","Объясни критерии оценки","Предложи вопрос для защиты"]
 };
+let chatLayout="", moving=false, probeHost="";
+async function probeIsolation(layout){
+ if(probeHost===layout)return;probeHost=layout;
+ // Проверяем только отказ оболочки для заведомо неизвестного метода без данных.
+ // Диспетчер ядра вернул бы другую ошибку. Не читать даже тестовые профили.
+ let denied=false;
+ try{await TAURI.core.invoke("api",{method:"__pv_qa_empty_boundary_probe",payload:"{}"});}catch(e){denied=String(e)==="Команда недоступна";}
+ const status=$("chatIsolation");status.hidden=false;
+ status.textContent=denied?"Изоляция подтверждена: "+layout:"Ошибка изоляции: "+layout;
+}
+function previewOwner(){if(TAURI)return null;try{const p=window.parent===window?window.opener:window.parent;return p?.location.origin===location.origin?p:null;}catch(_){return null;}}
+function setLayout(mode){
+ if(!["docked","window"].includes(mode)||mode===chatLayout)return;
+ chatLayout=mode;const dock=mode==="docked",b=$("dockChat");
+ b.hidden=false;b.title=dock?"Открыть в отдельном окне":"Прикрепить к основному окну";b.setAttribute("aria-label",b.title);
+ b.firstElementChild.textContent=dock?"↗":"↙";b.lastElementChild.textContent=dock?"Отделить":"Прикрепить";$("backToApp").hidden=!dock;
+}
+function previewSnapshot(){
+ if(TAURI||!thread||run||busy||record||voiceProcessing||$("modal").open||shellBusy)return null;
+ keepDraft();return {id:thread.id,drafts:[...draftMap],history:!$("history").hidden,query:$("historyQuery").value,
+  scroll:$("messages").scrollTop,presets:!$("presets").hidden,start:ui.selectionStart,end:ui.selectionEnd};
+}
+async function toggleLayout(){
+ if(moving)return;
+ if(run||busy||record||voiceProcessing||$("modal").open){msg("Дождитесь ответа или завершите диктовку, затем перенесите диалог.");return;}
+ const mode=chatLayout==="docked"?"window":"docked";
+ moving=true;try{if(TAURI){const r=await api("place",{layout:mode});setLayout(r.layout);ui.focus();}else previewOwner()?.PreviewChat?.move(window,mode);}catch(e){err(e);}finally{moving=false;}
+}
+async function backToApp(){
+ endVoice(true);
+ if(TAURI)await api("back");else previewOwner()?.PreviewChat?.back(window);
+}
+$("dockChat").onclick=toggleLayout;$("backToApp").onclick=()=>backToApp().catch(err);
 function el(tag,txt,cls){const node=document.createElement(tag);if(txt!=null)node.textContent=txt;if(cls)node.className=cls;if(tag==="button")node.classList.add("btn");if(tag==="select")node.classList.add("select");return node;}
 function btn(txt,fn){const n=el("button",txt);n.addEventListener("click",fn);return n;}
 function msg(s){$("status").textContent=String(s||"");}
 function err(e){msg(String(e));}
 async function api(method,payload={}){
- if(TAURI)return JSON.parse(await TAURI.core.invoke("chat_bridge",{method,payload:JSON.stringify(payload)}));
+ if(TAURI)return JSON.parse(await TAURI.core.invoke("chat_bridge",{method,payload:JSON.stringify(payload),session:window.__PV_CHAT_SESSION}));
  if(!devToken){const r=await fetch("/dev-session",{headers:{"X-Proverka-Client":"devserver"}});devToken=(await r.json()).token;}
  const r=await fetch("/api/"+method,{method:"POST",headers:{"X-Proverka-Session":devToken,"Content-Type":"application/json"},body:JSON.stringify(payload)});
  const j=await r.json();if(!r.ok||j.error)throw Error(j.error||"Ошибка сервера");return j;
@@ -154,7 +187,7 @@ async function updateChatFonts(fonts={}) {
     if(!["ui","head"].includes(role)||typeof name!=="string"||!name||chatFontFaces.has(name))continue;
     const state={};chatFontFaces.set(name,state);
     try {
-      const res = TAURI ? await api("theme_font",{role}) : await window.opener.previewChatFont(role);
+      const res = TAURI ? await api("theme_font",{role}) : await previewOwner()?.previewChatFont(role);
       if(res.name!==name||!res.b64)continue;
       const face=new FontFace(name,Uint8Array.from(atob(res.b64),c=>c.charCodeAt(0)).buffer);
       await face.load();if(chatFontFaces.get(name)===state){document.fonts.add(face);state.face=face;}
@@ -166,10 +199,15 @@ function useShellTheme(t) {
   lastShell=key;ChatAppearance.apply(t);void updateChatFonts(t?.fonts);
 }
 async function shellTick(){
- if(!TAURI){try{if(window.opener?.location.origin===location.origin){useShellTheme(window.opener.currentChatTheme?.());setChatSoundSettings(window.opener.previewChatSoundSettings?.());}}catch(_){}return;}
+ if(!TAURI){
+  if(shellBusy)return;shellBusy=true;try{const owner=previewOwner(),s=owner?.PreviewChat?.poll(window);
+   useShellTheme(owner?.currentChatTheme?.());setChatSoundSettings(owner?.previewChatSoundSettings?.());
+   if(s){setLayout(s.layout);contextQueue.push(...s.contexts);if(contextQueue.length&&!run&&!busy&&!$("modal").open)await openContext(contextQueue.shift());}
+  }finally{shellBusy=false;}return;
+ }
  if(shellBusy)return;shellBusy=true;
  try{
-  const s=await api("shell");if(micState!==s.mic_state){micState=s.mic_state??0;updateButtons();if(micState===2&&!["windows","setup"].includes(speechMode(stt))){ $("mic").textContent="Микрофон недоступен";msg("Микрофон недоступен: защита WebView2 не установлена. Можно писать текстом.");}else if(micState===1||["windows","setup"].includes(speechMode(stt)))$("mic").textContent="🎙 Микрофон";}useShellTheme(s.theme);setChatSoundSettings(s.sound);
+  const s=await api("shell");setLayout(s.layout);if(s.close_requested){await closeChat();return;}if(s.probe_isolation)await probeIsolation(s.layout);if(micState!==s.mic_state){micState=s.mic_state??0;updateButtons();if(micState===2&&!["windows","setup"].includes(speechMode(stt))){ $("mic").textContent="Микрофон недоступен";msg("Микрофон недоступен: защита WebView2 не установлена. Можно писать текстом.");}else if(micState===1||["windows","setup"].includes(speechMode(stt)))$("mic").textContent="🎙 Микрофон";}useShellTheme(s.theme);setChatSoundSettings(s.sound);
   contextQueue.push(...s.contexts||[]); if(contextQueue.length&&!run&&!busy&&!$("modal").open)await openContext(contextQueue.shift());
   if(s.has_drop&&thread&&!thread.archived&&!thread.detached&&!run&&!busy){const r=await api("take_drop",{thread_id:thread.id});await acceptFiles(r.attachments||[]);}
  }catch(e){err(e);}finally{shellBusy=false;}
@@ -231,7 +269,7 @@ async function acceptFiles(rows){
 }
 ui.addEventListener("paste",async e=>{
  const file=[...(e.clipboardData?.items||[])].find(x=>x.kind==="file"&&x.type.startsWith("image/"))?.getAsFile();if(!file||!TAURI||!thread||run||busy)return;
- e.preventDefault();if(file.type!=="image/png"){msg("Из буфера поддерживается PNG; другие изображения прикрепите скрепкой");return;}try{const j=JSON.parse(await TAURI.core.invoke("chat_paste_image",new Uint8Array(await file.arrayBuffer()),{headers:{"x-thread-id":thread.id}}));await acceptFiles(j.attachments||[]);}catch(e){err(e);}
+ e.preventDefault();if(file.type!=="image/png"){msg("Из буфера поддерживается PNG; другие изображения прикрепите скрепкой");return;}try{const j=JSON.parse(await TAURI.core.invoke("chat_paste_image",new Uint8Array(await file.arrayBuffer()),{headers:{"x-thread-id":thread.id,"x-chat-generation":String(window.__PV_CHAT_SESSION)}}));await acceptFiles(j.attachments||[]);}catch(e){err(e);}
 });
 async function pick(){if(!TAURI){msg("Выбор файлов доступен в установленной программе");return;}try{const j=await api("pick_files",{thread_id:thread.id});await acceptFiles(j.attachments||[]);}catch(e){err(e);}}
 async function entities(){
@@ -323,11 +361,11 @@ async function configureStt(){
  }
  function switchMode(){stopProbe();osHelp.hidden=select.value!=="windows";webHelp.hidden=select.value!=="web";setup.hidden=select.value!=="api";if(!setup.hidden)list(devices.value);}
  select.onchange=switchMode;devices.onchange=stopProbe;d.append(el("p","Выберите способ один раз. Нажмите микрофон, говорите и нажмите ещё раз для остановки. Локальный сервис добавляет текст по фразам с небольшой задержкой. Для внешнего сервиса вы выбираете, когда передавать звук."),modeLabel,osHelp,webHelp,prefSection,setup,clearDelivery);switchMode();
- const leave=()=>{ended=true;stopProbe();};window.addEventListener("pagehide",leave);
+ const leave=()=>{ended=true;stopProbe();};window.addEventListener("pagehide",leave);document.addEventListener("pv-chat-hidden",stopProbe);
  try{if(await confirmUi("Диктовка и микрофон",d,"Сохранить",valid)){
    ended=true;stopProbe();const mode=select.value,p={mode,url:mode==="api"?url.value.trim():stt.url,model:mode==="api"?model.value.trim():stt.model};if(mode==="api"&&(clear.checked||key.value))p.api_key=clear.checked?"":key.value;
    const lastScope=speechScope(stt);stt=await api("chat_stt_set",p);if(speechScope(stt)!==lastScope||p.api_key!==undefined)forgetDelivery();if(micPref&&remember.checked!==micPref.remember)await api("mic_permission_set",{remember:remember.checked});if(mode==="api")rememberMic(devices.value);msg("Настройки диктовки сохранены");updateButtons();
-  }}catch(e){err(e);}finally{leave();window.removeEventListener("pagehide",leave);key.value="";}
+  }}catch(e){err(e);}finally{leave();window.removeEventListener("pagehide",leave);document.removeEventListener("pv-chat-hidden",stopProbe);key.value="";}
 }
 // Only the selected receiving endpoint + model (or the explicit system Web Speech
 // service) can reuse an opted-in speech choice on this installation.
@@ -386,7 +424,7 @@ async function consumeClips(r){
    const request=speechRequestTail.then(async()=>{
     if(!voiceActive(r))return;
     const data=new Uint8Array(await blob.arrayBuffer());if(!voiceActive(r))return;
-    return JSON.parse(await TAURI.core.invoke("chat_transcribe",data,{headers:{"x-stt-url":r.config.url,"x-stt-model":r.config.model,"x-stt-mime":blob.type,"x-stt-consent":r.authorized?"yes":"no"}}));
+    return JSON.parse(await TAURI.core.invoke("chat_transcribe",data,{headers:{"x-chat-generation":String(window.__PV_CHAT_SESSION),"x-chat-capture":String(r.epoch),"x-stt-url":r.config.url,"x-stt-model":r.config.model,"x-stt-mime":blob.type,"x-stt-consent":r.authorized?"yes":"no"}}));
    });
    speechRequestTail=request.then(()=>{},()=>{});const result=await request;
    if(!voiceActive(r))return;
@@ -419,7 +457,7 @@ async function mic(event){
  const r={tid,config,rev:++voiceRev,live:delivery==="live",authorized:!local&&delivery==="live",local,queue:[],count:0,writer:ChatDictation.editor(ui,()=>ui.oninput())};
  record=r;$("mic").classList.add("recording");$("mic").textContent="■ Завершить";msg("Запрос микрофона…");
  try{
-  const arm=await api("mic_arm",{action});if(!voiceActive(r))return;
+  const arm=await api("mic_arm",{action});if(!voiceActive(r))return;r.epoch=arm.capture_epoch;
   if(config.mode==="web"){
    const Speech=window.SpeechRecognition||window.webkitSpeechRecognition,sr=r.speech=new Speech();
    sr.lang="ru-RU";sr.continuous=true;sr.interimResults=true;
@@ -448,7 +486,7 @@ async function mic(event){
   msg(r.live?"Идёт запись. Текст появится по мере распознавания. Esc — отменить.":"Идёт запись. Звук не будет отправлен до остановки и подтверждения.");
  }catch(e){if(voiceActive(r)){endVoice(true);err(micProblem(e));}}
 }
-async function closeChat(){endVoice(true);if(run)try{await api("chat_cancel",{run_id:run});}catch(_){}if(TAURI)await api("close");else window.close();}
+async function closeChat(){if(chatLayout==="docked")return backToApp();endVoice(true);if(run)try{await api("chat_cancel",{run_id:run});}catch(_){}if(TAURI)await api("close");else window.close();}
 ui.oninput=()=>{keepDraft();updateButtons();if(!run)$("tokens").textContent="≈ "+Math.ceil(ui.value.length/3)+" токенов в тексте (без источников)";};ui.addEventListener("keydown",e=>{if(e.key==="@"&&!e.isComposing){e.preventDefault();openMentions();}});
 $("send").onclick=send;$("stop").onclick=()=>{if(run)api("chat_cancel",{run_id:run}).then(()=>msg("Останавливаем…")).catch(err);};
 $("forkArchive").onclick=async()=>{if(!thread||(!thread.archived&&!thread.detached)||run||busy)return;const d=el("div");const checkbox=el("input");checkbox.type="checkbox";const lab=el("label"," Скопировать только тексты прежних сообщений");lab.prepend(checkbox);d.append(el("p","Будет открыт новый свободный диалог. Источники и вложения не наследуются. Добавьте их вручную через @."),lab);if(!await confirmUi("Продолжить архивный диалог",d,"Создать новый"))return;try{const t=await api("chat_history_fork",{thread_id:thread.id,mode:"global",refs:[],copy_messages:checkbox.checked,confirmed:true});await selectThread(t.id||t.thread?.id);msg("Новый диалог создан; выберите источники при необходимости.");}catch(e){err(e);}};
@@ -460,6 +498,21 @@ $("retention").onchange=()=>api("chat_prefs_set",{retention_days:+$("retention")
 $("importChat").onclick=async()=>{if(run||busy||!TAURI)return;try{const p=await api("pick_import");if(!p.preview_token)return;const d=el("div");d.append(el("p","Диалогов в архиве: "+p.count));const mode=el("select");for(const [v,t] of [["merge","Добавить к истории"],["replace","Заменить всю историю"]]){const o=el("option",t);o.value=v;mode.append(o);}d.append(mode);if(await confirmUi("Импорт истории",d,"Импортировать")){if(mode.value==="replace"&&!await askText("Заменить всю историю?","Существующие диалоги будут удалены.","Заменить"))return;const r=await api("confirm_import",{preview_token:p.preview_token,mode:mode.value,confirmed:true});await historyList();await newThread();msg("Импортировано: "+r.imported);}}catch(e){err(e);}};
 $("attach").onclick=pick;$("mentionButton").onclick=openMentions;$("entityQuery").oninput=entities;$("sttSettings").onclick=configureStt;$("mic").onclick=mic;
 document.addEventListener("keydown",e=>{if(e.isComposing||e.repeat)return;if(e.ctrlKey&&e.key==="Enter"&&!$("modal").open){e.preventDefault();send();}else if(e.ctrlKey&&e.code==="KeyM"&&!$("modal").open){e.preventDefault();mic(e);}else if(e.key==="Escape"&&!$("modal").open){e.preventDefault();if(record)endVoice(true);else if(voiceProcessing){++voiceRev;voiceProcessing=false;msg("Результат распознавания будет отброшен");}else if(!$("mentions").hidden)$("mentions").hidden=true;else if(!$("history").hidden)$("history").hidden=true;else closeChat();}});
-if(TAURI)TAURI.event.listen("chat_close_requested",closeChat);
+if(TAURI)Object.defineProperty(window,"PvChatHost",{value:Object.freeze({
+ close:()=>closeChat().catch(err),hidden:()=>{endVoice(true);document.dispatchEvent(new Event("pv-chat-hidden"));}
+})});
 window.addEventListener("pagehide",()=>endVoice(true));
-(async()=>{try{const p=await api("chat_prefs_get");if(TAURI)stt={...stt,...await api("chat_stt_get")};$("retention").value=String(p.retention_days??90);const list=await api("chat_history_list");const globalThread=list.threads?.find(t=>t.mode==="global");if(globalThread)await selectThread(globalThread.id);if(!TAURI){const c=new URLSearchParams(location.search).get("context");if(c)await openContext(JSON.parse(c));}await shellTick();if(!thread)await newThread();setInterval(shellTick,650);}catch(e){err(e);}})();
+(async()=>{try{
+ const p=await api("chat_prefs_get");
+ if(TAURI)stt={...stt,...await api("chat_stt_get")};
+ $("retention").value=String(p.retention_days??90);
+ const saved=previewOwner()?.PreviewChat?.boot(window);
+ if(saved){draftMap=new Map(saved.drafts);await selectThread(saved.id);$("historyQuery").value=saved.query;$("presets").hidden=!saved.presets;
+  $("history").hidden=!saved.history;$("historyToggle").setAttribute("aria-expanded",String(saved.history));if(saved.history)await historyList();
+  $("messages").scrollTop=saved.scroll;ui.setSelectionRange(saved.start,saved.end);
+ }else{
+  const list=await api("chat_history_list");const globalThread=list.threads?.find(t=>t.mode==="global");if(globalThread)await selectThread(globalThread.id);
+  if(!TAURI){const c=new URLSearchParams(location.search).get("context");if(c)await openContext(JSON.parse(c));}
+ }
+ await shellTick();if(!thread)await newThread();if(!$("modal").open&&$("history").hidden)ui.focus();setInterval(shellTick,650);
+}catch(e){err(e);}})();

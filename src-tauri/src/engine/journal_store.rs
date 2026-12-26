@@ -3,7 +3,7 @@
 mod lossless;
 mod merge;
 mod records;
-use super::{journal::Journal, json::Json, vault};
+use super::{file_lock::HeldFileLock, journal::Journal, json::Json, vault};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
     fs,
@@ -33,7 +33,7 @@ fn validate(doc: &Json) -> ResultS<()> {
 pub(super) use merge::overlay;
 const ERR_AMBIG:&str="Обнаружена БД и отсутствует однозначный указатель на неё. Автоматическая запись остановлена. В настройках хранилища повторите проверенный переход; если копии различаются, сохраните папку целиком для восстановления.";
 const RESTRICTED:&str="В режиме «Только проверка» доступен состав групп, но изменить формат нельзя. Откройте полный режим или «Журнал группы».";
-fn lock(d: &Path) -> ResultS<fs::File> {
+fn lock(d: &Path) -> ResultS<HeldFileLock> {
     let f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -41,19 +41,16 @@ fn lock(d: &Path) -> ResultS<fs::File> {
         .write(true)
         .open(d.join("journal-storage.lock"))
         .map_err(error)?;
-    f.try_lock()
-        .map_err(|e| format!("Другая операция использует журнал или блокировка недоступна: {e}"))?;
-    Ok(f)
+    HeldFileLock::exclusive(f)
+        .map_err(|e| format!("Другая операция использует журнал или блокировка недоступна: {e}"))
 }
 // Для уже существующей копии в каталоге только для чтения не создаём
 // служебный файл. Если первый писатель успел появиться, перечитываем уже под lock.
 fn readonly<T>(d: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let p = d.join("journal-storage.lock");
-    let shared = || -> io::Result<fs::File> {
+    let shared = || -> io::Result<HeldFileLock> {
         let file = fs::File::open(&p)?;
-        file.try_lock_shared()
-            .map_err(|e| io::Error::other(format!("Журнал занят: {e}")))?;
-        Ok(file)
+        HeldFileLock::shared(file).map_err(|e| io::Error::other(format!("Журнал занят: {e}")))
     };
     match shared() {
         Ok(_g) => f(),
@@ -138,7 +135,7 @@ fn protected(d: &Path) -> ResultS<bool> {
         || exists(&d.join("vault-rotation.json"))?)
 }
 /// Вызывается до создания метаданных или установки ключа, под блокировкой журнала.
-pub(super) fn allow_encryption(d: &Path) -> ResultS<fs::File> {
+pub(super) fn allow_encryption(d: &Path) -> ResultS<HeldFileLock> {
     let g = lock(d)?;
     for item in fs::read_dir(d).map_err(error)? {
         let n = item.map_err(error)?.file_name();

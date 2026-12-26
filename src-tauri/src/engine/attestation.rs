@@ -783,7 +783,7 @@ pub(super) fn save_group_grade(core:&Arc<Core>, view:&Json, p:&Json)->Result<(),
         .ok_or("Результат не найден. Обновите журнал.")?;
     let semester=course.get("semesters").as_arr().iter().find(|t|key(t,"semester")==term).ok_or("Семестр не найден.")?;
     if semester.get("manual_grade").as_f64()==grade {return Ok(());}
-    core.snapshot("ручная оценка за семестр группы")?;
+    core.snapshot_journal("ручная оценка за семестр группы")?;
     let mut j=core.journal.lock().unwrap_or_else(|e|e.into_inner()); let mut next=j.clone();
     let rows=next.attestation_history.entry(group.into()).or_default();
     let i=rows.iter().position(|r|match_history(r,student,"",term,year));
@@ -809,7 +809,7 @@ pub(super) fn save_credit(core: &Arc<Core>, view: &Json, p: &Json) -> Result<(),
     let term = course.and_then(|a| a.get("semesters").as_arr().iter().find(|t| key(t,"semester")==semester))
         .ok_or("Зачёт для этого студента, предмета и семестра не найден. Обновите журнал.")?;
     if manual_term_mark(term) == mark { return Ok(()); }
-    core.snapshot("ручной зачёт за семестр")?;
+    core.snapshot_journal("ручной зачёт за семестр")?;
     let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
     // Publish the updated in-memory state only after the journal is saved.
     let mut updated = j.clone();
@@ -860,7 +860,7 @@ pub(super) fn remember(
     if let Some(p) = manual {
         manual_decision(view, p)?;
         // Не перезаписываем «Отменить» при повторной/устаревшей команде.
-        core.snapshot("изменение статуса должника")?;
+        core.snapshot_journal("изменение статуса должника")?;
     }
     let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
     let mut changed = false;

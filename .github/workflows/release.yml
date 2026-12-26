@@ -41,7 +41,9 @@ jobs:
           convert -version
 
       - name: Согласованность версии и описание выпуска
-        run: python3 tools/release_notes.py
+        run: |
+          python3 tools/release_notes.py
+          python3 -B tools/test_release_notes.py
 
       - name: Тесты ядра
         working-directory: tools/devserver
@@ -78,6 +80,13 @@ jobs:
       - name: Первый запуск преподавателя
         run: node tools/first_run_smoke.js
 
+      - name: Длительные действия — индикаторы и восстановление после ошибки
+        run: |
+          node tools/loading_status_smoke.js
+          node tools/journal_loading_smoke.js
+          node tools/journal_during_check_smoke.js
+          node tools/visual_polish_smoke.js
+
       - name: Подключение модели и подготовка снимка перед отправкой
         run: node tools/model_photo_smoke.js
 
@@ -107,8 +116,14 @@ jobs:
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8790/ > /dev/null && break; sleep 1; done
           node tools/ui_smoke.js http://127.0.0.1:8790 ui-shots
 
+      - name: Слепая и свободная проверка, ручная запись оценки
+        run: node tools/review_modes_smoke.js
+
       - name: "Python: разрешение запуска и режим только чтения"
         run: node tools/subject_execution_smoke.js
+
+      - name: "ИИ-чат: встроенное и отдельное представления"
+        run: node tools/chat_docking_smoke.js
 
       - name: "ИИ-чат: контекст, отправка, остановка, история"
         run: node tools/chat_api_smoke.js
@@ -419,7 +434,8 @@ jobs:
             dist/Proverka-Journal-Setup.exe
             dist/Proverka-Checking-Setup.exe
           body_path: release-notes.md
-          generate_release_notes: true
+          # Только подготовленный текст: старые клиенты не умеют Markdown.
+          generate_release_notes: false
           fail_on_unmatched_files: true
 
       # При повторе той же сборки догружаем недостающие файлы, не заменяя опубликованные.

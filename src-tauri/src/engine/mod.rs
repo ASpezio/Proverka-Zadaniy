@@ -7,6 +7,7 @@
 #![cfg_attr(any(feature = "journal-only", feature = "checking-only"), allow(dead_code))]
 
 mod edition;
+mod file_lock;
 mod mcp_data;
 // В автономном журнале общими остаются только формат ответов из старых
 // ведомостей и константы схемы. Сервера и клиента проверки в сборке нет.

@@ -114,6 +114,7 @@ const { setTimeout: delay } = require("node:timers/promises");
     await page.click("#runBtn");
     await requested;
     assert.equal(await page.locator("#runBtn").isDisabled(), true);
+    await page.locator("#actionStatus.show").waitFor();
     assert.match(await page.textContent("#actionStatus.show"), /Подготавливаю работы/);
     await page.evaluate(() => startCheck(null)); // запуск из другого места тоже не обходит блокировку
     assert.equal(preflights,1);

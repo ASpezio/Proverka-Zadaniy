@@ -72,6 +72,35 @@ pub fn dispatch(core: &Arc<Core>, method: &str, payload: &str) -> Result<String,
 /// Команды, которые меняют то, что сейчас проверяется. Во время проверки они запрещены.
 const LOCKED_WHILE_RUNNING: &[&str] = &[
     "journal_storage_switch",
+    "journal_sqlite_rehearsal",
+    "journal_retry",
+    "backup_now",
+    "export_all",
+    "save_task_text",
+    "set_text",
+    "set_deadline",
+    "set_subject",
+    "roster_import",
+    "programs_save",
+    "journal_clear",
+    "journal_topic",
+    "journal_topics_clear",
+    "journal_topics_move",
+    "journal_semesters",
+    "journal_semester_periods",
+    "schedule_apply",
+    "journal_import_xlsx",
+    "moodle_ws_fetch",
+    "moodle_import_grades",
+    "moodle_ws_grades",
+    "moodle_ws_dates",
+    "moodle_ics_dates",
+    "archive_add_paths",
+    "archive_delete",
+    "llama_stop",
+    "local_start",
+    "app_restart",
+
     "operation_apply",
     "operation_restore",
     "operation_preview",
@@ -100,7 +129,6 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "ai_decide",
     "group_delete",
     "journal_roster",
-    "journal_group_subjects",
     "journal_assign_subject",
     "journal_variants",
     "lmstudio_reload",
@@ -113,17 +141,11 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     // Во время прогона ws содержит промежуточные разборы, а исходники
     // могут смениться до заключительной сверки. Их нельзя публиковать.
     "journal_add",
-    "journal_group_rule",
-    "journal_group_grade",
-    "journal_attestation_fix",
-    "journal_semester_credit",
-    "journal_export",
-    "journal_preview",
-    "journal_student_report",
     "report_preview",
     "export",
     "export_research",
     "export_oral",
+    "defense_plan",
     "export_feedback",
     "moodle_ws_push",
     "moodle_export_gradebook",
@@ -149,11 +171,64 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
     "vault_unlock",
 ];
 
-pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — изменения недоступны. Дождитесь окончания или нажмите «Остановить».";
+pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — это действие может изменить ход проверки или её результаты. Дождитесь окончания или нажмите «Остановить».";
+
+// Экспорт списка вариантов доступен и в редакции проверки.
+fn write_journal_export(core: &Core, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    #[cfg(not(feature = "journal-only"))]
+    if core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst) {
+        use std::{fs, io::Write};
+        // create_new cannot truncate any existing source or a hardlink/symlink to one.
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty())
+            .ok_or("Выберите отдельную папку для выгрузки журнала.")?;
+        let directory = parent.canonicalize().map_err(|e| format!("Папка выгрузки недоступна: {e}"))?;
+        let profile = core.data_dir.canonicalize().map_err(|e| format!("Папка данных недоступна: {e}"))?;
+        // canonicalize resolves aliases; Windows paths are case-insensitive.
+        let in_profile = directory.starts_with(&profile)
+            || (cfg!(windows) && {
+                let d=directory.to_string_lossy().to_lowercase();
+                let p=profile.to_string_lossy().to_lowercase();
+                d==p || d.starts_with(&(p+"\\"))
+            });
+        if in_profile {
+            return Err("Во время проверки сохраните новый файл вне служебной папки приложения.".into());
+        }
+        let target = directory.join(dest.file_name().ok_or("Укажите имя нового файла.")?);
+        // Даже удалённый или ещё недоступный загруженный источник нельзя заменить выгрузкой.
+        let same_target = |name:&str| {
+            let source=std::path::Path::new(name);
+            let resolved=source.canonicalize().ok().or_else(|| {
+                Some(source.parent()?.canonicalize().ok()?.join(source.file_name()?))
+            });
+            resolved.is_some_and(|s| s==target || (cfg!(windows) &&
+                s.to_string_lossy().to_lowercase()==target.to_string_lossy().to_lowercase()))
+        };
+        {
+            let ws=core.ws.lock().unwrap_or_else(|e|e.into_inner());
+            if ws.tasks.iter().any(|t|same_target(&t.path)) ||
+                ws.works.iter().any(|w|same_target(&w.path)||w.sources.iter().any(|p|same_target(p))) {
+                return Err("Выбран исходный файл задания или работы. Сохраните журнал под новым именем.".into());
+            }
+        }
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target)
+            .map_err(|e| if e.kind()==std::io::ErrorKind::AlreadyExists {
+                "Во время проверки нельзя заменять существующие файлы: сохраните журнал под новым именем.".to_owned()
+            } else { format!("Не удалось создать файл выгрузки: {e}") })?;
+        // If a write fails, remove the newly created incomplete output, never a pre-existing file.
+        let result = file.write_all(bytes).and_then(|_|file.sync_all());
+        drop(file);
+        if let Err(e)=result { let _=fs::remove_file(target);return Err(e.to_string()); }
+        return Ok(());
+    }
+    #[cfg(feature = "journal-only")]
+    let _=core;
+    std::fs::write(dest,bytes).map_err(|e| format!("Не удалось сохранить: {e}"))
+}
 
 fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     let _transition = (method.starts_with("journal_") || method.starts_with("validation_") || LOCKED_WHILE_RUNNING.contains(&method) || matches!(method,
-        "intake_plan" | "operation_history" | "set_override" | "set_deadline" | "moodle_import_grades" | "moodle_ws_grades" | "moodle_ws_fetch" |
+        "state" | "work" | "journal" | "intake_plan" | "operation_history" | "set_override" | "set_deadline" | "moodle_import_grades" | "moodle_ws_grades" | "moodle_ws_fetch" |
         "set_work_tag" | "review_preset" | "start_check" | "check_privacy" | "resume_check" | "trial_start" | "enqueue" | "journal_retry" | "set_settings" |
         "vault_lock" | "vault_presence" | "vault_disable" | "vault_password" | "vault_enable"
     )).then(|| core.run_transition.lock().unwrap_or_else(|e| e.into_inner()));
@@ -172,19 +247,30 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         return Err("Идёт научная валидация. Дождитесь окончания или остановите её.".into());
     }
     #[cfg(not(feature = "journal-only"))]
-    if core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst) {
+    let in_run = core.running.load(Ordering::SeqCst) || grader::TRIAL.load(Ordering::SeqCst);
+    #[cfg(not(feature = "journal-only"))]
+    if in_run {
         let settings_lock = method == "set_settings" && {
             // во время проверки можно менять только то, что не влияет на неё: оформление, звук, трей
             let s = p.get("settings");
-            s.as_obj().iter().any(|(k, _)| !matches!(k.as_str(), "theme" | "look_style" | "font_ui" | "font_head" | "font_size" | "sound" | "sound_volume" | "sound_pack" | "sound_scheme" | "sound_bindings" | "sound_library" | "animations" | "tray" | "notify" | "updates" | "ui" | "custom_themes" | "custom_styles" | "custom_fonts" | "llama" | "teacher" | "programs" | "journal_auto" | "sound_events" | "journal_opts" | "csv_encoding" | "csv_sep" | "subjects" | "reminders" | "backup" | "perf"))
+            s.as_obj().iter().any(|(k, _)| !matches!(k.as_str(), "theme" | "look_style" | "font_ui" | "font_head" | "font_size" | "sound" | "sound_volume" | "sound_pack" | "sound_scheme" | "sound_bindings" | "sound_library" | "animations" | "tray" | "notify" | "updates" | "ui" | "chat_layout" | "custom_themes" | "custom_styles" | "custom_fonts" | "teacher" | "sound_events" | "journal_opts" | "attestation_rules" | "csv_encoding" | "csv_sep" | "subjects" | "reminders" | "backup" | "perf"))
         };
         let append = match method {
+            "operation_preview" | "operation_apply" => super::operations::journal_only(target, args),
+            // These are inspect-only; an omitted dry flag means preview as in the actual handlers.
+            "journal_import_xlsx" | "moodle_ws_dates" | "moodle_ics_dates" => p.get("dry").bool_or(true),
             "add_paths" => p.get("kind").str_or("works") == "works",
             "set_pdf_text" | "set_pages" | "set_pdf_images" | "set_source_text" | "set_page_image" =>
                 core.queue.lock().unwrap_or_else(|e| e.into_inner()).preparing.contains(&p.get("id").str_or("")),
             _ => false,
         };
-        if (LOCKED_WHILE_RUNNING.contains(&method) && !append) || settings_lock {
+        if settings_lock {
+            return Err("Во время проверки нельзя изменить настройки модели, критериев, приватности, состава очереди или автозаписи. Оформление и параметры журнала доступны.".into());
+        }
+        if LOCKED_WHILE_RUNNING.contains(&method) && !append {
+            if matches!(method, "operation_preview" | "operation_apply") {
+                return Err("Эта массовая операция затрагивает сессию проверки. Расчётные столбцы и правила сохранённого журнала доступны; импорт, распределение и изменение состава — после проверки.".into());
+            }
             return Err(LOCK_MESSAGE.into());
         }
     }
@@ -259,10 +345,22 @@ fn handle(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
         "journal_variants" if !p.get("merge").bool_or(true) || p.get("variants").as_obj().len() > 1 => Some("раздача вариантов"),
         _ => None,
     };
+    let journal_undo = matches!(method,
+        "journal_marks" | "journal_lessons_add" | "journal_lesson" | "journal_attendance_clear" |
+        "journal_group_rule" | "journal_group_grade" | "journal_semester_credit" |
+        "journal_attestation_fix" | "journal_fill" | "journal_calcs");
+    let undo_token = journal_undo.then(|| core.journal_undo_token()).flatten();
     if let Some(what) = undoable {
-        core.snapshot(what)?;
+        if journal_undo { core.snapshot_journal(what)?; }
+        else { core.snapshot(what)?; }
     }
-    let res = handle_inner(core, method, &p);
+    let res = handle_inner(core, method, p);
+    if journal_undo && res.is_ok() {
+        // Отмена не должна восстановить сессию или затереть оценки, записанные позже.
+        if let Err(e) = core.finish_journal_undo(undo_token.as_deref()) {
+            core.log(&format!("Не удалось подтвердить снимок журнала для отмены: {e}"));
+        }
+    }
     // удалили работы — распакованные из архивов Moodle файлы больше не нужны
     if res.is_ok() && matches!(method, "remove" | "clear" | "merge_works" | "undo" | "backup_restore") {
         core.cleanup_moodle();
@@ -981,7 +1079,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             let ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
             let s = ws.sets.iter().find(|s| s.id == code)
                 .or_else(|| ws.sets.iter().find(|s| s.code == code && s.semester.is_empty())).ok_or("набор не найден")?;
-            Ok(s.to_json(true))
+            Ok(s.to_json(true).with("general_key", &s.general_key))
         }
 
         #[cfg(not(feature = "journal-only"))]
@@ -991,6 +1089,10 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             // The chat STT endpoint and credential must be changed atomically
             // by the dedicated command, never by a generic settings merge.
             new.remove("chat_stt");
+            #[cfg(not(feature = "journal-only"))]
+            if !new.get("chat_layout").is_null() && !matches!(new.get("chat_layout").as_str(),Some("window" | "docked")){
+                return Err("Неизвестное расположение чата".into());
+            }
             super::edition::filter_patch(&mut new);
             {
                 let mut st = core.settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -1046,7 +1148,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             (core.emit)("settings_saved", "{}".to_string());
             // Маркеры влияют на наборы заданий, но не меняют их привязку.
             #[cfg(not(feature = "journal-only"))]
-            {
+            if !new.get("custom_markers").is_null() {
                 let mut ws = core.ws.lock().unwrap_or_else(|e| e.into_inner());
                 core.rebuild_sets_preserving_results(&mut ws);
             }
@@ -2969,7 +3071,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 let blocks = vec![Block::Title(title.clone()), Block::Sub(sub), Block::Table { heads: heads.clone(), widths, rows: trows }];
                 super::report::docx_blocks(&title, &blocks, false)
             };
-            std::fs::write(&path, bytes).map_err(|e| format!("Не удалось сохранить: {}", e))?;
+            write_journal_export(core, &path, &bytes)?;
             Ok(Json::obj().with("path", path.as_str()).with("students", list.len()).with("given", given))
         }
 
@@ -3646,7 +3748,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             // ручная правка ячейки: grade = null — удалить
             let (group, student, code) = (p.get("group").str_or(""), p.get("student").str_or(""), p.get("code").str_or(""));
             {
-                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut j = live.clone();
                 // замечания из комментария к оценке — в банк (что было до правки — не считается)
                 let new_c = p.get("comment").str_or("");
                 if !new_c.trim().is_empty() {
@@ -3682,6 +3785,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     None => j.entries.retain(|e| !(e.group == group && e.student == student && e.code == code)),
                 }
                 j.save()?;
+                *live=j;
             }
             Ok(journal_view(core, &p))
         }
@@ -4321,7 +4425,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 }
                 super::report::docx_blocks(&title, &blocks, true)
             };
-            std::fs::write(&path, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            write_journal_export(core, &path, &bytes)?;
             Ok(Json::obj().with("path", path).with("students", rows_all.len()))
         }
 
@@ -4375,7 +4479,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             }
             blocks.push(Block::Table { heads: vec!["Тема".into(), "Вид".into(), "Оценка".into(), "Нарушение".into(), "Комментарий".into()], widths: vec![4200, 900, 1100, 1300, 6000], rows });
             blocks.push(Block::Para(if debts.is_empty() { "Задолженностей нет.".into() } else { format!("Не сдано: {}.", debts.join(", ")) }));
-            std::fs::write(&path, super::report::docx_blocks(&student, &blocks, true)).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            write_journal_export(core, &path, &super::report::docx_blocks(&student, &blocks, true))?;
             Ok(Json::obj().with("path", path))
         }
 
@@ -4539,7 +4643,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     return Err("Правила изменились. Откройте настройки заново.".into());
                 }
             }
-            core.snapshot("правила аттестации группы без предмета")?;
+            core.snapshot_journal("правила аттестации группы без предмета")?;
             {
                 let mut j=core.journal.lock().unwrap_or_else(|e|e.into_inner());
                 if j.unassigned_rules.get(&g).unwrap_or(&Json::Null)!=p.get("previous") {return Err("Правила уже изменились.".into());}
@@ -4587,7 +4691,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 return Err("Выберите группы".into());
             }
             let with_lessons = p.get("lessons").bool_or(false);
-            core.snapshot(&format!("удаление посещаемости: {}", groups.join(", ")))?;
+            core.snapshot_journal(&format!("удаление посещаемости: {}", groups.join(", ")))?;
             let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
             let marks: usize = groups.iter().map(|g| j.clear_attendance(g, with_lessons)).sum();
             j.save()?;
@@ -4678,7 +4782,8 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
             // отметки: [{student, date, mark}] или всем студентам на дату (`all`)
             let g = p.get("group").str_or("");
             {
-                let mut j = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = core.journal.lock().unwrap_or_else(|e| e.into_inner());
+                let mut j = live.clone();
                 if !p.get("all").is_null() {
                     let date = p.get("date").str_or("");
                     let mark = p.get("all").str_or("");
@@ -4701,6 +4806,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                     }
                 }
                 j.save()?;
+                *live=j;
             }
             Ok(journal_view(core, &p))
         }
@@ -5119,7 +5225,7 @@ fn dispatch_inner(core: &Arc<Core>, method: &str, p: &Json) -> Result<Json, Stri
                 if preview { return Ok(view); }
                 super::report::xlsx_pages_with_preset(&pages,Some(&super::journal_preset::write(p)))
             };
-            std::fs::write(&path, bytes).map_err(|e| format!("не удалось сохранить: {}", e))?;
+            write_journal_export(core, &path, &bytes)?;
             Ok(Json::obj().with("path", path))
         }
 

@@ -30,7 +30,7 @@ const model=http.createServer(async(req,res)=>{
     model.listen(0,"127.0.0.1");await once(model,"listening");
     const {api,base}=await servers.server(path.join(tmp,"profile"));
     const provider={id:"md",kind:"llamacpp",name:"Тестовый",model:"fixture",base_url:"http://127.0.0.1:"+model.address().port+"/v1",retries:0,timeout:10};
-    await api("set_settings",{settings:{onboarded:true,providers:[provider],active_provider:"md",updates:{mode:"manual"}}});
+    await api("set_settings",{settings:{onboarded:true,chat_layout:"window",providers:[provider],active_provider:"md",updates:{mode:"manual"}}});
     const t=await api("chat_history_new",{mode:"global"}),file=path.join(tmp,"Учебный пример.txt");fs.writeFileSync(file,quote);
     const a=await api("chat_attach",{thread_id:t.id,paths:[file]});
     const plan=await api("chat_prepare_send",{thread_id:t.id,body:"Почему 4?",refs:[],attachments:[a.attachments[0].id]});

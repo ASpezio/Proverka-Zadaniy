@@ -147,6 +147,7 @@ pub fn defaults() -> Json {
         .with("onboarded", false)
         .with("animations", true);
     if !cfg!(feature="journal-only"){
+        defaults.set("chat_layout","docked");
         defaults.set("chat_retention_days",0);
         defaults.set("chat_stt",Json::obj().with("mode","api").with("url","").with("model","").with("api_key",""));
     }

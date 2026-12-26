@@ -1358,6 +1358,9 @@ fn run(core: Arc<Core>, ids: Vec<String>, mut provider: Provider) {
 }
 
 fn finish_run(core: Arc<Core>, started: Instant, workers_failed: bool) {
+    // All workers have joined. Keep the final journal publication/revision invalidation
+    // out of the before/apply/after (or rollback) window of an independent journal operation.
+    let _transition = core.run_transition.lock().unwrap_or_else(|e| e.into_inner());
     let (paused, failed) = {
         let mut q = core.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.accepting = false;

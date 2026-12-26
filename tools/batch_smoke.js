@@ -1,6 +1,7 @@
 // Только искусственная группа ИС-99 из ui_smoke.js и тестовая БД.
 // Word/Excel создаёт само приложение, отдельного Office в CI не требуется.
 const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+const holdResponse = require("./hold_smoke_response");
 const assert = require("node:assert/strict");
 module.exports = async function batchSmoke(page) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),"pv-batch-"));
@@ -39,7 +40,10 @@ module.exports = async function batchSmoke(page) {
     assert.match(await page.innerText("#batchCount"),/Работ: 3/);
     await page.check("#batchAll");
     await page.click("#batchLink");
-    await page.click("#batchApply");
+    const releaseImport = await holdResponse(page, "#batchApply", "operation_apply");
+    await page.locator("#actionStatus.show").filter({hasText:"Добавляю выбранные работы"}).waitFor();
+    await releaseImport();
+    await page.locator("#actionStatus.show").filter({hasText:"Добавляю выбранные работы"}).waitFor({state:"detached"});
     await page.waitForFunction(count=>S.state.works.length===count+1,initial.count);
     const work=await page.evaluate(async dir=>{
       const w=S.state.works.find(x=>x.path.startsWith(dir));

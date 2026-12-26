@@ -22,7 +22,7 @@ function journalPreview(form, readOptions, closeForm) {
   document.body.appendChild(panel);
   const sheet = find("#jpSheet"), area = find(".jp-scroll"), info = find("#jpInfo");
   const tabs = $$("[data-layout]",panel), saves = $$("[data-save-layout]",panel);
-  let fmt = form.dataset.format, generation = 0, layouts = {}, payload;
+  let fmt = form.dataset.format, generation = 0, layouts = {}, payload, loading = false, saving = false;
   requestAnimationFrame(() => { panel.classList.add("on"); find("#jpClose").focus(); });
   const close = (both) => { ++generation; panel.remove(); if (both) closeForm(); else $("#jePreview",form).focus(); };
   find("#jpOptions").onclick = () => close(false);
@@ -85,33 +85,53 @@ function journalPreview(form, readOptions, closeForm) {
     tabs.forEach(b=>{b.classList.toggle("primary",key===b.dataset.layout); b.setAttribute("aria-pressed",String(key===b.dataset.layout));});
     sheet.replaceChildren(...(layouts[key]?.pages || []).map((p,i)=>new Option(p.name || `Лист ${i+1} · ${p.title}`,i)));
     render();
+    if (loading) {
+      info.textContent = "Формирую таблицы…";
+      area.innerHTML = `<div class="thinking" role="status"><div class="spinner" aria-hidden="true"></div>Формирую макет ${key === "docx" ? "Word" : "Excel"}…</div>`;
+    }
   }
   tabs.forEach(b=>b.onclick=()=>select(b.dataset.layout));
   async function refresh() {
     const ticket=++generation;
+    loading = true;
+    area.setAttribute("aria-busy","true");
     saves.forEach(b=>b.disabled=true);
-    layouts={}; select(fmt); info.textContent="Формирую таблицы…";
+    layouts={}; select(fmt);
     try {
       payload=readOptions();
       const responses=await Promise.all(["xlsx","docx"].map(format=>api("journal_preview",{...payload,format})));
       if(ticket!==generation)return;
       layouts={xlsx:responses[0],docx:responses[1]};
-      select(fmt); saves.forEach(b=>b.disabled=false);
-    } catch(e) { if(ticket===generation)info.textContent=String(e); }
+      loading = false;
+      select(fmt); saves.forEach(b=>b.disabled=saving);
+    } catch(e) {
+      if(ticket!==generation)return;
+      loading = false;
+      info.textContent=String(e);
+      area.innerHTML = `<button class="btn" type="button" id="jpRetry">Повторить предпросмотр</button>`;
+      find("#jpRetry").onclick = refresh;
+    } finally { if (ticket===generation) area.removeAttribute("aria-busy"); }
   }
   for(const [id,,selector] of fields) find("#jp-"+id).onchange=e=>{
     const f=$(selector,form); f.checked=e.target.checked; f.dispatchEvent(new Event("change")); refresh();
   };
   saves.forEach(btn=>btn.onclick=async()=>{
+    if (loading || saving || btn.disabled) return;
     const format=btn.dataset.saveLayout, options={...payload,format,snapshot:layouts[format].snapshot};
+    saving = true;
+    saves.forEach(b=>b.disabled=true);
     try {
       const path=await pickSave(`Журнал_${(options.group||"все группы").replace(/[\\/:*?"<>|]/g,"")}.${format}`,format);
       if(!path || !panel.isConnected)return;
       const saved = await withProgress(`Журнал в ${format === "docx" ? "Word" : "Excel"}`,
-        () => api("journal_export",{...options,path}), path);
+        step => { step("Записываю файл журнала…", null); return api("journal_export",{...options,path}); }, path);
       if (saved) await JournalInsights.refreshGrade(options);
       else if (panel.isConnected) await refresh();
-    } catch(e){await refresh();info.textContent=String(e);}
+    } catch(e){if (panel.isConnected) { await refresh(); info.textContent=String(e); }}
+    finally {
+      saving = false;
+      if (panel.isConnected && !loading) saves.forEach(b=>b.disabled=!layouts[b.dataset.saveLayout]);
+    }
   });
   refresh();
 }

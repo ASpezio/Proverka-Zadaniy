@@ -6,6 +6,23 @@ import tomllib
 from pathlib import Path
 
 
+def legacy_compatible_notes(notes: str) -> str:
+    """Обычные текстовые пункты читаются и в старом окне обновления (до 2.6.3).
+
+    Заголовки пунктов в CHANGELOG обычно выделены **жирным**. В GitHub
+    передаём короткий человекочитаемый текст, не меняя историю в CHANGELOG.
+    Не удаляем звёздочки из формул, путей или других частей строки.
+    """
+    lines = []
+    for line in notes.splitlines():
+        match = re.match(r"^(-|\*) (.*)$", line)
+        if match:
+            body = re.sub(r"^\*\*([^*\n]+)\*\*(?= |$)", r"\1", match[2], count=1)
+            line = "• " + body
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def release_notes(root: Path) -> str:
     app = root / "src-tauri"
     with (app / "Cargo.toml").open("rb") as src:
@@ -29,7 +46,7 @@ def release_notes(root: Path) -> str:
     notes = changelog[headings[i].end():end].strip()
     if not notes:
         raise ValueError(f"Пустое описание выпуска {version}")
-    return notes + "\n"
+    return legacy_compatible_notes(notes)
 
 
 if __name__ == "__main__":

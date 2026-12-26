@@ -12,13 +12,15 @@ The fourth submission has a proposed **5 out of 5**, but one of the model's two 
 
 ### Try one submission
 
-1. Install the app on Windows 10/11 x64 with WebView2. On first launch choose **Проверить работы** (Review work) and how to protect your data. A gradebook needs no model. [Gradebook-only and review-only editions](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
+1. Install the app on Windows 10/11 x64 with WebView2. On first launch, choose your workflow, data protection, gradebook format (JSON or SQLite) and appearance. You can keep the current format; a gradebook needs no model. [Gradebook-only and review-only editions](https://github.com/ASpezio/Proverka-Zadaniy/releases/latest) are also available.
 2. In **Задания** (Assignments), add the task and an optional reference answer. For a review without an assignment, choose **Без задания**.
 3. Open **Работы студентов** (Submissions), add a sample file and check its author, group and semester.
 4. In **Нейросеть и MCP** (Model & MCP), use the setup wizard for OpenAI, Anthropic or local Ollama. Check the destination before sending any material and start the review.
 5. In **Ведомость** (Results), open a submission. Choose **Обсудить с моделью** to ask, for example, “How did the student calculate the 120-ruble discount?” [See the conversation](https://aspezio.github.io/Proverka-Zadaniy/checking.html#checking-chat). Verify the result before transferring the grade.
 
-**Gradebook storage:** JSON remains the default. An unencrypted gradebook can be explicitly migrated to SQLite with a verified backup and a return path. Protected profiles are not moved to an unencrypted database. [Details in Russian](https://aspezio.github.io/Proverka-Zadaniy/platform.html#sqlite-working-storage).
+The AI chat starts inside the main window. Use **Отделить** (detach) or **Прикрепить** (dock) to move the same conversation and draft, or choose the preferred layout in Settings.
+
+**Gradebook storage:** JSON remains the default. In the first-run wizard or Settings, an unencrypted gradebook can be explicitly migrated to SQLite with a verified backup and a return path. Protected profiles are not moved to an unencrypted database. [Details in Russian](https://aspezio.github.io/Proverka-Zadaniy/platform.html#sqlite-working-storage).
 
 Already keeping grades in Excel? Open **Журнал группы → Из Excel…** and review the column and semester mapping before importing.
 

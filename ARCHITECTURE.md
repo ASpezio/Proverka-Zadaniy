@@ -30,14 +30,14 @@ Excel / Word                                             условие и ру�
 |---|---|
 | Просмотр и редактирование документов | [document-workspace.mjs](ui/modules/checking/document-workspace.mjs), [office-renderer.mjs](ui/modules/checking/office-renderer.mjs), [office-charts.mjs](ui/modules/checking/office-charts.mjs), [word-edits.mjs](ui/modules/checking/word-edits.mjs) |
 | Фото и листы | [picture-gallery.mjs](ui/modules/checking/picture-gallery.mjs), [workbook-grid.mjs](ui/modules/checking/workbook-grid.mjs) |
-| Текстовый Markdown | [document-markdown.mjs](ui/modules/checking/document-markdown.mjs) |
+| Текстовый Markdown | [passive-markdown.mjs](ui/modules/passive-markdown.mjs) (просмотр документов и обновлений) |
 | Графики журнала | [charts.mjs](ui/modules/journal/charts.mjs) |
 
 [Генератор редакций](tools/prepare_edition_ui.js) сохраняет только импорты и ресурсы соответствующей редакции; [tsconfig](tools/quality/tsconfig.json) перечисляет область строгого checkJs. Большая часть экранов пока остаётся в `app.js`, и проверка типизации не охватывает весь UI. Новые участки тестируются на стенде и в составе каждой редакции, нативная проверка Windows остаётся отдельной.
 
 ## Две оболочки, одна предметная логика
 
-В поставке локальный HTML/JS работает в WebView2; Tauri передаёт команды и события между окном и Rust. В браузерном стенде [tools/devserver](tools/devserver/src/main.rs) подключает тот же модуль Rust и предоставляет тестовый транспорт на loopback. Успех Playwright не доказывает работу Windows-микрофона, системного диалога, подписи EXE или AppContainer.
+В поставке локальный HTML/JS работает в WebView2; Tauri передаёт команды и события между окном и Rust. Чат в обоих режимах работает в одном дочернем WebView с отдельной меткой и ограниченными командами. Перенос между главным и отдельным окном не меняет его полномочия; скрытие останавливает диктовку. В браузерном стенде [tools/devserver](tools/devserver/src/main.rs) подключает тот же модуль Rust и предоставляет тестовый транспорт на loopback. Успех Playwright не доказывает работу Windows-микрофона, системного диалога, подписи EXE или AppContainer.
 
 Полная редакция позволяет выбирать состав видимых модулей. Специализированные `checking-only` и `journal-only` собираются отдельно. Скрыть кнопку недостаточно: метод на стороне ядра должен проверять режим. Данные профиля, включая работы и ключи, в тестовые примеры и issues не копируют.
 

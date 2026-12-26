@@ -183,6 +183,7 @@ fn uninstall_snapshot_is_portable_and_profile_move_fails_before_touching_destina
             expected
         );
         assert!(!data.join("backups/.undo-publish.lock").exists());
+        assert!(!data.join("backups/.daily-publish.lock").exists());
         assert!(fs::read_dir(data)
             .unwrap()
             .all(|e| !crate::engine::core::sqlite_physical(&e.unwrap().file_name())));
