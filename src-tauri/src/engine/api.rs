@@ -173,7 +173,7 @@ const LOCKED_WHILE_RUNNING: &[&str] = &[
 
 pub const LOCK_MESSAGE: &str = "Нейросеть сейчас проверяет работы — это действие может изменить ход проверки или её результаты. Дождитесь окончания или нажмите «Остановить».";
 
-#[cfg(not(feature = "checking-only"))]
+// Экспорт списка вариантов доступен и в редакции проверки.
 fn write_journal_export(core: &Core, path: &str, bytes: &[u8]) -> Result<(), String> {
     let dest = std::path::Path::new(path);
     #[cfg(not(feature = "journal-only"))]
