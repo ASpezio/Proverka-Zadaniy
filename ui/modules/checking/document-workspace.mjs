@@ -2,7 +2,7 @@ import { createPptReference } from "./ppt-reference-controls.mjs";
 import { createPictureGallery } from "./picture-gallery.mjs";
 import { createOfficeRenderer } from "./office-renderer.mjs";
 import { xlCol, xlRef, xlPos, xlPreviewMerges } from "./workbook-grid.mjs";
-import { mdToHtml } from "./document-markdown.mjs";
+import { mdToHtml } from "../passive-markdown.mjs";
 
 // IPC, подтверждения и состояние принадлежат оболочке. Модуль не запускает
 // просмотрщик при импорте и не читает глобальные переменные главного окна.

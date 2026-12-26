@@ -20,8 +20,8 @@ function playChatSound(event) {
   soundQueue=soundQueue.then(async()=>{
     try {
       if(TAURI)setChatSoundSettings(await api("chat_sound_settings"));
-      else if(window.opener?.location.origin===location.origin)
-        setChatSoundSettings(window.opener.previewChatSoundSettings?.());
+      else if(typeof previewOwner==="function")setChatSoundSettings(previewOwner()?.previewChatSoundSettings?.());
+      else if(window.opener?.location.origin===location.origin)setChatSoundSettings(window.opener.previewChatSoundSettings?.());
       SND.play(name);
     }catch(_) {/* Audio must never affect the dialog or its response. */}
   });

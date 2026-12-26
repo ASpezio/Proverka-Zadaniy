@@ -254,7 +254,6 @@ fn revision_replaced_while_model_runs_cannot_publish_or_cache_result() {
     .is_err());
     for name in [
         "journal_add",
-        "journal_export",
         "export_feedback",
         "report_preview",
         "moodle_ws_push",
@@ -264,6 +263,8 @@ fn revision_replaced_while_model_runs_cannot_publish_or_cache_result() {
             super::super::api::LOCK_MESSAGE
         );
     }
+    assert!(safety_api(&core,"journal_export",&Json::obj().with("path",&paths[0]).with("format","xlsx")).is_err());
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(),"Вместо первой работы совершенно другой ответ");
     release.send(()).unwrap();
     finished(&rx);
     {

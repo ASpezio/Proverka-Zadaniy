@@ -25,6 +25,17 @@ public static class EditionWindow {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
     public static string Candidates { get; private set; }
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h,int command);
+    public static void MinimizeRestore(IntPtr h) {
+        ShowWindowAsync(h,6);System.Threading.Thread.Sleep(120);ShowWindowAsync(h,9);
+    }
+    public static int VisibleCount(uint pid, string title) {
+        int count=0;EnumWindows((h,_)=>{
+            uint owner;var name=new StringBuilder(256);GetWindowText(h,name,name.Capacity);
+            if(IsWindowVisible(h) && GetWindowThreadProcessId(h,out owner)!=0 && owner==pid && name.ToString()==title) count++;
+            return true;
+        },IntPtr.Zero);return count;
+    }
     public static IntPtr Find(uint pid, string expectedTitle) { return FindMin(pid, expectedTitle, 900, 550); }
     public static IntPtr FindMin(uint pid, string expectedTitle, int minWidth, int minHeight) {
         var result = IntPtr.Zero;
@@ -90,6 +101,35 @@ function Open-Assistant([IntPtr] $Hwnd) {
     $pattern = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
 }
+function Wait-Control([IntPtr] $Hwnd,[string] $Id,[string] $Expected = '') {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $r=[System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+            $cond=[System.Windows.Automation.PropertyCondition]::new(
+              [System.Windows.Automation.AutomationElement]::AutomationIdProperty,$Id)
+            $v=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
+            if ($v -and !$v.Current.IsOffscreen -and (!$Expected -or $v.Current.Name -eq $Expected)) {
+                if ($Id -ne 'composer') { return $v }
+                # Поле уже есть в DOM, пока из профиля ещё загружается диалог.
+                $edit=[System.Windows.Automation.ValuePattern]$v.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($v.Current.IsEnabled -and !$edit.Current.IsReadOnly) { return $v }
+            }
+            # Текстовые метки могут присутствовать в UIA только как узел Text без AutomationId.
+            if ($Expected) {
+                $c=[System.Windows.Automation.PropertyCondition]::new(
+                  [System.Windows.Automation.AutomationElement]::NameProperty,$Expected)
+                $t=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c)
+                if($t -and !$t.Current.IsOffscreen){return $t}
+            }
+        } catch {}
+        Start-Sleep -Milliseconds 250
+    } while($clock.Elapsed.TotalSeconds -lt 35)
+    throw "Не найден доступный элемент ${Id}: ${Expected}"
+}
+function Press-Control($Element) {
+    ([System.Windows.Automation.InvokePattern]$Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+}
 function Wait-Assistant([int] $PidToFind) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt 40) {
@@ -126,6 +166,7 @@ function Test-Screen([string] $Mode, [string] $File, [string] $Title) {
         $launch.EnvironmentVariables.Remove($key)
     }
     $launch.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $temp 'webview'
+    $launch.EnvironmentVariables['PV_QA_CHAT_PRINCIPAL']='1'
     $p = [Diagnostics.Process]::Start($launch)
     $last = 'Главное окно ещё не найдено'
     try {
@@ -166,12 +207,35 @@ function Test-Screen([string] $Mode, [string] $File, [string] $Title) {
                     if ($assistantButton) { throw 'Кнопка ИИ осталась в journal-only' }
                 } else {
                     if (!$assistantButton) { throw 'Кнопка ИИ отсутствует в checking-only' }
+                    $floatingTitle='Проверка заданий — Диалог с ИИ'
                     Open-Assistant $hwnd
-                    $chat = Wait-Assistant $p.Id
+                    [void](Wait-Control $hwnd 'chatIsolation' 'Изоляция подтверждена: docked')
+                    if([EditionWindow]::VisibleCount($p.Id,$floatingTitle) -ne 0){throw 'Открылось второе окно вместо встроенного чата'}
+                    $field=Wait-Control $hwnd 'composer'
+                    $value=[System.Windows.Automation.ValuePattern]$field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                    $value.SetValue('Черновик нативного теста')
+                    Press-Control (Wait-Control $hwnd 'dockChat' 'Открыть в отдельном окне')
+                    [EditionWindow]::MinimizeRestore($hwnd)
+                    $chat=Wait-Assistant $p.Id
+                    [void](Wait-Control $chat 'chatIsolation' 'Изоляция подтверждена: window')
                     Open-Assistant $hwnd
-                    $again = Wait-Assistant $p.Id
-                    if ($again -ne $chat) { throw 'Повторное открытие создало другое окно чата' }
-                    Write-Host 'OK: окно ИИ открывается и повторно используется'
+                    $again=Wait-Assistant $p.Id
+                    if($again -ne $chat -or [EditionWindow]::VisibleCount($p.Id,$floatingTitle) -ne 1){throw 'Повторное открытие создало другой диалог'}
+                    $field=Wait-Control $chat 'composer'
+                    $value=[System.Windows.Automation.ValuePattern]$field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                    if ($value.Current.Value -ne 'Черновик нативного теста'){throw 'При отсоединении потерян черновик'}
+                    Press-Control (Wait-Control $chat 'dockChat' 'Прикрепить к основному окну')
+                    [void](Wait-Control $hwnd 'chatIsolation' 'Изоляция подтверждена: docked')
+                    $field=Wait-Control $hwnd 'composer'
+                    $value=[System.Windows.Automation.ValuePattern]$field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                    if ($value.Current.Value -ne 'Черновик нативного теста'){throw 'При прикреплении потерян черновик'}
+                    if([EditionWindow]::VisibleCount($p.Id,$floatingTitle) -ne 0){throw 'Отдельное окно осталось открытым после прикрепления'}
+                    Press-Control (Wait-Control $hwnd 'backToApp')
+                    [void](Wait-Control $hwnd 'chatGlobalBtn')
+                    Open-Assistant $hwnd
+                    [void](Wait-Control $hwnd 'composer')
+                    Write-Host 'OK: настоящий WebView2, dock → window → dock → приложение; черновик, singleton и отказ generic IPC в обоих host'
+
                 }
                 return
             }

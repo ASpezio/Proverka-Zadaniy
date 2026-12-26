@@ -899,30 +899,73 @@ pub fn portable_dir() -> Option<PathBuf> {
     }
 }
 
-/// Папка данных переехала (флешка получила другую букву диска, данные перенесли в «Данные»):
-/// пути в сохранённом JSON, указывающие в прежнюю папку, — в текущую. Прежняя запоминается в `data_dir.txt`.
-pub fn rewrite_moved_dir(text: String, data_dir: &Path) -> String {
-    let Ok(old) = std::fs::read_to_string(data_dir.join("data_dir.txt")) else { return text };
-    let old = old.trim().to_string();
-    let new = data_dir.to_string_lossy().to_string();
-    if old.is_empty() || old == new {
-        return text;
+/// Стандартный путь из диалога и расширенный путь от Windows canonicalize
+/// могут обозначать один диск/UNC. Сравниваем компоненты, не текст подстроки;
+/// прочие пространства имён устройств не считаем эквивалентными.
+fn profile_tail<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Ok(tail) = path.strip_prefix(root) { return Some(tail); }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let (mut child, mut parent) = (path.components(), root.components());
+        if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (child.next(), parent.next()) {
+            let aliases = match (a.kind(), b.kind()) {
+                (Prefix::Disk(x), Prefix::VerbatimDisk(y)) | (Prefix::VerbatimDisk(x), Prefix::Disk(y)) => x.eq_ignore_ascii_case(&y),
+                (Prefix::UNC(a, b), Prefix::VerbatimUNC(c, d)) | (Prefix::VerbatimUNC(a, b), Prefix::UNC(c, d)) => a == c && b == d,
+                _ => false,
+            };
+            if aliases && parent.all(|c| child.next() == Some(c)) { return Some(child.as_path()); }
+        }
     }
-    let (oj, nj) = (Json::Str(old).to_string(), Json::Str(new).to_string());
-    text.replace(oj.trim_matches('"'), nj.trim_matches('"'))
+    None
 }
 
-/// Пути в сохранённом JSON (сессия, настройки), указывающие в старую папку данных, — в новую.
-pub fn rewrite_old_dir(text: String, data_dir: &Path) -> String {
-    let text = rewrite_moved_dir(text, data_dir);
-    let Some(base) = data_dir.parent() else { return text };
-    let old = base.join("ru.pspu.proverka").to_string_lossy().to_string();
-    let new = data_dir.to_string_lossy().to_string();
-    if old == new || Path::new(&old).join("session.json").exists() {
-        return text;
+/// Перенос профиля меняет только известные ссылки на файлы. Ни критерий/отзыв,
+/// ни соседняя папка с таким же началом имени не принадлежат переносимым данным.
+fn profile_document(text: &str, data_dir: &Path) -> Result<Json, String> {
+    let mut doc = json::parse(text)?;
+    let mut old_dirs = Vec::new();
+    if let Ok(old) = std::fs::read_to_string(data_dir.join("data_dir.txt")) {
+        let old = Path::new(old.trim());
+        if old.is_absolute() && old != data_dir {
+            old_dirs.push(old.to_owned());
+        }
     }
-    let (oj, nj) = (Json::Str(old).to_string(), Json::Str(new).to_string());
-    text.replace(oj.trim_matches('"'), nj.trim_matches('"'))
+    if let Some(parent) = data_dir.parent() {
+        let legacy = parent.join("ru.pspu.proverka");
+        if legacy != data_dir && !legacy.join("session.json").try_exists().unwrap_or(true) {
+            old_dirs.push(legacy);
+        }
+    }
+    let rebase = |field: &mut Json| {
+        let Json::Str(value) = field else { return };
+        let path = Path::new(value.as_str());
+        let Some(tail) = old_dirs.iter().find_map(|old| profile_tail(path, old)) else { return };
+        if tail.components().any(|c| c == std::path::Component::ParentDir) { return; }
+        let target = if tail.as_os_str().is_empty() { data_dir.to_owned() } else { data_dir.join(tail) };
+        *value = target.to_string_lossy().into_owned();
+    };
+    for section in ["tasks", "works"] {
+        if let Some(Json::Arr(rows)) = doc.get_mut(section) {
+            for row in rows {
+                if let Some(p) = row.get_mut("path") { rebase(p); }
+                if let Some(Json::Arr(files)) = row.get_mut("sources") {
+                    files.iter_mut().for_each(rebase);
+                }
+                if let Some(p) = row.get_mut("outcome").and_then(|o| o.get_mut("path")) { rebase(p); }
+            }
+        }
+    }
+    if let Some(p) = doc.get_mut("backup").and_then(|b| b.get_mut("dir")) { rebase(p); }
+    if let Some(llama) = doc.get_mut("llama") {
+        for name in ["bin_dir", "models_dir"] {
+            if let Some(p) = llama.get_mut(name) { rebase(p); }
+        }
+        if let Some(Json::Arr(files)) = llama.get_mut("selected") {
+            files.iter_mut().for_each(rebase);
+        }
+    }
+    Ok(doc)
 }
 
 /// Перенос данных из старой папки: переименованием, а если не вышло — копированием.
@@ -959,7 +1002,7 @@ impl Core {
         // шифрование персональных данных (152-ФЗ): ключ, расшифрованные копии, старые файлы
         super::vault::init(&data_dir);
         super::vault::clean_temp();
-        let saved = std::fs::read_to_string(data_dir.join("settings.json")).ok().map(|t| rewrite_old_dir(t, &data_dir)).and_then(|s| json::parse(&s).ok()).unwrap_or(Json::Null);
+        let saved = std::fs::read_to_string(data_dir.join("settings.json")).ok().and_then(|t| profile_document(&t, &data_dir).ok()).unwrap_or(Json::Null);
         // в сохранённом списке направлений ещё нет школы — добавляем один раз
         let legacy_credentials = settings::has_credentials(&saved);
         let saved = {
@@ -3371,8 +3414,7 @@ impl Core {
         };
         // файлы из архивов Moodle лежали в старой папке данных `ru.pspu.proverka` — после переноса
         // пути в сессии указывают туда; заменяем на новую папку
-        let text = rewrite_old_dir(text, &self.data_dir);
-        let doc = json::parse(&text)?;
+        let doc = profile_document(&text, &self.data_dir)?;
         for section in ["tasks", "works"] {
             if !matches!(doc.get(section), Json::Arr(_))
                 || doc.get(section).as_arr().iter().any(|entry| entry.get("path").str_or("").is_empty())
@@ -4453,6 +4495,66 @@ mod data_dir_tests {
         assert!(keep_old_profile(&old,&new)); // старый пустой lock — не новый профиль
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn extended_windows_path_keeps_the_native_profile_boundary() {
+        for (root, path) in [
+            (r"C:\Данные", r"\\?\C:\Данные\архив\ПР1.txt"),
+            (r"\\?\C:\Данные", r"C:\Данные\архив\ПР1.txt"),
+            (r"\\сервер\ресурс\Данные", r"\\?\UNC\сервер\ресурс\Данные\архив\ПР1.txt"),
+        ] {
+            assert_eq!(profile_tail(Path::new(path), Path::new(root)), Some(Path::new(r"архив\ПР1.txt")));
+        }
+        assert!(profile_tail(Path::new(r"\\?\C:\Данные-архив\ПР1.txt"), Path::new(r"C:\Данные")).is_none());
+    }
+
+    #[cfg(not(feature = "journal-only"))]
+    #[test]
+    fn opening_moved_profile_keeps_neighbor_files_and_verbatim_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Данные");
+        let new = home.path().join("Перенесено");
+        let neighbor = home.path().join("Данные-архив");
+        let inside = old.join("imported").join("Основная.txt");
+        let external = neighbor.join("Внешняя.txt");
+        let note = format!("Не изменять пример пути: {}", inside.display());
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&neighbor).unwrap();
+        std::fs::write(&inside, "Синтетическая работа").unwrap();
+        std::fs::write(&external, "Синтетическое приложение").unwrap();
+        let attachment = old.join("imported").join("Дополнение.txt");
+        std::fs::write(&attachment, "Синтетическое вложение").unwrap();
+        let works = vec![
+            Json::obj().with("path", inside.to_str().unwrap()).with("free_note", &note)
+                .with("sources", vec![attachment.to_str().unwrap().to_owned()]),
+            Json::obj().with("path", external.to_str().unwrap()).with("free_note", &note),
+        ];
+        std::fs::write(old.join("session.json"), Json::obj().with("tasks", Json::arr())
+            .with("works", Json::Arr(works)).to_string()).unwrap();
+        // Не запускаем внешние программы. Проверяем известные пути в настройках
+        // и произвольный текст критерия при старте и повторном сохранении.
+        std::fs::write(old.join("settings.json"), Json::obj().with("criteria", &note)
+            .with("llama", Json::obj().with("bin_dir", old.join("bin").to_str().unwrap())
+                .with("models_dir", neighbor.to_str().unwrap())).to_string()).unwrap();
+        std::fs::write(old.join("data_dir.txt"), old.to_str().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        for _ in 0..2 {
+            let core = Core::new(new.clone(), Arc::new(super::super::http::StdHttp), Arc::new(|_, _| {}));
+            let ws = core.ws.lock().unwrap();
+            assert_eq!(ws.works.len(), 2);
+            assert!(ws.works.iter().any(|w| Path::new(&w.path) == external && w.unavailable.is_empty()));
+            let internal = ws.works.iter().find(|w| Path::new(&w.path) == new.join("imported/Основная.txt")).unwrap();
+            assert!(internal.unavailable.is_empty());
+            assert_eq!(internal.sources, vec![new.join("imported/Дополнение.txt").to_str().unwrap()]);
+            assert!(ws.works.iter().all(|w| w.free_note.as_deref() == Some(note.as_str())));
+            drop(ws);
+            let st = core.settings();
+            assert_eq!(st.get("criteria").as_str(), Some(note.as_str()));
+            assert_eq!(st.get("llama").get("bin_dir").as_str(), new.join("bin").to_str());
+            assert_eq!(st.get("llama").get("models_dir").as_str(), neighbor.to_str());
+        }
+    }
+
     #[test]
     fn migrates_old_folder() {
         let base = std::env::temp_dir().join(format!("proverka-mig-{}", std::process::id()));
@@ -4464,8 +4566,8 @@ mod data_dir_tests {
         let new = base.join("proverka");
         migrate_data_dir(&old, &new);
         assert!(new.join("session.json").exists() && !old.exists());
-        let t = rewrite_old_dir(super::super::vault::read_to_string(new.join("session.json")).unwrap(), &new);
-        assert!(t.contains("proverka") && !t.contains("ru.pspu.proverka"), "{}", t);
+        let doc = profile_document(&super::super::vault::read_to_string(new.join("session.json")).unwrap(), &new).unwrap();
+        assert_eq!(doc.get("works").idx(0).get("path").as_str(), new.join("moodle/a.docx").to_str());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

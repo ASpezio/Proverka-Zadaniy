@@ -87,6 +87,33 @@ const {chromium} = require("playwright");
     assert.ok(result.imported?.groups.some(g => g.changed === 1), JSON.stringify(result.imported || result));
     await page.locator("#jiOk").waitFor({state:"detached"});
     for (const [k,v] of [["ПР1",5],[b,4],[c,3]]) assert.equal((await current())[k].grade,v);
+    // Two real filter changes: the older Excel read completes after the Access read.
+    // Wait for the original onchange to finish, not a timing-dependent sleep.
+    await page.evaluate(() => {
+      const field = document.querySelector("#jfSub"), change = field.onchange;
+      field.onchange = async function(event) {
+        const value = this.value;
+        try { await change.call(this,event); }
+        finally { document.documentElement.dataset.completedSubject = value; }
+      };
+    });
+    let release;
+    const gate = new Promise(resolve => {release=resolve;});
+    await page.route("**/api/journal", async route => {
+      const result = await route.fetch();
+      if (route.request().postDataJSON().f_subject === "Excel") await gate;
+      await route.fulfill({response:result});
+    });
+    try {
+      const pending = page.waitForRequest(r => r.url().endsWith("/api/journal") && r.postDataJSON().f_subject === "Excel");
+      await page.locator("#jfSub").selectOption("Excel");
+      await pending;
+      await page.locator("#jfSub").selectOption("Access");
+      await page.waitForFunction(()=>document.documentElement.dataset.completedSubject === "Access");
+    } finally { release(); }
+    await page.waitForFunction(()=>document.documentElement.dataset.completedSubject === "Excel");
+    assert.equal(await page.locator("#jfSub").inputValue(),"Access");
+    assert.deepEqual(await page.locator("th[data-topic]").evaluateAll(th=>th.map(x=>x.dataset.topic)),[c]);
     assert.deepEqual(errors,[]);
     console.log("OK: три «ПР1» в журнале, отдельные оценки, фильтр и импорт Excel в выбранный столбец.");
   } finally {

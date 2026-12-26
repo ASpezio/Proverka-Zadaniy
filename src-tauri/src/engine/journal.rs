@@ -1073,7 +1073,9 @@ impl Journal {
         }
         let mut n = 0;
         for c in codes {
-            if self.kind_of(group, c) == "custom" {
+            // Пропуск защищённой темы не превращается в выставленную оценку даже по старому списку кодов.
+            let topic = self.topic(group, c);
+            if topic.kind == "custom" || topic.no_two || topic.no_debt {
                 continue;
             }
             for s in &students {

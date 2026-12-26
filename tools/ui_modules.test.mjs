@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {xlCol, xlRef, xlPos, xlPreviewMerges} from "../ui/modules/checking/workbook-grid.mjs";
-import {mdToHtml} from "../ui/modules/checking/document-markdown.mjs";
+import {mdToHtml} from "../ui/modules/passive-markdown.mjs";
 import {officeChart} from "../ui/modules/checking/office-charts.mjs";
 import {svgBars, svgHBars, svgStacks, svgLines, svgGroupBars, svgHMulti, svgScatter} from "../ui/modules/journal/charts.mjs";
 
@@ -23,6 +23,13 @@ test("Excel: столбцы, границы экрана, скрытая стр�
 test("Markdown документа: экранированный текст, конец списка и незакрытый блок кода", () => {
   assert.equal(mdToHtml("# Заголовок\n- **вывод**\n- <пример>\n\n```\nx < 2", escape),
     "<h2>Заголовок</h2><ul><li><b>вывод</b></li><li>&lt;пример&gt;</li></ul><pre><code>x &lt; 2</code></pre>");
+});
+
+test("Описание релиза: обычные маркеры старых клиентов, разметка и пассивные изображения", () => {
+  const notes = "• Для старой версии\n- **Для новой.** <b>Текст</b>\n\n1. [Страница](https://example.invalid)\n2. ![Иллюстрация](image.png)";
+  assert.equal(mdToHtml(notes, escape, 4096), "<ul><li>Для старой версии</li><li><b>Для новой.</b> &lt;b&gt;Текст&lt;/b&gt;</li></ul><ol><li><u>Страница</u></li><li><u>Иллюстрация</u></li></ol>");
+  const long = "<пример> [" + "данные".repeat(900);
+  assert.equal(mdToHtml(long, escape, 4096), "<p>" + escape(long) + "</p>");
 });
 
 test("График Office: отсутствие значения не сдвигает подпись следующей точки", () => {

@@ -45,6 +45,49 @@ const assert = require("node:assert/strict"), fs = require("node:fs"), os = requ
       await result.waitFor({state:"detached"});
       assert.ok(fs.statSync(file).size > 200);
     }
+    // Two semesters share the public label; protected blanks must survive a stale bulk request too.
+    for (const [code,extra] of [["Без двойки",{no_two:true}],["По желанию",{no_debt:true}],
+      ["ПР1",{semester:"1 семестр"}],["ПР1",{semester:"2 семестр"}]]) {
+      await api("journal_topic",{group,code,create_only:true,topic:{kind:"work",subject:"Excel",deadline:"2000-02-01T10:00",...extra}});
+    }
+    const before = (await api("journal")).groups.find(g => g.name === group);
+    const topics = before.topics.filter(t => t.code_label === "ПР1" || t.code === "ПР1");
+    assert.equal(topics.length,2);
+    const protectedCodes = ["Без двойки","По желанию"];
+    const bulk = {group,codes:[...protectedCodes,...topics.map(t=>t.code)],grade:2};
+    const preview = await api("operation_preview",{target:"journal_fill",params:bulk});
+    assert.ok(preview.lines.some(s => s.includes("новых оценок — 2,")),preview.lines.join("\n"));
+    await page.reload();
+    await page.locator('[data-view="journal"]').click();
+    for (const code of protectedCodes) {
+      await page.locator(`th[data-topic="${code}"]`).click();
+      await page.locator("#tpSave").waitFor();
+      assert.equal(await page.locator("#tpFill").count(),0);
+      await page.keyboard.press("Escape");
+      await page.locator("#drawer.on").waitFor({state:"detached"});
+    }
+    await page.locator(`th[data-topic="${topics[0].code}"]`).click();
+    assert.ok(await page.locator("#tpFill").isEnabled());
+    await page.locator("#tpNoTwo").check();
+    assert.ok(await page.locator("#tpFill").isDisabled());
+    await page.keyboard.press("Escape"); // Не сохранять этот флаг.
+    await page.locator("#drawer.on").waitFor({state:"detached"});
+    await page.locator("#jFill").click();
+    const confirm = page.getByRole("alertdialog").filter({hasText:"Подтвердите"});
+    const question = await confirm.innerText();
+    assert.match(question,/2 клеток/);
+    for(const text of ["Excel","1 семестр","2 семестр"]) assert.ok(question.includes(text),question);
+    for(const text of [...protectedCodes,"@pv-pr:"]) assert.ok(!question.includes(text),question);
+    await confirm.getByRole("button",{name:"Да",exact:true}).click();
+    const apply = page.getByRole("alertdialog").filter({hasText:"Оценки за несданные работы"});
+    await apply.getByRole("button",{name:"Применить"}).click();
+    await page.getByText("Поставлено «2»: 2",{exact:true}).waitFor();
+    const cells = (await api("journal")).groups.find(g=>g.name===group).students[0].cells;
+    for(const code of protectedCodes) assert.equal(cells[code]?.raw ?? null,null);
+    for(const {code} of topics) assert.equal(cells[code].raw,2);
+    assert.equal(cells["Сдано"].raw,2);
+    assert.equal(cells["Возврат"].raw,0);
+    console.log("PASS: bulk grade preview and save protect optional topics, distinguish scoped topics and preserve returns");
     assert.deepEqual(errors,[]);
     console.log("PASS: debtor dialog filters a submitted 2, retains returns, writes Word and Excel and remembers the choice");
   } finally { await browser?.close(); await servers.close(); fs.rmSync(dir,{recursive:true,force:true}); }

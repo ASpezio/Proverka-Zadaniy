@@ -171,9 +171,17 @@ fn request_subject_install(args: &[String]) -> bool {
     requested
 }
 
+fn local_app_origin(url:&tauri::Url)->bool {
+    url.port().is_none() && url.username().is_empty() && url.password().is_none() &&
+        ((matches!(url.scheme(),"http"|"https") && url.host_str()==Some("tauri.localhost")) ||
+         (url.scheme()=="tauri" && url.host_str()==Some("localhost")))
+}
+fn main_caller(view:&tauri::Webview)->bool {
+    view.label()=="main" && view.url().is_ok_and(|url|local_app_origin(&url)&&matches!(url.path(),"/"|"/index.html"))
+}
 #[tauri::command]
-async fn api(window:tauri::WebviewWindow, state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
-    if window.label() != "main" || method.starts_with("chat_") { return Err("Команда недоступна".into()); }
+async fn api(window:tauri::Webview, state: tauri::State<'_, Arc<Core>>, method: String, payload: String) -> Result<String, String> {
+    if !main_caller(&window) || method.starts_with("chat_") { return Err("Команда недоступна".into()); }
     #[cfg(not(feature = "journal-only"))]
     if method == "take_subject_install_request" {
         let requested = SUBJECT_REQUEST.swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -277,7 +285,7 @@ fn main() {
             register_toast_id(&data_dir, &app.config().identifier);
             build_tray(app)?;
             // окно создаётся скрытым: при автозапуске «свёрнутым в трей» оно так и остаётся
-            if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = app.get_window("main") {
                 #[cfg(feature = "journal-only")]
                 let _ = w.set_title("Журнал группы");
                 if !start_hidden {
@@ -290,9 +298,17 @@ fn main() {
         .on_window_event(|window, event| {
             use tauri::Manager;
             #[cfg(not(feature = "journal-only"))]
-            if window.label()=="assistant-chat" {
+            if matches!(event,tauri::WindowEvent::Focused(true)){chat_window::host_shown(window.app_handle(),window.label());}
+            #[cfg(not(feature = "journal-only"))]
+            if matches!(event,tauri::WindowEvent::Focused(false)){chat_window::host_focus_lost(window.app_handle(),window.label());}
+            #[cfg(not(feature = "journal-only"))]
+            if matches!(event,tauri::WindowEvent::Resized(_)) && window.is_minimized().unwrap_or(false) {
+                chat_window::host_hidden(window.app_handle(),window.label());
+            }
+            #[cfg(not(feature = "journal-only"))]
+            if window.label()==chat_window::FLOAT {
                 if let tauri::WindowEvent::CloseRequested{api,..}=event {
-                    if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {api.prevent_close();let _=window.emit("chat_close_requested","{}");}
+                    if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {api.prevent_close();chat_window::request_close(window.app_handle());}
                 } return;
             }
             if window.label() != "main" { return; }
@@ -302,10 +318,12 @@ fn main() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) && pref("close_to_tray") {
                         api.prevent_close();
+                        #[cfg(not(feature = "journal-only"))]
+                        chat_window::host_hidden(window.app_handle(),"main");
                         let _ = window.hide();
                     } else {
                         #[cfg(not(feature = "journal-only"))]
-                        if let Some(chat)=window.app_handle().get_webview_window("assistant-chat"){engine::chat::invalidate(&window.app_handle().state::<Arc<Core>>());let _=chat.destroy();}
+                        {api.prevent_close();chat_window::shutdown_main(window.app_handle().clone());}
                     }
                 }
                 // свернуть — тоже в трей
@@ -350,7 +368,7 @@ fn show_notification<R: tauri::Runtime>(app: &tauri::AppHandle<R>, payload: &str
     // окно перед глазами — сообщение уже показано в самом приложении, отдельное уведомление Windows не нужно
     if j.get("kind").str_or("") != "test" {
         let in_front = app
-            .get_webview_window("main")
+            .get_window("main")
             .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) && w.is_focused().unwrap_or(false))
             .unwrap_or(false);
         if in_front {
@@ -404,7 +422,7 @@ static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -502,7 +520,7 @@ fn refresh_tray(app: &tauri::AppHandle) {
             let _ = tray.set_menu(Some(menu));
         }
     }
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_window("main") {
         use tauri::window::{ProgressBarState, ProgressBarStatus};
         let state = if running {
             ProgressBarState { status: Some(ProgressBarStatus::Normal), progress: Some(pct) }

@@ -5,12 +5,12 @@ use crate::engine::{
 };
 use std::{
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{webview::WebviewBuilder, window::WindowBuilder, AppHandle, Emitter, Manager, PhysicalPosition, State, Webview, WebviewUrl};
 use tauri_plugin_dialog::DialogExt;
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -22,14 +22,14 @@ use mic_permission::{mic_action, Gate, Preference};
 
 // Store only a DPAPI-protected fixed marker in the *local application* profile,
 // outside the journal/transfer/backup database. Neither audio nor device IDs go here.
-fn mic_preference_path(window: &WebviewWindow) -> Result<std::path::PathBuf, String> {
+fn mic_preference_path(window: &Webview) -> Result<std::path::PathBuf, String> {
     window
         .path()
         .app_local_data_dir()
         .map(|p| p.join("chat-microphone-v1.dpapi"))
         .map_err(|_| "Недоступны локальные настройки микрофона".into())
 }
-fn mic_preference(window: &WebviewWindow) -> Preference {
+fn mic_preference(window: &Webview) -> Preference {
     use std::io::Read;
     if !cfg!(windows) {
         return Preference::Ask;
@@ -50,7 +50,7 @@ fn mic_preference(window: &WebviewWindow) -> Preference {
         _ => Preference::Ask,
     }
 }
-fn save_mic_preference(window: &WebviewWindow, pref: Preference) -> Result<(), String> {
+fn save_mic_preference(window: &Webview, pref: Preference) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Сохранение разрешения доступно в приложении Windows".into());
     }
@@ -74,7 +74,13 @@ fn save_mic_preference(window: &WebviewWindow, pref: Preference) -> Result<(), S
         .map_err(|_| "Не удалось сохранить разрешение микрофона".into())
 }
 
+#[path = "chat_layout.rs"]
+mod layout;
+use layout::{current,visible,raw_generation,present,resume_main,destroy_locked};
+pub(crate) use layout::{host_hidden,host_shown,host_focus_lost,request_close,shutdown_main};
+
 const LABEL: &str = "assistant-chat";
+pub const FLOAT: &str = "assistant-chat-window";
 const METHODS: &[&str] = &[
     "chat_history_new",
     "chat_history_get",
@@ -104,7 +110,14 @@ const METHODS: &[&str] = &[
 ];
 #[derive(Default)]
 pub struct Shell {
-    opening: Mutex<bool>,
+    placement: Mutex<()>,
+    showing: AtomicBool,
+    presented: AtomicBool,
+    host_main: AtomicBool,
+    close_requested: AtomicU64,
+    closing: AtomicBool,
+    generation: AtomicU64,
+    capture_epoch: AtomicU64,
     contexts: Mutex<Vec<Json>>,
     theme: Mutex<Json>,
     drop_paths: Mutex<Vec<String>>,
@@ -123,31 +136,24 @@ fn access(core: &Core) -> Result<(), String> {
     }
     Ok(())
 }
-fn from(window: &WebviewWindow, label: &str) -> Result<(), String> {
-    if window.label() != label {
+fn from(window: &Webview, label: &str) -> Result<(), String> {
+    if window.label() != label || (label=="main" && !crate::main_caller(window)) {
         return Err("Команда недоступна в этом окне".into());
     }
     let url = window.url().map_err(|e| e.to_string())?;
-    let trusted = local_origin(&url);
+    let trusted = crate::local_app_origin(&url);
     if !trusted || (label == LABEL && url.path() != "/chat.html") {
         return Err("Недоверенная страница".into());
     }
     Ok(())
 }
-fn local_origin(url: &tauri::Url) -> bool {
-    url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && ((matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"))
-            || (url.scheme() == "tauri" && url.host_str() == Some("localhost")))
-}
 fn local_page(url: &tauri::Url) -> bool {
-    local_origin(url) && url.path() == "/chat.html"
+    crate::local_app_origin(url) && url.path() == "/chat.html"
 }
 
 #[tauri::command]
 pub async fn chat_open(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     core: State<'_, Arc<Core>>,
     shell: State<'_, Arc<Shell>>,
@@ -164,6 +170,8 @@ pub async fn chat_open(
     {
         return Err("Недопустимый контекст".into());
     }
+    let _placement=shell.placement.lock().unwrap();access(&core)?;
+    if shell.closing.load(Ordering::Acquire){return Err("Приложение закрывается".into());}
     {
         let mut q = shell.contexts.lock().unwrap();
         if q.len() >= 8 {
@@ -171,48 +179,33 @@ pub async fn chat_open(
         }
         q.push(c);
     }
-    if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-        return Ok(());
+    let dock=core.settings().get("chat_layout").as_str()!=Some("window");
+    if let Some(w)=app.get_webview(LABEL){
+        let dock=if shell.presented.load(Ordering::Acquire){w.window().label()=="main"}else{dock};
+        return present(&w,dock,&shell);
     }
-    {
-        let mut flag = shell.opening.lock().unwrap();
-        if *flag {
-            return Ok(());
-        }
-        *flag = true;
-    }
-    let builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("chat.html".into()))
+    let builder=WindowBuilder::new(&app,FLOAT)
         .title("Проверка заданий — Диалог с ИИ")
-        .inner_size(900., 720.)
-        .min_inner_size(420., 440.)
-        .center()
-        .visible(false)
-        .on_navigation(local_page)
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-    // The same opt-in surface as the primary Windows window. Normal skins paint
-    // an opaque background; Liquid Glass can now expose the desktop underneath.
+        .inner_size(900.,720.).min_inner_size(420.,440.).center().visible(false);
     #[cfg(windows)]
-    let builder = builder.transparent(true);
-    let built = builder.build();
-    *shell.opening.lock().unwrap() = false;
-    let w = built.map_err(|e| e.to_string())?;
-    if let Err(e) = access(&core) {
-        let _ = w.destroy();
-        return Err(e);
-    }
+    let builder=builder.transparent(true);
+    let host=builder.build().map_err(|e|e.to_string())?;
+    let session=shell.generation.fetch_add(1,Ordering::AcqRel)+1;
+    let builder=WebviewBuilder::new(LABEL,WebviewUrl::App("chat.html".into()))
+        .initialization_script(format!("Object.defineProperty(window,'__PV_CHAT_SESSION',{{value:{session}}});"))
+        .on_navigation(local_page)
+        .on_new_window(|_,_|tauri::webview::NewWindowResponse::Deny);
+    #[cfg(windows)]
+    let builder=builder.transparent(true);
+    let size=match host.inner_size(){Ok(s)=>s,Err(e)=>{let _=host.destroy();return Err(e.to_string());}};
+    let w=match host.add_child(builder,PhysicalPosition::new(0,0),size){
+        Ok(w)=>w,Err(e)=>{let _=host.destroy();return Err(e.to_string());}
+    };
+    if let Err(e)=access(&core){destroy_locked(&app,&shell);return Err(e);}
     let ready = Arc::new(AtomicU8::new(0));
     // Bind the permit to this particular WebView, not just its reusable label.
     let gate = Arc::new(Mutex::new(Gate::default()));
     *shell.mic_gate.lock().unwrap() = gate.clone();
-    let on_focus = gate.clone();
-    w.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed) {
-            if let Ok(mut g) = on_focus.lock() { g.lost_focus(); }
-        }
-    });
     *shell.mic_ready.lock().unwrap() = ready.clone();
     #[cfg(windows)]
     {
@@ -230,6 +223,7 @@ pub async fn chat_open(
     w.on_webview_event(move |event| {
         if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
             let state = owner.state::<Arc<Shell>>();
+            if current(&state,session).is_err(){return;}
             let mut list = state.drop_paths.lock().unwrap();
             list.clear();
             list.extend(
@@ -241,14 +235,12 @@ pub async fn chat_open(
             );
         }
     });
-    let _ = w.show();
-    let _ = w.set_focus();
-    Ok(())
+    present(&w,dock,&shell)
 }
 
 #[cfg(windows)]
 fn mic_handler(
-    window: &WebviewWindow,
+    window: &Webview,
     permit: Arc<Mutex<Gate>>,
     ready: Arc<AtomicU8>,
     core: Arc<Core>,
@@ -319,7 +311,7 @@ fn mic_handler(
 
 #[tauri::command]
 pub fn chat_theme(
-    window: WebviewWindow,
+    window: Webview,
     shell: State<'_, Arc<Shell>>,
     theme: String,
 ) -> Result<(), String> {
@@ -345,20 +337,18 @@ fn chat_sound_settings(core: &Core) -> Json {
 
 #[tauri::command]
 pub async fn chat_bridge(
-    window: WebviewWindow,
+    window: Webview,
     core: State<'_, Arc<Core>>,
     shell: State<'_, Arc<Shell>>,
     method: String,
     payload: String,
+    session:u64,
 ) -> Result<String, String> {
     from(&window, LABEL)?;
+    current(&shell,session)?;
     if method == "close" {
-        engine::chat::invalidate(&core);
-        shell.contexts.lock().unwrap().clear();
-        shell.drop_paths.lock().unwrap().clear();
-        *shell.import_path.lock().unwrap() = None;
-        shell.mic_gate.lock().unwrap().lock().unwrap().clear();
-        window.destroy().map_err(|e| e.to_string())?;
+        let _p=shell.placement.lock().unwrap();current(&shell,session)?;
+        destroy_locked(window.app_handle(),&shell);
         return Ok("{}".into());
     }
     access(&core)?;
@@ -366,12 +356,35 @@ pub async fn chat_bridge(
         return Err("Слишком большой запрос чата".into());
     }
     let p = json::parse(&payload)?;
+    if method == "place" {
+        let mode=p.get("layout").as_str().ok_or("Выберите расположение чата")?;
+        if !matches!(mode,"docked"|"window"){return Err("Неизвестное расположение чата".into());}
+        let _placement=shell.placement.lock().unwrap();current(&shell,session)?;access(&core)?;
+        let was_docked=window.window().label()=="main";
+        present(&window,mode=="docked",&shell)?;
+        if let Err(e)=engine::chat::set_layout(&core,mode){let _=present(&window,was_docked,&shell);return Err(e);}
+        let _=window.app_handle().emit_to("main","assistant_layout",Json::from(mode).to_string());
+        return Ok(Json::obj().with("layout",mode).to_string());
+    }
+    if method=="back" {
+        if window.window().label()!="main"{return Err("Диалог уже в отдельном окне".into());}
+        let _placement=shell.placement.lock().unwrap();current(&shell,session)?;access(&core)?;
+        resume_main(&window,&shell)?;
+        return Ok("{}".into());
+    }
     if method == "shell" {
         return Ok(Json::obj()
             .with(
                 "contexts",
                 Json::Arr(std::mem::take(&mut *shell.contexts.lock().unwrap())),
             )
+            .with("close_requested",shell.close_requested.swap(0,Ordering::AcqRel)==session && window.window().label()==FLOAT)
+            .with("layout", if window.window().label()=="main"{"docked"}else{"window"})
+            // Только одноразовый UIA-прогон GitHub: запрос без данных не даёт прав и не меняет профиль.
+            .with("probe_isolation",cfg!(windows) &&
+                std::env::var("PV_QA_CHAT_PRINCIPAL").as_deref()==Ok("1") &&
+                std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true") &&
+                std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted"))
             .with("theme", shell.theme.lock().unwrap().clone())
             .with("sound", chat_sound_settings(&core))
             .with("has_drop", !shell.drop_paths.lock().unwrap().is_empty())
@@ -493,8 +506,10 @@ pub async fn chat_bridge(
         let owner = shell.mic_gate.lock().unwrap().clone();
         let epoch = owner.lock().unwrap().focus_epoch();
         if !mic_action(&p.get("action").str_or(""))
-            || !window.is_visible().unwrap_or(false)
-            || !window.is_focused().unwrap_or(false)
+            || !shell.showing.load(Ordering::Acquire)
+            || window.window().is_minimized().unwrap_or(true)
+            || !window.window().is_visible().unwrap_or(false)
+            || !window.window().is_focused().unwrap_or(false)
         {
             return Err("Нажмите микрофон в активном окне диалога".into());
         }
@@ -503,9 +518,10 @@ pub async fn chat_bridge(
             return Err("Окно потеряло фокус: нажмите микрофон ещё раз".into());
         }
         let id = gate.arm(mic_preference(&window), Instant::now());
-        return Ok(Json::obj().with("ticket", i64::from(id)).to_string());
+        return Ok(Json::obj().with("ticket", i64::from(id)).with("capture_epoch",shell.capture_epoch.load(Ordering::Acquire) as i64).to_string());
     }
     let core = core.inner().clone();
+    let worker=shell.inner().clone();
     if method == "confirm_import" {
         let path = shell
             .import_path
@@ -519,6 +535,7 @@ pub async fn chat_bridge(
             .with("mode", p.get("mode").clone())
             .with("preview_token", p.get("preview_token").clone());
         return tauri::async_runtime::spawn_blocking(move || {
+            let _p=worker.placement.lock().unwrap();current(&worker,session)?;access(&core)?;
             engine::chat::dispatch(&core, "chat_import_apply", &p.to_string())
         })
         .await
@@ -573,6 +590,7 @@ pub async fn chat_bridge(
             .map(|x| x.to_string_lossy().to_string())
             .collect()
         };
+        current(&shell,session)?;
         if paths.is_empty() {
             return Ok("{}".into());
         }
@@ -590,11 +608,12 @@ pub async fn chat_bridge(
             // Path held on the native side until a distinct confirmation.
             let query = Json::obj().with("path", paths[0].as_str()).to_string();
             let r = tauri::async_runtime::spawn_blocking(move || {
-                engine::chat::dispatch(&core, "chat_import_preview", &query)
+                let _p=worker.placement.lock().unwrap();current(&worker,session)?;access(&core)?;
+            engine::chat::dispatch(&core, "chat_import_preview", &query)
             })
             .await
             .map_err(|e| e.to_string())??;
-            *shell.import_path.lock().unwrap() = Some(paths[0].clone());
+            let mut selected=shell.import_path.lock().unwrap();current(&shell,session)?;*selected=Some(paths[0].clone());
             return Ok(r);
         } else {
             (
@@ -605,6 +624,7 @@ pub async fn chat_bridge(
             )
         };
         return tauri::async_runtime::spawn_blocking(move || {
+            let _p=worker.placement.lock().unwrap();current(&worker,session)?;access(&core)?;
             engine::chat::dispatch(&core, m, &p.to_string())
         })
         .await
@@ -613,7 +633,7 @@ pub async fn chat_bridge(
     if !METHODS.contains(&method.as_str()) {
         return Err("Команда не входит в API чата".into());
     }
-    tauri::async_runtime::spawn_blocking(move || engine::chat::dispatch(&core, &method, &payload))
+    tauri::async_runtime::spawn_blocking(move || {let _p=worker.placement.lock().unwrap();current(&worker,session)?;access(&core)?;engine::chat::dispatch(&core,&method,&payload)})
         .await
         .map_err(|e| e.to_string())?
 }
@@ -622,7 +642,7 @@ pub async fn chat_bridge(
 // Credentials are supplied per recording rather than being persisted in WebView storage.
 #[tauri::command]
 pub async fn chat_transcribe(
-    window: WebviewWindow,
+    window: Webview,
     core: State<'_, Arc<Core>>,
     shell: State<'_, Arc<Shell>>,
     request: tauri::ipc::Request<'_>,
@@ -632,6 +652,11 @@ pub async fn chat_transcribe(
     if shell.mic_ready.lock().unwrap().load(Ordering::Acquire) != 1 {
         return Err("Микрофон недоступен".into());
     }
+    let session=raw_generation(&request);current(&shell,session)?;
+    if !visible(&window,&shell){return Err("Диктовка закрыта вместе с окном чата".into());}
+    let epoch=request.headers().get("x-chat-capture").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).ok_or("Запись не подтверждена")?;
+    if epoch!=shell.capture_epoch.load(Ordering::Acquire){return Err("Запись остановлена".into());}
+    let worker_shell=shell.inner().clone();let worker_chat=window.clone();
     let body = match request.body() {
         tauri::ipc::InvokeBody::Raw(b) if b.len() <= 10 * 1024 * 1024 => b.clone(),
         _ => return Err("Ожидается аудиофайл до 10 МиБ".into()),
@@ -703,6 +728,8 @@ pub async fn chat_transcribe(
         if url.starts_with("http://localhost:") {url=url.replacen("http://localhost:","http://127.0.0.1:",1);}
         let mut headers=vec![("Content-Type".into(),format!("multipart/form-data; boundary={boundary}"))];
         if !key.is_empty() { headers.push(("Authorization".into(),format!("Bearer {key}"))); }
+        current(&worker_shell,session)?;
+        if worker_shell.capture_epoch.load(Ordering::Acquire)!=epoch || !visible(&worker_chat,&worker_shell){return Err("Запись остановлена".into());}
         let response=crate::model_transport::send(&agent,"POST",&url,&[],&headers,Some(&multipart)).map_err(|_|"Сервис распознавания недоступен или отверг аудиозапись")?;
         if !response.status().is_success() {return Err("Распознавание не удалось".into());}
         let mut text=String::new(); response.into_body().into_reader().take(1024*1024+1).read_to_string(&mut text).map_err(|_|"Некорректный ответ STT")?;
@@ -712,6 +739,8 @@ pub async fn chat_transcribe(
     }).await;
     *shell.stt_busy.lock().unwrap() = false;
     access(&core)?;
+    current(&shell,session)?;
+    if shell.capture_epoch.load(Ordering::Acquire)!=epoch{return Err("Запись остановлена".into());}
     result.map_err(|e| e.to_string())?
 }
 
@@ -719,26 +748,23 @@ pub fn invalidate(app: &AppHandle, core: &Core) {
     if access(core).is_ok() {
         return;
     }
-    if let Some(shell) = app.try_state::<Arc<Shell>>() {
-        shell.contexts.lock().unwrap().clear();
-        shell.drop_paths.lock().unwrap().clear();
-        *shell.import_path.lock().unwrap() = None;
-        shell.mic_gate.lock().unwrap().lock().unwrap().clear();
-    }
-    engine::chat::invalidate(core);
-    if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.destroy();
+    if let Some(shell)=app.try_state::<Arc<Shell>>(){
+        let _p=shell.placement.lock().unwrap();
+        if access(core).is_err() {destroy_locked(app,&shell);}
     }
 }
 
 #[tauri::command]
 pub async fn chat_paste_image(
-    window: WebviewWindow,
+    window: Webview,
+    shell:State<'_,Arc<Shell>>,
     core: State<'_, Arc<Core>>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<String, String> {
     from(&window, LABEL)?;
     access(&core)?;
+    let session=raw_generation(&request);current(&shell,session)?;
+    let worker=shell.inner().clone();
     let bytes = match request.body() {
         tauri::ipc::InvokeBody::Raw(b) if b.len() <= 8 * 1024 * 1024 => b.clone(),
         _ => return Err("Ожидается изображение до 8 МиБ".into()),
@@ -758,6 +784,7 @@ pub async fn chat_paste_image(
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         access(&core)?;
+        let _p=worker.placement.lock().unwrap();current(&worker,session)?;
         engine::chat::store::stage_image(&core, &id, &bytes).map(|j| j.to_string())
     })
     .await

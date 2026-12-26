@@ -1,5 +1,6 @@
 // Точка сборки зависимостей без бандлера. Классические скрипты до неё только
 // регистрируют оболочку. Браузер связывает граф импортов до первого refresh.
+import { mdToHtml } from "./passive-markdown.mjs";
 import { showFirstRun } from "./first-run.mjs";
 /* @edition checking */
 import { createDocumentWorkspace } from "./checking/document-workspace.mjs";
@@ -10,6 +11,7 @@ import * as journalCharts from "./journal/charts.mjs";
 
 startApp({
   showFirstRun,
+  mdToHtml,
   /* @edition checking */
   createDocumentWorkspace,
   /* @end */

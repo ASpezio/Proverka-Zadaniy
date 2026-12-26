@@ -35,7 +35,7 @@ async function listen(fn) {
     if (!source) return res.end(JSON.stringify({data:[{id:"sample"}]}));
     const input = JSON.parse(source);
     prompts.push(input.messages?.map(m=>m.content).join("\n"));
-    const grade = {grade:2, summary:"Пробников Макар: пригодно для проверки.", errors:[],
+    const grade = {grade:2, variant:"", summary:"Пробников Макар: пригодно для проверки.", errors:[],
       completeness:100, tasks:[], ai_detected:false, ai_confidence:0, ai_evidence:[],
       rubric:["Содержание","Обоснование","Полнота","Оформление"].map((name,i)=>({
         name, points:[30,22.5,20,10][i], comment:"Проверено", quote:"Результат подтверждён", confidence:1

@@ -118,8 +118,9 @@ function journalWarning(st) {
 
 /** Вернуть состояние до последнего удаления. */
 async function undoLast() {
+  if (S.run.running) { toast("Отмена доступна после окончания проверки.", "err"); return; }
   try {
-    const r = await api("undo");
+    const r = await uiRequest("Восстанавливаю предыдущее состояние…","undo");
     S.state = r;
     S.journal = null;
     S.repGroups = null;
@@ -173,9 +174,8 @@ async function pickFiles({ directory = false, filters = true, multiple = true, t
 
 // Общие модальные окна: фокус не уходит на закрытый фон, Escape закрывает только верхнее.
 let keyboardDialogId = 0;
-function mountKeyboardDialog(m, {initial, onEscape, canEscape = () => true, shieldEnter = false} = {}) {
+function mountKeyboardDialog(m, {initial, onEscape, canEscape = () => true, shieldEnter = false, opener = document.activeElement} = {}) {
   const panel = m.querySelector('[aria-modal="true"]');
-  const opener = document.activeElement;
   const title = panel.querySelector("h2");
   if (title && !panel.hasAttribute("aria-label") && !panel.hasAttribute("aria-labelledby")) {
     title.id ||= `app-dialog-title-${++keyboardDialogId}`;
@@ -605,9 +605,10 @@ async function copyText(t) {
   return ok;
 }
 
-async function saveSettings(patch, quiet = true) {
+async function saveSettings(patch, quiet = true, showPending = true) {
   try {
-    const st = await api("set_settings", { settings: patch });
+    const args = { settings: patch };
+    const st = showPending ? await uiRequest("Сохраняю настройки…", "set_settings", args) : await api("set_settings", args);
     S.state.settings = st;
     /* @edition checking */
     if (S.view === "model" && ["providers", "active_provider", "double_check"].some(k => k in patch)) renderCtxPrivacy();
@@ -647,13 +648,32 @@ function toast(text, kind = "ok", action) {
 
 // Неблокирующий индикатор до появления окна или фактического запуска операции.
 const pendingActions = new Map();
-function pendingAction(key, message) {
-  if (message == null) pendingActions.delete(key);
-  else pendingActions.set(key, message);
-  const el = $("#actionStatus"), text = [...new Set(pendingActions.values())].filter(Boolean).join(" · ");
+const PENDING_DELAY = 320;
+function renderPendingActions() {
+  const el = $("#actionStatus"), text = [...new Set([...pendingActions.values()].filter(x => x.visible).map(x => x.message))].filter(Boolean).join(" · ");
   if (el) {
     el.classList.toggle("show", !!text);
-    $(".action-status-text", el).textContent = text;
+    const label = $(".action-status-text", el);
+    if (label.textContent !== text) label.textContent = text;
+  }
+}
+function pendingAction(key, message) {
+  const item = pendingActions.get(key);
+  if (message == null) {
+    if (item) clearTimeout(item.timer);
+    pendingActions.delete(key);
+    renderPendingActions();
+  } else if (item) {
+    item.message = message;
+    if (item.visible) renderPendingActions();
+  } else {
+    const next = { message, visible:false };
+    pendingActions.set(key,next);
+    next.timer = setTimeout(() => {
+      if (pendingActions.get(key) !== next) return;
+      next.visible = true;
+      renderPendingActions();
+    }, PENDING_DELAY);
   }
 }
 async function withPendingAction(key, message, task) {
@@ -661,6 +681,9 @@ async function withPendingAction(key, message, task) {
   pendingAction(key, message);
   try { return await task(); } finally { pendingAction(key); }
 }
+// Только явные операции интерфейса. Фоновые опросы и окна со своим
+// индикатором не должны показывать вторую полосу ожидания.
+const uiRequest = (message, method, payload) => withPendingAction(Symbol(), message, () => api(method, payload));
 
 document.addEventListener("pointerdown", (e) => {
   const b = e.target.closest(".btn, .run-btn");
@@ -713,15 +736,18 @@ function applyLock() {
   const v = $("#view");
   if (!v) return;
   const lock = isLocked() && LOCK_VIEWS.includes(S.view);
+  const independentJournal = isLocked() && S.view === "journal";
   v.classList.toggle("locked", lock);
   const old = $(".lock-banner", v);
-  if (lock && !old) {
+  if ((lock || independentJournal) && !old) {
     const head = $(".page-head", v);
     const div = document.createElement("div");
     div.className = "lock-banner";
-    div.innerHTML = `<div class="spinner"></div><div><b>Идёт проверка.</b> Новые файлы работ попадут в конец очереди. Изменить задания, загруженные работы и настройки можно после остановки.</div>`;
+    div.innerHTML = independentJournal
+      ? '<div class="spinner"></div><div><b>Проверка идёт в фоне.</b> Журнал доступен: оценки, посещаемость, итоги и выгрузка сохранённых записей. Новые результаты из проверки переносятся отдельно после завершения.</div>'
+      : '<div class="spinner"></div><div><b>Идёт проверка.</b> Можно смотреть работы, пользоваться поиском, оформлением и журналом. Менять условия и источники текущей проверки можно после её остановки.</div>';
     if (head) head.after(div); else v.prepend(div);
-  } else if (!lock && old) old.remove();
+  } else if (!lock && !independentJournal && old) old.remove();
 }
 
 /* @edition checking */
@@ -782,6 +808,9 @@ function emptyArt(title, text) {
 const VIEWS = {};
 function go(view, opts = {}) {
   if (!AppModules.allowed(view)) return;
+  /* @edition checking */
+  if (S.view !== view) clearDrawerLoading();
+  /* @end */
   S.view = view;
   $$(".step").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   moveRibbon();
@@ -809,14 +838,19 @@ $$(".step").forEach((b) => {
 });
 /* @edition checking */
 $("#modelPill").onclick = () => go("model");
+let chatReturnTarget=null;
 async function openChat(mode="global", refs=[], section="") {
   if (!AppModules.checking() || S.state?.vault_locked) return;
   try {
+    chatReturnTarget=document.activeElement;
     if (TAURI) { await flushChatTheme(); await TAURI.core.invoke("chat_open",{context:JSON.stringify({mode,refs,section})}); }
-    else window.open("chat.html?context="+encodeURIComponent(JSON.stringify({mode,refs,section})),"assistant-chat","width=900,height=720");
+    else PreviewChat.open(settings().chat_layout==="window"?"window":"docked",{mode,refs,section});
   } catch(e) { toast(String(e),"err"); }
 }
 $("#chatGlobalBtn").onclick=()=>openChat();
+onEvent("assistant_shell_error",()=>toast("Не удалось перенести диалог. История сохранена. Откройте чат ещё раз.","err"));
+onEvent("assistant_returned",()=>{const target=chatReturnTarget;if(!target?.isConnected||target===document.body)$("#chatGlobalBtn")?.focus();else target.focus();});
+onEvent("assistant_layout",layout=>{if(S.state?.settings && ["window","docked"].includes(layout)){S.state.settings.chat_layout=layout;if($("#sChatLayout"))$("#sChatLayout").value=layout;}});
 onEvent("assistant_changes_applied", async()=>{try{await refresh();if(S.view==="report"||S.view==="check")go(S.view);}catch(e){toast(String(e),"err");}});
 document.addEventListener("click",e=>{
   const btn=e.target.closest("#chatWorkBtn");
@@ -890,6 +924,7 @@ function updateRail() {
   AppModules.rail();
   /* @edition checking */
   $("#chatGlobalBtn").hidden=!AppModules.checking() || !!st.vault_locked;
+  if(!TAURI && $("#chatGlobalBtn").hidden)PreviewChat.reset();
   /* @end */
 }
 
@@ -979,14 +1014,13 @@ async function addPaths(kind, paths, runId = S.run.running ? S.run.id : null) {
   try {
     if (kind === "tasks" && isLocked()) { toast("Задания можно добавить после окончания проверки", "err"); return; }
     if (kind === "works" && !(await ensureAddGroup())) { toast("Работы не добавлены: не выбрана группа", "err"); return; }
-    const slow = setTimeout(() => toast("Читаю файлы… В большой папке это может занять до минуты"), 700);
-    let st;
     const group = kind === "works" && S.addGroup !== "__folder" ? S.addGroup : "";
     const semester = kind === "works" ? S.workSemester : S.taskSemester;
     const assignment = kind === "works" ? workAssignment(newWorkAssignment()) : {};
     if (assignment.free_check) assignment.free_note = S.addFreeNote || "";
     const request = { kind, paths, scope: S.addScope || "", group, semester, ...assignment };
-    try { st = kind === "works" ? await Batch.intake(request, () => clearTimeout(slow)) : await api("add_paths", request); } finally { clearTimeout(slow); }
+    const st = kind === "works" ? await Batch.intake(request) :
+      await withPendingAction(Symbol(), "Читаю задания и файлы ответов…", () => api("add_paths", request));
     if (!st) return;
     S.state = st;
     updateRail();
@@ -1165,8 +1199,12 @@ async function prepareFiles() {
   const photos = S.state.works.filter((w) => w.prep?.length);
   const extraPdfs = S.state.works.filter((w) => w.pdf_sources?.length);
   if (!pdfs.length && !photos.length && !extraPdfs.length) return;
-  const nPhotos = photos.reduce((a, w) => a + w.prep.length, 0);
-  if (pdfs.length + nPhotos > 2) toast(`Готовлю файлы: ${[pdfs.length ? `PDF — ${pdfs.length}` : "", nPhotos ? `фото — ${nPhotos}` : ""].filter(Boolean).join(", ")}…`);
+  if (pendingActions.has("launch-check")) return prepareFileContents(pdfs, photos, extraPdfs);
+  const files = pdfs.length + photos.reduce((n,w) => n + w.prep.length, 0) + extraPdfs.reduce((n,w) => n + w.pdf_sources.length, 0);
+  return withPendingAction(Symbol(), `Готовлю PDF и изображения для проверки (файлов: ${files})…`, () => prepareFileContents(pdfs, photos, extraPdfs));
+}
+
+async function prepareFileContents(pdfs, photos, extraPdfs) {
   let pdfjs = null, scans = 0;
   const failed = [];
   for (const it of pdfs) {
@@ -1617,11 +1655,11 @@ async function exportDebtors(group) {
     width: 840, foot: '<span style="flex:1"></span><button class="btn ghost" data-cancel>Отмена</button><button class="btn primary" id="jdSave" disabled>Сохранить…</button>' });
   const el = md.el, scope = $("#jdScope", el), skip = $("#jdSkipTwos", el), box = $("#jdRows", el), btn = $("#jdSave", el);
   const params = () => ({ ...filter, group: scope.value, exclude_submitted_twos: skip.checked });
-  let revision = 0;
+  let revision = 0, saving = false;
   async function preview() {
     const n = ++revision;
     btn.disabled = true;
-    box.textContent = "Собираю список…";
+    box.innerHTML = `<div class="thinking" role="status"><div class="spinner" aria-hidden="true"></div>Собираю список…</div>`;
     try {
       const r = await api("journal_debtors", { ...params(), preview: true });
       if (n !== revision || el.inert) return;
@@ -1632,12 +1670,17 @@ async function exportDebtors(group) {
   scope.onchange = skip.onchange = preview;
   $("[data-cancel]", el).onclick = md.close;
   btn.onclick = async () => {
+    if (saving || btn.disabled) return;
     const p = params(), ext = $("#jdFormat", el).value;
+    saving = true;
+    const controls = [scope, skip, $("#jdFormat", el)];
+    controls.forEach(c => c.disabled = true);
     btn.disabled = true;
     try {
       const path = await pickSave(`Должники${p.group ? "_" + p.group : ""}.${ext}`, ext);
-      if (!path) return;
-      const r = await api("journal_debtors", { ...p, path });
+      if (!path || el.inert || !el.isConnected) return;
+      const r = await withPendingAction("journal-debtors-export", "Сохраняю список должников…", () => api("journal_debtors", { ...p, path }));
+      if (!r) return;
       md.close();
       if (p.exclude_submitted_twos !== saved) {
         try { await saveSettings({journal_opts: {debt_export_skip_twos: p.exclude_submitted_twos}}); }
@@ -1645,7 +1688,7 @@ async function exportDebtors(group) {
       }
       showSavedResult("Долги по группе", r.path, r.students ? `Должников: ${r.students}` : "Задолженностей нет.");
     } catch (e) { toast(String(e), "err"); }
-    finally { if (!el.inert) btn.disabled = false; }
+    finally { saving = false; if (!el.inert) { btn.disabled = false; controls.forEach(c => c.disabled = false); } }
   };
   await preview();
 }
@@ -2253,16 +2296,36 @@ function setCard(s) {
   </div>`;
 }
 
+// Переход на другую карточку снимает прежний индикатор сразу, даже если API ещё читает файл.
+let drawerLoading = null;
+function clearDrawerLoading() {
+  if (drawerLoading) pendingAction(drawerLoading);
+  drawerLoading = null;
+}
+function startDrawerLoading(label) {
+  clearDrawerLoading();
+  const key = drawerLoading = Symbol();
+  pendingAction(key, label);
+  return {current: () => drawerLoading === key, done: () => pendingAction(key)};
+}
+
 async function openSet(code) {
+  const request = ++drawerRevision, view = S.view;
+  const loading = startDrawerLoading("Читаю варианты и ответы задания…");
+  const current = () => loading.current() && request === drawerRevision && view === S.view;
   let s;
-  try { s = await api("assignment", { code }); } catch (e) { toast(String(e), "err"); return; }
+  try { s = await api("assignment", { code }); } catch (e) { if (current()) toast(String(e), "err"); return; }
+  finally { loading.done(); }
+  if (!current()) return;
   const vars = [...s.variants].sort((a, b) => (+a.id || 0) - (+b.id || 0));
   openDrawer(`
     <h2>${esc(termCaption(s))}: варианты и ловушки</h2>
     <p class="muted small" style="margin-top:0">Фиолетовым показан текст, который студент не видит (белый, 1 пт), а нейросеть видит. Включите УФ-лампу внизу слева — он засветится.</p>
-    <div class="field" style="max-width:220px;margin:14px 0"><span>Вариант</span>
-      <select class="select input" id="varSel">${vars.map((v) => `<option value="${esc(v.id)}">Вариант ${esc(v.id)}${v.has_key ? "" : " (без ответов)"}</option>`).join("")}</select></div>
-    <div id="varBody"></div>`);
+    ${vars.length ? `<div class="field" style="max-width:220px;margin:14px 0"><span>Вариант</span>
+      <select class="select input" id="varSel">${vars.map((v) => `<option value="${esc(v.id)}">${v.id === "*" ? "Без номера" : "Вариант " + esc(v.id)}${v.has_key ? "" : s.general_key ? " (общая часть ключа)" : " (без ответов)"}</option>`).join("")}</select></div>
+    <div id="varBody"></div>` : '<p class="muted">Условие пока не загружено или не содержит вариантов.</p>'}
+    ${s.general_key ? `<h3 class="sec">Общая часть файла ответов</h3><div class="work-text wt-rich">${richText(s.general_key)}</div>` : ""}`);
+  if (!vars.length) return;
   const show = (id) => {
     const v = vars.find((x) => x.id === id);
     ($("#varBody") || {}).innerHTML = `
@@ -2318,8 +2381,8 @@ VIEWS.works = (v, opts = {}) => {
     ${dropzone("works", "Перетащите сюда работы, папку или архив Moodle", "Перетащите один ZIP из Moodle, чтобы открыть окно импорта. Для папки или нескольких файлов откроется разбор: можно исправить ФИО и задание, связать документы Word, таблицы Excel, презентации PowerPoint (включая .doc, .xls и .ppt), базы Access и схемы Draw.io в одну работу. Фото страниц одного студента («Лесовиков_1.jpg», «Лесовиков_2.jpg» или его папка) станут одной работой. Слева от кнопок выберите группу (или «Группа = папка»: «…\\Работы\\ИС-21\\Лесовиков.docx» → группа «ИС-21»).")}
     ${!st.works.length ? `<div style="margin-top:30px">${emptyArt("Работ пока нет", "Добавьте файл или папку с работами студентов")}</div>` : `
     <div class="toolbar" style="margin-top:18px">
-      <input class="input search" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
-      <select class="select input" id="wg">
+      <input class="input search lock-ok" id="wq" placeholder="Поиск: фамилия, файл, группа" value="${esc(F.wQuery)}">
+      <select class="select input lock-ok" id="wg">
         <option value="all">Все группы (${st.works.length})</option>
         ${progs.length ? `<optgroup label="Направления">${progs.map((p) => `<option value="prog:${esc(p)}" ${F.wGroup === "prog:" + p ? "selected" : ""}>${esc(p)} (${st.works.filter((w) => w.program === p).length})</option>`).join("")}</optgroup>` : ""}
         <optgroup label="Группы">${groups.filter((g) => g.works).map((g) => `<option value="${esc(g.name)}" ${F.wGroup === g.name ? "selected" : ""}>${esc(g.name)}${g.program ? ` • ${esc(g.program)}` : ""} (${g.works})</option>`).join("")}</optgroup>
@@ -3046,13 +3109,14 @@ async function loadAnalytics(group = groupsInWorks().includes(S.filters?.rGroup)
 
 /** Две работы рядом: совпадающие куски подсвечены, текст из условия — бледнее. */
 async function openCompare(a, b) {
-  const rev = drawerRevision, pending = Symbol("compare");
+  const rev = drawerRevision;
   if (document.querySelector(".cmp-veil:not([inert])")) return;
+  const loading = startDrawerLoading("Сопоставляю работы…");
+  const current = () => loading.current() && rev === drawerRevision;
   let r;
-  pendingAction(pending, "Сопоставляю работы…");
-  try { r = await api("compare_works", { a, b }); } catch (e) { toast(String(e), "err"); return; }
-  finally { pendingAction(pending); }
-  if (rev !== drawerRevision || document.querySelector(".cmp-veil:not([inert])")) return;
+  try { r = await api("compare_works", { a, b }); } catch (e) { if (current()) toast(String(e), "err"); return; }
+  finally { loading.done(); }
+  if (!current() || document.querySelector(".cmp-veil:not([inert])")) return;
   const col = (x, label) => `<section class="cmp-col" aria-label="${label}"><div class="cmp-head"><b>${esc(x.student || x.name)}</b><small>${esc(x.group ? x.group + " · " : "")}${esc(x.name)}</small></div>
     <div class="cmp-text" tabindex="0" aria-label="Текст: ${label}">${x.segments.map(([t, k]) => (k === 1 ? `<mark class="m-same">${esc(t)}</mark>` : k === 2 ? `<span class="m-task" title="Исключено из расчёта">${esc(t)}</span>` : k === 3 ? `<span class="m-change" title="По этому адресу в другом файле другое значение">${esc(t)}</span>` : esc(t))).join("") || "Нет текста для сравнения."}</div></section>`;
   const m = document.createElement("div");
@@ -3159,11 +3223,17 @@ function sliceVariantBlocks(blocks, v) {
 }
 
 async function openWorkTask(id, which) {
+  const card = drawerRevision;
+  const loading = startDrawerLoading(which === "key" ? "Открываю эталонные ответы…" : "Открываю условие задания…");
+  const current = () => loading.current() && card === drawerRevision;
   let t;
-  try { t = await api("work_task", { id }); } catch (e) { toast(String(e), "err"); return; }
+  try { t = await api("work_task", { id }); } catch (e) { if (current()) toast(String(e), "err"); return; }
+  finally { loading.done(); }
+  if (!current()) return;
   const vtxt = t.variant && t.variant !== "*" ? `вариант ${t.variant}` : t.variants > 1 ? "вариант не определён — показаны все" : "";
   const files = (which === "key" ? t.key_files : t.task_files) || [];
-  const body = which === "key" ? [t.key, t.general_key && (t.general_key.length > 60 || t.general_key.includes("\n")) ? `=== Общее для всех вариантов ===\n${t.general_key}` : ""].filter(Boolean).join("\n\n") : t.task;
+  const key = t.key && t.general_key ? `${t.key}\n\n=== Общее для всех вариантов ===\n${t.general_key}` : t.key || t.general_key;
+  const body = which === "key" ? key : t.task;
   const docx = files.filter((f) => /\.(docx|docm|dotx)$/i.test(f.name));
   let mode = docx.length ? "doc" : "text";
   try { mode = docx.length ? localStorage.getItem("wtMode") || "doc" : "text"; } catch (e) { /* нет хранилища */ }
@@ -3176,8 +3246,11 @@ async function openWorkTask(id, which) {
     ${files.length ? `<div class="link-list" style="margin-top:10px">${files.map((f) => `<div class="link-row"><a href="#" data-view-doc="${esc(f.path)}" title="Открыть файл целиком в приложении">${esc(f.name)}</a> <a href="#" class="small muted" data-op="${esc(f.path)}">в программе</a> <a href="#" class="small muted" data-op="${esc(f.path)}" data-sel="1">в папке</a></div>`).join("")}</div>` : ""}`,
     { width: 980, foot: `<span style="flex:1"></span>${which === "task" && (t.key || t.general_key) ? `<button class="btn ghost" id="wtOther">Ответы</button>` : which === "key" ? `<button class="btn ghost" id="wtOther">Условие</button>` : ""}<button class="btn" id="wtCopy">Копировать</button><button class="btn primary" data-close2>Закрыть</button>` });
   const box = $("#wtBody", md.el);
-  const models = {};
+  const models = new Map();
+  let drawRequest = 0;
   const draw = async () => {
+    const revision = ++drawRequest;
+    const active = () => revision === drawRequest && current() && md.el.isConnected && !md.el.inert;
     $$("#wtMode button", md.el).forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
     if ($("#wtHidL", md.el)) $("#wtHidL", md.el).style.display = mode === "doc" ? "" : "none";
     if (mode === "text") { box.className = "wt-body wt-rich"; box.innerHTML = body ? richText(body) : empty; return; }
@@ -3186,14 +3259,16 @@ async function openWorkTask(id, which) {
     const parts = [];
     for (const f of docx) {
       try {
-        const M = (models[f.path] ||= await api("doc_view", { path: f.path }));
+        if (!models.has(f.path)) models.set(f.path, api("doc_view", { path: f.path }).catch(e => { models.delete(f.path); throw e; }));
+        const M = await models.get(f.path);
+        if (!active()) return;
         const v = t.variant && t.variant !== "*" ? t.variant : null;
         const sl = sliceVariantBlocks(M.blocks || [], v);
         if (!sl.blocks.length) continue;
         parts.push(`${docx.length > 1 ? `<div class="small muted wt-fname">${esc(f.name)}</div>` : ""}<div class="dv-page wt-doc"${M.page?.font ? ` style="font-family:'${esc(M.page.font)}','Times New Roman',serif"` : ""}>${dvBlocks(sl.blocks)}</div>${sl.missing ? `<p class="small muted">В этом файле нет раздела «Вариант ${esc(v)}».</p>` : ""}`);
-      } catch (e) { parts.push(`<p class="small muted">${esc(f.name)}: ${esc(String(e))}</p>`); }
+      } catch (e) { if (!active()) return; parts.push(`<p class="small muted">${esc(f.name)}: ${esc(String(e))}</p>`); }
     }
-    if (!md.el.isConnected) return;
+    if (!active()) return;
     box.innerHTML = parts.join("") || (body ? richText(body) : empty);
     box.classList.toggle("dv-showhid", !!$("#wtHid", md.el)?.checked);
     requestAnimationFrame(() => $$(".dv-page.wt-doc", box).forEach((pg) => dvPlaceFloats(pg)));
@@ -3273,12 +3348,11 @@ async function openWork(id, order = works().map((w) => w.id)) {
   const pos = order.indexOf(id);
   const next = pos < 0 ? null : order[pos + 1];
   let w;
-  const loading = Symbol("work");
-  pendingAction(loading, "Открываю работу…");
+  const loading = startDrawerLoading("Открываю работу…");
   try { w = await api("work", { id }); }
-  catch (e) { if (request === drawerRevision && S.view === view) toast(String(e), "err"); return; }
-  finally { pendingAction(loading); }
-  if (request !== drawerRevision || S.view !== view || w.id !== id) return;
+  catch (e) { if (loading.current() && request === drawerRevision && S.view === view) toast(String(e), "err"); return; }
+  finally { loading.done(); }
+  if (!loading.current() || request !== drawerRevision || S.view !== view || w.id !== id) return;
   const o = w.outcome;
   o.ai_evidence = textItems(o.ai_evidence);
   const ev = w.scan.evidence || [];
@@ -3468,11 +3542,12 @@ async function openWork(id, order = works().map((w) => w.id)) {
   $("#openFile").onclick = () => api("open_path", { path: w.path });
   $("#wdSubExcel")?.addEventListener("click", async function () {
     this.disabled=true;
+    const loading = startDrawerLoading("Проверяю формулы и ячейки Excel…");
     try {
       const result=await api("subject_excel",{id});
-      if (this.isConnected) simpleModal("Excel · "+w.name,subjectReport(result)+'<p class="small muted">Пробный расчёт по текущему эталону. Оценка и файл не изменены.</p>');
-    } catch (e) {toast(String(e),"err");}
-    finally {this.disabled=false;}
+      if (loading.current() && this.isConnected) simpleModal("Excel · "+w.name,subjectReport(result)+'<p class="small muted">Пробный расчёт по текущему эталону. Оценка и файл не изменены.</p>');
+    } catch (e) {if (loading.current()) toast(String(e),"err");}
+    finally {loading.done();this.disabled=false;}
   });
   $("#viewFile").onclick = () => workspace.expand(w.path);
   $$("[data-open-path]").forEach(a=>{
@@ -3485,12 +3560,14 @@ async function openWork(id, order = works().map((w) => w.id)) {
   BlindReview.drawer(w);
   workThumbnails(w);
   $("#showPrompt").onclick = async function () {
+    const loading = startDrawerLoading("Собираю предпросмотр запроса к модели…");
     try {
       const p = await api("prompt_preview", { id });
-      if (!this.isConnected || !$("#drawer").classList.contains("on") || BlindReview.active()) return;
+      if (!loading.current() || !this.isConnected || !$("#drawer").classList.contains("on") || BlindReview.active()) return;
       openDrawer(`<h2>Запрос к нейросети</h2><p class="muted small">Собран через MCP-инструменты get_student_work, ${w.free_check ? "" : "get_assignment, get_answer_key, get_ai_traps, "}scan_work, check_plagiarism, get_grading_criteria.</p>
         <h3 class="sec">Системная инструкция</h3><div class="work-text">${esc(p.system)}</div><h3 class="sec">Сообщение</h3><div class="work-text" style="max-height:none">${esc(p.user)}</div>`);
-    } catch (e) { toast(String(e), "err"); }
+    } catch (e) { if (loading.current()) toast(String(e), "err"); }
+    finally { loading.done(); }
   };
 }
 
@@ -3614,6 +3691,7 @@ async function showFeedback(id, w, box) {
 
 function openDrawer(html) {
   /* @edition checking */
+  clearDrawerLoading();
   ++drawerRevision;
   ReviewWorkspace.close();
   stopThumbnails();
@@ -3628,6 +3706,7 @@ function openDrawer(html) {
 }
 function closeDrawer() {
   /* @edition checking */
+  clearDrawerLoading();
   ++drawerRevision;
   stopThumbnails();
   ReviewWorkspace.close();
@@ -6786,7 +6865,8 @@ async function transferGrades(group, set) {
     f_semester: S.jFilter.semester, f_subject: S.jFilter.subject, choices };
   try {
     for (;;) {
-      const result = await api("journal_add", request);
+      const result = await withPendingAction("journal-transfer", "Записываю оценки в журнал…", () => api("journal_add", request));
+      if (!result) return null;
       const c = result.conflict;
       if (!c) return result;
       const decision = await askChoice(
@@ -6804,8 +6884,18 @@ S.jFilter = { semester: "", subject: "" };
 try { Object.assign(S.jFilter, JSON.parse(localStorage.getItem("jFilter") || "{}")); } catch (e) { /* нет хранилища */ }
 /** Журнал с текущим фильтром (семестр, предмет). */
 async function loadJournal(method = "journal", payload = {}) {
-  S.journal = await api(method, { ...JournalInsights.options(), ...payload, f_semester: S.jFilter.semester, f_subject: S.jFilter.subject });
-  return S.journal;
+  const filter = S.jFilter;
+  const params = { ...JournalInsights.options(), ...payload, f_semester: filter.semester, f_subject: filter.subject };
+  const mutation = method !== "journal" && !Batch.reviews(method, params);
+  const key = Symbol("journal-operation");
+  if (mutation) pendingAction(key, "Сохраняю изменения журнала…");
+  let result;
+  try { result = await api(method, params); }
+  finally { if (mutation) pendingAction(key); }
+  // Медленный ответ по прошлому предмету/семестру не должен заменить уже выбранный журнал.
+  if (filter === S.jFilter) S.journal = result;
+  else if (method !== "journal") await loadJournal(); // Запись завершилась после смены фильтра: перечитать текущую выборку.
+  return result;
 }
 const violName = (v) => ({ ai: "ИИ", plagiarism: "списывание", mixed: "ИИ или списывание" }[v] || "нарушение");
 const KIND_NAME = { work: "работа", test: "тест", exam: "итоговая аттестация", custom: "свой столбец" };
@@ -7029,7 +7119,7 @@ VIEWS.journal = async (v) => {
       <button class="btn" data-jexp="xlsx">${ICON.down}Excel</button>
       <button class="btn" data-jexp="docx">${ICON.down}Word</button>
     </div></div>
-    <div id="jBody"><div class="spinner"></div></div>`;
+    <div id="jBody" aria-busy="true"><div class="thinking" role="status"><div class="spinner" aria-hidden="true"></div>Загружаю журнал…</div></div>`;
   $("#jGroups").onclick = openGroups;
   /* @edition full */
   $("#jMoodle").onclick = () => openMoodleJournal();
@@ -7076,8 +7166,23 @@ VIEWS.journal = async (v) => {
   };
   /* @end */
   $$("[data-jexp]", v).forEach((b) => (b.onclick = () => exportJournal(b.dataset.jexp)));
-  await loadJournal();
-  renderJournal();
+  const body = $("#jBody");
+  const read = async () => {
+    body.setAttribute("aria-busy","true");
+    body.innerHTML = journalWaitHtml("Загружаю журнал…");
+    try {
+      await loadJournal();
+      if ($("#jBody") !== body) return;
+      body.removeAttribute("aria-busy");
+      renderJournal();
+    } catch (e) {
+      if ($("#jBody") !== body) return;
+      body.removeAttribute("aria-busy");
+      body.innerHTML = `<p class="bad-t">${esc(String(e))}</p><button class="btn" id="jReadRetry">Повторить загрузку</button>`;
+      $("#jReadRetry", body).onclick = read;
+    }
+  };
+  await read();
 };
 
 /** Темы группы по порядку: работы, тесты, свои столбцы. */
@@ -7113,10 +7218,33 @@ function editGroupSubjects(g) {
   };
 }
 
+const journalWaitHtml = text => `<div class="thinking" data-j-wait role="status"><div class="spinner" aria-hidden="true"></div>${esc(text)}</div>`;
+let journalReading = null;
+function journalWait(body, label, filter) {
+  const same = journalReading?.body === body;
+  const disabled = same ? journalReading.disabled : [...$$(".head-actions button", $("#view")),
+    ...$$(".j-filter button:not(#jfReset), .j-filter select:not(#jfSem):not(#jfSub)", body)]
+    .filter(c => !c.disabled);
+  for (const control of disabled) control.disabled = true;
+  journalReading = { body, filter, disabled };
+  body.setAttribute("aria-busy", "true");
+  for (const child of [...body.children]) {
+    if (!child.matches(".j-filter, .group-tabs")) child.remove();
+  }
+  body.insertAdjacentHTML("beforeend", journalWaitHtml(label));
+  return journalReading;
+}
+function endJournalWait(ticket) {
+  if (journalReading !== ticket) return false;
+  journalReading = null;
+  ticket.body.removeAttribute("aria-busy");
+  for (const control of ticket.disabled) control.disabled = false;
+  return $("#jBody") === ticket.body;
+}
 function renderJournal() {
   const j = S.journal;
   const body = $("#jBody");
-  if (!body || !j) return;
+  if (!body || !j || journalReading?.body === body) return;
   const filt = j.filter || {};
   if (!j.groups.length) {
     body.innerHTML = emptyArt("Журнал пуст", !AppModules.checking() ? "Добавьте группу и список студентов или загрузите готовый журнал из Excel." : "Проверьте работы и запишите оценки кнопкой «Записать текущую проверку», загрузите оценки из Moodle или добавьте список группы.") +
@@ -7209,9 +7337,19 @@ function renderJournal() {
     gradeColumns.periods($(".jt thead", body), !!settings().journal_opts?.hide_semester_year);
   }
   const refilter = async () => {
-    S.jFilter = { semester: $("#jfSem").value, subject: $("#jfSub").value };
-    try { localStorage.setItem("jFilter", JSON.stringify(S.jFilter)); } catch (e) { /* нет хранилища */ }
-    await loadJournal(); renderJournal();
+    const filter = S.jFilter = { semester: $("#jfSem").value, subject: $("#jfSub").value };
+    const ticket = journalWait(body, "Загружаю выбранный предмет и семестр…", filter);
+    try {
+      await loadJournal();
+      if (!endJournalWait(ticket) || filter !== S.jFilter) return;
+      try { localStorage.setItem("jFilter", JSON.stringify(filter)); } catch (e) { /* нет хранилища */ }
+      renderJournal();
+    } catch (e) {
+      if (!endJournalWait(ticket) || filter !== S.jFilter) return;
+      S.jFilter = { semester: S.journal?.filter?.semester || "", subject: S.journal?.filter?.subject || "" };
+      renderJournal();
+      toast("Не удалось загрузить выборку: " + e, "err");
+    }
   };
   $("#jfSem").onchange = refilter; $("#jfSub").onchange = refilter;
   $("#jGroupSubjects").onclick = () => editGroupSubjects(g);
@@ -7220,7 +7358,17 @@ function renderJournal() {
   $("#jfSort").onchange = (e) => { try { localStorage.setItem("jSort", e.target.value); } catch (x) { /* нет хранилища */ } S.jSortV = e.target.value; renderJournal(); };
   $(".jt th.name")?.addEventListener("click", () => { const v = jSort() === "az" ? "za" : "az"; try { localStorage.setItem("jSort", v); } catch (x) { /* нет хранилища */ } S.jSortV = v; renderJournal(); });
   $("#jfReset")?.addEventListener("click", () => { $("#jfSem").value = ""; $("#jfSub").value = ""; refilter(); });
-  $$(".group-tabs [data-g]").forEach((b) => (b.onclick = () => { if (b.dataset.g === "__new") editRoster(""); else { S.jGroup = b.dataset.g; renderJournal(); } }));
+  $$(".group-tabs [data-g]").forEach(b => b.onclick = async () => {
+    if (b.dataset.g === "__new") { editRoster(""); return; }
+    if (S.jGroup === b.dataset.g) return;
+    S.jGroup = b.dataset.g;
+    $$(".group-tabs [data-g]", body).forEach(x => x.classList.toggle("on", x === b));
+    // Группа уже в памяти. Пока читается фильтр, не рендерим старую выборку.
+    if (journalReading?.body === body && journalReading.filter) return;
+    const ticket = journalWait(body, "Открываю группу…", null);
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    if (endJournalWait(ticket)) renderJournal();
+  });
   $$("#jMode button").forEach((b) => (b.onclick = () => { S.jMode = b.dataset.m; try { localStorage.setItem("jMode", S.jMode); } catch (e) { /* нет хранилища */ } renderJournal(); }));
   $("#jRules")?.addEventListener("click", () => openJournalRules());
   $("#jComments")?.addEventListener("click", () => openCommentReview());
@@ -7242,15 +7390,21 @@ function renderJournal() {
   $$("th[data-calc]").forEach((th) => (th.onclick = () => openCalcs(S.jGroup, +th.dataset.calc)));
   $("#jDebt").onclick = () => exportDebtors(S.jGroup);
   $("#jFill").onclick = async () => {
-    const due = (g.topics || []).filter((t) => t.kind !== "custom" && t.due).map((t) => t.code);
-    if (!due.length) { toast("Нет выданных работ и тестов — нечего заполнять. Работа считается выданной, когда по ней есть оценки или прошёл срок из календаря."); return; }
-    const miss = g.students.reduce((n, s) => n + due.filter(code => {
-      const c = s.cells?.[code];
+    const eligible = (g.topics || []).filter(t => t.due && canFillMissing(t));
+    if (!eligible.length) { toast("Нет выданных работ и тестов, по которым можно поставить «2» за несдачу."); return; }
+    const due = eligible.map(t => ({t, missing: g.students.filter(s => {
+      const c = s.cells?.[t.code];
       return c?.raw == null && !c?.stale_grade;
-    }).length, 0);
+    }).length})).filter(x => x.missing);
+    const miss = due.reduce((n,x) => n + x.missing, 0);
     if (!miss) { toast("Нет пустых оценок. Возвращённые работы не заменяются двойками."); return; }
-    if (!(await askConfirm(`Поставить «2» за несданные работы и тесты группы «${g.name}»? Это ${miss} клеток в темах: ${due.join(", ")}. Отменить можно сразу после.`))) return;
-    const r = await loadJournal("journal_fill", { group: g.name, codes: due, grade: 2 }).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
+    const labels = due.map(({t}) => {
+      const label = journalCode(t);
+      return g.topics.some(other => other.code !== t.code && journalCode(other) === label)
+        ? [label, t.subject, t.semester].filter(Boolean).join(" · ") : label;
+    });
+    if (!(await askConfirm(`Поставить «2» за несданные работы и тесты группы «${g.name}»? Это ${miss} клеток в темах: ${labels.join(", ")}. Отменить можно сразу после.`))) return;
+    const r = await loadJournal("journal_fill", { group: g.name, codes: due.map(x => x.t.code), grade: 2 }).catch(e => { if (e !== Batch.CANCEL) toast(String(e),"err"); });
     if (!r) return;
     renderJournal(); toast(`Поставлено «2»: ${r.filled}`);
   };
@@ -7548,6 +7702,8 @@ function journalCode(value) {
   return value.replace(/^@pv-pr:[0-9a-f]{16}:(?=.)/i, "");
 }
 
+function canFillMissing(t) { return t.kind !== "custom" && !t.attestation_final && !t.no_two && !t.no_debt; }
+
 /** Тема журнала: вид, название, предмет, семестр, даты; «2» несдавшим; переименовать; удалить. */
 function editTopic(group, code, kindNew = "") {
   const g = S.journal.groups.find((x) => x.name === group);
@@ -7576,14 +7732,14 @@ function editTopic(group, code, kindNew = "") {
       ${(g?.lessons || []).length ? `<div class="field tp-lessons" style="grid-column:1/-1"><span>По занятию — выдано на занятии, срок — до следующего</span><div class="tp-lchips">${g.lessons.map((l, i) => `<button type="button" class="chip-btn ${l.date === (t.issued_set || t.issued) ? "on" : ""}" data-les="${i}" title="${esc([l.note, (l.topics || []).join(", ")].filter(Boolean).join(" · "))}">${esc(fmtDay(l.date))}${l.note ? ` <span class="muted small">${esc(l.note)}</span>` : ""}</button>`).join("")}</div></div>` : ""}
       <label class="field"><span>Семестр</span><input class="input" id="tpSem" list="tpSems" value="${esc(t.semester_set || "")}" placeholder="${esc(t.semester || "по дате выдачи")}"><datalist id="tpSems">${(S.journal.semesters || []).map((x) => `<option value="${esc(x)}">`).join("")}</datalist></label>
       <label class="field"><span>Заметка</span><input class="input" id="tpNote" value="${esc(t.note)}" placeholder="например: защита на паре"></label>
-      ${t.kind !== "custom" ? `<label class="idea" style="grid-column:1/-1" title="Необязательная работа: в выгрузке «несданные — это 2» и в тепловой карте с двойками клетка остаётся пустой"><input type="checkbox" class="cbx" id="tpNoTwo" ${t.no_two ? "checked" : ""}><span>Не ставить «2» за несдачу этой темы (необязательная работа)</span></label>
+      ${t.kind !== "custom" ? `<label class="idea" style="grid-column:1/-1" title="Не подставлять «2» в журнале, при выгрузке и на тепловой карте. Флаг не снимает долг."><input type="checkbox" class="cbx" id="tpNoTwo" ${t.no_two ? "checked" : ""}><span>Не ставить «2» за несдачу этой темы (необязательная работа)</span></label>
       <label class="idea" style="grid-column:1/-1" title="Дополнительное задание или задание по желанию: кто не сдал — у того нет ни долга, ни «2»; сданная оценка идёт в средний как обычно"><input type="checkbox" class="cbx" id="tpNoDebt" ${t.no_debt ? "checked" : ""}><span>Не считать долгом — задание по желанию: кто не сдал, у того нет ни долга, ни «2»</span></label>` : ""}
       <label class="field"><span>Короткое имя в шапке журнала</span><input class="input" id="tpShort" value="${esc(t.short_set || "")}" placeholder="${esc(t.short || "как шифр")}" maxlength="24"></label>
     </div>
     ${t.moodle ? `<p class="small muted">В Moodle: «${esc(t.moodle)}»${t.mscale ? `, шкала ${esc(t.mscale)}` : ""} — под этим именем оценки уходят обратно в Moodle.</p>` : ""}
     ${!isNew ? `<p class="small muted">${t.issued && !t.issued_set ? `Дата выдачи сейчас взята по первой оценке: ${esc(fmtDay(t.issued))}. ` : ""}Срок сдачи из календаря работает как срок Moodle: работа, сданная позже, получит ограничение по правилу «Сдано позже срока».</p>` : ""}
     <div class="section-actions" style="margin-top:12px"><button class="btn primary" id="tpSave">Сохранить</button>
-      ${!isNew && t.kind !== "custom" && !t.attestation_final ? `<button class="btn" id="tpFill" ${missing ? "" : "disabled"}>«2» несдавшим (${missing})</button>` : ""}
+      ${!isNew && canFillMissing(t) ? `<button class="btn" id="tpFill" ${missing ? "" : "disabled"}>«2» несдавшим (${missing})</button>` : ""}
       ${!isNew && S.journal.groups.length > 1 ? `<button class="btn ghost" id="tpMove" title="Скопировать тему с датами в другие группы или перенести вместе с оценками">В другую группу…</button>` : ""}
       ${!isNew ? `<button class="btn ghost danger" id="tpDel">${ICON.trash}Удалить тему</button>` : ""}</div>`);
   $("#tpMove")?.addEventListener("click", () => moveTopics(group, [code], () => closeDrawer()));
@@ -7593,7 +7749,16 @@ function editTopic(group, code, kindNew = "") {
     $("#tpDeadline").value = ls[i + 1] ? `${ls[i + 1].date}T23:59` : "";
     $$("[data-les]").forEach((x) => x.classList.toggle("on", x === b));
   }));
-  $("#tpKind").onchange = () => ($(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value));
+  const syncFill = () => {
+    const btn = $("#tpFill");
+    if (btn) btn.disabled = !missing || $("#tpNoTwo")?.checked || $("#tpNoDebt")?.checked || $("#tpKind").value === "custom";
+  };
+  $("#tpNoTwo")?.addEventListener("change", syncFill);
+  $("#tpNoDebt")?.addEventListener("change", syncFill);
+  $("#tpKind").onchange = () => {
+    $(".tp-unit").hidden = $("#tpKind").value !== "custom" && !(t.kind === "custom" && !$("#tpKind").value);
+    syncFill();
+  };
   const topic = () => ({ kind: $("#tpKind").value || (kindNew === "custom" ? "custom" : ""), title: trimText($("#tpTitle").value), subject: trimText($("#tpSubj").value), semester: trimText($("#tpSem").value), issued: $("#tpIssued").value, deadline: $("#tpDeadline").value, note: trimText($("#tpNote").value), unit: trimText($("#tpUnit").value), short: trimText($("#tpShort").value), ...($("#tpNoTwo") ? { no_two: $("#tpNoTwo").checked } : {}), ...($("#tpNoDebt") ? { no_debt: $("#tpNoDebt").checked } : {}) });
   $("#tpSave").onclick = async () => {
     const to = trimText($("#tpCode").value);
@@ -7688,8 +7853,10 @@ async function editTopics(group) {
     await loadJournal("journal_averages", { group, averages: list });
     renderJournal(); toast(list.length ? "Свои средние сохранены" : "Свои средние убраны");
   };
-  $("#tpsSave").onclick = async () => {
-    const sems = {};
+  $("#tpsSave").onclick = async event => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    const sems = {}, changes = [];
     for (const t of topics) {
       const kind = $(`[data-tk="${CSS.escape(t.code)}"]`).value, subject = trimText($(`[data-ts="${CSS.escape(t.code)}"]`).value);
       const sem = trimText($(`[data-tsem="${CSS.escape(t.code)}"]`).value);
@@ -7697,10 +7864,22 @@ async function editTopics(group) {
       const n2 = $(`[data-tn2="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_two;
       const nd = $(`[data-tnd="${CSS.escape(t.code)}"]`)?.checked ?? !!t.no_debt;
       if (kind === (t.kind_set || "") && subject === (t.subject || "") && n2 === !!t.no_two && nd === !!t.no_debt) continue;
-      await api("journal_topic", { group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit, no_two: n2, no_debt: nd } });
+      changes.push({ group, code: t.code, action: "set", topic: { kind, title: t.title, subject, semester: sem, issued: t.issued_set, deadline: t.deadline, note: t.note, unit: t.unit, no_two: n2, no_debt: nd } });
     }
-    if (Object.keys(sems).length) await api("journal_semesters", { group, set: sems });
-    await loadJournal(); closeDrawer(); renderJournal(); toast("Сохранено");
+    button.disabled = true;
+    try {
+      const saved = await withPendingAction("journal-topics-save", "Сохраняю темы и пересчитываю журнал…", async () => {
+        for (const change of changes) await api("journal_topic", change);
+        if (Object.keys(sems).length) await api("journal_semesters", { group, set: sems });
+        await loadJournal();
+        return true;
+      });
+      if (!saved) return;
+      if ($("#tpsSave") === button) closeDrawer();
+      if (S.view === "journal") renderJournal();
+      toast("Сохранено");
+    } catch (e) { toast(String(e), "err"); }
+    finally { button.disabled = false; }
   };
   const picked = () => $$("[data-tsel]").filter((c) => c.checked).map((c) => c.dataset.tsel);
   $("#tpAll").onchange = (e) => $$("[data-tsel]").forEach((c) => (c.checked = e.target.checked));
@@ -9655,13 +9834,19 @@ function editStudent(group, student) {
     <div class="section-actions"><button class="btn" id="esReport">${ICON.down}Отчёт по студенту (Word)</button></div>
     <div class="section-actions"><button class="btn primary" id="esSave">Сохранить</button><button class="btn ghost danger" id="esDel">${ICON.trash}Удалить студента</button></div>`);
   studentGaps(group, student, $("#esGaps"));
-  $("#esReport").onclick = async () => {
-    const path = await pickSave(`Отчёт_${student.replace(/\s+/g, "_")}.docx`, "docx");
-    if (!path) return;
+  $("#esReport").onclick = async event => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    const filter = S.jFilter;
     try {
-      const r = await api("journal_student_report", { path, group, student, f_semester: S.jFilter?.semester || "", f_subject: S.jFilter?.subject || "" });
-      showSavedResult("Отчёт по студенту", r.path);
+      const path = await pickSave(`Отчёт_${student.replace(/\s+/g, "_")}.docx`, "docx");
+      if (!path || !button.isConnected || $("#esReport") !== button || !$("#drawer").classList.contains("on")) return;
+      const r = await withPendingAction("journal-student-report", "Формирую отчёт по студенту…", () =>
+        api("journal_student_report", { path, group, student, f_semester: filter?.semester || "", f_subject: filter?.subject || "" }));
+      if (r) showSavedResult("Отчёт по студенту", r.path);
     } catch (e) { toast(String(e), "err"); }
+    finally { button.disabled = false; }
   };
   $("#esSave").onclick = async () => {
     const to = trimText($("#esTo").value);
@@ -9806,26 +9991,35 @@ async function journalSemesterMap(group) {
 
 /** Готовый журнал из Excel (своя выгрузка или журнал преподавателя): оценки и посещаемость. */
 async function importJournalXlsx() {
-  const picked = await pickFiles({ multiple: false, title: "Журнал в Excel", only: [{ name: "Excel", extensions: ["xlsx"] }] });
-  if (!picked[0]) return;
+  const button = $("#jImp");
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  let picked;
+  try { picked = await pickFiles({ multiple: false, title: "Журнал в Excel", only: [{ name: "Excel", extensions: ["xlsx"] }] }); }
+  catch(e) { toast(String(e), "err"); return; }
+  finally { if (button) button.disabled = false; }
+  if (!picked?.[0] || S.view !== "journal" || (button && $("#jImp") !== button)) return;
   const path = picked[0];
   const groups = (S.journal?.groups || []).map((g) => g.name);
   const st = { group: S.jGroup || groups[0] || "", subject: S.jFilter?.subject || "", semester: S.jFilter?.semester || "", add: false, over: true, grades: true, att: true, marks: {}, codes: null, semesters: {}, skipCols: [], credits:true, replaceCredits:false, creditYear:"", preset:false, dates: null, who: {}, attW: {}, gradeW: {} };
   const scopeOptions = (values, active) => ["", ...new Set([active, ...values].filter(Boolean))]
     .map(v => `<option value="${esc(v)}" ${v === active ? "selected" : ""}>${esc(v || "Не указано")}</option>`).join("");
+  let applying = false;
   const md = simpleModal("Журнал из Excel", `<p class="small muted" style="margin-top:0">${esc(path.split(/[\\/]/).pop())}</p><div id="jiBody"></div>`,
-    { width: 680, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
+    { width: 680, canDismiss: () => !applying, foot: `<span style="flex:1"></span><button class="btn ghost" id="jiNo">Отмена</button><button class="btn primary" id="jiOk" disabled>Загрузить в журнал</button>` });
   const el = md.el;
-  $("#jiNo", el).onclick = md.close;
+  $("#jiNo", el).onclick = () => { if (!applying) md.close(); };
   const payload = () => ({ path, group: st.group, import_subject: st.subject, import_semester: st.semester, add_students: st.add, overwrite: st.over, grades: st.grades, attendance: st.att, marks: st.marks, column_semesters: st.semesters, skip_columns: st.skipCols, import_credits: st.credits, replace_credits:st.replaceCredits, credit_year:st.creditYear, only_dates: st.dates, who: st.who, att_words: st.attW, grade_words: st.gradeW });
   let renderId=0;
   const draw = async () => {
     const id=++renderId;
     $("#jiOk", el).disabled = true;
-    $("#jiBody", el).innerHTML = `<div class="thinking"><div class="spinner"></div><span>Читаю таблицы…</span></div>`;
+    $("#jiBody", el).setAttribute("aria-busy","true");
+    $("#jiBody", el).innerHTML = journalWaitHtml("Читаю таблицы…");
     let r;
-    try { r = await api("journal_import_xlsx", { ...payload(), dry: true }); } catch (e) { if(id!==renderId)return; $("#jiBody", el).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
-    if(id!==renderId)return;
+    try { r = await api("journal_import_xlsx", { ...payload(), dry: true }); } catch (e) { if(id!==renderId || el.inert || !el.isConnected)return; $("#jiBody", el).removeAttribute("aria-busy"); $("#jiBody", el).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}</div></div>`; return; }
+    if(id!==renderId || el.inert || !el.isConnected)return;
+    $("#jiBody", el).removeAttribute("aria-busy");
     const detectedPeriods=[...new Set((r.columns||[]).map(c=>c.semester).filter(Boolean))];
     const tot = (k) => r.groups.reduce((a, g) => a + (g[k] || 0), 0);
     $("#jiBody", el).innerHTML = `
@@ -9893,6 +10087,11 @@ async function importJournalXlsx() {
     $$("[data-jnone]", el).forEach((b) => (b.onclick = () => { st[b.dataset.jnone] = []; draw(); }));
   };
   $("#jiOk", el).onclick = async () => {
+    if (applying || $("#jiOk", el).disabled) return;
+    applying = true;
+    const ok = $("#jiOk", el), no = $("#jiNo", el), content = $("#jiBody", el);
+    ok.disabled = no.disabled = true;
+    content.inert = true;
     try {
       const r = await loadJournal("journal_import_xlsx", { ...payload(), dry: false });
       // свои слова — запомнить для следующих файлов
@@ -9907,7 +10106,13 @@ async function importJournalXlsx() {
       S.jGroup = st.group; md.close(); renderJournal(); SND.play("done");
       const g = r.imported?.groups?.[0] || {};
       toast(`Загружено: оценок ${(g.grades_new || 0) + (g.changed || 0)}${g.violations ? `, из них с нарушением ${g.violations}` : ""}, отметок ${g.marks || 0}${g.credits ? ", зачётов " + g.credits : ""}${g.noncredits ? ", незачётов " + g.noncredits : ""}${restored}`);
-    } catch (e) { toast(String(e), "err"); }
+    } catch (e) { if (e !== Batch.CANCEL) toast(String(e), "err"); }
+    finally {
+      applying = false;
+      if (el.isConnected && !el.inert) {
+        content.inert = false; ok.disabled = no.disabled = false;
+      }
+    }
   };
   draw();
 }
@@ -9965,8 +10170,11 @@ function cmPendingCount(j) { try { return cmCollect(j).filter((x) => x.pending).
 
 /** «Комментарии»: что написано в отзывах к оценкам и как это учитывать — с подсказками и разбором нейросетью. */
 async function openCommentReview() {
+  const viewAtStart = S.view;
   let j;
-  try { j = await api("journal", {}); } catch (e) { toast(String(e), "err"); return; }
+  try { j = await withPendingAction("journal-comments", "Загружаю комментарии к оценкам…", () => api("journal", {})); }
+  catch (e) { toast(String(e), "err"); return; }
+  if (!j || S.view !== viewAtStart) return;
   let items = cmCollect(j);
   if (!items.length) { toast("В журнале нет комментариев к оценкам"); return; }
   let view = items.some((x) => x.pending) ? "pending" : "all";
@@ -10313,21 +10521,30 @@ async function exportJournal(fmt) {
     if(!cols.__parts)for (const k of ["grades","attendance"]) $(`[data-jp="${k}"]`,m).checked = true;
     attUi(); $("#jePreview",m).click();
   }
+  let saving = false;
   $("#jeOk", m).onclick = async () => {
+    if (saving) return;
     let payload;
     try { payload = readOptions(); } catch(e) { toast(e.message,"err"); return; }
     const {group:grp,att_labels} = payload;
     try { localStorage.setItem("jexpMarks", JSON.stringify(marks)); } catch (e) { /* нет хранилища */ }
     const name = `Журнал_${(grp || "все_группы").replace(/[\\/:*?"<>|]/g, "")}_${new Date().toLocaleDateString("ru-RU").replace(/\./g, "-")}.${fmt}`;
-    const path = await pickSave(name, fmt);
-    if (!path) return;
+    saving = true;
+    const ok = $("#jeOk", m), preview = $("#jePreview", m);
+    ok.disabled = preview.disabled = true;
     try {
-      try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
+      const path = await pickSave(name, fmt);
+      if (!path || !m.classList.contains("on")) return;
       Object.assign(payload, {path,format:fmt});
-      close();
-      const saved = await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async (step) => { step("Собираю таблицы журнала…", null); return api("journal_export", payload); }, path);
+      const saved = await withProgress(`Журнал в ${fmt === "docx" ? "Word" : "Excel"}`, async step => {
+        step("Собираю таблицы журнала…", null);
+        try { await api("set_settings", { settings: { journal_opts: { att_labels } } }); if (S.state?.settings) { S.state.settings.journal_opts = { ...(S.state.settings.journal_opts || {}), att_labels }; } } catch (e) { /* не запомнится — не страшно */ }
+        return api("journal_export", payload);
+      }, path);
+      if (saved) close();
       if (saved) await JournalInsights.refreshGrade(payload);
     } catch (e) { toast(String(e), "err"); }
+    finally { saving = false; if (m.isConnected && m.classList.contains("on")) ok.disabled = preview.disabled = false; }
   };
 }
 
@@ -10360,6 +10577,8 @@ const THEMES = [
   { id: "mulberry", name: "Шелковица", note: "чернильный сливовый и сирень", dark: true, readable: true, c: { paper: "#201725", ink: "#f9eefb", cover: "#150f1a", accent: "#d9b2ff", pen: "#ff939c" } },
   { id: "patina", name: "Патина", note: "тёмная бронза и бирюза", dark: true, readable: true, c: { paper: "#20201b", ink: "#f6f3e5", cover: "#141510", accent: "#70e2cc", pen: "#ff9684" } },
   { id: "observatory", name: "Обсерватория", note: "сумеречный синий и абрикос", dark: true, readable: true, c: { paper: "#141e31", ink: "#edf4ff", cover: "#0b1321", accent: "#ffbf87", pen: "#ff91ab" } },
+  { id: "inkwell", name: "Чернила", note: "бумага цвета слоновой кости и глубокий кобальт", readable: true, c: { paper: "#f8f5ee", ink: "#172b48", cover: "#142238", accent: "#3454a0", pen: "#a72845" } },
+  { id: "basalt", name: "Базальт", note: "графитовый лист, ледяной синий акцент", dark: true, readable: true, c: { paper: "#161c24", ink: "#edf2fa", cover: "#0d1119", accent: "#a6c1ff", pen: "#ff939c" } },
 ];
 // Стили меняют форму всего интерфейса: фон, панели, рамки, тени, кнопки, заголовки.
 // У части стилей свои цвета — цветовая схема к ним не применяется.
@@ -10740,7 +10959,7 @@ function renderSetState() {
   const lk = $("#lookState");
   if (lk) {
     const t = allThemes().find((x) => x.id === document.documentElement.dataset.theme) || THEMES[0];
-    const st = styleOf(document.documentElement.dataset.skin);
+    const st = styleOf(document.documentElement.dataset.cstyle || document.documentElement.dataset.skin);
     lk.innerHTML = `<i class="st-sw" style="background:var(--uv)" title="Стиль «${esc(st.name)}»${st.palette ? `, цвета «${esc(t.name)}»` : ""}"></i>`;
   }
 }
@@ -11027,7 +11246,7 @@ function openLook() {
   const ui0 = st.font_ui && fontAvailable(st.font_ui) ? st.font_ui : firstFont(WORK_UI), head0 = st.font_head || "Lora";
   const avail = allFonts().filter((f) => fontAvailable(f.id));
   const m = document.createElement("div");
-  m.className = "modal-veil";
+  m.className = "modal-veil look-veil";
   const sample = "Лесовиков Иван — вариант 7. Оценка «5»";
   m.innerHTML = `<div class="modal look-modal" role="dialog" aria-modal="true" aria-label="Оформление">
     <div class="modal-head"><h2>Оформление</h2><button class="btn ghost sm" id="lkClose">Готово</button></div>
@@ -11037,15 +11256,20 @@ function openLook() {
       <output for="lkGlassValue"></output>
       <small id="lkGlassHint"></small>
     </div>
+    <nav class="lk-jump" aria-label="Разделы оформления">
+      <button type="button" class="btn sm" data-look-jump="lkStyles">Стиль</button>
+      <button type="button" class="btn sm" data-look-jump="lkColors">Цвета</button>
+      <button type="button" class="btn sm" data-look-jump="lkFonts">Шрифты</button>
+    </nav>
     <div class="modal-body">
-      <div class="lk-sec"><h3>Стиль</h3><p class="small muted">Меняет весь вид приложения: фон, панели, рамки, тени, кнопки и заголовки. Вместе со стилем ставятся подходящие шрифты (их можно поменять ниже). Меняется сразу — можно пробовать прямо во время проверки.</p>
+      <div class="lk-sec"><h3 id="lkStyles" tabindex="-1">Стиль</h3><p class="small muted">Меняет весь вид приложения: фон, панели, рамки, тени, кнопки и заголовки. Вместе со стилем ставятся подходящие шрифты (их можно поменять ниже). Меняется сразу — можно пробовать прямо во время проверки.</p>
         <div class="st-grid">${STYLES.map((x) => `<button class="st-card ${x.id === curStyle ? "on" : ""}" data-st="${x.id}">${stylePreview(x)}<span class="th-name">${esc(x.name)}</span><small>${esc(x.note)}</small></button>`).join("")}</div>
         <div class="th-group-t">Свои стили</div>
         <div class="st-grid">${customStyles().map((c) => { const x = styleOf(c.id); return `<button class="st-card ${x.id === curStyle ? "on" : ""}" data-st="${esc(x.id)}">${stylePreview(x)}<span class="th-name">${esc(x.name)}</span><small>${esc(x.note)}</small><span class="th-tools"><span role="button" tabindex="0" data-cs-edit="${esc(c.id)}" title="Изменить">✎</span><span role="button" tabindex="0" data-cs-exp="${esc(c.id)}" title="Экспорт в файл">⤓</span><span role="button" tabindex="0" data-cs-del="${esc(c.id)}" title="Удалить">✕</span></span></button>`; }).join("")}
           <button class="th-card-btn th-new st-new" id="lkNewStyle"><span class="th-plus">+</span><span class="th-name">Создать стиль</span><small>на основе готового: скругления, тени, рамки, фон, плотность</small></button>
           <button class="th-card-btn th-new st-new" id="lkImpStyle"><span class="th-plus">⤒</span><span class="th-name">Импорт стиля</span><small>из файла .json</small></button></div>
       </div>
-      <div class="lk-sec" id="lkPal"><h3>Цветовая схема</h3><p class="small muted">Цвета листа, боковой панели и акцента для стилей ${STYLES.filter((x) => x.palette).map((x) => `«${esc(x.name)}»`).join(", ")}.</p>
+      <div class="lk-sec" id="lkPal"><h3 id="lkColors" tabindex="-1">Цветовая схема</h3><p class="small muted">Цвета листа, боковой панели и акцента для стилей ${STYLES.filter((x) => x.palette).map((x) => `«${esc(x.name)}»`).join(", ")}.</p>
         <div class="lk-note" id="lkPalNote" hidden>У стиля «<span id="lkPalStyle"></span>» свои цвета — цветовая схема к нему не применяется.</div>
         <div id="lkPalGrid">
         <div class="th-group-t">Светлые</div>
@@ -11057,7 +11281,7 @@ function openLook() {
           <button class="th-card-btn th-new" id="lkNewTheme"><span class="th-plus">+</span><span class="th-name">Создать схему</span><small>из пяти цветов</small></button></div>
         </div>
       </div>
-      <div class="lk-sec"><h3>Шрифты</h3><p class="small muted">Готовые сочетания или свой выбор для текста и заголовков. Показаны шрифты, которые есть на этом компьютере.</p>
+      <div class="lk-sec"><h3 id="lkFonts" tabindex="-1">Шрифты</h3><p class="small muted">Готовые сочетания или свой выбор для текста и заголовков. Показаны шрифты, которые есть на этом компьютере.</p>
         <div class="fp-grid">${FONT_PAIRS.filter((p) => fontAvailable(p.ui) && fontAvailable(p.head)).map((p) => `
           <button class="fp-card ${p.ui === ui0 && p.head === head0 ? "on" : ""}" data-ui="${esc(p.ui)}" data-head="${esc(p.head)}">
             <b style="font-family:${esc(fontStack(p.head))}">${esc(p.name)}</b>
@@ -11093,6 +11317,12 @@ function openLook() {
   document.addEventListener("keydown", onKey);
   m.addEventListener("click", (e) => { if (e.target === m) close(); });
   $("#lkClose", m).onclick = close;
+  $$("[data-look-jump]",m).forEach(button=>button.onclick=()=>{
+    const heading=$("#"+button.dataset.lookJump,m);
+    if(!heading)return;
+    heading.focus({preventScroll:true});
+    heading.scrollIntoView({block:"start",behavior:reducedMotion()||document.body.classList.contains("no-fx")?"instant":"smooth"});
+  });
   const glass = $("#lkGlassValue", m);
   glass.oninput = () => syncGlass(glassAmount(glass.valueAsNumber));
   glass.onchange = async () => {
@@ -11105,10 +11335,10 @@ function openLook() {
   }));
   const saveFonts = (patch) => { const next = { ...settings(), ...patch }; applyFonts(next); saveSettings(patch); };
   const syncPal = () => {
-    const s0 = styleOf(document.documentElement.dataset.skin);
+    const s0 = styleOf(document.documentElement.dataset.cstyle || document.documentElement.dataset.skin);
     $("#lkPalNote", m).hidden = s0.palette;
     $("#lkPalGrid", m).style.opacity = s0.palette ? "" : ".4";
-    $("#lkPalGrid", m).style.pointerEvents = s0.palette ? "" : "none";
+    $("#lkPalGrid", m).inert = !s0.palette;
     $("#lkPalStyle", m).textContent = s0.name;
   };
   syncPal();
@@ -11214,17 +11444,42 @@ $("#creditBtn").onclick = () => api("open_url", { url: "https://t.me/ASpezio" })
 // ---------------------------------------------------------------- уведомления, обновления, перенос
 const NOTIFY_KINDS = [["done", "проверка завершена"], ["errors", "ошибки при проверке"], ["ai", "работы ждут решения по ИИ"], ["long", "скачана модель, установлена программа, составлены варианты"], ["update", "вышла новая версия"], ["deadline", "скоро срок сдачи, а сдали не все"]];
 
+let formatReleaseNotes, releaseDownloadProgress = null;
+// Не прерываем первоначальную настройку, в том числе перенос журнала и шифрование.
+// Храним уже полученный результат: недельный интервал мог быть записан ядром.
+let deferredUpdate = null;
+function scheduleAutoUpdateCheck() { setTimeout(() => checkUpdates(true), 4000); }
+function resumeDeferredUpdate() {
+  const pending = deferredUpdate;
+  if (!pending || firstRunActive) return;
+  deferredUpdate = null;
+  if (pending.result) showUpdateResult(pending.result, pending.auto);
+  else checkUpdates(pending.auto);
+}
 /** Проверить обновления; auto — при запуске (по настройке), тихо, если новой версии нет. */
 async function checkUpdates(auto) {
+  if (firstRunActive) {
+    if (!deferredUpdate) deferredUpdate = {auto};
+    return;
+  }
   if (S.checkingUpdate || $("#updGo")) return;
   S.checkingUpdate = true;
   const check = $("#sUpdNow");
+  const fromCheck = !auto && document.activeElement === check;
   if (check) check.disabled = true;
   let r;
   try { r = await api("update_check", { auto }); }
   catch (e) { if (!auto) toast(String(e), "err"); return; }
   finally { S.checkingUpdate = false; if (check) check.disabled = false; }
+  showUpdateResult(r,auto,check,fromCheck);
+}
+function showUpdateResult(r,auto,check=null,fromCheck=false) {
   if (r.skipped) return;
+  if (firstRunActive) {
+    deferredUpdate = {result:r,auto};
+    return;
+  }
+  if ($("#updGo")) return;
   if (r.last_check) {
     settings().updates = { ...settings().updates, last_check: r.last_check };
     const status = $("#sUpdState");
@@ -11236,42 +11491,67 @@ async function checkUpdates(auto) {
   }
   if (auto && (settings().updates || {}).skip === r.version) return;
   const m = document.createElement("div");
-  m.className = "modal-veil";
-  m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)">
+  m.className = "modal-veil upd-veil";
+  const notes = String(r.notes || "").trim();
+  m.innerHTML = `<div class="modal upd-modal" role="dialog" aria-modal="true">
     <div class="modal-head"><h2>Вышла версия ${esc(r.version)}</h2></div>
-    <div class="modal-body" style="display:grid;gap:10px">
-      <p class="small muted" style="margin:0">Сейчас установлена ${esc(r.current)}. Работы, журнал и настройки при обновлении сохранятся.</p>
-      ${r.notes ? `<div class="upd-notes">${esc(r.notes).replace(/\n/g, "<br>")}</div>` : ""}
-      <div id="updOut"></div>
+    <div class="modal-body" tabindex="0" role="region" aria-label="Сведения об обновлении">
+      <p class="small muted upd-intro">Сейчас установлена ${esc(r.current)}. Работы, журнал и настройки при обновлении сохранятся.</p>
+      ${notes ? `<section class="upd-notes" aria-labelledby="updNotesTitle"><h3 id="updNotesTitle">Что изменилось</h3><div class="upd-text">${formatReleaseNotes(notes, esc, 4096)}</div></section>` : ""}
     </div>
-    <div class="modal-foot"><button class="btn ghost" id="updSkip">Пропустить эту версию</button><span style="flex:1"></span><button class="btn ghost" id="updLater">Позже</button><button class="btn primary" id="updGo">${ICON.down}Обновить</button></div></div>`;
-  document.body.appendChild(m);
-  requestAnimationFrame(() => m.classList.add("on"));
+    <div id="updOut"></div>
+    <div class="modal-foot"><button class="btn ghost" id="updSkip">Пропустить эту версию</button><button class="btn ghost" id="updLater">Позже</button><button class="btn primary" id="updGo">${ICON.down}<span>Обновить</span></button></div></div>`;
+  let working = false;
+  const close = mountKeyboardDialog(m, {initial:"#updLater",
+    opener:fromCheck && document.activeElement === document.body ? check : document.activeElement,
+    onEscape:()=>{ if (!working) close(); }});
   SND.play("notify");
-  const close = () => { m.classList.remove("on"); setTimeout(() => m.remove(), 250); };
   $("#updLater", m).onclick = close;
-  const busy = value => { for (const b of $$(".modal-foot button", m)) b.disabled = value; };
+  const busy = value => { working = value; for (const b of $$(".modal-foot button", m)) b.disabled = value; };
   $("#updSkip", m).onclick = async () => {
+    if (working) return;
     busy(true);
-    if (!await saveSettings({ updates: { skip: r.version } })) { busy(false); return; }
+    if (!await saveSettings({ updates: { skip: r.version } })) { busy(false); $("#updSkip", m).focus(); return; }
     close(); toast("Эту версию приложение больше не предложит");
   };
   $("#updGo", m).onclick = async () => {
+    if (working) return;
     if (S.run.running) { toast("Дождитесь окончания проверки — потом обновитесь", "err"); return; }
     busy(true);
-    $("#updOut", m).innerHTML = `<div class="lq-prog"><div class="lq-bar"><i id="updBar" style="width:0%"></i></div><span class="small" id="updLine">Скачиваю ${r.size ? `${(r.size / 1048576).toFixed(1).replace(".", ",")} МБ` : ""}…</span></div>`;
+    const out = $("#updOut", m), label = $("#updGo span", m);
+    label.textContent = "Скачиваю…";
+    out.innerHTML = `<div class="upd-progress"><progress id="updBar" max="100" aria-label="Загрузка обновления"></progress><span class="small" id="updLine"></span></div>`;
+    const bar = $("#updBar", m), line = $("#updLine", m);
+    // Content-Length может отсутствовать: в этом случае размер берём из данных релиза.
+    releaseDownloadProgress = ({got,total}) => {
+      const expected = Number(total) > 0 ? Number(total) : Number(r.size);
+      const received = Math.max(0, Number(got) || 0);
+      if (expected > 0) bar.value = Math.min(100, received * 100 / expected);
+      else bar.removeAttribute("value");
+      const mb = bytes => (bytes / 1048576).toFixed(1).replace(".", ",");
+      line.textContent = expected > 0 && received > expected ? `Скачано: ${mb(received)} МБ; ожидалось ${mb(expected)} МБ`
+        : expected > 0 ? `Скачиваю: ${mb(received)} из ${mb(expected)} МБ` : `Скачиваю: ${mb(received)} МБ`;
+    };
+    releaseDownloadProgress({got:0, total:r.size});
     try {
       const d = await api("update_download", { url: r.url, version: r.version, size: r.size, digest: r.digest });
-      $("#updLine", m).textContent = "Файл проверен. Подготавливаю перезапуск…";
+      releaseDownloadProgress = null;
+      bar.value = 100;
+      label.textContent = "Перезапуск…";
+      line.setAttribute("role","status");
+      line.textContent = "Файл проверен. Подготавливаю перезапуск…";
       await api("update_apply", { script: d.script });
     } catch (e) {
-      $("#updOut", m).innerHTML = `<div class="ev"><span class="w bad"></span><div>${esc(String(e))}${r.page ? ` <a href="#" id="updPage">Открыть страницу версии</a>` : ""}</div></div>`;
+      releaseDownloadProgress = null;
+      out.innerHTML = `<div class="ev" role="alert"><span class="w bad"></span><div>${esc(String(e))}${r.page ? ` <a href="#" id="updPage">Открыть страницу версии</a>` : ""}</div></div>`;
       busy(false);
+      label.textContent = "Повторить";
+      $("#updGo", m).focus({preventScroll:true});
       $("#updPage", m)?.addEventListener("click", (ev) => { ev.preventDefault(); api("open_url", { url: r.page }).catch(err => toast(String(err), "err")); });
     }
   };
 }
-onEvent("update_progress", (e) => { const b = $("#updBar"); if (b && e.total) b.style.width = Math.round((e.got / e.total) * 100) + "%"; const l = $("#updLine"); if (l && e.total) l.textContent = `Скачиваю: ${(e.got / 1048576).toFixed(1).replace(".", ",")} из ${(e.total / 1048576).toFixed(1).replace(".", ",")} МБ`; });
+onEvent("update_progress", (event) => releaseDownloadProgress?.(event));
 
 /* @edition full */
 const EXPORT_PARTS = [
@@ -11447,9 +11727,15 @@ function askPackKey(msg) {
   });
 }
 let firstRunActive = false, firstRunWizard;
-async function openFirstRun() {
-  if (firstRunActive) return;
+function openFirstRun() {
+  if (firstRunActive || $(".upd-veil:not([inert])")) return;
   firstRunActive = true;
+  return withPendingAction("first-run", "Подготавливаю первоначальную настройку…", loadFirstRun).catch(e => {
+    firstRunActive = false;
+    toast(String(e), "err");
+  });
+}
+async function loadFirstRun() {
   const routes = [];
   /* @edition checking */
   if (AppModules.checking()) routes.push({ id:"tasks", title:"Проверить работы", hint:"Начните с условия задания. Работы студентов и модель добавляются отдельно.",
@@ -11466,7 +11752,45 @@ async function openFirstRun() {
     return status.on;
   };
   const [info, vault] = await Promise.all([api("portable_info").catch(()=>({})),readVault().catch(()=>null)]);
+  const appearance = settings();
+  const currentStyle = styleOf(appearance.look_style).id;
+  const currentSize = Math.max(12.5, Math.min(18, +appearance.font_size || 14.5));
+  const stylePatch = id => {
+    if (id === currentStyle) return {};
+    const st = styleOf(id);
+    const patch = {look_style:st.id, font_ui:firstFont(st.ui), font_head:firstFont(st.head)};
+    if (st.palette && st.theme && (appearance.theme || "paper") === "paper") patch.theme=st.theme;
+    if (st.id === "notebook") patch.theme="paper";
+    return patch;
+  };
+  let storage;
+  /* @edition journal */
+  if (AppModules.journal()) storage = {
+    read:()=>api("journal_storage_status",{}),
+    change:async target=>{
+      const r=await api("journal_storage_switch",{target,confirmed:true});
+      if(r.backend!==target || !r.verified)throw Error("Переход не подтверждён. Проверьте формат журнала в настройках.");
+    },
+  };
+  /* @end */
   firstRunWizard({
+    edition:AppModules.full()?"Полная версия":AppModules.journal()?"Только журнал":"Только проверка",
+    storage, storeInfo:storage?await storage.read().catch(()=>null):null, style:currentStyle, size:currentSize,
+    styles:[...STYLES,...customStyles()].map(item=>{const style=styleOf(item.id);return {id:item.id,name:item.name,palette:style.palette};}),
+    themes:[THEME_AUTO,...allThemes()].map(item=>({id:item.id,name:item.name})),
+    suggestTheme:id=>stylePatch(id).theme || appearance.theme || "paper",
+    preview:(node,id,size,themeId)=>{
+      const st=styleOf(id), patch=stylePatch(id);
+      const theme=allThemes().find(t=>t.id===resolveTheme(themeId || patch.theme || appearance.theme)) || THEMES[0];
+      node.dataset.style=skinOf(st);
+      if(st.custom) node.dataset.cstyle=st.id; else delete node.dataset.cstyle;
+      node.style.cssText=stylePreviewCss(st,theme);
+      if(id===currentStyle) {
+        node.style.setProperty("--font-ui",fontStack(appearance.font_ui || firstFont(st.ui)));
+        node.style.setProperty("--font-head",fontStack(appearance.font_head || firstFont(st.head)));
+      }
+      node.style.fontSize=size+"px";
+    },
     routes, preferred:settings().first_run_route, dataDir:info.data_dir, vault,
     modal:simpleModal, esc, refreshVault:readVault,
     enable:async()=>{
@@ -11474,7 +11798,14 @@ async function openFirstRun() {
       await new Promise(resolve=>vaultEnabledModal(result.code, resolve));
       S.state = await api("state"); applyVaultUi();
     },
-    save:id=>saveSettings({ onboarded:true, first_run_route:id }),
+    save:async(id,style,size,theme)=>{
+      const patch=stylePatch(style);
+      if(theme && styleOf(style).palette)patch.theme=theme;
+      if(size!==currentSize)patch.font_size=size;
+      const saved=await saveSettings({...patch,onboarded:true,first_run_route:id},true,false);
+      if(saved){applyTheme(settings().theme || "paper",settings().look_style);applyFonts();}
+      return saved;
+    },
     leave:async id=>{
       firstRunActive = false;
       if (id === "settings") await openSettings();
@@ -11483,6 +11814,7 @@ async function openFirstRun() {
       /* @edition checking */
       await takeSubjectRequest();
       /* @end */
+      resumeDeferredUpdate();
     },
   });
 }
@@ -11553,12 +11885,20 @@ function importPartsModal(lead, has, noOriginals) {
   });
 }
 
+let importActive = false;
 async function openImport() {
+  if (importActive) return;
+  importActive = true;
+  try { await loadImport(); }
+  catch(e) { toast(String(e), "err"); }
+  finally { importActive = false; }
+}
+async function loadImport() {
   const picked = await pickFiles({ multiple: false, title: "Файл экспорта", only: [{ name: "Экспорт «Проверки заданий»", extensions: ["proverka", "zip"] }] });
   if (!picked.length) return;
   let man, key = {};
   for (;;) {
-    try { man = await api("import_inspect", { path: picked[0], ...key }); break; } catch (e) {
+    try { man = await uiRequest("Читаю сведения о файле импорта…","import_inspect", { path: picked[0], ...key }); break; } catch (e) {
       if (!/^PACK_CODE(?::|$)/.test(String(e))) { toast(String(e), "err"); return; }
       const k = await askPackKey(e);
       if (!k) return;
@@ -11580,7 +11920,7 @@ async function openImport() {
       S.journal = null;
       const conflicts = Number(S.state.curriculum_conflicts) || 0;
       if (conflicts > 0) overlaps = ` Сохранены ваши учебные данные в совпавших записях: ${conflicts}.`;
-      step("Применяю оформление и шрифты…", 0.95);
+      step("Применяю оформление и шрифты…", null);
       applyTheme(settings().theme || "paper"); applyFonts(); await loadCustomFonts();
       updateRail(); go(S.view);
       return { note: `Загружено: ${(S.state.imported || []).join(", ") || "ничего"}.${overlaps}${parts.wipe ? "" : " Отменить — кнопка «Отменить» в уведомлении или Ctrl+Z."}` };
@@ -11676,13 +12016,15 @@ function bindPerf(box) {
     links: $("#pfLinks").checked, answer: $("#pfAns").value, dc_when: $("#pfDc").value, archive: $("#pfArc").checked, examples: +$("#pfEx").value,
   });
   const save = async (v, toastText) => {
-    await saveSettings(perfPatch(v));
+    const patch=perfPatch(v), current=perfPatch(perfNow());
+    const changes=Object.fromEntries(Object.entries(patch).filter(([k,value])=>JSON.stringify(value)!==JSON.stringify(current[k])));
+    const saved=!Object.keys(changes).length || await saveSettings(changes);
     applyPerfUi();
     const open = $("#pfMore")?.open;
     box.innerHTML = perfHtml2();
     if (open) $("#pfMore").open = true;
     bindPerf(box);
-    if (toastText) toast(toastText);
+    if (saved && toastText) toast(toastText);
   };
   $$("[data-pf]", box).forEach((b) => (b.onclick = () => {
     const k = b.dataset.pf;
@@ -11723,7 +12065,7 @@ async function renderVault(box) {
     $("#vOn", box).onclick = async () => {
       if (!(await askConfirm("Данные студентов в папке приложения будут храниться зашифрованными. Открываться они будут сами — под вашей учётной записью Windows. На другом компьютере (или после переустановки Windows) их откроет только код восстановления: он появится сразу после включения — запишите его.\n\nВыключить шифрование можно в любой момент здесь же.", { ok: "Включить" }))) return;
       try {
-        const r = await api("vault_enable");
+        const r = await uiRequest("Шифрую данные профиля…","vault_enable");
         S.state = await api("state"); applyVaultUi();
         vaultEnabledModal(r.code, () => renderVault(box));
       } catch (e) { toast(String(e), "err"); }
@@ -11751,7 +12093,7 @@ async function renderVault(box) {
     let password = "";
     if (v.password) { password = await askPassword("Введите пароль входа"); if (password == null) return; }
     try {
-      const r = await api("vault_disable", { password });
+      const r = await uiRequest("Расшифровываю данные профиля…","vault_disable", { password });
       S.state = await api("state"); applyVaultUi();
       toast(`Шифрование выключено. Расшифровано файлов: ${r.decrypted}`, "ok");
     } catch (e) { toast(String(e), "err"); }
@@ -11769,7 +12111,15 @@ async function renderVault(box) {
   });
   $("#vLock", box)?.addEventListener("click", () => lockNow());
   $("#vAuto", box)?.addEventListener("change", async (e) => { try { await api("vault_autolock", { minutes: +e.target.value }); applyVaultUi(); toast("Сохранено"); } catch (x) { toast(String(x), "err"); } });
-  $("#vNow", box)?.addEventListener("click", async () => { const r = await api("vault_encrypt_now"); toast(`Зашифровано файлов: ${r.encrypted}`, "ok"); renderVault(box); });
+  $("#vNow", box)?.addEventListener("click", async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const r = await uiRequest("Шифрую оставшиеся файлы…","vault_encrypt_now");
+      toast(`Зашифровано файлов: ${r.encrypted}`, "ok"); renderVault(box);
+    } catch (x) { toast(String(x), "err"); }
+    finally { button.disabled = false; }
+  });
   $("#vKeyShow", box)?.addEventListener("click", (e) => { e.preventDefault(); api("open_path", { path: v.key_file, select: true }); });
   $("#vSave", box)?.addEventListener("click", async () => {
     const password = await pw("Файл ключа сохранится защищённым паролем.");
@@ -12081,7 +12431,7 @@ async function loadSettings({ installSubject = false } = {}) {
     <!-- @edition checking -->
     ${AppModules.checking() ? `<div class="set-sec" id="sPerf">${perfHtml2()}</div>
     <div class="set-sec" id="sSubjects"><h3>Предметные модули</h3></div>
-    <div class="set-sec" id="sChat"><h3>ИИ-ассистент: история и диктовка</h3><p class="small muted">Срок хранения, удаление и экспорт диалогов; микрофон и выбранный сервис распознавания.</p><div class="section-actions"><button class="btn sm" id="sChatHistory">История и хранение…</button><button class="btn sm" id="sChatVoice">Настройки диктовки…</button></div></div>` : ""}
+    <div class="set-sec" id="sChat"><h3>ИИ-ассистент</h3><label class="field"><span>Где открывать «Написать ИИ»</span><select class="select" id="sChatLayout"><option value="docked">В основном окне</option><option value="window" ${settings().chat_layout==="window"?"selected":""}>В отдельном окне</option></select></label><p class="small muted">Для следующего открытия. Уже открытый диалог можно перенести кнопкой в его заголовке.</p><p class="small muted">Срок хранения, удаление и экспорт диалогов; микрофон и выбранный сервис распознавания.</p><div class="section-actions"><button class="btn sm" id="sChatHistory">История и хранение…</button><button class="btn sm" id="sChatVoice">Настройки диктовки…</button></div></div>` : ""}
     <!-- @end -->
     <div class="set-sec" id="sCurriculum"><h3>Настройки дисциплины</h3>
       <label class="field"><span>Предмет</span><input id="catalogSubject" class="input" list="catalogSubjects" placeholder="Например, Информатика"></label>
@@ -12154,10 +12504,10 @@ async function loadSettings({ installSubject = false } = {}) {
         <p class="small">Перед запуском прежней версии приложения или сменой папки верните журнал в JSON: новые оценки попадут в тот же файл.</p></details>` : ""}
       <!-- @end -->
       <h4>Копии по дням</h4>
-      <div id="bkList" class="bk-list"><div class="spinner"></div></div>
+      <div id="bkList" class="bk-list"><p class="small muted" role="status">Загружаю список резервных копий…</p></div>
       <div class="section-actions"><button class="btn sm" id="bkNow">Сделать копию сейчас</button><button class="btn sm ghost" id="bkDir">Открыть папку копий</button></div>
       <label class="field"><span>Ещё одна копия — в свою папку (Яндекс.Диск, OneDrive, флешка)</span>
-        <div class="bk-ext"><input class="input" id="bkExt" readonly value="${esc((st.backup || {}).dir || "")}" placeholder="не выбрана — копии только на этом компьютере"><button class="btn sm" id="bkExtPick">Выбрать папку…</button>${(st.backup || {}).dir ? `<button class="btn sm ghost" id="bkExtOff">Не копировать</button>` : ""}</div></label>
+        <div class="bk-ext"><input class="input" id="bkExt" readonly value="${esc((st.backup || {}).dir || "")}" placeholder="не выбрана — копии только на этом компьютере"><button class="btn sm" id="bkExtPick">Выбрать папку…</button><button class="btn sm ghost" id="bkExtOff" ${(st.backup || {}).dir ? "" : "hidden"}>Не копировать</button></div></label>
       <div class="grid2"><label class="field"><span>Хранить там копий</span><select class="select input" id="bkKeep" style="width:auto">${[5, 10, 20, 30].map((n) => `<option ${((st.backup || {}).keep || 10) === n ? "selected" : ""}>${n}</option>`).join("")}</select></label>
         <!-- @edition checking -->
         ${swHtml("bkFiles", !!(st.backup || {}).files, "С файлами работ и заданий", "Включает все вложения. Без этой опции исходники, даже из Moodle, не копируются. Данные не обезличиваются.")}
@@ -12182,6 +12532,7 @@ async function loadSettings({ installSubject = false } = {}) {
     </div>`);
   $("#sLook").onclick = () => { closeDrawer(); openLook(); };
   /* @edition checking */
+  $("#sChatLayout")?.addEventListener("change",async e=>{const el=e.currentTarget;if(!await saveSettings({chat_layout:el.value}))el.value=settings().chat_layout==="window"?"window":"docked";});
   $("#sChatHistory")?.addEventListener("click",()=>openChat("global",[],"history"));
   $("#sChatVoice")?.addEventListener("click",()=>openChat("global",[],"stt"));
   /* @end */
@@ -12195,7 +12546,15 @@ async function loadSettings({ installSubject = false } = {}) {
   /* @end */
   renderVault($("#sVault"));
   $("#sAnim").onchange = async (e) => { applyPerfUi({ ...settings(), animations: e.target.checked }); await saveSettings({ animations: e.target.checked }); };
-  $("#sSnd").onchange = async (e) => { await saveSettings({ sound: e.target.checked }); $("#sVol").disabled = !e.target.checked; renderSetState(); SND.play("toggle"); };
+  $("#sSnd").onchange = async (e) => {
+    const input=e.target;input.disabled=true;
+    try {
+      await saveSettings({ sound: input.checked });
+      input.checked=SND.enabled();
+      const volume=$("#sVol");if(volume&&input.isConnected)volume.disabled=!input.checked;
+      renderSetState();SND.play("toggle");
+    } finally { input.disabled=false; }
+  };
   $("#sVol").oninput = (e) => { S.volPreview = +e.target.value; };
   $("#sVol").onchange = async (e) => { await saveSettings({ sound_volume: +e.target.value }); SND.play("pop"); };
   $("#sPack").onchange = async (e) => {
@@ -12242,29 +12601,49 @@ async function loadSettings({ installSubject = false } = {}) {
   $("#diagnosticOpen").onclick = () => openDiagnostic().catch(e => toast(String(e), "err"));
   $("#docsBtn").onclick = () => api("open_url", { url: "https://aspezio.github.io/Proverka-Zadaniy/" }).catch(e => toast(String(e), "err"));
   $("#sTg").onclick = (e) => { e.preventDefault(); $("#creditBtn").click(); };
+  const backupBox = $("#bkList");
+  let backupBusy = false;
   const bkRender = (list) => {
+    if (!backupBox.isConnected) return;
     const fmtDay = (n) => n.split("-").reverse().join(".");
-    ($("#bkList") || {}).innerHTML = list.length ? list.map((b) => b.error
+    backupBox.innerHTML = list.length ? list.map((b) => b.error
       ? `<div class="bk-row"><b>${esc(fmtDay(b.name))}</b><span class="small">Копия недоступна: ${esc(b.error)}</span></div>`
       : `<div class="bk-row"><b>${esc(fmtDay(b.name))}</b><span class="small muted">работ: ${b.works}, оценок в журнале: ${b.journal}</span><button class="btn sm ghost" data-bk="${esc(b.name)}">Восстановить</button></div>`).join("") : `<p class="small muted">Копий пока нет.</p>`;
-    $$("[data-bk]").forEach((x) => (x.onclick = async () => {
-      const recovery = !!S.state?.journal_read_error;
-      if (!(await askConfirm(`Вернуть работы, журнал и настройки к состоянию на ${fmtDay(x.dataset.bk)}? ${recovery ? "Повреждённый журнал нельзя будет вернуть кнопкой «Отменить»." : "Текущее состояние можно будет вернуть кнопкой «Отменить»."}`))) return;
-      try { S.state = await api("backup_restore", { name: x.dataset.bk }); S.journal = null; updateRail(); closeDrawer(); go(S.view); toast(`Восстановлена копия от ${fmtDay(x.dataset.bk)}`, "ok", recovery ? null : { label: "Отменить", run: undoLast }); } catch (e) { toast(String(e), "err"); }
+    $$("[data-bk]",backupBox).forEach((x) => (x.onclick = async () => {
+      if(backupBusy || pendingActions.has("backup-restore") || pendingActions.has("backup-now")) return;
+      backupBusy=true;x.disabled=true;
+      try {
+        const recovery = !!S.state?.journal_read_error;
+        if (!(await askConfirm(`Вернуть работы, журнал и настройки к состоянию на ${fmtDay(x.dataset.bk)}? ${recovery ? "Повреждённый журнал нельзя будет вернуть кнопкой «Отменить»." : "Текущее состояние можно будет вернуть кнопкой «Отменить»."}`))) return;
+        await withPendingAction("backup-restore","Восстанавливаю данные из резервной копии…",async()=>{
+          S.state = await api("backup_restore", { name: x.dataset.bk });
+          S.journal = null; updateRail(); closeDrawer(); go(S.view);
+          toast(`Восстановлена копия от ${fmtDay(x.dataset.bk)}`, "ok", recovery ? null : { label: "Отменить", run: undoLast });
+        });
+      } catch (e) { toast(String(e), "err"); }
+      finally { backupBusy=false;x.disabled=false; }
     }));
   };
   let bkDir = "";
   Batch.history();
-  api("backups").then((r) => { bkDir = r.dir; bkRender(r.list); }).catch(() => (($("#bkList") || {}).innerHTML = ""));
+  api("backups").then((r) => { bkDir = r.dir; bkRender(r.list); }).catch(e => {
+    if(backupBox.isConnected) backupBox.innerHTML = `<p class="small" role="status">Не удалось загрузить список копий: ${esc(String(e))}</p>`;
+  });
   const manualBackup = async () => {
+    if(backupBusy || pendingActions.has("backup-now") || pendingActions.has("backup-restore")) return;
+    backupBusy=true;
+    const button=$("#bkNow"); if(button)button.disabled=true;
     try {
-      const r = await api("backup_now");
-      bkRender(r.list);
-      const note = r.external_error ? `Внешняя копия не создана: ${r.external_error}. Сохранён только локальный снимок без исходных файлов.`
-        : r.external ? "Локальный снимок и внешний файл резервной копии сохранены." : "Локальный снимок сохранён без исходных файлов.";
-      // Ни путь к каталогу, ни имя файла не угадываем: ядро возвращает их после записи.
-      showSavedResult("Резервная копия", r.external || r.dir || bkDir, note, {folder:!r.external, warning:!!r.external_error});
+      await withPendingAction("backup-now","Создаю резервную копию…",async()=>{
+        const r = await api("backup_now");
+        bkRender(r.list);
+        const note = r.external_error ? `Внешняя копия не создана: ${r.external_error}. Сохранён только локальный снимок без исходных файлов.`
+          : r.external ? "Локальный снимок и внешний файл резервной копии сохранены." : "Локальный снимок сохранён без исходных файлов.";
+        // Ни путь к каталогу, ни имя файла не угадываем: ядро возвращает их после записи.
+        showSavedResult("Резервная копия", r.external || r.dir || bkDir, note, {folder:!r.external, warning:!!r.external_error});
+      });
     } catch (e) { toast(String(e), "err"); }
+    finally { backupBusy=false;if(button)button.disabled=false; }
   };
   $("#bkNow").onclick = manualBackup;
   /* @edition journal */
@@ -12311,7 +12690,7 @@ async function loadSettings({ installSubject = false } = {}) {
   /* @end */
   const moveData = async (dir, reset = false, use_existing = false) => {
     try {
-      const r = await api("data_dir_move", { dir, reset, use_existing });
+      const r = await uiRequest("Проверяю папку и переношу данные…","data_dir_move", { dir, reset, use_existing });
       if (r.exists) {
         const use = await askChoice(`В папке «${r.dir}» уже есть данные приложения`, [["use", "Работать с ними (текущие останутся в прежней папке)"], ["no", "Отмена"]]);
         if (use === "use") return moveData(dir, false, true);
@@ -12339,21 +12718,35 @@ async function loadSettings({ installSubject = false } = {}) {
       : `<p class="small muted" style="margin:8px 0 4px"><b>Переносной режим</b> — программа и все данные в одной папке, например на флешке: работа в колледже и дома без экспорта и импорта.</p><button class="btn sm" id="sPortGo">Сделать переносной…</button>`;
     $("#sPortGo")?.addEventListener("click", async () => {
       if (!(await askConfirm(`Скопировать данные в папку «Данные» рядом с программой (${pi.exe_dir})? После перезапуска приложение будет работать с ними. Затем скопируйте программу вместе с папкой «Данные» на флешку. Работы студентов, лежащие вне папки данных, на другом компьютере откроются, только если взять их с собой (экспорт с файлами).`))) return;
-      try { const r = await api("portable_enable"); toast(`Готово: скопировано файлов ${r.files}. Перезапустите приложение.`); box.innerHTML = `<div class="ev"><span class="w ok"></span><div>Данные скопированы в ${esc(r.dir)}. Перезапустите приложение — оно начнёт работать с ними.</div></div>`; } catch (e) { toast(String(e), "err"); }
+      try { const r = await uiRequest("Создаю переносную папку данных…","portable_enable"); toast(`Готово: скопировано файлов ${r.files}. Перезапустите приложение.`); box.innerHTML = `<div class="ev"><span class="w ok"></span><div>Данные скопированы в ${esc(r.dir)}. Перезапустите приложение — оно начнёт работать с ними.</div></div>`; } catch (e) { toast(String(e), "err"); }
     });
   }).catch(() => {});
-  const bkSet = async (patch) => { await saveSettings({ backup: { ...(settings().backup || {}), ...patch } }); };
+  const bkSet = (patch) => saveSettings({ backup: { ...(settings().backup || {}), ...patch } });
+  const syncBackupDir = () => {
+    const dir = settings().backup?.dir || "";
+    const field = $("#bkExt"), off = $("#bkExtOff");
+    if (field) field.value = dir;
+    if (off) off.hidden = !dir;
+  };
   $("#bkExtPick").onclick = async () => {
     const d = await pickFiles({ directory: true, multiple: false, title: "Папка для резервных копий" });
-    if (!d.length) return;
-    await bkSet({ dir: d[0] });
-    $("#bkExt").value = d[0];
+    if (!d.length || !await bkSet({ dir: d[0] })) return;
+    syncBackupDir();
     await manualBackup();
   };
-  $("#bkExtOff")?.addEventListener("click", async () => { await bkSet({ dir: "" }); $("#bkExt").value = ""; toast("Копии в свою папку выключены"); });
-  $("#bkKeep").onchange = (e) => bkSet({ keep: +e.target.value });
+  $("#bkExtOff").onclick = async () => {
+    if (!await bkSet({ dir: "" })) return;
+    syncBackupDir(); toast("Копии в свою папку выключены");
+  };
+  $("#bkKeep").onchange = async (e) => {
+    const field = e.target;
+    if (!await bkSet({ keep: +field.value })) field.value = String(settings().backup?.keep || 10);
+  };
   /* @edition checking */
-  $("#bkFiles").onchange = (e) => bkSet({ files: e.target.checked });
+  $("#bkFiles").onchange = async (e) => {
+    const field = e.target;
+    if (!await bkSet({ files: field.checked })) field.checked = !!settings().backup?.files;
+  };
   /* @end */
   $("#bkDir").onclick = () => bkDir && api("open_path", { path: bkDir });
   $("#sData")?.addEventListener("click", () => api("open_path", { path: info.data_dir }));
@@ -12383,6 +12776,7 @@ document.addEventListener("click", (e) => {
 
 async function startApp(features) {
   firstRunWizard = features.showFirstRun;
+  formatReleaseNotes = features.mdToHtml;
   /* @edition checking */
   ({
     photoPath, stopThumbnails, workThumbnails, openPictures, openDocView, dvPlaceFloats, dvBlocks,
@@ -12418,7 +12812,7 @@ async function startApp(features) {
   loadCustomFonts().then(() => applyFonts());
   splash("Открываю раздел…", 0.9);
   // новая версия на GitHub (по настройке: при запуске или раз в неделю)
-  if (TAURI) setTimeout(() => checkUpdates(true), 4000);
+  if (TAURI) scheduleAutoUpdateCheck();
   /* @edition journal */
   setTimeout(checkReminders, 6000);
   setInterval(checkReminders, 60 * 60 * 1000);

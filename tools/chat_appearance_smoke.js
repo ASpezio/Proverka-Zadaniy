@@ -8,7 +8,7 @@ const until=async(page,fn,arg)=>{for(let i=0;i<100;i++){if(await page.evaluate(f
   let browser;
   try {
     const {base,api}=await servers.server(tmp);
-    await api("set_settings",{settings:{font_ui:"Golos Text",font_head:"Bitter",font_size:18}});
+    await api("set_settings",{settings:{chat_layout:"window",font_ui:"Golos Text",font_head:"Bitter",font_size:18}});
     browser=await chromium.launch({headless:true,args:["--no-sandbox"]});
     const ctx=await browser.newContext({viewport:{width:900,height:720},reducedMotion:"reduce"}), main=await ctx.newPage();
     await main.goto(base); await until(main,()=>typeof S!=="undefined"&&S.state?.settings);

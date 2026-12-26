@@ -34,6 +34,7 @@ const Batch = (() => {
   }
 
   async function restore(id, label) {
+    if (S.run.running) { toast("Откат массовой операции доступен после окончания проверки.", "err"); return; }
     if (!await askConfirm(`Отменить «${label}»? Если после операции затронутые данные изменились, приложение остановит откат.`, {title:"Откат операции", ok:"Отменить операцию", cancel:"Оставить"})) return;
     try {
       S.state = await api("operation_restore", {id});
@@ -55,7 +56,7 @@ const Batch = (() => {
       box.innerHTML = list.length ? list.map((item, i) =>
         `<div class="bk-row"><div><b>${esc(item.title)}</b><div class="small">${esc(fmtWhen(item.at))}</div>
           ${item.can_restore ? "" : `<div class="small muted">${esc(item.reason)}</div>`}</div>
-          <button type="button" class="btn sm" data-op-index="${i}" ${item.can_restore ? "" : "disabled"}>Откатить</button></div>`
+          <button type="button" class="btn sm" data-op-index="${i}" ${item.can_restore && !S.run.running ? "" : "disabled"} title="${S.run.running?"После окончания проверки":""}">Откатить</button></div>`
       ).join("") : '<div class="small muted">Нет сохранённых операций.</div>';
       $$("[data-op-index]", box).forEach(button => button.onclick = () => {
         const item = list[+button.dataset.opIndex];
@@ -75,20 +76,38 @@ const Batch = (() => {
     return target === "set_settings" && result.operation_id ? result.settings : result;
   }
 
+  const journalRuns = new Set();
   async function run(target, params) {
-    const plan = await api("operation_preview", {target, params});
-    if (!plan.no_grades && !await askConfirm([...plan.lines, "", BACKUP].join("\n"),
-      {title:plan.title, ok:"Применить", cancel:"Отмена"})) throw CANCEL;
-    return commit(target, params, plan);
+    const journal = false
+      /* @edition journal */
+      || target.startsWith("journal_")
+      /* @end */
+      /* @edition full */
+      || target === "moodle_import_grades" || target === "moodle_ws_grades"
+      /* @end */
+      ;
+    if (journal && journalRuns.has(target)) throw CANCEL;
+    if (journal) journalRuns.add(target);
+    const key = Symbol(target);
+    const phase = async (label, work) => {
+      if (journal) pendingAction(key, label);
+      try { return await work(); }
+      finally { if (journal) pendingAction(key); }
+    };
+    try {
+      const plan = await phase("Готовлю предварительный расчёт журнала…", () => api("operation_preview", {target, params}));
+      if (!plan.no_grades && !await askConfirm([...plan.lines, "", BACKUP].join("\n"),
+        {title:plan.title, ok:"Применить", cancel:"Отмена"})) throw CANCEL;
+      return await phase("Сохраняю изменения журнала…", () => commit(target, params, plan));
+    } finally { if (journal) journalRuns.delete(target); }
   }
 
   /* @edition checking */
-  async function intake(params, ready) {
-    const plan = await api("intake_plan", {
+  async function intake(params) {
+    const plan = await withPendingAction(Symbol(), "Разбираю файлы и определяю, кому они принадлежат…", () => api("intake_plan", {
       ...params, review_authors: !S.run.running && !window.BlindReview?.active()
-    });
-    ready();
-    if (plan.single) return api("add_paths", params);
+    }));
+    if (plan.single) return withPendingAction(Symbol(), "Читаю и добавляю работу…", () => api("add_paths", params));
     if (window.BlindReview?.active()) throw "В разборе папки видны ФИО. Перед импортом выйдите из слепого режима.";
     if (S.run.running) throw "Для разбора папки приостановите проверку. Один файл можно добавить прямо в очередь.";
     const rows = plan.rows.map((row,i) => ({...row, i, include:true, marked:false}));
@@ -219,7 +238,7 @@ const Batch = (() => {
         const selected=included().map(({path,bundle,student,partner,group,semester,code,hash})=>
           ({path,bundle,student:student.trim(),partner:partner || "",group:group.trim(),semester,code,hash,confirmed:true}));
         md.close();
-        try { resolve(await commit("import_planned",{paths:params.paths,free_note:params.free_note,rows:selected},plan)); }
+        try { resolve(await withPendingAction(Symbol(), "Добавляю выбранные работы…", () => commit("import_planned",{paths:params.paths,free_note:params.free_note,rows:selected},plan))); }
         catch (e) {reject(e);}
       };
     });

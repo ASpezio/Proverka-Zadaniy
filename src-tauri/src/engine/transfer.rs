@@ -233,7 +233,7 @@ fn copy_backup_entry_with_meta(source: &Path, dest: &Path, meta: std::fs::Metada
         }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            if backups_root && entry.file_name() == ".undo-publish.lock" { continue; }
+            if backups_root && matches!(entry.file_name().to_str(), Some(".undo-publish.lock" | ".daily-publish.lock")) { continue; }
             if profile_root && (super::diagnostics::local_entry(&entry.file_name())
                 || super::core::sqlite_physical(&entry.file_name())) { continue; }
             if profile_root && entry.file_name() == "journal.json" { continue; }
@@ -279,7 +279,7 @@ pub(super) fn copy_legacy_profile(from: &Path, to: &Path) -> Result<usize, Strin
         let mut n = 0;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            if backups_root && entry.file_name() == ".undo-publish.lock" { continue; }
+            if backups_root && matches!(entry.file_name().to_str(), Some(".undo-publish.lock" | ".daily-publish.lock")) { continue; }
             n += copy(&entry.path(), &to.join(entry.file_name()), false)?;
         }
         Ok(n)

@@ -79,6 +79,9 @@ const path = require("node:path");
         await page.click("#frOk");
       if(await page.locator('input[name="frV"][value="off"]').count())await page.check('input[name="frV"][value="off"]');
       await page.click("#frOk");
+        if(name!=="checking"){await page.locator('[name=frStorage][value=keep]:checked').waitFor();await page.click("#frOk");}
+        else assert.equal(await page.locator('[name=frStorage]').count(),0);
+        await page.locator("#frStyle").waitFor();await page.click("#frOk");
         await page.locator("#frOk").waitFor({state:"detached"});
       }
       await page.locator("#view .page-head").waitFor();

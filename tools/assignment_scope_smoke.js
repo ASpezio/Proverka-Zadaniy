@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const holdResponse = require("./hold_smoke_response");
 const { chromium } = require("playwright");
 
 (async () => {
@@ -21,8 +22,11 @@ const { chromium } = require("playwright");
     const previous = "Проба-А", current = "Проба-Б";
     await api("set_settings", { settings:{onboarded:true,updates:{mode:"manual"},sound:false,animations:false} });
     for (const name of [previous, current]) await api("group_save", {name, program:""});
+    const taskDoc = path.join(temp, "ПР1.docx");
+    await api("schedule_template", {format:"docx",path:taskDoc});
+    const shortKey = "Ответ: 42.";
     const tasks = await api("add_paths", {kind:"tasks",paths:[
-      file("ПР1", "Вариант 1\nРассчитайте периметр."), file("ПР2", "Вариант 1\nРешите уравнение.")
+      taskDoc, file("Ответы ПР1", shortKey), file("Ответы ПР3", "7"), file("ПР2", "Вариант 1\nРешите уравнение.")
     ]});
     const [first, second] = ["ПР1","ПР2"].map(code => tasks.sets.find(s => s.code === code).id);
     browser = await chromium.launch({executablePath:process.env.CHROMIUM || process.env.PV_CHROMIUM || undefined});
@@ -33,13 +37,16 @@ const { chromium } = require("playwright");
     await page.goto(base);
     const go = view => page.click('[data-view="' + view + '"]');
     const confirm = yes => page.click('.ask-veil.on [data-a="' + Number(yes) + '"]');
+    const status = text => page.locator("#actionStatus.show").filter({hasText:text});
     const add = async (group, code, name) => {
       await go("works");
       await page.selectOption("#addGroup", group);
       await page.selectOption("#addAssignment", code);
       const input = file(name, "Решение: " + name);
       page.once("dialog", dialog => dialog.accept(input));
-      await page.click('[data-pick="works"][data-dir="0"]');
+      const releaseIntake = await holdResponse(page, '[data-pick="works"][data-dir="0"]', "intake_plan");
+      await status("Разбираю файлы").waitFor();
+      await releaseIntake();
       await page.waitForFunction(path => works().some(w => w.path === path && S.batch?.ids.has(w.id)), input);
       return (await api("state")).works.find(w => w.path === input).id;
     };
@@ -51,8 +58,56 @@ const { chromium } = require("playwright");
       await page.waitForSelector("#drawer.on", {state:"detached"});
     };
     const get = async id => (await api("state")).works.find(w => w.id === id);
+    const cardErrors = [];
+    await go("tasks");
+    await page.click('[data-set="' + first + '"]');
+    await page.locator("#varBody").waitFor();
+    if (!(await page.innerText("#drawerBody")).includes(shortKey)) cardErrors.push("Общего эталона нет в задании");
+    if ((await page.innerText("#varSel")).includes("без ответов")) cardErrors.push("Вариант с общим эталоном помечен как пустой");
+    await page.click("#drawerClose");
+    await page.click('[data-set="' + tasks.sets.find(s => s.code === "ПР3").id + '"]');
+    await page.locator("#drawer.on").waitFor();
+    if (!(await page.innerText("#drawerBody")).includes("Условие пока не загружено")) cardErrors.push("Импорт одних ответов оставляет пустую карточку");
+    await page.click("#drawerClose");
+    const releaseSet = await holdResponse(page, '[data-set="' + first + '"]', "assignment");
+    await status("Читаю варианты").waitFor();
+    await go("works");
+    await status("Читаю варианты").waitFor({state:"detached"});
+    await releaseSet();
+    if (await page.locator("#drawer.on").count()) {
+      cardErrors.push("Задание открылось после перехода к работам");
+      await page.click("#drawerClose");
+    }
     const a = await add(previous, first, "ПР1 Алексеева Ева");
     await grade(a, 5);
+    // Настоящие кнопки карточки и ответы ядра. Запаздывает только доставка.
+    const openA = () => page.click('tr.row[data-id="' + a + '"] .item-title');
+    const closeModal = async () => {
+      await page.locator(".modal-veil").filter({has:page.locator("#wtBody")}).locator("[data-close2]").click();
+      await page.locator("#wtBody").waitFor({state:"detached"});
+    };
+    await openA();
+    const releaseError = await holdResponse(page, '[data-wtask="key"]', "work_task");
+    await status("Открываю эталонные ответы").waitFor();
+    await releaseError({status:400,json:{error:"Тестовая ошибка чтения ключа"}});
+    await page.locator("#toasts .toast").filter({hasText:"Тестовая ошибка чтения ключа"}).waitFor();
+    await status("Открываю эталонные ответы").waitFor({state:"detached"});
+    await page.click('[data-wtask="key"]');
+    if ((await page.innerText("#wtBody")).trim() !== shortKey) cardErrors.push("Не показан короткий общий ответ");
+    await closeModal();
+    const releaseDoc = await holdResponse(page, '[data-wtask="task"]', "doc_view");
+    await page.click('#wtMode [data-m="text"]');
+    await releaseDoc();
+    if (await page.locator("#wtBody .wt-doc").count()) cardErrors.push("Задержанный Word заменил выбранный текстовый вид");
+    await closeModal();
+    const releaseTask = await holdResponse(page, '[data-wtask="task"]', "work_task");
+    await status("Открываю условие").waitFor();
+    await page.click("#drawerClose");
+    await status("Открываю условие").waitFor({state:"detached"});
+    await releaseTask();
+    if (await page.locator("#wtBody").count()) cardErrors.push("После закрытия карточки появилось условие");
+    assert.deepEqual(cardErrors, []);
+    assert.equal((await get(a)).outcome.final_grade, 5);
     const b = await add(current, second, "ПР2 Кедров Тихон");
     await grade(b, 4);
     await go("check");
@@ -95,7 +150,7 @@ const { chromium } = require("playwright");
     assert.ok(await page.isDisabled("#runBtn"));
     assert.doesNotMatch(await page.innerText("#runBtnWrap"), /Последняя партия/);
     assert.deepEqual(errors, []);
-    console.log("OK: смена ПР и пожелания, отмена, перенос только старой оценки в историю, выбор другой группы и очистка партии.");
+    console.log("OK: общий эталон, набор без условия, отмена запоздавшего просмотра, смена ПР и пожелания, отмена, перенос только старой оценки в историю, выбор другой группы и очистка партии.");
   } finally {
     await browser?.close();
     await close();

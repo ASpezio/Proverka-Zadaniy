@@ -68,11 +68,17 @@ fn name(method: &str, p: &Json) -> Result<&'static str, String> {
     })
 }
 
-fn snapshot(c: &Core) -> Result<Json, String> {
+/// These commands mutate only committed journal state, not the workspace or work-grade rules.
+pub(super) fn journal_only(method: &str, p: &Json) -> bool {
+    matches!(method, "journal_fill" | "journal_calcs") ||
+        (method == "set_settings" && !p.get("settings").as_obj().is_empty()
+            && p.get("settings").as_obj().iter().all(|(k,_)| matches!(k.as_str(), "journal_opts" | "attestation_rules")))
+}
+fn scoped_snapshot(c: &Core, only_journal: bool) -> Result<Json, String> {
     #[cfg(feature = "journal-only")]
     let session = Json::Null;
     #[cfg(not(feature = "journal-only"))]
-    let session = {
+    let session = if only_journal { Json::Null } else {
         let ws = c.ws.lock().unwrap_or_else(|e| e.into_inner());
         c.session_document(&ws)
     };
@@ -89,7 +95,7 @@ fn snapshot(c: &Core) -> Result<Json, String> {
     let mut rules = Json::obj();
     let settings = c.settings();
     for key in KEYS {
-        if super::edition::hidden_setting(key) { continue; }
+        if super::edition::hidden_setting(key) || (only_journal && !matches!(*key, "journal_opts" | "attestation_rules")) { continue; }
         rules.set(key, settings.get(key).clone());
     }
     Ok(Json::obj()
@@ -97,6 +103,8 @@ fn snapshot(c: &Core) -> Result<Json, String> {
         .with("journal", journal)
         .with("rules", rules))
 }
+
+fn snapshot(c: &Core) -> Result<Json, String> { scoped_snapshot(c, false) }
 
 fn marks(state: &Json) -> Json {
     let mut data = state.get("session").clone();
@@ -140,7 +148,7 @@ fn stamp(state: &Json, method: &str, p: &Json) -> Result<String, String> {
     Ok(fingerprint(&doc))
 }
 pub(super) fn revision(c: &Core, m: &str, p: &Json) -> Result<String, String> {
-    stamp(&snapshot(c)?, m, p)
+    stamp(&scoped_snapshot(c, journal_only(m,p))?, m, p)
 }
 
 fn entry_map(state: &Json) -> BTreeMap<(String, String, String), Json> {
@@ -216,7 +224,8 @@ fn comparisons(c: &Arc<Core>) -> Result<BTreeMap<(String, String), Json>, String
 
 fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
     let title = name(method, p)?;
-    let before = snapshot(c)?;
+    let only_journal=journal_only(method,p);
+    let before = scoped_snapshot(c, only_journal)?;
     let stamp = stamp(&before, method, p)?;
     let mut lines = Vec::<String>::new();
     let group = p.get("group").str_or("");
@@ -263,7 +272,7 @@ fn preview(c: &Arc<Core>, method: &str, p: &Json) -> Result<Json, String> {
             lines.push(format!("Группа «{}», предмет «{}»: столбцов — {}, записей в них — {}.", p.get("group").str_or(""), p.get("subject").str_or(""), result.get("assigned_columns").i64_or(0), result.get("assigned_entries").i64_or(0)));
             lines.push("Семестры и оценки не изменятся. Правила аттестации и ручные итоги за группу не переносятся; расчётные итоги обновятся.".into());
         }
-        let after = snapshot(&sim)?;
+        let after = scoped_snapshot(&sim, only_journal)?;
         let a = work_grades(&before);
         let b = work_grades(&after);
         let mut delta = Vec::new();
@@ -406,27 +415,26 @@ fn load(path: &Path) -> Result<Json, String> {
     json::parse(&data)
 }
 
-fn write_state(c: &Core, state: &Json) -> Result<(), String> {
-    let mut next = c.settings();
-    let restore_settings = !state.get("rules").as_obj().is_empty();
-    for (k, v) in state.get("rules").as_obj() {
-        if !KEYS.contains(&k.as_str()) || super::edition::hidden_setting(k) {
+fn write_state(c: &Core, state: &Json, only_journal: bool) -> Result<(), String> {
+    for (k, _) in state.get("rules").as_obj() {
+        if !KEYS.contains(&k.as_str()) || super::edition::hidden_setting(k) || (only_journal && !matches!(k.as_str(),"journal_opts"|"attestation_rules")) {
             return Err("Неизвестное правило в копии.".into());
-        }
-        if v.is_null() {
-            next.remove(k);
-        } else {
-            next.set(k, v.clone());
         }
     }
     let session = state.get("session");
     let journal = state.get("journal");
+    if only_journal && !session.is_null() { return Err("Снимок журнала не должен содержать сессию.".into()); }
     if cfg!(feature = "journal-only") && !session.is_null() { return Err(super::edition::NEED_FULL.into()); }
     if !journal.is_null() {
         Journal::parse_document(&journal.to_string())?;
     }
-    if restore_settings {
-        c.write_settings_file(&next)?;
+    if !state.get("rules").as_obj().is_empty() {
+        let mut st=c.settings.lock().unwrap_or_else(|e|e.into_inner());
+        let mut next=st.clone();
+        for (k,v) in state.get("rules").as_obj() {
+            if v.is_null(){next.remove(k);}else{next.set(k,v.clone());}
+        }
+        if *st!=next {c.write_settings_file(&next)?;*st=next;}
     }
     #[cfg(feature = "checking-only")]
     let merged = if journal.is_null() { None } else {
@@ -435,7 +443,8 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
     #[cfg(feature = "checking-only")]
     let journal = merged.as_ref().unwrap_or(&Json::Null);
     if !journal.is_null() {
-        c.replace_journal_document(journal, None)?;
+        if only_journal { c.replace_journal_document_current(journal)?; }
+        else { c.replace_journal_document(journal, None)?; }
     }
     if !session.is_null() {
         vault::write_sealed_atomic(
@@ -445,10 +454,6 @@ fn write_state(c: &Core, state: &Json) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         c.reload_from_disk();
         c.ensure_loaded()?;
-    } else {
-        if restore_settings {
-            *c.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
-        }
     }
     Ok(())
 }
@@ -501,9 +506,9 @@ fn rollback(c: &Core, record: &Json, current: &Json) -> Result<(), String> {
             }
         }
     }
-    let live = snapshot(c)?;
-    if let Err(e) = write_state(c, before) {
-        let recover = write_state(c, &live);
+    let live = scoped_snapshot(c, record.get("journal_only").bool_or(false))?;
+    if let Err(e) = write_state(c, before, record.get("journal_only").bool_or(false)) {
+        let recover = write_state(c, &live, record.get("journal_only").bool_or(false));
         return Err(match recover {
             Ok(_) => format!("Откат не выполнен, данные сохранены: {e}"),
             Err(err) => {
@@ -516,7 +521,8 @@ fn rollback(c: &Core, record: &Json, current: &Json) -> Result<(), String> {
 
 fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, String> {
     let title = name(method, p)?;
-    let before = snapshot(c)?;
+    let only_journal=journal_only(method,p);
+    let before = scoped_snapshot(c, only_journal)?;
     if stamp(&before, method, p)? != revision {
         return Err(STALE.into());
     }
@@ -535,6 +541,7 @@ fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, 
         .with("id", &id)
         .with("edition", super::edition::MARKER)
         .with("title", title)
+        .with("journal_only", only_journal)
         .with("at", core::now_s())
         .with("before", before.clone());
     save(&path, &record)?;
@@ -548,7 +555,7 @@ fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, 
         } else {
             api::handle_inner(c, method, p)?
         };
-        let after = snapshot(c)?;
+        let after = scoped_snapshot(c, only_journal)?;
         let (old, expected) = changed(&before, &after);
         if expected.as_obj().is_empty() {
             let _ = fs::remove_file(&path);
@@ -577,7 +584,7 @@ fn apply(c: &Arc<Core>, method: &str, p: &Json, revision: &str) -> Result<Json, 
     if let Err(e) = result {
         // В том числе при сбое на этапе записи. Если до фактического
         // изменения дело не дошло, состояние и идентификаторы не трогаем.
-        if snapshot(c).is_ok_and(|s| marks(&s) == marks(&before)) || write_state(c, &before).is_ok()
+        if scoped_snapshot(c, only_journal).is_ok_and(|s| marks(&s) == marks(&before)) || write_state(c, &before, only_journal).is_ok()
         {
             let _ = fs::remove_file(path);
             return Err(e);
